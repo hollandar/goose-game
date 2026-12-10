@@ -104,6 +104,7 @@ by path while developing, by git tag/commit for release:
 ```goose
 import engine from "../engine";                    // path (live edit)
 // import engine from "github.com/you/engine@v1";  // or a pinned git ref
+import engine.scene;                               // sibling modules (ADR-01)
 
 fn main() {
     var v: u8[>..] = [];

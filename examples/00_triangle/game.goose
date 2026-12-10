@@ -4,11 +4,12 @@
 // Examples live inside the engine package but are standalone root files:
 // they declare the package by relative path (packages.md §4).
 import engine from "../..";
+import engine.scene;
 
 fn main() {
     var v: u8[>..] = [];
     engine::version(v);
-    print("engine ", v);
+    print("engine ", v, " · module: ", scene::name());
 
     guard engine::init() else { print("engine init failed"); return; }
     print("engine initialized");

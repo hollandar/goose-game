@@ -109,7 +109,8 @@ game/                              # repo root == engine package "engine"
 │   └── fixtures/                  # sample .glb/.png/.hdr scenes & assets
 │
 ├── examples/                      # demo programs (root files inside the
-│   ├── 00_triangle/               #   package; use bare `import engine;`)
+│   ├── 00_triangle/               #   package; declare it by path:
+│   │                              #   `import engine from "../..";`)
 │   ├── 01_scene/                  #   00 triangle · 01 PBR scene · 02 lights
 │   ├── 03_anim/  04_physics/      #   · 03 animation · 04 physics
 │   └── 05_game/                   #   05 sample game (M5-T11)
@@ -124,8 +125,9 @@ game/                              # repo root == engine package "engine"
 Layout rules verified against `docs/packages.md` and the `gfx` package:
 
 - **One package per root.** The engine is a single package; examples and
-  tests live inside it as root files (they may `import engine;` by bare
-  namespace). External games import it by path or git ref (§5.4).
+  tests live inside it as root files, declaring it by relative path
+  (`import engine from "../..";`) and importing siblings as
+  `engine.<module>`. External games import it by path or git ref (§5.4).
 - **Flat module files at the package root**, each declaring its own
   top-level namespace (`namespace render;` …), following the
   `gfx`/`audio`/`ui` precedent. Dotted namespaces are not allowed in
@@ -257,8 +259,11 @@ ordering (FIFO per kind), no allocation in steady state (pools).
 
 ### 5.4 Distribution
 
-- **In-repo** (examples/tests): bare `import engine;` — works because the
-  file lives inside the package.
+- **In-repo** (examples/tests): `import engine from "../..";` (or the
+  relative path from the file to the package root) plus
+  `import engine.<module>;` for siblings — bare `import engine;` only
+  resolves beside the importing file or in stdlib, not from subdirs
+  (ADR-01).
 - **External games**: `import engine from "../engine";` (path, live edit)
   or `import engine from "github.com/you/engine@v1";` (git, pinned tag).
   Only the root file declares sources; dependencies stay flat and pinned.
@@ -714,8 +719,8 @@ double as integration tests.
 
 | # | Item | Resolved by |
 |---|---|---|
-| 1 | External import of sibling modules (`import engine.scene;`) and bare-namespace visibility inside the package — docs say `import name.other;`, gfx examples suggest bare imports work in-package; confirm exact syntax | M0-T2 |
-| 2 | `vec` package (gfx depends on it) vs stdlib `mat`/`quat`: decide the engine's vector type source; verify `vec` availability offline | M0-T1 |
+| 1 | ~~External import of sibling modules (`import engine.scene;`) and bare-namespace visibility inside the package~~ — **closed by ADR-01**: bare imports resolve only beside the importing file + stdlib; subdirectory roots declare the package by path (`import engine from "../..";`) then import siblings as `engine.<module>` | M0-T2 ✓ |
+| 2 | ~~`vec` package (gfx depends on it) vs stdlib `mat`/`quat`~~ — **closed by ADR-01**: `vec` is stdlib (materialized offline), engine uses stdlib `vec`/`mat`/`quat`/`math` exclusively | M0-T2 ✓ |
 | 3 | Engine's public name (working name: package `engine`, namespaces as listed) — rename touches entry file + import lines only | before M7 tag |
 | 4 | cimgui vs hand-rolled ImGui shim | M6-T1 spike |
 | 5 | cgltf shim vs porting a minimal glTF parser to Goose | M1-T3 spike |
