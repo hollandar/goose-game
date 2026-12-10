@@ -38,23 +38,32 @@ if(ENGINE_BUILD_VULKAN)
 endif()
 
 # --- GLFW ---------------------------------------------------------------------
-# GLFW's windowing backends need X11 or Wayland dev headers on Linux.
-# Auto-skip (with a warning) when they are absent — headless CI boxes and
-# minimal containers can still build everything else; window tasks (M0-T4)
-# run on machines/CI images that have them.
+# GLFW's windowing backends need X11 or Wayland dev headers on Linux. When
+# they are absent we skip GLFW entirely — the window shim (which links it)
+# and the window ctest are then not built either. Those run on machines/CI
+# images that have the headers. (We deliberately do *not* try to
+# headers-only compile-check the shim here: FetchContent's fetch-only path
+# is deprecated under CMP0169, and CI compile-checks + runs the shim more
+# thoroughly than a local syntax pass would.)
+set(ENGINE_GLFW_FULL OFF) # build the GLFW library + window shim?
 if(ENGINE_BUILD_GLFW AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_path(ENGINE_X11_INCLUDE NAMES X11/Xlib.h)
   find_path(ENGINE_WAYLAND_INCLUDE NAMES wayland-client.h)
   if(NOT ENGINE_X11_INCLUDE AND NOT ENGINE_WAYLAND_INCLUDE)
     message(WARNING
       "ENGINE_BUILD_GLFW=ON but neither X11 nor Wayland headers were found; "
-      "skipping the GLFW fetch. Install libx11-dev (or wayland/xkbcommon dev "
-      "packages), or configure with -DENGINE_BUILD_GLFW=OFF.")
-    set(ENGINE_BUILD_GLFW OFF)
+      "skipping GLFW, the window shim and the window test. Install libx11-dev "
+      "(or wayland/xkbcommon dev packages), or configure with "
+      "-DENGINE_BUILD_GLFW=OFF.")
+  else()
+    set(ENGINE_GLFW_FULL ON)
   endif()
+elseif(ENGINE_BUILD_GLFW)
+  # Non-Linux: GLFW needs no extra system headers.
+  set(ENGINE_GLFW_FULL ON)
 endif()
 
-if(ENGINE_BUILD_GLFW)
+if(ENGINE_GLFW_FULL)
   set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
   set(GLFW_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
   set(GLFW_BUILD_DOCS     OFF CACHE BOOL "" FORCE)
@@ -76,7 +85,13 @@ target_include_directories(eng_core PUBLIC src/include)
 
 add_library(eng_window OBJECT src/window/eng_window.c)
 target_link_libraries(eng_window PUBLIC eng_core)
+# The GLFW backend (eng_window_glfw.c) is compiled + linked only when the
+# GLFW library target exists (i.e. full mode: X11/Wayland headers present).
+# Linking `glfw` also propagates its include dirs. GLFW_INCLUDE_NONE keeps
+# glfw3.h from pulling in OpenGL headers — this engine is Vulkan-only.
 if(TARGET glfw)
+  target_sources(eng_window PRIVATE src/window/eng_window_glfw.c)
+  target_compile_definitions(eng_window PRIVATE ENGINE_HAS_GLFW=1 GLFW_INCLUDE_NONE=1)
   target_link_libraries(eng_window PUBLIC glfw)
 endif()
 
@@ -116,4 +131,19 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_core test/native/test_core.c)
   target_link_libraries(test_core PRIVATE engine_native)
   add_test(NAME core COMMAND test_core)
+
+  # Window test (M0-T4): needs the GLFW *library*, so only when it could
+  # be built; needs a display, so it runs under xvfb-run when present.
+  if(TARGET glfw)
+    add_executable(test_window test/native/test_window.c)
+    target_link_libraries(test_window PRIVATE eng_window glfw)
+    find_program(XVFB_RUN xvfb-run)
+    if(XVFB_RUN)
+      add_test(NAME window COMMAND ${XVFB_RUN} -a $<TARGET_FILE:test_window>)
+    elseif(DEFINED ENV{DISPLAY})
+      add_test(NAME window COMMAND test_window)
+    else()
+      message(STATUS "no xvfb-run and no DISPLAY: window test not registered")
+    endif()
+  endif()
 endif()

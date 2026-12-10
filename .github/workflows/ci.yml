@@ -59,6 +59,18 @@ jobs:
       - name: ctest (native shim units)
         run: ctest --test-dir build/ci --output-on-failure
 
+      - name: ASan window test (GLFW on, Xvfb, leak detection)
+        run: |
+          cmake -S . -B build/asan-glfw \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DENGINE_BUILD_GLFW=ON
+          cmake --build build/asan-glfw
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            xvfb-run -a ctest --test-dir build/asan-glfw --output-on-failure
+
       - name: Vulkan reachable (lavapipe)
         run: |
           vulkaninfo --summary

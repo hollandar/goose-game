@@ -330,7 +330,7 @@ unreferenced editor/native code out of shipping games (§15.5).
 
 | Dep | Version | Used by | Notes |
 |---|---|---|---|
-| GLFW | 3.4 | window | vendored via FetchContent |
+| GLFW | 3.5.1 (tag) | window | vendored via FetchContent; skipped without X11/Wayland headers |
 | Vulkan-Headers + vulkan-loader | latest release | vulkan/render | loader dynamic on Linux, static-ish elsewhere |
 | Jolt Physics | 5.x tag | physics | submodule or FetchContent; MIT |
 | Dear ImGui | docking branch tag | editor | + our Vulkan/GLFW backend wiring |

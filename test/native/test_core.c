@@ -1,21 +1,11 @@
 // Native unit test: the core shim (M0-T3, PLAN.md).
 // Plain C, no framework — a failed check aborts and ctest reports it.
-// NOTE: deliberately not <assert.h>: Release presets define NDEBUG, which
-// would compile the checks out and make the test vacuous.
 // Wired in CMakeLists.txt (ENGINE_BUILD_TESTS); runs under every preset
 // (dev/ci/asan), so it also exercises the ASan/UBSan build of the shims.
+#include "check.h"
 #include "eng_core.h"
 
 #include <stdio.h>
-#include <stdlib.h>
-
-#define CHECK(cond)                                                             \
-    do {                                                                          \
-        if (!(cond)) {                                                           \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
-            abort();                                                              \
-        }                                                                         \
-    } while (0)
 
 int main(void) {
     const uint64_t packed =

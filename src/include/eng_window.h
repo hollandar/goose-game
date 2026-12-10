@@ -1,15 +1,121 @@
-// Engine window/lifecycle shim — M0-T1 stubs. The real GLFW window
-// (PLAN.md M0-T4/T5) grows out of this file. Main thread only
-// (engine.build: main_thread_only = true).
+// Engine window shim — M0-T1 lifecycle stubs + M0-T4 GLFW window API.
+//
+// Conventions (DESIGN.md §6.2): eng_ prefix, opaque u64 handles (0 =
+// invalid), i32 returns (ENG_OK = 0, negative = error class), errors via
+// eng_last_error(). GLFW events never call back into Goose: callbacks
+// push into a shim-owned ring per window; Goose drains once per frame
+// (M0-T5's input::pump). Main-thread only (engine.build:
+// main_thread_only = true) — no locks anywhere here.
 #ifndef ENG_WINDOW_H
 #define ENG_WINDOW_H
 
 #include <stdbool.h>
+#include <stdint.h>
+
+// --- Error codes (i32 returns: 0 = ok, negative = error class) ---------------
+#define ENG_OK           0
+#define ENG_ERR_BAD_ARG  (-2)  // invalid handle or null pointer
+#define ENG_ERR_CREATE   (-3)  // window creation failed (see eng_last_error)
 
 // Engine-wide init/shutdown (no-op stubs until subsystems land).
 // eng_init returns true on success; false + eng_last_error-style logging
 // arrives with the real init (M0-T6).
 bool eng_init(void);
 void eng_shutdown(void);
+
+// Internal: shims record failure messages here; exposed for cross-file
+// use within the native layer only (double underscore = internal).
+void eng__set_last_error(const char* msg);
+
+// --- Events -------------------------------------------------------------------
+
+// Event kinds for the shim-owned queue. Field meanings per kind:
+//   CLOSE         — window close requested (no other fields)
+//   RESIZE        — framebuffer size changed: x = width, y = height
+//   KEY           — code = GLFW key, action, mods
+//   CHAR          — code = UTF-32 codepoint (text input)
+//   MOUSE_BUTTON  — code = GLFW button, action, mods
+//   CURSOR        — x, y = cursor position in window coordinates
+//   SCROLL        — x, y = scroll deltas
+// Action: 0 = release, 1 = press, 2 = repeat. Mods: GLFW's bitmask passed
+// through (SHIFT/CTRL/ALT/SUPER...). Scancodes are not queued (v1).
+typedef enum EngEventKind {
+    ENG_EVENT_NONE = 0,
+    ENG_EVENT_CLOSE,
+    ENG_EVENT_RESIZE,
+    ENG_EVENT_KEY,
+    ENG_EVENT_CHAR,
+    ENG_EVENT_MOUSE_BUTTON,
+    ENG_EVENT_CURSOR,
+    ENG_EVENT_SCROLL,
+} EngEventKind;
+
+// Flat, fixed-size (24 bytes): no pointers, no padding surprises. The
+// Goose-side mirror (M0-T5, platform.goose) declares matching fields.
+typedef struct EngEvent {
+    uint32_t kind;    // EngEventKind
+    uint32_t code;    // key / button / codepoint, per kind
+    uint32_t action;  // 0 release, 1 press, 2 repeat
+    uint32_t mods;    // modifier bitmask
+    float x;          // see per-kind table above
+    float y;
+} EngEvent;
+
+// --- Window API ----------------------------------------------------------------
+
+// Create a window. Width/height <= 0 fall back to the R-PLAT-5 default
+// (1280x720); title NULL falls back to "engine". Returns an opaque handle
+// (0 on failure, message via eng_last_error). Up to 8 windows (R-PLAT-3).
+uint64_t eng_window_create(int32_t width, int32_t height, const char* title);
+
+// Destroy a window; frees its event queue. Destroying an invalid handle
+// (or double-destroying) is a safe no-op.
+void eng_window_destroy(uint64_t handle);
+
+// Terminate GLFW once no windows remain (tests call this at exit so ASan
+// sees a clean teardown). Safe to call with no windows.
+void eng_window_term(void);
+
+// Pump GLFW's event queue and drain up to `max` queued events into `out`.
+// Returns the number drained, or ENG_ERR_BAD_ARG. This is the once-per-
+// frame pump (DESIGN.md §6.2: no C->Goose callbacks).
+int32_t eng_window_poll_events(uint64_t handle, EngEvent* out, uint32_t max);
+
+// 1 if the window was asked to close, 0 if not, ENG_ERR_BAD_ARG.
+int32_t eng_window_should_close(uint64_t handle);
+
+// Framebuffer size in pixels (0,0-sized windows are legal minimized).
+// ENG_OK / ENG_ERR_BAD_ARG; results via out params.
+int32_t eng_window_framebuffer_size(uint64_t handle, int32_t* w, int32_t* h);
+
+// Window size in screen coordinates (same error convention).
+int32_t eng_window_size(uint64_t handle, int32_t* w, int32_t* h);
+
+void eng_window_set_title(uint64_t handle, const char* title);
+
+// Min/max size limits; -1 means "no limit" (GLFW_DONT_CARE).
+void eng_window_set_size_limits(uint64_t handle,
+                                int32_t min_w, int32_t min_h,
+                                int32_t max_w, int32_t max_h);
+
+// Desired swap interval (0 = vsync off, 1 = on). Stored on the window and
+// applied immediately when its GL context is current (none exists until
+// M0-T7's swapchain, so in practice it takes effect from the first swap).
+int32_t eng_window_set_vsync(uint64_t handle, int32_t on);
+int32_t eng_window_get_vsync(uint64_t handle);
+
+// Cursor capture modes: 0 = normal, 1 = hidden, 2 = hidden + locked to
+// the window (first-person look). Set returns ENG_OK/ENG_ERR_BAD_ARG;
+// get returns the mode.
+int32_t eng_window_set_cursor_mode(uint64_t handle, int32_t mode);
+int32_t eng_window_get_cursor_mode(uint64_t handle);
+
+// Test/debug hook (M0-T4): queue a RESIZE event through the same path the
+// GLFW framebuffer-size callback uses, so the queue->drain round trip can
+// be tested without an X11 window manager resizing the window.
+void eng_window_inject_resize(uint64_t handle, int32_t width, int32_t height);
+
+// Last error message from any eng_ call (empty string = none). Never NULL.
+const char* eng_last_error(void);
 
 #endif // ENG_WINDOW_H
