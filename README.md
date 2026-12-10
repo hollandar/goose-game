@@ -106,6 +106,10 @@ runtime at all. Any of the demo's settings can be overridden on the CLI:
 goose run examples/00_triangle/game.goose -- --window-size=640x360 --vsync
 ```
 
+`tools/verify_golden.py` checks a saved golden (the same structural gate
+CI runs); the real-GPU sign-off procedure lives in
+[`docs/checklists/m0-t11-real-gpu.md`](docs/checklists/m0-t11-real-gpu.md).
+
 `goose run` compiles in-process (no separate C compiler needed); the
 shaders must exist first — `python3 tools/build_shaders.py` (fetches the
 pinned `slangc`, compiles `shaders/passes/triangle.slang` → `shaders/spv/`).

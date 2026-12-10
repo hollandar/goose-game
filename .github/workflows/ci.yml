@@ -111,27 +111,11 @@ jobs:
         # the Xvfb windowed tests do not.
         run: |
           goose run examples/00_triangle/game.goose
-          test -s golden.ppm
-          # Sanity: a valid P6 PPM whose pixel data fills the file exactly.
-          python3 - <<'PY'
-          import os
-          with open("golden.ppm", "rb") as f:
-              data = f.read()
-          assert data[:2] == b"P6", data[:4]
-          pos, fields = 2, []
-          while len(fields) < 3:
-              while data[pos] in b" \t\n\r":
-                  pos += 1
-              s = pos
-              while data[pos] not in b" \t\n\r":
-                  pos += 1
-              fields.append(int(data[s:pos]))
-          pos += 1  # single whitespace after maxval
-          w, h, maxv = fields
-          assert maxv == 255 and w > 0 and h > 0, (w, h, maxv)
-          assert len(data) - pos == w * h * 3, (len(data) - pos, w * h * 3)
-          print(f"golden.ppm OK: {w}x{h}, {len(data)} bytes")
-          PY
+          # The same structural golden gate the real-GPU sign-off runs
+          # (docs/checklists/m0-t11-real-gpu.md) — robust across Mesa
+          # versions and swapchain formats; --strict stays a lavapipe-only
+          # pixel-exact reference mode (tools/verify_golden.py).
+          python3 tools/verify_golden.py golden.ppm --width 1280 --height 720
 
       - name: Upload golden screenshot
         uses: actions/upload-artifact@v4

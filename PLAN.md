@@ -150,7 +150,8 @@ Milestone overview:
 - **Work:** Example root file: config → init → run block → shutdown;
   triangle clears to a color and renders; README run instructions.
 - **Test:** CI builds + runs headless variant, golden screenshot
-  uploaded; manual checklist signed off on a real GPU.
+  uploaded; manual checklist (`docs/checklists/m0-t11-real-gpu.md`)
+  signed off on a real GPU.
 
 ---
 
