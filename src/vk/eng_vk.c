@@ -16,6 +16,7 @@
 #include "eng_vk.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef ENGINE_HAS_VULKAN
@@ -206,14 +207,24 @@ static int eng_vk_has_instance_layer(const char* name) {
 
 static int eng_vk_has_instance_extension(const char* name) {
     uint32_t n = 0;
-    vkEnumerateInstanceExtensionProperties(NULL, &n, NULL);
-    static VkExtensionProperties props[64]; // main-thread only
-    if (n > 64) n = 64;
-    if (vkEnumerateInstanceExtensionProperties(NULL, &n, props) != VK_SUCCESS) return 0;
-    for (uint32_t i = 0; i < n; i++) {
-        if (strcmp(props[i].extensionName, name) == 0) return 1;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &n, NULL) != VK_SUCCESS
+        || n == 0) {
+        return 0;
     }
-    return 0;
+    // Enumerate the full count: a capped static buffer (the old 64-slot
+    // version) gets VK_INCOMPLETE and can miss extensions beyond the cap.
+    VkExtensionProperties* props =
+        (VkExtensionProperties*)malloc((size_t)n * sizeof(*props));
+    if (!props) return 0;
+    VkResult r = vkEnumerateInstanceExtensionProperties(NULL, &n, props);
+    int found = 0;
+    if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+        for (uint32_t i = 0; i < n; i++) {
+            if (strcmp(props[i].extensionName, name) == 0) { found = 1; break; }
+        }
+    }
+    free(props);
+    return found;
 }
 
 // First family with the given flag, or -1.
@@ -279,6 +290,20 @@ uint64_t eng_vk_instance_create(int32_t validation) {
         }
     }
 #endif
+    // VK_KHR_surface underpins every surface/swapchain query (formats,
+    // capabilities, present modes, support) — including the headless
+    // offscreen path, which needs no window system. GLFW's required list
+    // already contains it when built with GLFW; add it only if absent, so
+    // headless swapchains work on machines without X11/Wayland headers
+    // (M0-T9: the offscreen render test's dev-machine path).
+    int surface_on = 0;
+    for (uint32_t i = 0; i < ext_count; i++) {
+        if (strcmp(exts[i], VK_KHR_SURFACE_EXTENSION_NAME) == 0) { surface_on = 1; break; }
+    }
+    if (!surface_on && eng_vk_has_instance_extension(VK_KHR_SURFACE_EXTENSION_NAME)
+        && ext_count < 8) {
+        exts[ext_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
+    }
     int headless_on = 0;
     if (eng_vk_has_instance_extension(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME)
         && ext_count < 8) {
@@ -512,11 +537,46 @@ uint64_t eng_vk_device_create(uint64_t instance, EngStr device_pref) {
         qc_count++;
     }
 
+    // VK_KHR_swapchain on the logical device: every swapchain (windowed or
+    // headless) needs it — without it vkCreateSwapchainKHR hits a NULL
+    // driver dispatch (M0-T9 fix; previously the device was created with no
+    // extensions at all). Enable only when the physical device offers it.
+    // NOTE: enumerate with the full count — a capped second call returns
+    // VK_INCOMPLETE, and software devices (llvmpipe) expose far more than
+    // a small fixed buffer holds.
+    const char* dev_exts[1];
+    uint32_t dev_ext_count = 0;
+    {
+        uint32_t n = 0;
+        if (vkEnumerateDeviceExtensionProperties(phys[chosen], NULL, &n, NULL)
+                == VK_SUCCESS && n > 0) {
+            VkExtensionProperties* eps = (VkExtensionProperties*)malloc(
+                (size_t)n * sizeof(*eps));
+            if (eps) {
+                VkResult r = vkEnumerateDeviceExtensionProperties(
+                    phys[chosen], NULL, &n, eps);
+                if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+                    for (uint32_t i = 0; i < n; i++) {
+                        if (strcmp(eps[i].extensionName,
+                                   VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+                            dev_exts[0] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+                            dev_ext_count = 1;
+                            break;
+                        }
+                    }
+                }
+                free(eps);
+            }
+        }
+    }
+
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = qc_count;
     dci.pQueueCreateInfos = qc;
+    dci.enabledExtensionCount = dev_ext_count;
+    dci.ppEnabledExtensionNames = dev_exts;
 
     VkDevice dev = VK_NULL_HANDLE;
     VkResult r = vkCreateDevice(phys[chosen], &dci, NULL, &dev);

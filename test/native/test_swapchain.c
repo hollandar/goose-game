@@ -120,6 +120,15 @@ int main(void) {
     CHECK(eng_vk_swapchain_recreate(0, 1, 1) == ENG_ERR_BAD_ARG);
     CHECK(eng_vk_surface_create(inst, 9999) == 0); // invalid window handle
 
+    // Validation-gate baseline (see the gate at the end): the loader
+    // forwards ICD init failures as ERROR-severity debug messages, so a
+    // machine with broken/absent-GPU ICDs (every non-lavapipe ICD on a
+    // GPU-less box) already has a nonzero count after physical-device
+    // enumeration. The gate is about the swapchain lifecycle, so compare
+    // deltas against this point. Found by M0-T9 on a llvmpipe-only dev box.
+    int32_t verr0 = eng_vk_validation_errors(inst);
+    CHECK(verr0 >= 0);
+
     // --- headless offscreen variant (VK_EXT_headless_surface) ---------------
     uint64_t hsurf = eng_vk_headless_surface_create(inst);
     if (hsurf == 0) {
@@ -136,9 +145,12 @@ int main(void) {
         CHECK(hi.present_mode != 0);
         printf("headless swapchain: %ux%u x%u fmt=%u mode=%d\n",
                hi.width, hi.height, hi.image_count, hi.format, hi.present_mode);
-        // A few acquires (no present: offscreen surface, and M0-T7's
-        // criterion is the acquire/recreate lifecycle here).
-        for (int i = 0; i < 5; i++) {
+        // Acquires (no present: offscreen surface, and M0-T7's criterion is
+        // the acquire/recreate lifecycle here). Capped at the swapchain's
+        // image count: with no present, acquired images never return, so
+        // one more acquire than there are images fails (VK_NOT_READY on
+        // headless surfaces — found by M0-T9 on llvmpipe's x4 swapchain).
+        for (int i = 0; i < 5 && i < (int)hi.image_count; i++) {
             int64_t idx = eng_vk_swapchain_acquire(hsc, 1000000000);
             CHECK(idx >= 0);
             CHECK((uint64_t)idx < hi.image_count);
@@ -254,10 +266,12 @@ int main(void) {
     // --- validation gate (M0-T7 criterion): a clean swapchain lifecycle
     // produces zero validation-layer errors. Without the layer installed
     // the messenger (and thus the counter) is absent, so this holds too.
+    // ICD enumeration noise is baselined above (verr0); the gate is the
+    // lifecycle delta.
     int32_t verr = eng_vk_validation_errors(inst);
-    CHECK(verr >= 0);
-    printf("validation errors: %d\n", verr);
-    CHECK(verr == 0);
+    CHECK(verr >= verr0);
+    printf("validation errors: %d (lifecycle delta %d)\n", verr, verr - verr0);
+    CHECK(verr - verr0 == 0);
 
     eng_vk_device_destroy(dev);
     eng_vk_instance_destroy(inst);
