@@ -279,7 +279,7 @@ ordering (FIFO per kind), no allocation in steady state (pools).
 | Shim | Language | Wraps | Exposes (sketch) |
 |---|---|---|---|
 | `eng_window_*` | C | GLFW 3.5.1 (or headless stub) | create/destroy/should_close/poll/size/title/vsync/cursor-capture; **event queue**: `eng_window_poll_events(win, out: EngEventSlice) -> n` (C fills `out.data` up to `out.len`, physics-package slice pattern) |
-| `eng_vk_*` | C | Vulkan loader + headers | instance, device selection, queues, swapchain, command buffers, sync, descriptor/pipeline creation from flat param structs |
+| `eng_vk_*` | C | Vulkan loader + headers (loader link optional) | instance (+ debug messenger), physical device selection (`--vulkan-device` substring override, type-preference fallback), logical device, queue families; swapchain/command buffers/sync from M0-T7 on |
 | `eng_render_*` | C | (thin) | pipeline layout/pso creation helpers, debug-line geometry upload, GPU timestamp queries |
 | `eng_assets_*` | C | cgltf (vendored), stb_image (vendored) | `eng_gltf_load(path) -> eng_gltf_meshes[], eng_gltf_anims[], ...` flat descriptors; `eng_image_load(path) -> {rgba8, w, h}` |
 | `eng_jolt_*` | C++ (`extern "C"`) | Jolt Physics 5.x | opaque handles, system/memory, body & shape create, step, character controller, casts, constraints (§13) |
@@ -299,6 +299,18 @@ per-kind field meanings, `eng_window_inject_resize` still queues a
 RESIZE). The stub keeps every program linking — and the Goose event
 tests running with identical expected output — on machines without
 X11/Wayland; CI exercises the real backend under Xvfb.
+
+The Vulkan shim uses the same machine-independence idea (M0-T6): the
+*loader* (`libvulkan`) is an **optional link** — CMake `find_library`s
+it and defines `ENGINE_HAS_VULKAN` when present; without it
+`eng_vk.c`'s entry points take graceful no-loader paths
+(`ENG_ERR_NO_VULKAN` + a message via `eng_last_error`), so programs and
+tests link and run on machines with no Vulkan runtime (dev boxes) and
+CI exercises the real paths under lavapipe. Headers always come from
+the pinned Vulkan-Headers fetch (`Vulkan::Headers`). Cross-boundary
+slice types (`EngStr` for Goose `const u8[:]`, `EngU8Slice` for
+`u8[:]`, the physics error_into copy pattern) live in the shared
+`eng_types.h`.
 
 ### 6.2 C API conventions
 
@@ -436,6 +448,18 @@ shader change; build-time path is unaffected.
 ---
 
 ## 9. Renderer Design (`render`)
+
+**Device layer (M0-T6, `render.goose`):** `render::init(validation,
+device_pref) -> VkDevice` wraps the `eng_vk_*` shim — instance (Khronos
+validation layer + debug messenger when asked, graceful when absent),
+physical device selection (substring override for `--vulkan-device`,
+discrete→integrated→virtual→cpu fallback otherwise) and logical device
+with graphics + compute queue families. Failures are **graceful**: the
+returned `VkDevice` has `handle == 0` and `error` holding the reason
+(also logged to stderr); games check the handle, they don't trap.
+Surface creation + swapchain are M0-T7 — until then `present_family`
+is -1. Device name/info come back as a fixed `name: u8[256]` buffer +
+`name_len` (Goose structs allow exactly one resizable field, last).
 
 Frame graph (R-REN-2), single-threaded command recording:
 

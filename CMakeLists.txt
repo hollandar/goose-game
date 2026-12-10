@@ -34,7 +34,20 @@ if(ENGINE_BUILD_VULKAN)
     GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
     GIT_TAG        ${ENGINE_VULKAN_SDK_TAG}
     GIT_SHALLOW    TRUE)
-  FetchContent_MakeAvailable(vulkan-headers) # provides Vulkan::Vulkan (headers)
+  FetchContent_MakeAvailable(vulkan-headers) # provides Vulkan::Headers (headers only)
+endif()
+
+# The Vulkan *loader* (libvulkan) is an optional link (M0-T6): found -> the
+# real eng_vk implementation compiles in; missing -> eng_vk.c's graceful
+# no-loader paths (ENG_ERR_NO_VULKAN + message), so programs and tests link
+# and run on machines without a Vulkan runtime — the same
+# machine-independence pattern as the headless window stub.
+# Runtime-only systems (libvulkan1 without -dev) ship the soname but no
+# libvulkan.so symlink; find_library misses those, so fall back to the
+# versioned file (linking a full-path shared lib is fine).
+find_library(ENGINE_VULKAN_LIB NAMES vulkan)
+if(NOT ENGINE_VULKAN_LIB)
+  find_file(ENGINE_VULKAN_LIB NAMES libvulkan.so.1)
 endif()
 
 # --- GLFW ---------------------------------------------------------------------
@@ -104,8 +117,34 @@ else()
   target_sources(eng_window PRIVATE src/window/eng_window_stub.c)
 endif()
 
+# Vulkan device shim (M0-T6): headers come from the Vulkan-Headers fetch
+# (target Vulkan::Headers; a system Vulkan SDK's Vulkan::Vulkan also works);
+# the loader links only when present (see above).
+if(NOT TARGET Vulkan::Headers AND NOT TARGET Vulkan::Vulkan)
+  message(FATAL_ERROR
+    "eng_vk needs the Vulkan headers: configure with ENGINE_BUILD_VULKAN=ON "
+    "(the default, fetches them) or provide a Vulkan SDK/target yourself.")
+endif()
+add_library(eng_vk OBJECT src/vk/eng_vk.c)
+target_include_directories(eng_vk PUBLIC src/include)
+if(TARGET Vulkan::Headers)
+  target_link_libraries(eng_vk PUBLIC Vulkan::Headers)
+else()
+  target_link_libraries(eng_vk PUBLIC Vulkan::Vulkan)
+endif()
+if(ENGINE_VULKAN_LIB)
+  target_compile_definitions(eng_vk PRIVATE ENGINE_HAS_VULKAN=1)
+  target_link_libraries(eng_vk PUBLIC ${ENGINE_VULKAN_LIB})
+else()
+  message(WARNING
+    "Vulkan headers present but no loader library (libvulkan) found; "
+    "eng_vk builds its no-loader paths (instance/device creation returns "
+    "ENG_ERR_NO_VULKAN). Install libvulkan1 + libvulkan-dev for real "
+    "Vulkan, or develop headless.")
+endif()
+
 # --- Shim-wide compile flags ---------------------------------------------------
-set(ENGINE_SHIM_OBJECTS eng_core eng_window)
+set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   target_compile_options(${tgt} PRIVATE -ffunction-sections -fdata-sections)
   if(MSVC)
@@ -124,7 +163,8 @@ endforeach()
 # --- engine_native: the static library Goose links -----------------------------
 add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_core>
-  $<TARGET_OBJECTS:eng_window>)
+  $<TARGET_OBJECTS:eng_window>
+  $<TARGET_OBJECTS:eng_vk>)
 target_include_directories(engine_native PUBLIC src/include)
 # Propagate the section-splitting link flag to whatever links this archive
 # (the Goose wrapper takes the target's full link line).
@@ -140,6 +180,17 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_core test/native/test_core.c)
   target_link_libraries(test_core PRIVATE engine_native)
   add_test(NAME core COMMAND test_core)
+
+  # Vulkan device test (M0-T6): builds everywhere (the shim always does).
+  # Normal mode hard-asserts when a physical device is present (lavapipe on
+  # CI) and skips gracefully without one; the vk_no_icd variant forces the
+  # simulated no-ICD path and asserts the graceful failure + message.
+  add_executable(test_vk test/native/test_vk.c)
+  target_link_libraries(test_vk PRIVATE engine_native)
+  add_test(NAME vk COMMAND test_vk)
+  add_test(NAME vk_no_icd COMMAND test_vk)
+  set_tests_properties(vk_no_icd PROPERTIES
+    ENVIRONMENT "VK_TEST_MODE=no_icd;VK_ICD_FILENAMES=/nonexistent-engine-icd;VK_DRIVER_FILES=/nonexistent-engine-icd")
 
   # Window test (M0-T4): needs the GLFW *library*, so only when it could
   # be built; needs a display, so it runs under xvfb-run when present.

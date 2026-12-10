@@ -9,6 +9,8 @@
 #ifndef ENG_WINDOW_H
 #define ENG_WINDOW_H
 
+#include "eng_types.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -67,10 +69,8 @@ typedef struct EngEvent {
 // package's generated *_slice structs — the blessed C->Goose array pattern.
 typedef struct { EngEvent* data; int64_t len; } EngEventSlice;
 
-// A Goose `const u8[:]` (string) slice arrives at C as { data, len } too
-// (the runtime's sl_u8 layout). Not NUL-terminated; shims copy it into a
-// bounded buffer when a C string is needed (glfw takes char*).
-typedef struct { const char* data; int64_t len; } EngStr;
+// (EngStr / EngU8Slice — the Goose slice-arrival types — are in
+// eng_types.h, included at the top and shared with the other shims.)
 
 // --- Window API ----------------------------------------------------------------
 
@@ -132,5 +132,12 @@ void eng_window_inject_resize(uint64_t handle, int32_t width, int32_t height);
 
 // Last error message from any eng_ call (empty string = none). Never NULL.
 const char* eng_last_error(void);
+
+// Goose-facing copy of eng_last_error (physics error_into pattern):
+// copies up to out.len bytes of the message into out.data and returns the
+// full message length (which may exceed out.len — the Goose wrapper
+// resizes to what fit). NUL is not written; the message itself is never
+// NUL-containing.
+int64_t eng_last_error_into(EngU8Slice out);
 
 #endif // ENG_WINDOW_H

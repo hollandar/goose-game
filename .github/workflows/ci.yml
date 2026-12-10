@@ -23,12 +23,13 @@ jobs:
         run: |
           sudo apt-get update
           # X11 dev headers so the GLFW fetch is not skipped (M0-T4);
-          # mesa-vulkan-drivers = lavapipe; vulkan-tools for vulkaninfo;
-          # xvfb for windowed tests.
+          # mesa-vulkan-drivers = lavapipe ICD; libvulkan-dev = loader
+          # (.so symlink; the runtime alone only ships libvulkan.so.1);
+          # vulkan-tools for vulkaninfo; xvfb for windowed tests.
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake python3 \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
-            mesa-vulkan-drivers vulkan-tools xvfb
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb
 
       - name: Install Goose ${{ env.GOOSE_VERSION }}
         run: |

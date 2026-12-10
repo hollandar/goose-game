@@ -1,0 +1,22 @@
+// Shared cross-boundary types for the eng_ shims (M0-T6).
+//
+// These mirror how Goose slices arrive at C (docs/packages.md,
+// DESIGN.md §6.2-6.3): a Goose `const u8[:]` / `u8[:]` reaches C as
+// { data, len }, not NUL-terminated; shims copy into bounded buffers
+// when a C string is needed. The physics package's generated sl_* types
+// use exactly these layouts.
+#ifndef ENG_TYPES_H
+#define ENG_TYPES_H
+
+#include <stdint.h>
+
+// A Goose `const u8[:]` (read-only string slice).
+typedef struct { const char* data; int64_t len; } EngStr;
+
+// A Goose `u8[:]` (writable byte slice): `data` points at `len` bytes the
+// caller may fill. Shims copy at most `len` bytes and return the full
+// length (the Goose wrapper resizes to what fit — physics error_into
+// pattern).
+typedef struct { uint8_t* data; int64_t len; } EngU8Slice;
+
+#endif // ENG_TYPES_H

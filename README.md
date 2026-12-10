@@ -8,7 +8,8 @@ programs that import this engine as a package.
 
 **Status:** early development (milestone M0 — see `PLAN.md`). Currently:
 build skeleton, package sidecar, the window/event platform layer (real
-GLFW backend or headless stub — DESIGN.md §6.1) and a version demo.
+GLFW backend or headless stub — DESIGN.md §6.1), the Vulkan device
+layer (optional loader link, graceful without one) and a version demo.
 
 | Document | What's in it |
 |---|---|
@@ -107,6 +108,10 @@ Two layers, both wired into CI (`.github/workflows/ci.yml`):
 cmake --preset ci && cmake --build --preset ci
 ctest --test-dir build/ci --output-on-failure
 ```
+
+The `vk` / `vk_no_icd` tests (M0-T6) hard-assert when a physical device
+is present (lavapipe on CI) and skip gracefully without one, so ctest is
+green on machines with no Vulkan runtime too.
 
 **Goose-side tests** live under `test/unit/` and `test/integration/`, one
 directory per test holding a `game.goose` root file plus an optional

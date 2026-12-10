@@ -5,6 +5,7 @@
 #include "eng_window.h"
 
 #include <stdio.h>
+#include <string.h>
 
 bool eng_init(void) {
     return true;
@@ -24,4 +25,12 @@ void eng__set_last_error(const char* msg) {
 
 const char* eng_last_error(void) {
     return g_last_error;
+}
+
+int64_t eng_last_error_into(EngU8Slice out) {
+    if (!out.data) return 0;
+    size_t full = strlen(g_last_error);
+    size_t n = full < (size_t)out.len ? full : (size_t)out.len;
+    if (n > 0) memcpy(out.data, g_last_error, n);
+    return (int64_t)full;
 }
