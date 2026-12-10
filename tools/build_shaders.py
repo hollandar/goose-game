@@ -2,8 +2,12 @@
 """build_shaders.py — compile Slang passes to SPIR-V + reflection (M0-T9).
 
 Pipeline (DESIGN.md §8.2, ADR-02):
-  1. Resolve slangc: tools/slang/bin/slangc, or fetch the pinned release
-     into tools/slang/ (gitignored) with sha256 verification.
+  1. Resolve slangc, in order: --slang path (bare names resolve via
+     PATH), tools/slang/bin/slangc(.exe), the pinned release for this
+     platform fetched into tools/slang/ (gitignored, sha256-verified;
+     Linux/Windows/macOS on x86_64 + aarch64/arm64), else a slangc on
+     PATH with a warning (version unpinned — the drift gate flags any
+     divergence the pin would have prevented).
   2. Compile every pass/variant/stage -> shaders/spv/<pass>__<variant>.<stage>.spv
      (SPIR-V is per-entry-point; the DESIGN's single-file sketch predates
      the per-stage reality of the slangc CLI).
@@ -28,16 +32,19 @@ import difflib
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SLANG_DIR = os.path.join(REPO, "tools", "slang")
-SLANGC = os.path.join(SLANG_DIR, "bin", "slangc")
+SLANGC = os.path.join(SLANG_DIR, "bin",
+                      "slangc.exe" if os.name == "nt" else "slangc")
 SPV_DIR = os.path.join(REPO, "shaders", "spv")
 REFLECTION_JSON = os.path.join(REPO, "shaders", "reflection.json")
 BINDINGS_GOOSE = os.path.join(REPO, "render_bindings.goose")
@@ -45,13 +52,41 @@ GEN_REFLECTION = os.path.join(REPO, "tools", "gen_reflection.py")
 
 # Pinned slangc release (ADR-02): bumping the version is an explicit,
 # reviewable change — update the pin, regenerate, commit the new
-# render_bindings.goose.
+# render_bindings.goose. Digests are the release's per-asset sha256
+# values (GitHub-computed; verified again at fetch, so a wrong entry
+# fails loudly rather than silently).
 SLANG_VERSION = "2026.23.1"
-SLANG_URL = (
-    "https://github.com/shader-slang/slang/releases/download/"
-    f"v{SLANG_VERSION}/slang-{SLANG_VERSION}-linux-x86_64.tar.gz"
-)
-SLANG_SHA256 = "2f62c0dec237609f810f9a0cdec8c1ee70e84c272a98d51f351773ff0657fdea"
+SLANG_BASE_URL = ("https://github.com/shader-slang/slang/releases/download/"
+                  f"v{SLANG_VERSION}/")
+# (sys.platform, normalized arch) -> (asset, sha256)
+SLANG_RELEASES = {
+    ("linux", "x86_64"): (
+        "slang-2026.23.1-linux-x86_64.tar.gz",
+        "2f62c0dec237609f810f9a0cdec8c1ee70e84c272a98d51f351773ff0657fdea"),
+    ("linux", "aarch64"): (
+        "slang-2026.23.1-linux-aarch64.tar.gz",
+        "a639419b4b4c3ec37e33841384f608a37967f2085b94d473ddbe41b7d77c7444"),
+    ("win32", "x86_64"): (
+        "slang-2026.23.1-windows-x86_64.zip",
+        "88957ecbd51e0c45f6eab1c884138dc8a8f77a7f6b8963c9f01931a12e2eca43"),
+    ("win32", "aarch64"): (
+        "slang-2026.23.1-windows-aarch64.zip",
+        "4107778886d39bea591dcb11cb74a2cb9ad85416fd76511489fa1c4d7b359c6a"),
+    ("darwin", "x86_64"): (
+        "slang-2026.23.1-macos-x86_64.tar.gz",
+        "7133f615559b3ce894fbb38602c73754ab56dd219afad394d3196ff9f82115b5"),
+    ("darwin", "aarch64"): (
+        "slang-2026.23.1-macos-aarch64.tar.gz",
+        "34b09a55e2c3b1417e11846a259638f178b725c74613b04e863c095016fb21c6"),
+}
+
+
+def _platform_key():
+    """(sys.platform, arch) normalized across OS spellings (AMD64 vs
+    x86_64, ARM64 vs aarch64)."""
+    machine = platform.machine().lower()
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    return (sys.platform, arch)
 
 # Pass manifest (M0-T9). Each pass lists its variants; each variant maps
 # stage -> entry point. New passes (M1: mesh_pbr, ...) extend this list.
@@ -72,76 +107,175 @@ def fail(msg):
 
 
 def resolve_slangc(cli_path):
-    """Return the slangc path, fetching the pinned release if needed."""
+    """Return (slangc_path, pinned). Resolution order: --slang (bare
+    names resolve via PATH), tools/slang/bin/slangc(.exe), the pinned
+    release fetch (platforms in SLANG_RELEASES), then a slangc on PATH
+    with a warning (unpinned)."""
     if cli_path:
         if not os.access(cli_path, os.X_OK):
-            fail(f"--slang path is not executable: {cli_path}")
-        return cli_path
+            # Bare names (e.g. --slang slangc) are a PATH request.
+            resolved = shutil.which(cli_path)
+            if not resolved:
+                fail(f"--slang path is not executable: {cli_path}")
+            return resolved, False
+        return cli_path, False
     if os.access(SLANGC, os.X_OK):
-        return SLANGC
-    fetch_slang()
-    if not os.access(SLANGC, os.X_OK):
-        fail(f"slangc still missing after fetch: {SLANGC}")
-    return SLANGC
+        return SLANGC, True
+    if _platform_key() in SLANG_RELEASES:
+        fetch_slang()
+        if not os.access(SLANGC, os.X_OK):
+            fail(f"slangc still missing after fetch: {SLANGC}")
+        return SLANGC, True
+    # No pinned release for this platform: fall back to PATH. The version
+    # is NOT sha256-verified (ADR-02's determinism assumption); the
+    # --check drift gate flags whatever that costs.
+    on_path = shutil.which("slangc.exe" if os.name == "nt" else "slangc")
+    if on_path:
+        print(f"build_shaders: WARNING — no pinned slangc for "
+              f"{sys.platform}/{platform.machine()}; using {on_path} from "
+              f"PATH (version unpinned — ADR-02 determinism not guaranteed)",
+              file=sys.stderr)
+        return on_path, False
+    fail("no slangc found: put slangc on PATH, or pass --slang <path>")
+
+
+def _archive_root(names):
+    """The single top-level directory shared by all archive members, or
+    "" when the archive is already flat (both slang release forms are)."""
+    tops = {n.split("/")[0] for n in names if n}
+    if len(tops) == 1:
+        top = tops.pop()
+        if all(n == top or n.startswith(top + "/") for n in names if n):
+            return top
+    return ""
+
+
+def _keep_posix(rel):
+    """What the Linux/macOS slangc needs at runtime: the binary + lib/
+    (found via its bin/../lib rpath) + the license files."""
+    return (rel == "bin/slangc"
+            or rel.startswith("lib/")
+            or rel in ("LICENSE", "README.md")
+            or rel.startswith("LICENSES/"))
+
+
+def _keep_windows(rel):
+    """slangc.exe loads its DLLs (slang-compiler, slang-llvm, ...) and
+    the precompiled standard-module library from bin/ at runtime — keep
+    the whole directory. lib/ (import libs), cmake/, include/ and
+    share/ (docs) are not needed to run it."""
+    return (rel.startswith("bin/")
+            or rel in ("LICENSE", "README.md")
+            or rel.startswith(("LICENSES/", "third-party-notices/")))
+
+
+def _extract(archive, dst, keep):
+    """Extract archive members whose flat relative path satisfies keep(),
+    stripping any shared top-level directory. Member names use '/' in
+    both tar and zip archives; relpath normalizes to the host separator."""
+    if archive.endswith(".zip"):
+        with zipfile.ZipFile(archive) as zf:
+            names = [n for n in zf.namelist() if n and not n.endswith("/")]
+            root = _archive_root(names)
+            for n in names:
+                rel = os.path.relpath(n, root) if root else n
+                if not keep(rel):
+                    continue
+                target = os.path.join(dst, rel)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with zf.open(n) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+    else:
+        with tarfile.open(archive) as tf:
+            members = [m for m in tf.getmembers() if m.isfile()]
+            root = _archive_root([m.name for m in members])
+            for m in members:
+                rel = os.path.relpath(m.name, root) if root else m.name
+                if not keep(rel):
+                    continue
+                target = os.path.join(dst, rel)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with tf.extractfile(m) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
 
 
 def fetch_slang():
-    """Download + verify + extract the pinned slangc release (linux-x86_64)."""
-    if sys.platform != "linux" or os.uname().machine != "x86_64":
-        fail("no pinned slangc for this platform; set --slang or install "
-             "slangc manually (see tools/build_shaders.py header)")
-    print(f"build_shaders: fetching slangc v{SLANG_VERSION} ...")
+    """Download + verify + extract the pinned slangc release for this
+    platform into tools/slang/."""
+    key = _platform_key()
+    if key not in SLANG_RELEASES:
+        fail(f"no pinned slangc release for {sys.platform}/"
+             f"{platform.machine()}")
+    asset, sha = SLANG_RELEASES[key]
+    print(f"build_shaders: fetching slangc v{SLANG_VERSION} ({asset}) ...")
     os.makedirs(SLANG_DIR, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix="slang-fetch-")
     try:
-        tarball = os.path.join(tmp, "slang.tar.gz")
-        urllib.request.urlretrieve(SLANG_URL, tarball)
+        archive = os.path.join(tmp, asset)
+        urllib.request.urlretrieve(SLANG_BASE_URL + asset, archive)
         h = hashlib.sha256()
-        with open(tarball, "rb") as f:
+        with open(archive, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 h.update(chunk)
-        if h.hexdigest() != SLANG_SHA256:
-            fail(f"slangc tarball sha256 mismatch:\n  expected {SLANG_SHA256}\n"
+        if h.hexdigest() != sha:
+            fail(f"slangc archive sha256 mismatch:\n  expected {sha}\n"
                  f"  got      {h.hexdigest()}")
-        # Extract only what the compiler needs at runtime: bin/slangc,
-        # lib/ (slangc finds it via its bin/../lib rpath) and the licenses.
-        with tarfile.open(tarball) as tf:
-            root = os.path.commonpath([m.name for m in tf.getmembers()])
-            keep = []
-            for m in tf.getmembers():
-                rel = os.path.relpath(m.name, root)
-                if rel == "bin/slangc" or rel.startswith("lib/") \
-                        or rel in ("LICENSE", "README.md") \
-                        or rel.startswith("LICENSES/"):
-                    keep.append(m)
-            tf.extractall(tmp, members=keep)
-        dst = os.path.join(SLANG_DIR, "_new")
+        keep = _keep_windows if os.name == "nt" else _keep_posix
+        # Build the new tree as a SIBLING of SLANG_DIR, never inside it:
+        # the swap renames SLANG_DIR aside, which would carry a nested
+        # _new along with it (the old in-tree _new did exactly that and
+        # died on the second replace). Sibling keeps both renames on one
+        # filesystem, so rename(2) applies.
+        dst = SLANG_DIR + "_new"
         if os.path.exists(dst):
             shutil.rmtree(dst)
         os.makedirs(dst)
-        for part in ("bin", "lib", "LICENSE", "README.md", "LICENSES"):
-            src = os.path.join(tmp, part)
-            if os.path.isdir(src):
-                shutil.copytree(src, os.path.join(dst, part))
-            elif os.path.isfile(src):
-                shutil.copy2(src, os.path.join(dst, part))
-        os.chmod(os.path.join(dst, "bin", "slangc"), 0o755)
-        # Swap in: old dir out of the way, new one in place.
+        _extract(archive, dst, keep)
+        if os.name != "nt":
+            # Extraction writes through plain files; the binary needs its
+            # exec bit back (zip entries carry no POSIX mode).
+            os.chmod(os.path.join(dst, "bin", "slangc"), 0o755)
+        # Swap in: old dir out of the way, new one in place. If the second
+        # rename fails, restore the old tree rather than leaving nothing.
         old = SLANG_DIR + ".old"
         if os.path.exists(old):
             shutil.rmtree(old)
-        os.replace(SLANG_DIR, old)
-        os.replace(dst, SLANG_DIR)
+        if os.path.exists(SLANG_DIR):
+            os.replace(SLANG_DIR, old)
+        try:
+            os.replace(dst, SLANG_DIR)
+        except OSError:
+            if os.path.exists(old) and not os.path.exists(SLANG_DIR):
+                os.replace(old, SLANG_DIR)
+            raise
         shutil.rmtree(old, ignore_errors=True)
         print(f"build_shaders: slangc v{SLANG_VERSION} installed in tools/slang/")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def slang_version():
-    # slangc has no --version flag; the pin (sha256-verified at fetch) is
-    # the version that produced the artifacts.
-    return f"v{SLANG_VERSION} (pinned)"
+def slang_version_label(slangc, pinned):
+    """Version string for the reflection doc's provenance comment (it
+    lands in the committed render_bindings.goose, so the pinned path's
+    label must stay byte-stable). Unpinned compilers report their own
+    -version; a mismatch with the pin is worth shouting about."""
+    if pinned:
+        return f"v{SLANG_VERSION} (pinned)"
+    ver = "unknown"
+    try:
+        r = subprocess.run([slangc, "-version"], capture_output=True,
+                           text=True, timeout=30)
+        if r.returncode == 0 and r.stdout.strip():
+            ver = r.stdout.strip().splitlines()[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if ver != SLANG_VERSION:
+        print(f"build_shaders: WARNING — PATH slangc reports {ver}, pin is "
+              f"v{SLANG_VERSION}; artifacts may differ (drift gate will "
+              f"catch it)", file=sys.stderr)
+    if ver == "unknown":
+        return "unknown version (PATH, unpinned)"
+    return f"v{ver} (PATH, unpinned)"
 
 
 def compile_pass(slangc, passdef, spv_dir, refl_dir):
@@ -200,12 +334,12 @@ def compile_pass(slangc, passdef, spv_dir, refl_dir):
     return {"source": passdef["source"], "variants": variants}
 
 
-def build(spv_dir, slangc):
+def build(spv_dir, slangc, version_label):
     """Compile all passes into spv_dir; return the merged reflection doc."""
     os.makedirs(spv_dir, exist_ok=True)
     refl_dir = tempfile.mkdtemp(prefix="shaders-refl-")
     try:
-        doc = {"slangc": slang_version(), "passes": {}}
+        doc = {"slangc": version_label, "passes": {}}
         for passdef in PASSES:
             doc["passes"][passdef["name"]] = compile_pass(
                 slangc, passdef, spv_dir, refl_dir)
@@ -235,7 +369,9 @@ def main():
     if args.check:
         tmp = tempfile.mkdtemp(prefix="shaders-check-")
         try:
-            doc = build(os.path.join(tmp, "spv"), resolve_slangc(args.slang))
+            slangc, pinned = resolve_slangc(args.slang)
+            doc = build(os.path.join(tmp, "spv"), slangc,
+                        slang_version_label(slangc, pinned))
             refl_path = os.path.join(tmp, "reflection.json")
             with open(refl_path, "w") as f:
                 json.dump(doc, f, indent=2, sort_keys=True)
@@ -264,8 +400,8 @@ def main():
 
     # Normal build: spv/ + reflection.json in the repo tree, then the Goose
     # module (committed; --check diffs it against this).
-    slangc = resolve_slangc(args.slang)
-    doc = build(SPV_DIR, slangc)
+    slangc, pinned = resolve_slangc(args.slang)
+    doc = build(SPV_DIR, slangc, slang_version_label(slangc, pinned))
     with open(REFLECTION_JSON, "w") as f:
         json.dump(doc, f, indent=2, sort_keys=True)
     gen_bindings(REFLECTION_JSON, BINDINGS_GOOSE)

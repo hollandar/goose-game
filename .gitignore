@@ -1,6 +1,7 @@
 # Build directories
 build/
 cmake-build-*/
+__pycache__/
 
 # Goose-built executables land beside their root file
 examples/*/game
@@ -16,6 +17,7 @@ shaders/reflection.json
 # Fetched toolchain (regenerate: python3 tools/build_shaders.py)
 tools/slang/
 tools/slang.old/
+tools/slang_new/
 
 # Local/editor state
 .cache/

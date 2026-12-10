@@ -39,8 +39,12 @@ git log -1 --oneline    # must show bb1a318 or later
 python tools/build_shaders.py
 ```
 
-Fetches the pinned `slangc` (needs network) and compiles
-`shaders/passes/triangle.slang` → `shaders/spv/`.
+Fetches the pinned `slangc` v2026.23.1 (Windows x64 zip, sha256-verified;
+needs network) and compiles `shaders/passes/triangle.slang` →
+`shaders/spv/`. To use your own compiler instead: `--slang <path>` (bare
+names resolve via PATH). Platforms without a pinned release fall back to
+a `slangc` on PATH with a warning — the drift gate then flags whatever
+that costs; prefer the pinned fetch for sign-off artifacts.
 
 ### 3. Build + run the demo (this is also the MSVC build check)
 
