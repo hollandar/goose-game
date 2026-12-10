@@ -1,0 +1,861 @@
+# PLAN — Fine-Grained Task Breakdown
+
+Status: Draft v0.1 — 2026-12-10
+Companion to: `REQUIREMENTS.md` (what/why) · `DESIGN.md` (code structure)
+
+Task format:
+
+> **M<x>-T<y> · Title**
+> **Deps:** predecessor tasks · **Covers:** requirement IDs
+> **Work:** what gets built · **Test:** how "done" is verified
+
+Rules:
+
+- A task is **done** when its Test criteria pass on CI (Linux preset),
+  its code follows DESIGN §18 conventions, and public APIs have doc
+  comments with examples.
+- Tasks within a milestone may interleave; the listed deps are the
+  hard edges. Milestone demos double as integration tests (§17 DESIGN).
+- Spikes end with an ADR in `docs/decisions/` — a decision, not a
+  maybe.
+- Critical path: **M0-T1 → T2 → T4/T6 → T7 → T8 → T9** (window →
+  Vulkan → swapchain → loop → first shader). Everything else can trail.
+
+Milestone overview:
+
+| # | Milestone | Tasks | Exit demo |
+|---|---|---|---|
+| M0 | Skeleton: build, window, Vulkan, loop, triangle | 11 | `00_triangle` renders; CI green |
+| M1 | Look at something: assets, PBR, camera, sky, IBL | 12 | `01_scene` walkable PBR room |
+| M2 | Light it: multi-light, shadows, post | 7 | `02_lit` shadowed scene |
+| M3 | Bring it to life: skeletal animation | 8 | `03_anim` animated character |
+| M4 | Make it solid: Jolt physics | 10 | `04_physics` crates + character |
+| M5 | Make it a game: ECS, actions, scenes, sample game | 11 | `05_game` playable |
+| M6 | Make it editable: ImGui editor | 16 | editor builds/plays the sample |
+| M7 | Make it yours: docs, perf, CI, release | 7 | tagged v0.1 release |
+
+---
+
+## M0 — Skeleton (build system, window, Vulkan, frame loop, first shader)
+
+#### M0-T1 · Native build skeleton & dependencies
+- **Deps:** — · **Covers:** R-NF-6, DESIGN §6.4/§7
+- **Work:** Root `CMakeLists.txt` + `CMakePresets.json` (dev/ci/asan);
+  FetchContent for Vulkan-Headers, Vulkan-Loader, GLFW; object-library
+  per future shim; static `engine_native` target with gc-sections;
+  `engine.build` sidecar (`cmake_target`, `main_thread_only`);
+  `.gitignore`; stub `eng_init/eng_shutdown` in `src/window/`.
+- **Test:** `cmake --preset ci && cmake --build` succeeds from clean
+  clone on CI; `goose build` of a stub example links `engine_native`
+  and prints the engine version.
+
+#### M0-T2 · Package skeleton, module map & import verification
+- **Deps:** M0-T1 · **Covers:** DESIGN §2/§5.4, open item #1/#2
+- **Work:** Create module files `render/scene/assets/anim/physics/
+  input/camera/editor.goose` with namespace + doc-comment stubs;
+  `engine.goose` entry; verify: (a) bare `import engine;` + sibling
+  namespaces inside the package, (b) external root importing via
+  `import engine from "../..";` and `import engine.scene;` style,
+  (c) `vec` package vs stdlib `mat`/`quat` decision; record findings
+  as ADR; fix layout if import semantics differ from DESIGN §2.
+- **Test:** `examples/00_triangle/game.goose` runs `goose check` +
+  `goose run` clean; ADR committed; DESIGN §19 items 1–2 closed.
+
+#### M0-T3 · Test harness & CI foundations
+- **Deps:** M0-T1 · **Covers:** DESIGN §17, R-NF-8
+- **Work:** `tools/run_tests.py` (discover test roots, run, capture
+  output/PNGs, compare); CI workflow (Linux): lavapipe (SwiftShader)
+  + Xvfb setup steps, ctest wiring, artifact upload; one trivial
+  passing unit test + one trivial native ctest.
+- **Test:** CI runs `tools/run_tests.py` green on a PR-shaped branch;
+  `xvfb-run` + `vulkaninfo --summary` succeed in the job.
+
+#### M0-T4 · GLFW window shim (native)
+- **Deps:** M0-T1 · **Covers:** R-PLAT-1..3
+- **Work:** `eng_window_*`: create/destroy, title, size limits,
+  vsync hint, `should_close`, `poll_events` → shim-owned event array
+  (resize/close/key/mouse/scroll/cursor), framebuffer size, cursor
+  capture mode. Errors via `eng_last_error()`. ASan-clean.
+- **Test:** ctest under Xvfb: create → pump 10 iterations → synthetic
+  resize flag observed → destroy; no leaks under ASan preset.
+
+#### M0-T5 · `platform` layer in Goose (window + event pump)
+- **Deps:** M0-T4 · **Covers:** R-PLAT-2/4/5
+- **Work:** Window handle wrapper (`u64`), `Config` → shim creation,
+  `pump()` draining shim events into a Goose event buffer with an
+  `Event` enum (Closed/Resized/Key/Mouse/Scroll/Capture); default
+  config 1280×720 per R-PLAT-5. (Lives in `engine.goose` or a
+  `platform`-prefixed section of it — per M0-T2 ADR.)
+- **Test:** Goose integration test (Xvfb): open window, receive
+  scripted resize event, close cleanly; unit test of event decoding
+  with a fake shim buffer.
+
+#### M0-T6 · Vulkan device layer (shim + Goose wrapper)
+- **Deps:** M0-T1 · **Covers:** R-REN-1, R-PLAT-4
+- **Work:** `eng_vk_*`: instance (debug messenger in debug builds),
+  physical device selection (+ `--vulkan-device` override, fallback
+  logic), logical device, queue families, surface from GLFW window.
+  Goose: `render::Device` init returning device name/queue info as
+  strings/flat data; graceful failure with logged reason.
+- **Test:** ctest: device init succeeds on lavapipe, returns non-empty
+  name; simulated no-ICD path returns error code + message; Goose test
+  asserts graceful failure branch.
+
+#### M0-T7 · Swapchain & surface lifecycle
+- **Deps:** M0-T6 · **Covers:** R-PLAT-4, R-REN-1
+- **Work:** Swapchain create/recreate (extent, format preference list
+  with HDR-when-available fallback to RGBA8), acquisition/release
+  semaphores, resize-out-of-date handling, present.
+- **Test:** Xvfb integration: scripted window resize → swapchain
+  recreated, 30 frames presented, **zero validation errors**
+  (messenger gate); headless offscreen variant for CI without X.
+
+#### M0-T8 · Frame loop, sync & fixed-step accumulator
+- **Deps:** M0-T7 · **Covers:** R-LOOP-1/2, R-PHY-2 (harness only)
+- **Work:** Per-frame-in-flight command buffers + fence/semaphore
+  sync; `engine::run()` skeleton with block callback (generic param,
+  trailing sugar per DESIGN §5.1); time services (dt, frame count,
+  time scale, pause); fixed-step accumulator (60 Hz default) with
+  interpolation hooks (physics later plugs in); clean shutdown.
+- **Test:** Unit tests (pure Goose): accumulator over dt sequences →
+  exact step counts + remainder; time-scale/pause semantics;
+  integration: 100-frame run, frame counter == 100, no fence stalls
+  (validation clean).
+
+#### M0-T9 · Slang build step + first shader (triangle)
+- **Deps:** M0-T2, M0-T7 · **Covers:** R-REN-10, DESIGN §8.1–8.3
+- **Work:** Fetch slangc release binary in tools; `build_shaders.py`:
+  compile `shaders/passes/triangle.slang` → `spv/`, emit
+  `reflection.json` + drift check; `gen_reflection.py` → Goose binding
+  table module; minimal `eng_render_*` pipeline creation from SPIR-V +
+  `embed_file` bundling; decide SPIR-V version & memory model (open
+  item #9, ADR).
+- **Test:** Headless offscreen render (lavapipe) → readback: center
+  pixel ≠ clear color; golden-image test committed; CI regenerates
+  spv and diffs (drift gate).
+
+#### M0-T10 · Logging & config foundations
+- **Deps:** M0-T1 · **Covers:** R-LOOP-4/5, R-EDIT-11 (backend)
+- **Work:** Log levels + categories, file sink (os stdlib), thread-safe
+  single-writer queue drained by pump; typed key/value config with
+  layered sources (defaults → JSON file → CLI), CLI parsing
+  (`--window-size`, `--vsync`, `--vulkan-device`, `--scene`,
+  `--editor`).
+- **Test:** Unit: level filtering, layering precedence, CLI override;
+  integration: log file written with expected lines; config
+  round-trip save/load equality.
+
+#### M0-T11 · M0 demo: `examples/00_triangle`
+- **Deps:** M0-T8, M0-T9, M0-T10 · **Covers:** milestone exit
+- **Work:** Example root file: config → init → run block → shutdown;
+  triangle clears to a color and renders; README run instructions.
+- **Test:** CI builds + runs headless variant, golden screenshot
+  uploaded; manual checklist signed off on a real GPU.
+
+---
+
+## M1 — Look at something (assets, PBR, camera, skybox, IBL)
+
+#### M1-T1 · Geometry & math completion
+- **Deps:** M0-T2 · **Covers:** DESIGN §1.4
+- **Work:** Verify stdlib `math`/`mat`/`quat` against reference values;
+  add engine geometry: `AABB`, `Ray`, `Plane`, `Frustum` (extract from
+  mat4), sphere; viewport/rect helpers; all pure Goose.
+- **Test:** Unit tests with golden values (frustum-plane extraction,
+  ray-AABB slab test, quat↔mat4 round-trips) ≥ 95% branch coverage of
+  new code per `--bce`/test report.
+
+#### M1-T2 · Texture import & upload
+- **Deps:** M0-T7 · **Covers:** R-ASSET-2/3
+- **Work:** `eng_assets_image_load` (stb → RGBA8, sRGB flag); mipmap
+  generation (shim or compute); staging ring buffer + fence upload;
+  sampler creation (filter/wrap/aniso).
+- **Test:** ctest: decode fixture PNGs → dimension + pixel-hash
+  equality; Goose: upload 3 textures, fence signals, readback of a
+  sampled texel matches source.
+
+#### M1-T3 · glTF shim (spike: cgltf vs Goose port)
+- **Deps:** M0-T1 · **Covers:** R-ASSET-1, DESIGN §11, risk §18.7
+- **Work:** Spike decision (ADR); vendor cgltf; `eng_gltf_load(path)` →
+  flat descriptors: primitives (attribute accessors, indices),
+  materials (PBR factors + texture paths), skins (joints, IBMs),
+  animations (channel paths/times/values), node tree (iterative walk
+  exposed to Goose). Malformed input → error codes, never crash.
+- **Test:** ctest on fixture `.glb` + `.gltf`: mesh/primitive/material/
+  animation counts match ground truth; corrupt-file fuzz (10 mutated
+  fixtures) → clean error returns under ASan.
+
+#### M1-T4 · Asset registry
+- **Deps:** M1-T2, M1-T3 · **Covers:** R-ASSET-4
+- **Work:** `assets::Registry`: path → AssetRef {kind, index, refcount,
+  content hash}; load-once semantics; typed getters (Mesh/Texture/
+  Material/Animation); refcount-- → unload (manual + future
+  scene-unload hook); missing-file errors propagate.
+- **Test:** Unit: double-load returns identical handle; refcount
+  lifecycle; unload frees GPU slot (counter); error path for missing
+  file logs + returns false.
+
+#### M1-T5 · Mesh GPU import
+- **Deps:** M1-T4 · **Covers:** R-ASSET-3/5, DESIGN §11
+- **Work:** Interleaved vertex buffer {pos3,nrm3,tan3,uv2} + u32 index
+  buffer; staging pipeline; per-primitive GPU mesh handle; node→scene
+  conversion (local transforms baked or per-node draws — decision in
+  ADR); bounds computation.
+- **Test:** Goose: load fixture → draw-call count == primitive count;
+  buffer readback hash matches CPU-side conversion; bounds contain all
+  vertices (unit).
+
+#### M1-T6 · Material mapping & uniform layout
+- **Deps:** M1-T5, M0-T9 · **Covers:** R-ASSET-7 (data side), DESIGN §6.3/§8.2
+- **Work:** glTF metallic-roughness → engine `Material` (reflection-
+  driven parameter block, std140-padded via generated code, texture
+  slots); `.mat` sidecar load/save (JSON); default material for
+  untextured prims.
+- **Test:** Unit: uniform block size == expected padded size (compile-
+  time assert); `.mat` round-trip equality; glTF material factors map
+  1:1 (golden values).
+
+#### M1-T7 · PBR shader (GGX)
+- **Deps:** M1-T6 · **Covers:** R-REN-3
+- **Work:** `mesh_pbr.slang`: Cook-Torrance GGX + energy-conserving
+  diffuse, albedo/metalRough/normal/emissive/occlusion sampling,
+  tangent-space normals, one directional light (M2 extends); sRGB-
+  correct output into HDR target; specialization: normals on/off.
+- **Test:** Golden-image: lit sphere vs reference render (perceptual
+  diff < threshold); sanity: white-albedo sphere under white
+  directional light ≈ albedo within tolerance at roughness 1.
+
+#### M1-T8 · First-person camera (fly fallback)
+- **Deps:** M1-T5, M0-T5 · **Covers:** R-CAM-1/2 (fly mode), R-INP-5
+- **Work:** `camera` module: Camera component + view/projection build;
+  FP controller: WASD + sprint/crouch modifiers, mouse-look with
+  capture mode (cursor hide + relative deltas), sensitivity/invert/
+  FOV config; fly/no-clip default (physics body swaps in at M4-T6).
+- **Test:** Deterministic sim unit: key sequence + mouse deltas →
+  exact position/orientation deltas; pitch clamp ±89°; capture toggle
+  verified via shim flag; manual feel-check checklist.
+
+#### M1-T9 · Skybox pass
+- **Deps:** M1-T7, M1-T2 · **Covers:** R-SKY-1/2/4 (distance fog min)
+- **Work:** `skybox.slang` (equirect + cubemap paths), background pass
+  (depth write off, drawn first), Environment singleton (texture,
+  rotation, intensity); exponential distance fog in PBR shader.
+- **Test:** Readback: zenith/nadir pixels match expected gradient of
+  fixture HDR within tolerance; depth buffer unchanged by sky (unit on
+  depth attachment); fog darkens distant geometry (golden pair).
+
+#### M1-T10 · IBL (shipped prefiltered env)
+- **Deps:** M1-T9 · **Covers:** R-REN-4, R-SKY-1 (matching)
+- **Work:** v1: bundled prefiltered cubemap set (mip chain) +
+  approximate BRDF integration ( analytic or small LUT); specular +
+  diffuse IBL terms in PBR shader; roughness→mip selection; sky and
+  IBL share the same source texture.
+- **Test:** Golden: rough-metal sphere reflection matches reference;
+  monotonicity check: roughness 0→1 reflection sharpness decreases
+  (readback variance); memory: mip set ≤ budget.
+
+#### M1-T11 · Scene container v0 + save/load
+- **Deps:** M1-T5 · **Covers:** R-ENT-1/3 (min), R-ENT-4 (v1 subset)
+- **Work:** Entity arena (gen-checked u32), `Transform` + `WorldTransform`
+  + `MeshRenderer` components (dense arrays), hierarchy with dirty-flag
+  world-transform cascade, scene save/load (versioned binary, engine
+  components only, assets by path+hash per DESIGN §10.5).
+- **Test:** Unit: 3-deep hierarchy matrix correctness after reparent +
+  dirty cascade; stale entity handle detected; save→load→save golden
+  hash equality; version mismatch → clear error.
+
+#### M1-T12 · M1 demo: `examples/01_scene`
+- **Deps:** M1-T7..T11 · **Covers:** milestone exit
+- **Work:** Walkable room scene (fixture glTF: floor, walls, props,
+  one textured model), FP camera, skybox + IBL, scene file loaded via
+  `--scene`.
+- **Test:** CI headless variant renders golden screenshot; manual:
+  walk the room 60s without falling through floor (later automated by
+  M4 physics); FPS on reference GPU recorded (informational).
+
+---
+
+## M2 — Light it (multi-light, shadows, post)
+
+#### M2-T1 · Light components & per-view light list
+- **Deps:** M1-T7 · **Covers:** R-REN-5
+- **Work:** `Light` component (directional/point/spot: color,
+  intensity, range, spot cones, shadow flags); frustum+range culling;
+  per-view light list → storage buffer; shader loop over list with
+  budget constant per permutation.
+- **Test:** Unit: culling correctness on synthetic scene (inside/
+  outside/out-of-range cases); over-budget lights → deterministic
+  drop + log warning; draw still correct (golden).
+
+#### M2-T2 · Point & spot lighting in PBR
+- **Deps:** M2-T1 · **Covers:** R-REN-5
+- **Work:** Attenuation (inverse-square + range window), spot cone
+  smooth edge, per-light color/intensity; combined with IBL.
+- **Test:** Golden images per light type against reference; energy
+  sanity: point light at 2× distance ≈ 1/4 intensity (readback
+  luminance ratio within tolerance).
+
+#### M2-T3 · Directional shadows (CSM)
+- **Deps:** M2-T2 · **Covers:** R-REN-6
+- **Work:** Depth-only pass from sun; cascaded shadow maps (v1: 2–4
+  cascades, 2048² total budget, fit-to-view); PCF filtering;
+  bias/slope-scale; cascade blend band; sample in PBR shader behind
+  specialization.
+- **Test:** Golden: cube on plane shows shadow in expected screen
+  region (pixel mask compare); cascade switch at distance doesn't
+  double-darken (luminance continuity probe); validation clean.
+
+#### M2-T4 · Spot & point shadows (budgeted)
+- **Deps:** M2-T3 · **Covers:** R-REN-6
+- **Work:** Spot: single depth map per light; point: omni/cube maps
+  within a configurable casting-light budget (default: spots yes,
+  points optional per R-REN-6); shadow atlas or per-light targets —
+  ADR decision.
+- **Test:** Golden: spot light casts cone shadow; budget exceeded →
+  lowest-priority lights lose shadows + warning log; frame time
+  within M2 budget on reference GPU.
+
+#### M2-T5 · HDR post chain
+- **Deps:** M1-T7 · **Covers:** R-REN-7
+- **Work:** RGBA16F scene target → ACES tonemap (selectable curve) →
+  FXAA → present; fixed exposure v1 (adaptive = v1.1); HDR swapchain
+  format path when available.
+- **Test:** Readback: no clipped-blowout on bright fixture ( histogram
+  probe); FXAA on/off produces measurable edge-pixel difference;
+  golden tonemapped image.
+
+#### M2-T6 · Render settings & debug cvars
+- **Deps:** M2-T3..T5 · **Covers:** R-REN-9 (partial)
+- **Work:** Config-driven settings (shadow res/bias, cascade count,
+  light budget, FXAA on/off, exposure mode); wireframe + bounds debug
+  draw modes; stats overlay data (draw calls, triangles) exposed for
+  M6 profiler.
+- **Test:** Changing each cvar via config changes output/behavior
+  (automated where pixel-checkable); debug modes add expected draw
+  calls (counter assert).
+
+#### M2-T7 · M2 demo: `examples/02_lit`
+- **Deps:** M2-T1..T6 · **Covers:** milestone exit
+- **Work:** Scene with sun + spots + (optional) points, shadows on,
+  post chain on; settings exercised.
+- **Test:** Golden screenshot; CI validation-clean run; manual
+  checklist (shadow acne/peter-panning acceptable ranges).
+
+---
+
+## M3 — Bring it to life (skeletal animation)
+
+#### M3-T1 · Skeleton & clip import
+- **Deps:** M1-T3 · **Covers:** R-ANIM-1
+- **Work:** From glTF descriptors: joints (names, parent indices,
+  inverse bind matrices), animation channels (node, path, times,
+  values); engine `Skeleton`/`Clip` types; validation (orphan joints,
+  missing IBMs → error).
+- **Test:** ctest + Goose: fixture animated glTF → bone count/names/
+  parent structure match ground truth; clip duration & track counts
+  match; invalid fixture → clean error.
+
+#### M3-T2 · GPU skinning
+- **Deps:** M3-T1, M1-T5 · **Covers:** R-ANIM-2
+- **Work:** `skinning.slang` vertex path; bone palette (≤64 bones,
+  mat4 array in storage buffer/uniform per permutation); bind-pose
+  path for static meshes; palette upload per animated draw.
+- **Test:** Readback: skinned pose with identity palette == static
+  bind-pose render (pixel equality); advancing clip changes pixels
+  (diff > threshold); 64-bone stress fixture renders.
+
+#### M3-T3 · Clip playback & CPU pose evaluation
+- **Deps:** M3-T1 · **Covers:** R-ANIM-3, R-ANIM-7
+- **Work:** `anim::pose(skeleton, clip, t, out)`: binary keyframe
+  search, quat slerp/linear interp, scale lerp; play/pause/stop,
+  speed, loop modes, start/end; markers → scene event queue (§5.3).
+- **Test:** Unit (heavy): sample at t == keyframe times → exact values;
+  mid-track interpolation vs hand-computed reference; loop wrap
+  continuity; events fire once per marker crossing at various speeds.
+
+#### M3-T4 · Blending & crossfade
+- **Deps:** M3-T3 · **Covers:** R-ANIM-4
+- **Work:** Weighted pose mix (slerp/nlerp per component); crossfade
+  API (fade clip A→B over duration); additive playback stub (v1.1
+  noted).
+- **Test:** Unit: weight 0/0.5/1 poses match reference blends;
+  crossfade at midpoint ≈ average pose (tolerance); GPU render of
+  blend midpoint matches CPU pose pipeline (readback).
+
+#### M3-T5 · Animation state machine
+- **Deps:** M3-T4 · **Covers:** R-ANIM-5
+- **Work:** Data-driven states (clip or blend) + transitions
+  (conditions: normalized speed, timer, event id; blend in/out,
+  immediate option); evaluation system per animated entity; editor-
+  serializable definition.
+- **Test:** Unit: scripted input/event sequence → state trace matches
+  expected table (transition conditions, blend durations); no
+  infinite-transition loops (cycle guard test).
+
+#### M3-T6 · Skeleton sharing & instancing
+- **Deps:** M3-T2, M3-T3 · **Covers:** R-ANIM-6
+- **Work:** One Skeleton resource shared by N SkinnedMesh entities;
+  per-entity palette state; no GPU buffer duplication.
+- **Test:** Load 10 instances of one rigged mesh → GPU memory counter
+  shows single skeleton/mesh allocation; draw calls == 10.
+
+#### M3-T7 · Animation events → gameplay hooks
+- **Deps:** M3-T3, M0-T8 (event queue in scene) · **Covers:** R-ANIM-3
+- **Work:** Marker events flow into scene event bus; example:
+  footstep event → (placeholder) sound hook point in sample game.
+- **Test:** Integration: playing a clip with markers produces exactly
+  the expected event sequence on the bus (timestamps within one
+  frame).
+
+#### M3-T8 · M3 demo: `examples/03_anim`
+- **Deps:** M3-T1..T7 · **Covers:** milestone exit
+- **Work:** Animated character (idle/walk clips + state machine
+  driven by movement speed), walking in place or around a loop.
+- **Test:** Golden frames at t=0/mid/late animation; state machine
+  trace logged and asserted in CI run; validation clean.
+
+---
+
+## M4 — Make it solid (Jolt physics)
+
+#### M4-T1 · Jolt build integration
+- **Deps:** M0-T1 · **Covers:** R-PHY-1 (build side)
+- **Work:** Add Jolt Physics (pinned tag) via submodule/FetchContent to
+  CMake; static lib; compile under ASan preset; version-check macro.
+- **Test:** CI builds Jolt in dev/ci/asan presets; `eng_jolt_version()`
+  returns expected major.
+
+#### M4-T2 · Jolt C shim spike (JoltC vs custom)
+- **Deps:** M4-T1 · **Covers:** R-PHY-1, risk §18.1
+- **Work:** Evaluate JoltC coverage vs needed surface (bodies, shapes,
+  character controller, casts, constraints, filters, contact
+  notifications); port Jolt HelloWorld through the candidate; ADR
+  decision.
+- **Test:** Spike binary simulates HelloWorld scenario via chosen
+  shim; ADR committed with coverage table.
+
+#### M4-T3 · Shim core: system, world, bodies, shapes
+- **Deps:** M4-T2 · **Covers:** R-PHY-3, R-PHY-8
+- **Work:** `eng_jolt_*`: init (system+memory+job config), world
+  create/step/update, body create (static/kinematic/dynamic) with
+  mass/inertia, shapes (box/capsule/sphere/convex/trimesh),
+  friction/restitution, collision layers/masks + filters, opaque
+  handles, user-data (entity id) round-trip.
+- **Test:** ctest: gravity drop height after N steps within tolerance
+  of analytic; trimesh vs box resting contact stable (no jitter over
+  300 steps); **determinism: identical scenario twice → identical
+  state hash**; ASan/UBSan clean.
+
+#### M4-T4 · `physics` Goose wrapper & ECS sync
+- **Deps:** M4-T3, M1-T11 · **Covers:** R-PHY-4 (basic), R-PHY-7
+- **Work:** `physics::World` handle; `RigidBody` component ↔ Jolt body
+  lifecycle (create/modify/destroy on component add/remove); per-step
+  sync body→Transform (dynamic/kinematic) and Transform→body (edits/
+  teleports); world_reset.
+- **Test:** Goose integration: falling sphere's Transform.y decreases
+  monotonically then rests; teleport moves body; reset clears all
+  bodies (counter == 0); component removal destroys body (handle
+  invalidation detected).
+
+#### M4-T5 · Fixed-step integration & interpolation
+- **Deps:** M4-T4, M0-T8 · **Covers:** R-PHY-2
+- **Work:** Wire accumulator → `physics::step` at 60 Hz; render
+  transform interpolation (lerp/slerp between prev/current physics
+  poses); step-order determinism; slow-motion interaction (time scale
+  scales game dt, physics steps scale accordingly).
+- **Test:** Variable-dt render loop (simulated) → interpolated render
+  positions continuous (no >1-step jumps); 600-step seeded scenario
+  hash-equal across two runs (CI determinism gate).
+
+#### M4-T6 · Character controller
+- **Deps:** M4-T4 · **Covers:** R-PHY-5, R-CAM-2 (physics mode)
+- **Work:** Jolt character body wrapper: capsule dims, slope limit,
+  step offset, auto-step; FP camera (M1-T8) switches to physics-backed
+  movement; gravity/jump/fly toggles; collision fallback (kinematic
+  AABB sweep) kept for physics-less runs.
+- **Test:** Sim: walk up a 30° slope (allowed) and a 45° slope
+  (blocked); auto-step over a 20 cm ledge; jump arc apex matches
+  ballistic estimate ±tolerance; no wall penetration under sprint
+  (position probe).
+
+#### M4-T7 · Ray & shape casts
+- **Deps:** M4-T4 · **Covers:** R-PHY-6
+- **Work:** Raycast/shapecast wrappers returning {hit, distance,
+  normal, entity id (via user-data), fraction}; close-overlap query;
+  editor/interaction query API surface.
+- **Test:** Unit: casts against fixture scene hit expected entities
+  (inside/outside/miss cases); hit normal matches surface; entity id
+  maps back through the arena.
+
+#### M4-T8 · Constraints & joints
+- **Deps:** M4-T4 · **Covers:** R-PHY-4
+- **Work:** Point-to-point + hinge (v1 minimum per R-PHY-4); create/
+  destroy lifecycle tied to entities; constraint break forces
+  (optional flag).
+- **Test:** Constrained bodies remain attached under gravity +
+  impulse (distance probe < tolerance over 300 steps); hinge rotates
+  about expected axis.
+
+#### M4-T9 · Physics debug draw
+- **Deps:** M4-T4, M2-T6 (debug line pass) · **Covers:** R-EDIT-9
+- **Work:** Body shape wireframes, contact points, constraint anchors
+  rendered via debug_lines pass; enable/disable cvar.
+- **Test:** Toggle on → draw-call/vertex counters increase; fixture
+  scene golden with debug draw (CI).
+
+#### M4-T10 · M4 demo: `examples/04_physics`
+- **Deps:** M4-T1..T9 · **Covers:** milestone exit
+- **Work:** Crate stack (dynamic), pushable box, hinged plank, FP
+  character walking the scene; reset key.
+- **Test:** CI headless: run 600 fixed steps from seed → state hash
+  matches golden (determinism gate); manual checklist (stack stable,
+  character can't clip crates).
+
+---
+
+## M5 — Make it a game (ECS polish, scenes, actions, sample game)
+
+#### M5-T1 · Entity & hierarchy polish
+- **Deps:** M1-T11 · **Covers:** R-ENT-1/3/7
+- **Work:** Reparent API with world-preserving option; delete safety
+  (generation bump, component teardown, physics proxy removal, event
+  emission); entity names component; bulk operations.
+- **Test:** Unit: reparent preserves world pose (matrix tolerance);
+  deleted entity handle reuse detected (stale access errors); delete
+  cascade removes components + bodies (counters).
+
+#### M5-T2 · Game component pattern & generic-store spike
+- **Deps:** M5-T1 · **Covers:** R-ENT-2/5, DESIGN §10.3, open item #6
+- **Work:** Document side-table pattern; spike per-type generic stores
+  (`scene::store<T>`) — does monomorphized per-instantiation state work
+  soundly in Goose? ADR: upgrade or keep side tables.
+- **Test:** Spike compiles + passes a two-type store test or documents
+  the failure mode; ADR committed; helper docs + example updated.
+
+#### M5-T3 · Scene serialization v1
+- **Deps:** M5-T1 · **Covers:** R-ENT-4/6
+- **Work:** Versioned binary format (header, asset path+hash table,
+  entity records, hierarchy, Environment); prefab instantiate with
+  overrides; loader diagnostics (unknown version/component → typed
+  errors, not crashes).
+- **Test:** Round-trip golden hash on fixture scene; prefab with
+  overrides differs only in specified fields; corrupt/truncated files →
+  clean errors (fuzz fixtures).
+
+#### M5-T4 · Action system core
+- **Deps:** M0-T5 · **Covers:** R-INP-1/2/7
+- **Work:** Action definitions (name, axis?, contexts); raw→action
+  mapping; per-frame snapshot: pressed/released/held states + axis
+  values; `input::when_pressed/when_held` block helpers; single
+  snapshot per frame (deterministic systems).
+- **Test:** Unit: synthetic input sequences → exact action-state
+  traces (tap, hold, double-tap-in-frame, axis ramp); snapshot
+  consistency across two systems reading same frame.
+
+#### M5-T5 · Rebinding & persistence
+- **Deps:** M5-T4 · **Covers:** R-INP-3
+- **Work:** Bind/unbind API; conflict detection; save/load
+  `bindings.json` (versioned); reset-to-defaults; capture-next-input
+  flow (for editor panel).
+- **Test:** Unit: rebind → action fires on new key only; conflict
+  rejected with message; persistence round-trip; reset restores
+  defaults.
+
+#### M5-T6 · Input contexts
+- **Deps:** M5-T4 · **Covers:** R-INP-4
+- **Work:** Named context stacks (base `game`; push `editor`,
+  `vehicle`); top-most-active binding resolution; raw input always
+  visible to editor UI.
+- **Test:** Unit: same physical key → different action outcomes per
+  active context; stack push/pop ordering; context switch mid-frame
+  is atomic (snapshot semantics).
+
+#### M5-T7 · Event bus completion
+- **Deps:** M5-T1, M3-T7 · **Covers:** R-LOOP-3
+- **Work:** Typed flat events (entity spawned/destroyed, animation
+  event, physics contact, action fired, asset loaded/failed);
+  per-kind FIFO queues; drain helper; pooling (no steady-state alloc).
+- **Test:** Unit: emit→drain ordering per kind; interleaved kinds
+  independent; spawn/destroy events fire exactly once; allocation
+  counter flat over 10k events.
+
+#### M5-T8 · Time services completion
+- **Deps:** M0-T8 · **Covers:** R-LOOP-2
+- **Work:** Scaled vs unscaled time; pause semantics (game time stops,
+  editor/render continues); time-scale API used by play-mode slow-mo
+  hook; frame counter wrap behavior documented.
+- **Test:** Unit: pause/scale matrix of dt outcomes; integration:
+  paused engine still renders (frame count advances, scene static).
+
+#### M5-T9 · `engine::run` finalization & game API freeze candidate
+- **Deps:** M5-T4..T8 · **Covers:** R-EXT-1/2/9 (API shape), R-LOOP-1
+- **Work:** Finalize block-callback contract (frame dt, fixed-step
+  hook shape if needed), subsystem init order, shutdown sequence,
+  error propagation to game code; write `examples/05_game` skeleton
+  against the frozen shape.
+- **Test:** Skeleton game runs headless 600 frames assert-free; API
+  review checklist signed (no stored function values, flat data only).
+
+#### M5-T10 · Reload workflow spike (R-EXT-4)
+- **Deps:** M5-T9 · **Covers:** R-EXT-4, risk §18.2
+- **Work:** Investigate rebuilding a game package and hot-swapping the
+  world without engine restart (Goose tooling limits: whole-program
+  compile → likely full rebuild + process restart or world-rebuild in
+  place); ADR with honest limits + recommended workflow.
+- **Test:** ADR committed; if feasible: demo program reloads game code
+  and continues; if not: documented fallback (fast rebuild script)
+  measured (< X s iteration target).
+
+#### M5-T11 · Sample game: `examples/05_game`
+- **Deps:** M5-T1..T9, M3-T8, M4-T6 · **Covers:** R-EXT (end-to-end),
+  milestone exit
+- **Work:** Small playable level: FP character (physics), collectible
+  pickups (game components + events), a hinge-seesaw puzzle prop,
+  action-driven flashlight toggle, win state; uses saved scene +
+  bindings files.
+- **Test:** CI headless smoke: 600 frames, zero asserts, deterministic
+  seed scenario hash; manual playtest checklist (collect all pickups,
+  trigger win) signed off.
+
+---
+
+## M6 — Make it editable (ImGui editor)
+
+#### M6-T1 · ImGui integration spike & viewport boot
+- **Deps:** M5-T9 · **Covers:** R-EDIT-1 (min), risk §18.3
+- **Work:** Decision: cimgui vs hand-rolled shim (ADR); vendor ImGui
+  docking + Vulkan/GLFW backends; `eng_imgui_*` context/frame/input/
+  draw-data; render ImGui pass through engine frame graph into the
+  window; one dockable window on screen.
+- **Test:** Headless (offscreen surface or Xvfb): readback shows ImGui
+  pixels (non-background in window region); validation clean; ADR
+  committed.
+
+#### M6-T2 · Editor shell & layout persistence
+- **Deps:** M6-T1 · **Covers:** R-EDIT-1/13
+- **Work:** Docking layout (viewport center, hierarchy/inspector/
+  browser right, console bottom, menu bar); save/restore layout per
+  user config dir; editor mode entry via config `editor: true` /
+  `--editor`.
+- **Test:** Layout file round-trip (positions/docking state equality);
+  fresh start with no layout → sane defaults.
+
+#### M6-T3 · 3D viewport & editor camera
+- **Deps:** M6-T2, M1-T8 · **Covers:** R-EDIT-2 (render/nav), R-CAM-4
+- **Work:** Scene renders to HDR target → displayed as ImGui image;
+  free-fly editor camera (WASD+mouse in viewport focus); grid with
+  size/spacing config; "view via scene camera" toggle (multi-camera).
+- **Test:** Viewport readback non-empty and matches scene render
+  golden; navigation input changes view matrix (unit); camera toggle
+  switches projection source.
+
+#### M6-T4 · Selection, gizmos & picking
+- **Deps:** M6-T3, M5-T1 · **Covers:** R-EDIT-2
+- **Work:** Click-pick via ray vs entity bounds (M4-T7 casts for
+  physics bodies); transform gizmo (translate/rotate/scale, snap
+  increments, axis planes); selection outline pass; hover highlight.
+- **Test:** Unit: pick ray through known screen point → expected
+  entity; gizmo drag updates Transform (values match mouse delta
+  math); snap quantizes; outline visible in golden.
+
+#### M6-T5 · Hierarchy panel
+- **Deps:** M6-T4 · **Covers:** R-EDIT-3
+- **Work:** Tree view (names, icons), create/delete/rename, drag to
+  reparent (world-preserving per M5-T1), search/filter, visibility/
+  lock toggles wired to components.
+- **Test:** Automated where possible: panel API calls mutate scene
+  correctly (create→tree contains, reparent→parent changed); manual
+  drag checklist.
+
+#### M6-T6 · Inspector panel
+- **Deps:** M6-T5 · **Covers:** R-EDIT-4
+- **Work:** Typed widgets per component field (numbers drag+clamp,
+  vectors, quats, colors, enums, bools, asset pickers for
+  mesh/texture/animation/material, inline Name); live apply to scene;
+  multi-select shared-component display.
+- **Test:** Unit: widget value change → component field equals;
+  clamp behavior at bounds; asset picker selection updates handle;
+  multi-select renders shared values.
+
+#### M6-T7 · Asset browser & re-import
+- **Deps:** M6-T4, M1-T4 · **Covers:** R-EDIT-5, R-ASSET-6
+- **Work:** Project asset tree, mesh turntable preview (offscreen
+  render), texture thumbnails, drag-to-assign into inspector slots,
+  dependency view (scenes/materials using asset), mtime-poll re-import
+  with hash compare.
+- **Test:** Modify fixture `.glb` on disk → asset hash updates and
+  scene mesh changes without restart (integration test with temp
+  dir); dependency list correct for fixture graph.
+
+#### M6-T8 · Material editor (reflection-driven)
+- **Deps:** M6-T6, M0-T9 (reflection tables) · **Covers:** R-EDIT-7,
+  R-ASSET-7
+- **Work:** Param UI generated from reflection metadata (scalars,
+  vectors, colors, texture slots); live preview sphere/plane; `.mat`
+  save/load; permutation/variant selector.
+- **Test:** Edit albedo color → preview pixels change in expected
+  direction (readback); `.mat` round-trip equality; unknown param in
+  file → warning, not crash.
+
+#### M6-T9 · Play modes
+- **Deps:** M6-T5, M5-T9 · **Covers:** R-EDIT-6
+- **Work:** Play (run game block against current scene), Pause, Stop
+  (restore pre-play snapshot: scene, physics via reset+reload, time);
+  play-mode edit policy (discard/commit prompt).
+- **Test:** Integration: mutate transforms during play → Stop
+  restores pre-play state hash exactly; pause freezes game time but
+  render continues (frame counter advances).
+
+#### M6-T10 · Physics debug panel
+- **Deps:** M6-T9, M4-T9 · **Covers:** R-EDIT-9/10 (partial)
+- **Work:** Toggle debug draw (shapes/contacts/constraints), physics
+  step rate display, per-body inspector shortcut.
+- **Test:** Toggle changes draw counters; golden with debug on.
+
+#### M6-T11 · Profiler & stats overlay
+- **Deps:** M2-T6, M6-T2 · **Covers:** R-EDIT-10
+- **Work:** CPU timers per engine system (scene/render/physics/anim/
+  input), GPU timestamp queries, draw/triangle counters, history
+  graphs; overlay window + `--stats` CLI.
+- **Test:** Counters match known fixture values (draw calls); overlay
+  renders graphs (pixel probe); timer overhead < 1% (measure with/
+  without).
+
+#### M6-T12 · Console & log panel
+- **Deps:** M6-T2, M0-T10 · **Covers:** R-EDIT-11
+- **Work:** In-editor log view: levels, category filter, search,
+  source locations (file:line where available), clear/copy; assertion
+  capture (break into editor on assert in debug builds).
+- **Test:** Emit test logs → visible with correct levels/filters;
+  assert in debug build captured and displayed (integration).
+
+#### M6-T13 · Keybinding panel
+- **Deps:** M6-T5, M5-T5/T6 · **Covers:** R-EDIT-12
+- **Work:** Binding list per context, capture-next-input UX, conflict
+  highlighting, reset-to-defaults, save (same persistence as M5-T5).
+- **Test:** Rebind via panel API → persisted file updated; conflict
+  case flagged; manual capture checklist.
+
+#### M6-T14 · Slang hot-reload spike (editor runtime)
+- **Deps:** M6-T8 · **Covers:** R-EDIT-7 (live shaders), risk §18.9
+- **Work:** `eng_slang_*` shim over Slang runtime (editor-only link);
+  watch `shaders/passes/*.slang` mtime → recompile → pipeline swap;
+  ADR: ship hot-reload or build-time-only + restart fallback.
+- **Test:** If shipped: edit shader constant → preview pixels change
+  without restart (integration); size budget check on editor binary;
+  ADR either way.
+
+#### M6-T15 · Animation preview panel
+- **Deps:** M6-T9, M3-T3 · **Covers:** R-EDIT-8
+- **Work:** Select animated entity → preview clip in viewport (or
+  mini-viewport), scrub timeline, speed/loop controls, state-machine
+  list view (graph editor = v1.1 per R-EDIT-8).
+- **Test:** Scrub to t → pose matches `anim::pose` reference (unit on
+  shared evaluation); controls affect playback state.
+
+#### M6-T16 · Editor-out-of-game verification
+- **Deps:** M6-T1..T15 · **Covers:** R-EDIT-14, DESIGN §15.5
+- **Work:** Verify shipping-game build (no `import editor`) drops ImGui
+  + (if shipped) Slang runtime objects: gc-sections/static-lib
+  behavior, `nm` audit, size diff vs editor build; document the
+  fallback (second package/repo) if it fails.
+- **Test:** Game binary contains zero `eng_imgui_*`/`eng_slang_*`
+  symbols (`nm | grep`); size delta recorded; ADR/note committed.
+
+---
+
+## M7 — Make it yours (docs, perf, CI, release)
+
+#### M7-T1 · API documentation pass
+- **Deps:** M5-T9, M6-T16 · **Covers:** R-EXT-6, R-NF-7
+- **Work:** Doc comment + runnable example for every public function
+  across all modules (stdlib style); `docs/api/` rendered index;
+  architecture doc per subsystem (reuse DESIGN sections).
+- **Test:** Doc-lint script: every public fn has a comment + example;
+  examples compile (`goose check` over extracted snippets).
+
+#### M7-T2 · Performance pass (R-NF-1)
+- **Deps:** M6-T16 · **Covers:** R-NF-1/2
+- **Work:** Reference-scene benchmark harness (fixed scene, fixed
+  frame count, headless + windowed); profile with M6-T11 tools;
+  optimize hot spots (culling, palette uploads, staging stalls);
+  record results on reference GPU.
+- **Test:** 60 FPS @1080p on reference hardware for the R-NF-1 scene
+  (≤200 skinned chars, ≤2M tris, 8 shadow casters) — or documented
+  gap with root cause; peak VRAM ≤ 2 GB measured.
+
+#### M7-T3 · CI hardening
+- **Deps:** M0-T3 · **Covers:** R-NF-3/5/8
+- **Work:** ASan+UBSan job (native shims), validation-layers-clean
+  gate, golden-image suite, determinism hash gate, Windows build job
+  (best-effort per R-NF-5), cache for `~/.goose` + CMake deps.
+- **Test:** All gates run on PRs; injected-regression branch proves
+  each gate fails when it should (meta-test).
+
+#### M7-T4 · Packaging & release
+- **Deps:** M7-T1..T3 · **Covers:** R-NF-6
+- **Work:** Version tag scheme; release script producing engine
+  package archive + sample game; tag `v0.1`; install instructions
+  (path import + git import verified from a clean machine).
+- **Test:** Fresh-clone build follows README exactly (scripted where
+  possible); `goose build examples/05_game` works from clean cache.
+
+#### M7-T5 · Tutorial: "build your first game"
+- **Deps:** M7-T4 · **Covers:** R-NF-7
+- **Work:** Step-by-step guide using `05_game` as the companion:
+  import engine, scene setup, systems, actions, packaging; companion
+  branch per step.
+- **Test:** Guide executed end-to-end (by a fresh reviewer or scripted
+  checklist); each step's branch builds.
+
+#### M7-T6 · Windows/macOS best-effort pass
+- **Deps:** M7-T3 · **Covers:** R-NF-5
+- **Work:** Build + run on Windows (VS 2022, Vulkan SDK) and macOS
+  (MoltenVK acceptable); fix portability breaks; document gaps.
+- **Test:** CI Windows job green; macOS manual run log committed
+  (or documented blocker).
+
+#### M7-T7 · v0.1 release checklist & retrospective
+- **Deps:** all · **Covers:** milestone exit
+- **Work:** Verify every R-* requirement is met, deferred, or
+  explicitly descoped in REQUIREMENTS (update statuses); open items
+  from DESIGN §19 all closed or carried with owners; tag + release
+  notes.
+- **Test:** Requirements traceability matrix (R-ID → test/demo/ADR)
+  committed; release tagged.
+
+---
+
+## Appendix A — Requirement → Task Traceability (summary)
+
+| Requirements section | Tasks |
+|---|---|
+| §4 Platform/window | M0-T4, M0-T5, M0-T7 |
+| §5 Entities/scene | M1-T11, M5-T1..T3 |
+| §6 Physics | M4-T1..T10 |
+| §7 Extension model | M0-T2, M5-T9, M5-T10, M7-T1/T5 |
+| §8 Assets | M1-T2..T6, M6-T7/T8 |
+| §9 Renderer | M0-T6..T9, M1-T7/T9/T10, M2-T1..T6, M6-T11 |
+| §10 Input/actions | M0-T5, M5-T4..T6, M6-T13 |
+| §11 Camera | M1-T8, M4-T6, M6-T3 |
+| §12 Skybox | M1-T9/T10 |
+| §13 Animation | M3-T1..T8, M6-T15 |
+| §14 Editor | M6-T1..T16 |
+| §15 Game loop/services | M0-T8/T10, M5-T7..T9 |
+| §16 Non-functional | M0-T3, M4-T3/T5, M5-T7, M6-T16, M7-T1..T6 |
+
+## Appendix B — Spike/ADR register
+
+| ADR | Task | Decision needed |
+|---|---|---|
+| ADR-01 | M0-T2 | Module import semantics & layout confirmation; `vec` vs stdlib math |
+| ADR-02 | M0-T9 | SPIR-V version & Vulkan memory model |
+| ADR-03 | M1-T3 | cgltf shim vs Goose glTF port |
+| ADR-04 | M1-T5 | glTF node → draw strategy (bake vs per-node) |
+| ADR-05 | M2-T4 | Shadow atlas vs per-light targets |
+| ADR-06 | M4-T2 | JoltC vs custom Jolt C shim |
+| ADR-07 | M5-T2 | Generic per-type component stores vs side tables |
+| ADR-08 | M5-T10 | Game reload workflow feasibility |
+| ADR-09 | M6-T1 | cimgui vs hand-rolled ImGui shim |
+| ADR-10 | M6-T14 | Slang runtime hot-reload ship/no-ship |
+| ADR-11 | M6-T16 | Editor native exclusion mechanism verification |

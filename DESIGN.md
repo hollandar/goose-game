@@ -1,0 +1,726 @@
+# DESIGN — Code Structure & Architecture
+
+Status: Draft v0.1 — 2026-12-10
+Companion to: `REQUIREMENTS.md` (what we build) · `PLAN.md` (in what order)
+
+This document defines the proposed code structure for the engine and the
+design decisions behind it. It is grounded in verified Goose behavior
+(package layout of the shipped `gfx` package, `docs/packages.md`, the
+installed v2026.6 stdlib) — items that still need verification are
+collected in §19.
+
+---
+
+## 1. Guiding Principles
+
+1. **Goose-first.** All engine logic (ECS, scene graph, actions, animation
+   state machines, asset registry, editor panels) is written in Goose.
+   Native C/C++ exists *only* at the boundary: GLFW, Vulkan object
+   management, Jolt, ImGui, glTF parsing, image decoding, Slang runtime.
+2. **Thin, boring shims.** Shims expose flat C: opaque handles (`u64`),
+   error codes, POD structs, byte slices. No C++ types cross (Constraint
+   C-1). No logic lives in shims beyond translation.
+3. **Flat data at every boundary** (Constraint C-3). Anything crossing
+   into C, or that must be serializable, is plain data. This matches
+   Goose's inline memory model and the ECS choice in REQUIREMENTS §5.
+4. **Reuse the stdlib.** `math`, `mat`, `quat`, `json`, `binary`,
+   `dictionary`, `slot_pool`, `slice_pool`, `os`, `exception` already
+   exist. The engine adds only what is missing (geometry: AABB/Ray/Plane/
+   Frustum; engine handles; timing).
+5. **The editor is a mode, not a second program.** It shares the runtime
+   renderer (R-REN-12) and is linked in only when its symbols are
+   referenced (§15.5).
+6. **Compile-time composition** (Constraint C-2). Games are Goose
+   programs importing the engine package; there is no runtime plugin
+   system. Callbacks use Goose's trailing-block sugar — function values
+   cannot be stored, so the API is shaped around blocks and generic
+   parameters (§5).
+7. **Testable at every layer.** Pure-Goose logic is unit-testable
+   directly; native shims get ctest; the whole engine runs headless on
+   lavapipe (SwiftShader) in CI (§17).
+
+---
+
+## 2. Repository Layout
+
+The repo root **is** the engine package root (a Goose package is a
+directory; modules are flat files beside the entry, exactly like the
+shipped `gfx` package with its `gfx.goose` / `audio.goose` / `ui.goose`).
+
+```
+game/                              # repo root == engine package "engine"
+├── engine.goose                   # entry module: namespace engine
+│                                  #   init/run/config/version/frame hooks
+├── engine.build                   # sidecar:
+│                                  #   cmake_target = "engine_native";
+│                                  #   main_thread_only = true;
+├── CMakeLists.txt                 # native build: fetched deps + shims
+│                                  #   → static lib engine_native
+├── CMakePresets.json              # dev / ci / asan / release presets
+│
+├── render.goose                   # namespace render  — Vulkan device,
+│                                  #   swapchain, frame graph, passes,
+│                                  #   materials, pipeline cache, debug draw
+├── scene.goose                    # namespace scene   — entities, hierarchy,
+│                                  #   built-in components, world transforms,
+│                                  #   scene serialization
+├── assets.goose                   # namespace assets  — registry, glTF &
+│                                  #   texture import, material assets
+├── anim.goose                     # namespace anim    — skeletons, clips,
+│                                  #   playback, blending, state machine
+├── physics.goose                  # namespace physics — Jolt world, bodies,
+│                                  #   character controller, casts
+├── input.goose                    # namespace input   — event queue, actions,
+│                                  #   bindings, contexts, persistence
+├── editor.goose                   # namespace editor  — ImGui editor shell,
+│                                  #   panels, viewport, play modes
+│                                  #   (imported only by editor roots)
+│
+├── src/                           # native shim sources (see §6)
+│   ├── include/eng_*.h            # public C headers of every shim
+│   ├── window/                    # eng_window_*   (GLFW wrapper)
+│   ├── vulkan/                    # eng_vk_*       (instance/device/swapchain/
+│   │                              #   command buffers; Vulkan C API is C, but
+│   │                              #   Goose has no pointers → shim required)
+│   ├── render/                    # eng_render_*   (pipelines, pass plumbing)
+│   ├── assets/                    # eng_assets_*   (cgltf + stb wrappers)
+│   ├── physics/eng_jolt_*.cpp     # extern "C" over Jolt Physics
+│   ├── editor/eng_imgui_*.cpp     # extern "C" over ImGui (editor builds)
+│   └── slang/eng_slang_*.cpp      # editor-only hot-reload runtime (§8.4)
+│
+├── shaders/                       # Slang sources (see §8)
+│   ├── lib/                       # common.slang, pbr.slang, skinning.slang,
+│   │                              #   ibl.slang, shadows.slang (includes)
+│   ├── passes/                    # triangle, mesh_pbr, shadow_depth,
+│   │                              #   skybox, post_tonemap, post_fxaa,
+│   │                              #   debug_lines, imgui (editor)
+│   └── spv/                       # generated SPIR-V (gitignored; embedded)
+│
+├── tools/
+│   ├── build_shaders.py           # slangc → shaders/spv/*.spv +
+│   │                              #   reflection JSON (runs before goose build)
+│   ├── gen_reflection.py          # reflection JSON → Goose binding tables
+│   └── run_tests.py               # test runner (mirrors gfx's test runners)
+│
+├── test/                          # each subdir holds root-file programs,
+│   ├── unit/                      #   fixtures and a python runner script
+│   ├── native/                    # ctest C/C++ tests for the shims
+│   ├── integration/               # headless Vulkan (lavapipe) + Xvfb runs
+│   └── fixtures/                  # sample .glb/.png/.hdr scenes & assets
+│
+├── examples/                      # demo programs (root files inside the
+│   ├── 00_triangle/               #   package; use bare `import engine;`)
+│   ├── 01_scene/                  #   00 triangle · 01 PBR scene · 02 lights
+│   ├── 03_anim/  04_physics/      #   · 03 animation · 04 physics
+│   └── 05_game/                   #   05 sample game (M5-T11)
+│
+├── docs/                          # API docs, design notes, decision records
+│   └── decisions/                 # ADR-style records (spike outcomes)
+├── REQUIREMENTS.md
+├── DESIGN.md  ·  PLAN.md
+└── .gitignore / .gitmodules       # spv/, build/, ~/.goose artifacts
+```
+
+Layout rules verified against `docs/packages.md` and the `gfx` package:
+
+- **One package per root.** The engine is a single package; examples and
+  tests live inside it as root files (they may `import engine;` by bare
+  namespace). External games import it by path or git ref (§5.4).
+- **Flat module files at the package root**, each declaring its own
+  top-level namespace (`namespace render;` …), following the
+  `gfx`/`audio`/`ui` precedent. Dotted namespaces are not allowed in
+  Goose (verified), so sub-namespacing is out; module prefixes in file
+  and symbol names carry the structure instead.
+- **Native code in `src/`**, built by the root `CMakeLists.txt`, exposed
+  through the sidecar's `cmake_target = "engine_native"` — the same
+  mechanism `gfx.build` uses for `goose_gfx_package`.
+- **Shaders in `shaders/`**, compiled to `shaders/spv/` by
+  `tools/build_shaders.py`, then embedded into programs with
+  `embed_file()` (§8.3).
+
+---
+
+## 3. Module Map & Requirement Coverage
+
+| Module (namespace) | Responsibility | Key native deps | Requirements |
+|---|---|---|---|
+| `engine` (engine.goose) | Config, init/shutdown, `run()` frame loop, time services, logging facade, version | window shim | R-LOOP-*, R-PLAT-4/5, R-NF-6 |
+| `render` | Vulkan device/queues, swapchain, frame graph, passes (shadow/opaque/sky/post/debug), materials, pipeline cache, GPU stats | vulkan/render shims | R-REN-* |
+| `scene` | Entity arena (generations), built-in components, transform hierarchy, world-transform system, scene serialize/load, prefab instantiate | — (pure Goose) | R-ENT-* |
+| `assets` | Asset registry (path → handle, refcount), glTF import, texture import, material assets (`.mat`), watch/re-import, staging upload | assets shim (cgltf, stb) | R-ASSET-* |
+| `anim` | Skeleton/clip data, CPU pose evaluation, GPU skinning payload, playback, blending, state machine, animation events | — (pure Goose; render consumes) | R-ANIM-* |
+| `physics` | Jolt world wrapper, body/shape lifecycle, ECS sync, character controller, ray/shape casts, constraints, debug shapes | physics shim (Jolt) | R-PHY-* |
+| `input` | Raw event queue drain, action definitions/state, bindings + rebinding + persistence, contexts, mouse capture modes, gamepad | window shim events | R-INP-* |
+| `camera` | Perspective/ortho camera components, first-person controller (physics-backed or fallback), editor fly camera, multi-camera render tags | physics (optional) | R-CAM-* |
+| `editor` | Editor shell, docking layout, 3D viewport, hierarchy/inspector/asset-browser/material/animation panels, gizmos, picking, play modes, profiler, console, keybinding UI | editor shim (ImGui), slang shim (opt) | R-EDIT-*, R-EDIT-14 |
+
+Skybox lives in `render` (pass + `assets` texture source; §10.4). The
+first-person camera lives in `camera` and *uses* `physics` when available
+(fallback: kinematic AABB sweep, R-CAM-2).
+
+---
+
+## 4. The `engine` Entry Module
+
+Public surface (sketch; signatures evolve in implementation):
+
+```goose
+namespace engine;
+
+struct Config {
+    window_title: u8[>..], width: i32, height: i32,
+    vsync: bool, validation: bool, vulkan_device: u8[>..],
+    scene: u8[>..],           // scene file to load, "" = empty
+    editor: bool,             // start in editor mode
+}
+
+fn default_config() -> Config;
+fn init(cfg: Config) -> bool;          // window, Vulkan, subsystems; false + log on failure
+fn shutdown();
+fn version() -> u8[:];
+
+// The frame loop. The game's block is called once per rendered frame with
+// the frame delta; the engine owns fixed-step physics ticking (physics::step
+// at 60 Hz with accumulator) *before* the block runs, and interpolation of
+// render transforms after. Time-scale and pause are engine state the block
+// may query/modify.
+fn run() { frame(dt: f64) { ... }; }   // trailing-block sugar; see §5.1
+
+fn time_scale() -> f64;  fn set_time_scale(f64);
+fn pause();              fn unpause();
+fn frame_count() -> u64;
+fn log(level: i32, msg: u8[:]);        // facade over the log shim/stdlib
+```
+
+`run()` is generic over the block parameter — function values are
+compile-time entities in Goose and **cannot be stored**, so the engine
+takes callbacks as generic parameters at the single entry point instead
+of a registration API (§5.1). Everything else (systems, event handling)
+is driven from inside the block by calling module functions directly.
+
+---
+
+## 5. Public API & Extension Model
+
+### 5.1 Callback model: blocks, not registrations
+
+Goose forbids storing function values. Consequences for the API:
+
+- **One entry point**: `engine::run() { frame(dt) { ... } }`. The game's
+  per-frame logic lives in this block; it calls into `scene`, `input`,
+  `physics`, `render` freely.
+- **Per-entity iteration** uses generic functions with blocks, compiling
+  to direct loops (Goose stdlib style):
+
+```goose
+scene::each_with<MeshRenderer>(world) { e, mr => { ... } };
+input::when_pressed("fire") { shoot(); };
+```
+
+- **No observer/callback registries.** Cross-module communication is a
+  polled **event queue** of flat structs (§5.3), not callbacks.
+
+### 5.2 A game program
+
+```goose
+// game.goose — the game's root file
+import engine from "github.com/you/engine@v1";
+import engine.scene;      // sibling modules of the package
+import engine.physics;
+import engine.input;
+import std;
+
+struct Pickup { value: i32, collected: bool }   // game component (§10.3)
+
+fn main() {
+    let cfg = engine::default_config();
+    cfg.window_title = "My Game";
+    cfg.scene = "assets/level.glb";
+    guard engine::init(cfg) else { return; }
+
+    engine::run() { frame(dt) {
+        input::pump();                       // drain GLFW events → actions
+        pickups_update(dt);                  // plain Goose systems on side tables
+        // physics stepped + transforms interpolated by the engine before this block
+    }; }
+    engine::shutdown();
+}
+```
+
+### 5.3 Events
+
+A typed, flat event bus (R-LOOP-3): `scene::Event { kind: u32, entity: u32,
+data: ... }` structs pushed into per-kind growable queues
+(`u8[>..]`-backed or fixed struct arrays). Game code polls
+`scene::drain_events(world) { ev => ... }` once per frame. Deterministic
+ordering (FIFO per kind), no allocation in steady state (pools).
+
+### 5.4 Distribution
+
+- **In-repo** (examples/tests): bare `import engine;` — works because the
+  file lives inside the package.
+- **External games**: `import engine from "../engine";` (path, live edit)
+  or `import engine from "github.com/you/engine@v1";` (git, pinned tag).
+  Only the root file declares sources; dependencies stay flat and pinned.
+- **Engine releases** are git tags; the native part builds once per C
+  compiler under `~/.goose/build` automatically (cmake_target sidecar).
+
+---
+
+## 6. Native Layer Design
+
+### 6.1 Shim inventory
+
+| Shim | Language | Wraps | Exposes (sketch) |
+|---|---|---|---|
+| `eng_window_*` | C | GLFW 3.4 | create/destroy/should_close/poll/size/title/vsync/cursor-capture; **event queue**: `eng_window_poll_events(win, out: eng_event[], max) -> n` |
+| `eng_vk_*` | C | Vulkan loader + headers | instance, device selection, queues, swapchain, command buffers, sync, descriptor/pipeline creation from flat param structs |
+| `eng_render_*` | C | (thin) | pipeline layout/pso creation helpers, debug-line geometry upload, GPU timestamp queries |
+| `eng_assets_*` | C | cgltf (vendored), stb_image (vendored) | `eng_gltf_load(path) -> eng_gltf_meshes[], eng_gltf_anims[], ...` flat descriptors; `eng_image_load(path) -> {rgba8, w, h}` |
+| `eng_jolt_*` | C++ (`extern "C"`) | Jolt Physics 5.x | opaque handles, system/memory, body & shape create, step, character controller, casts, constraints (§13) |
+| `eng_imgui_*` | C++ (`extern "C"`) | Dear ImGui + Vulkan/GLFW backends | context, frame, input feed, draw-data export; editor only |
+| `eng_slang_*` | C++ (`extern "C"`) | Slang runtime (optional, editor) | compile `.slang` source → SPIR-V + reflection JSON in-process |
+
+All shims are compiled into **one static library `engine_native`** via
+the root CMakeLists (sidecar: `cmake_target = "engine_native"`).
+Per-shim object files + `-ffunction-sections -Wl,--gc-sections` keep
+unreferenced editor/native code out of shipping games (§15.5).
+
+### 6.2 C API conventions
+
+- **Prefix** `eng_` + subsystem: `eng_vk_device_create`, `eng_jolt_body_add`.
+- **Opaque handles are `u64`** (index into a shim-side table, or tagged
+  pointer). Goose stores them as `u64`; never dereferenced in Goose.
+- **Errors**: functions return `i32` (0 = ok, negative = error class);
+  `eng_last_error() -> const char*` for messages. Goose wrappers turn
+  these into `bool` / trailing-bool returns per stdlib idiom.
+- **Data crossing**: flat C structs (`typedef struct { float px, py, pz; }
+  eng_vec3;`) and slices (`const u8* data, u64 len` — Goose slices arrive
+  as `{data, len}` natively). **Never** declare a Goose struct as a C
+  layout: Goose structs are *packed*, not naturally aligned, and C
+  uniform blocks are std140 (§6.3).
+- **No C→Goose callbacks.** GLFW callbacks live in the shim and push into
+  a fixed event array the shim owns; Goose drains it once per frame
+  (`input::pump()`). Same pattern for any future async source. This also
+  keeps everything `main_thread_only` (sidecar flag, like `gfx.build`).
+- **Builders**: where a shim appends text/bytes into a Goose growable
+  string, use the runtime's `gs_rref`/`gs_bld_append` from `goose.h`
+  (documented in packages.md) — the only sanctioned way C writes into
+  Goose-owned buffers.
+
+### 6.3 Struct layout rules (hard-won, from gfx docs)
+
+1. Goose structs pushed as Vulkan uniform buffers must be **manually
+   padded to std140** (vec3/vec4 members start on 16-byte boundaries;
+   block size rounds up to 16). The reflection generator (§8.2) emits
+   these paddings automatically from Slang layouts — hand-written
+   uniform structs are forbidden.
+2. Shims use their **own** C structs for cross-boundary data; Goose-side
+   mirrors are declared with matching field order and explicit `pad`
+   fields where needed (spec §3.2).
+3. Bulk binary data (vertices, indices, images, SPIR-V) crosses as
+   `{data, len}` byte slices — no struct layout involved.
+
+### 6.4 Dependencies (CMake FetchContent, pinned tags)
+
+| Dep | Version | Used by | Notes |
+|---|---|---|---|
+| GLFW | 3.4 | window | vendored via FetchContent |
+| Vulkan-Headers + vulkan-loader | latest release | vulkan/render | loader dynamic on Linux, static-ish elsewhere |
+| Jolt Physics | 5.x tag | physics | submodule or FetchContent; MIT |
+| Dear ImGui | docking branch tag | editor | + our Vulkan/GLFW backend wiring |
+| cgltf | latest release | assets | single-header glTF parser, MIT |
+| stb_image | latest | assets | single-header, public domain |
+| Slang | release tag | tools + editor runtime | build-time `slangc` binary; runtime lib editor-only |
+
+Vendoring policy: single-header libs vendored directly under
+`src/vendor/`; larger libs fetched by CMake at configure time (pinned
+commits/tags in CMakeLists). Nothing downloaded at *program* runtime
+except Goose's own package cache.
+
+---
+
+## 7. Build System
+
+```
+cmake --preset dev            # configure + build native (deps cached)
+python tools/build_shaders.py # slangc → shaders/spv + reflection JSON
+goose build examples/01_scene/scene.goose && ./...
+```
+
+- **CMakePresets**: `dev` (Release, native deps), `ci` (+ lavapipe, Xvfb
+  checks), `asan` (shims with -fsanitize=address,undefined), `release`.
+- **Sidecar**: `engine.build` → `cmake_target = "engine_native";
+  main_thread_only = true;`. Goose configures/builds the native lib once
+  per C compiler under `~/.goose/build` and links it statically into
+  every program importing the engine — no manual steps for game authors.
+- **Shader step ordering**: `build_shaders.py` must run before
+  `goose build` (embed_file reads at compile time). A thin
+  `tools/goose_build.py` wrapper enforces order for examples/tests; CI
+  calls both. (Alternative considered: CMake custom target invoking
+  goose — rejected; keeps Goose's cache semantics intact.)
+- **Test runner**: `python tools/run_tests.py` discovers `test/**` root
+  files, runs `goose run`/`goose build` per suite, ctest for native,
+  collects golden-image results (§17).
+
+---
+
+## 8. Shader Pipeline (Slang)
+
+### 8.1 Authoring
+
+Shaders live in `shaders/` as Slang (HLSL 2020 dialect), organized as:
+
+- `lib/*.slang` — shared includes: `common.slang` (camera/uniform
+  structs, BRDF functions), `pbr.slang` (metallic-roughness core),
+  `shadows.slang`, `skinning.slang`, `ibl.slang`.
+- `passes/*.slang` — entry points: `mesh_pbr` (vert+frag),
+  `shadow_depth`, `skybox`, `post_tonemap`, `post_fxaa`, `debug_lines`,
+  `imgui` (editor).
+
+Material feature permutations (normals on/off, skinning, IBL, shadow
+receiving) are **Slang generics + specialization arguments**, not
+`#ifdef` chains (R-REN-10): one source, many specialized SPIR-V
+variants generated at build time.
+
+### 8.2 Build-time compilation & reflection
+
+`tools/build_shaders.py`:
+
+1. Runs `slangc` (release binary, fetched like other deps) on each
+   `passes/*.slang` → `shaders/spv/<pass>__<variant>.spv`.
+2. Runs Slang reflection per variant → `shaders/reflection.json`:
+   descriptor sets/bindings, push-constant ranges, **material parameter
+   metadata** (names, types, defaults, texture slots).
+3. `tools/gen_reflection.py` turns that JSON into a Goose module
+   (`render`'s generated binding tables + std140-padded uniform struct
+   definitions) checked into the repo, regenerated by CI drift check.
+
+Runtime code never parses GLSL/Slang; it consumes SPIR-V + the generated
+tables. Material `.mat` files store parameter values keyed by the
+reflection names (R-ASSET-7) — schema and bindings stay in sync
+automatically.
+
+### 8.3 Shipping shaders
+
+`embed_file("spv/mesh_pbr__pbr_normal_shadows.spv")` in `render.goose`
+bundles SPIR-V into the program's static data (the mechanism gfx uses
+for its GLSL). Shipped games need no shader files on disk. `spv/` and
+`reflection.json` are build artifacts (gitignored); CI regenerates and
+diffs.
+
+### 8.4 Editor hot-reload (optional, M6 spike)
+
+The editor-only `eng_slang_*` shim links the Slang runtime library
+(editor builds only, gated by static-lib symbol pulling, §15.5): load
+`.slang` source → compile → SPIR-V in-process → new pipeline. Fallback
+if the spike fails (risk §18.9 in REQUIREMENTS): editor restart on
+shader change; build-time path is unaffected.
+
+---
+
+## 9. Renderer Design (`render`)
+
+Frame graph (R-REN-2), single-threaded command recording:
+
+```
+shadow passes (directional CSM, spot/point within budget)
+  → depth (optional prepass)
+  → opaque PBR + IBL + skybox (sky first, depth-test-equal)
+  → transparent (sorted, additive/alpha blend)
+  → debug lines / editor gizmos / ImGui draw data
+  → post: tonemap (ACES) → FXAA → present
+```
+
+- **Targets**: HDR `RGBA16F` scene color + depth24; resolve/tonemap to
+  swapchain (HDR swapchain format when available).
+- **Frame graph**: a small declarative pass list with declared
+  input/output images and explicit barriers (v1: fixed order, table in
+  `render.goose`; a general DAG renderer is a v2 option — the pass
+  struct is shaped so a graph can replace it without API churn).
+- **Light list**: per-view culled lists (frustum + range) uploaded as a
+  storage buffer; shader loops over the list (directional unrolled
+  first). Light budget constants per permutation.
+- **Materials**: `render::Material` = reflection-driven parameter block
+  + texture set (albedo, metalRough, normal, emissive, occlusion) +
+  permutation id. Uniform blocks padded to std140 by generated code.
+- **Pipeline cache**: persisted per (driver, variant set) under the
+  user cache dir; validation layers on in debug presets.
+- **GPU stats**: timestamp queries + draw counters feeding the profiler
+  overlay (R-EDIT-10).
+
+---
+
+## 10. Scene, ECS & Data Design (`scene`, `assets`)
+
+### 10.1 Entities
+
+`Entity = u32` packed as `(index:22 | generation:10)` (generation checked
+on every access; stale handles are detectable errors, R-ENT-1). Arena of
+free lists in a `slot_pool`-style structure.
+
+### 10.2 Built-in components (engine-owned, fixed-size)
+
+| Component | Fields (abridged) | System |
+|---|---|---|
+| `Transform` | pos, rot(quat), scale (local) + parent, dirty flags | world-transform cascade |
+| `WorldTransform` | cached mat4 (computed) | — |
+| `MeshRenderer` | mesh handle, material handle(s), cast/receive shadows, bounds | render cull+draw |
+| `SkinnedMesh` | skeleton handle, mesh, bone palette slot | anim+render |
+| `AnimationPlayer` | clip list, state machine id, playback flags | anim systems |
+| `Light` | kind, color, intensity, range, spot angles, shadow flags | light list build |
+| `Camera` | fov/near/far, ortho, flags (main/scene/editor) | render views |
+| `RigidBody` | body handle, mass, shape kind, friction/restitution, layer/mask | physics sync |
+| `CharacterController` | handle, capsule dims, slope/step params | physics+camera |
+| `Name` | `u8[..64]` inline small string | editor/hierarchy |
+
+Storage: **dense per-component-type arrays** (SoA-friendly, fixed-size
+elements — satisfies the Goose "variable-size arrays can't be indexed"
+constraint) with entity-indexed handles; sparse sets only where iteration
+density demands (decided per profile in M5).
+
+### 10.3 Game-owned components
+
+Game code defines its own plain structs and side tables keyed by entity
+(`Pickup[>..]` parallel to an entity list, or `dictionary<u32, Pickup>`).
+The engine provides generic iteration helpers (`scene::each_with<T>`)
+and a **spike (M5-T2)** to test whether per-type generic stores can make
+this fully data-driven; if yes, upgrade; if no, side tables are the
+documented pattern.
+
+### 10.4 Skybox & environment
+
+Skybox = `assets`-managed equirect/cubemap texture rendered by the
+`skybox` pass with the same mip chain as IBL (R-SKY-1); parameters
+(rotation, intensity, reflection blur) live in an engine `Environment`
+singleton component. Procedural sky = v1.1 stretch (R-SKY-3).
+
+### 10.5 Serialization
+
+Scenes save as a **versioned binary** (std `binary` module): header
+(magic, version, asset-path table), entity records (id, generation,
+component bitmask, payloads), hierarchy, `Environment`. Assets are
+referenced by **path + content hash**, never handles. Game-component
+payloads serialize through game-registered... — no callbacks (§5.1):
+v1 scenes store engine components only; game state saves via the game's
+own file I/O inside its frame block (documented limitation, revisit
+with the M5-T2 generic-store spike).
+
+---
+
+## 11. Asset Pipeline (`assets`)
+
+- **Registry**: `dictionary<u8[:] path, AssetRef>`; `AssetRef` =
+  {kind, index, refcount, content hash}. Load → refcount++, same path →
+  same handle (R-ASSET-4). Unload at refcount 0 (manual + scene-unload).
+- **glTF import**: `eng_assets_*` shim (cgltf) parses `.gltf/.glb` into
+  flat C descriptors → Goose structs: mesh attribute arrays (vec3 pos/nrm/
+  tangent, uv), indices (u32), primitives, materials (PBR factors +
+  texture refs), skins (joints, IBMs), animations (paths, keyframes).
+  Recursive glTF node trees are walked **iteratively** with an explicit
+  stack (Goose recursion limits, REQUIREMENTS risk §18.5).
+- **Vertex format**: interleaved `{pos:3f, nrm:3f, tan:3f, uv:2f}` = 44 B;
+  u32 indices; morph targets v1.1 (R-ASSET-1 says "if feasible").
+- **Textures**: stb → RGBA8 (+ sRGB flag for albedo), mip chain via
+  generator shim or compute pass; upload through staging ring buffer +
+  fence (R-ASSET-3). KTX2 deferred (risk §18.8).
+- **Materials**: `.mat` sidecar files (JSON via std `json`): reflection
+  parameter values + texture slot assignments (R-ASSET-7).
+- **Watch/re-import**: poll mtimes of the asset dir each editor frame
+  (inotify behind a shim is the v1.1 upgrade) → reload + hash-compare →
+  hot-swap GPU resources (R-ASSET-6).
+
+---
+
+## 12. Animation Design (`anim`)
+
+- **Data**: `Skeleton` {joint names, parent indices, IBMs}, `Clip`
+  {tracks: (joint, path-type, times[], values[])}, loaded from glTF
+  descriptors; shared across instances (R-ANIM-6).
+- **CPU evaluation**: `anim::pose(skeleton, clip, t, out: Mat4[])` —
+  keyframe search (binary), quat slerp / linear interp; used for
+  blending, editor preview, animation events, and as the input to GPU
+  skinning. Pure Goose → heavily unit-tested.
+- **Blending**: weighted pose composition (nlerp/slerp mixes) in the
+  CPU pose layer; crossfade = two clips with time-varying weights
+  (R-ANIM-4).
+- **GPU skinning**: final bone matrix palette (≤64 bones → 64×48 B or
+  4×4 mat4 array in a storage buffer/uniform per R-REN-10 permutation);
+  `skinning.slang` transforms vertices in the vertex stage.
+- **State machine**: data-driven (states = clips or blends, transitions =
+  conditions over {normalized speed, timer, event ids} with blend
+  in/out); evaluated per animated entity per frame; editable in editor
+  (R-EDIT-8). Events/markers push into the scene event queue (§5.3).
+
+---
+
+## 13. Physics Design (`physics`)
+
+- **Shim model** (Jolt is C++; REQUIREMENTS §6, risk §18.1): `eng_jolt_*`
+  with opaque `u64` handles for System/Memory/World/Body/Shape/
+  Controller/Constraint. Startup: `eng_jolt_init()` creates the Jolt
+  system + job system (Jolt's own internal threads — allowed; Goose
+  threads are not involved).
+- **Ownership**: the shim owns Jolt objects; Goose owns *mirrors*
+  (transforms, user-data → entity id). `user data = entity id` bridges
+  contacts/casts back to the ECS (R-PHY-6/7).
+- **Sync**: after each fixed step, body transforms → `Transform`
+  component (dynamic/kinematic); scene → body for teleports/edits.
+  Render interpolation happens in `engine::run` between steps (R-PHY-2).
+- **Character controller**: Jolt's `CharacterBody` wrapper; the FP camera
+  reads the controller's transform; fallback kinematic controller (pure
+  Goose AABB sweep) when physics is absent (R-CAM-2).
+- **Determinism** (R-PHY-10/R-NF-4): fixed step order, no wall-clock
+  inside Jolt, single job-scheduler config; CI harness hashes body state
+  after N steps from a seeded scenario (M4-T3/T5).
+- **Reset**: `physics::world_reset()` destroys all bodies (editor Stop,
+  level restart, R-PHY-9).
+
+---
+
+## 14. Input Design (`input`)
+
+- **Drain**: `input::pump()` pulls the shim's event array into a Goose
+  event buffer once per frame (single snapshot → deterministic systems,
+  R-INP-7).
+- **Actions**: declarative table built at startup: `Action { name,
+  contexts[], axis? }`; bindings map action → raw input (key/button/axis
+  + modifier). Per frame: `input::update()` computes action states
+  (pressed/released/held) and axis values from the snapshot.
+- **Rebinding & persistence** (R-INP-3): bindings serialize to
+  `~/.config/<game>/bindings.json` (std json/os); conflicts detected at
+  bind time; editor keybinding panel drives the same API.
+- **Contexts** (R-INP-4): named stacks (`game` base, `editor`/`vehicle`
+  push); only the top-most context's bindings are active for gameplay
+  queries; editor UI always sees raw input.
+- **Mouse capture** (R-INP-5): an action toggles GLFW cursor capture via
+  the window shim; captured mode feeds look deltas.
+- **Gamepad** (R-INP-6): GLFW joystick events normalized into the same
+  action layer; standard mapping + deadzone config.
+
+---
+
+## 15. Editor Design (`editor`)
+
+### 15.1 Integration
+
+ImGui (docking branch) + its Vulkan & GLFW backends behind `eng_imgui_*`
+(C shim; cimgui-vs-hand-rolled decided by M6-T1 spike, risk §18.3).
+The editor renders **through the engine's frame graph**: ImGui draw data
+becomes a pass after transparents (R-REN-12, R-EDIT-14).
+
+### 15.2 Structure
+
+```
+editor.goose
+├── shell        — windows/docking layout, menu bar, persistence (R-EDIT-1/13)
+├── viewport     — 3D view: scene render → ImGui image, free-fly camera,
+│                  grid, gizmos, picking (R-EDIT-2)
+├── hierarchy    — entity tree, CRUD, reparent, filter (R-EDIT-3)
+├── inspector    — typed widgets from component metadata, live apply (R-EDIT-4)
+├── browser      — asset tree, previews, re-import, dependencies (R-EDIT-5)
+├── materials    — reflection-driven param UI, preview sphere, .mat I/O (R-EDIT-7)
+├── animview     — clip preview, scrubbing, state-machine list (R-EDIT-8)
+├── playmode     — Play/Pause/Stop, state snapshot/restore (R-EDIT-6)
+├── profconsole  — stats overlay, GPU timings, log console (R-EDIT-10/11)
+└── keys         — binding capture UI (R-EDIT-12)
+```
+
+### 15.3 Viewport
+
+The scene renders once into the HDR target (shared with the game view);
+the viewport displays it as an ImGui image with overlay gizmo geometry
+drawn by the `debug_lines` pass. Editor camera = free-fly (no-clip) by
+default; "select camera entity" switches to a scene camera (R-CAM-4
+multi-camera support).
+
+### 15.4 Play modes
+
+Play: snapshot engine state (scene, physics world hash, time) → run the
+game block; Stop: restore snapshot, `physics::world_reset()`. Editor
+edits during play are marked dirty and discarded/committed per user
+choice (R-EDIT-6).
+
+### 15.5 Keeping the editor out of shipping games
+
+Goose whole-program compilation means `editor.goose` code is only
+compiled into programs that import it. The native side: ImGui/shim
+objects live in separate CMake object libraries inside `engine_native`;
+with `--gc-sections` the linker drops them from games that never
+reference `eng_imgui_*`/`eng_slang_*` symbols. M6-T16 verifies binary
+size + `nm` output. (If verification fails: split the editor native into
+a second package/repo — noted as the fallback.)
+
+---
+
+## 16. Threading & Performance Model
+
+- **v1: single-threaded main loop.** Window, input, rendering, ECS,
+  animation, and the Goose side of physics run on the main thread
+  (`main_thread_only = true` in the sidecar, like `gfx`).
+- **Jolt's internal job threads** are the only native concurrency
+  (its scheduler; deterministic config enforced).
+- **Goose `thread_fn` workers** (separate programs, typed queues) are
+  *not* used for engine internals — engine state is not shareable by
+  design. They remain available to games for offloading pure computation
+  (e.g., procedural generation) with flat values in/out.
+- **Async loading**: v1 synchronous behind an async-shaped API
+  (R-ASSET-8); staging ring + fence keeps GPU upload off the critical
+  path. Real async I/O is a v2 candidate (native thread in the assets
+  shim + polled completion queue — same no-callback pattern).
+- **Steady state**: no per-frame allocations beyond pooled growth
+  (R-REN-11); frame-scope arenas for transient render data.
+
+---
+
+## 17. Testing Architecture
+
+| Layer | Tooling | Examples |
+|---|---|---|
+| Pure-Goose units | `goose run test/unit/*.goose` + asserts | math vs golden values, accumulator, ECS ops, action state traces, pose sampling, scene round-trip, binding persistence |
+| Native shim units | ctest (CMake) | window lifecycle (Xvfb), Jolt gravity drop + determinism hash, glTF parse of fixtures, image decode hashes |
+| Headless Vulkan | lavapipe (SwiftShader) in CI | offscreen render → readback → pixel/golden comparisons: triangle visible, skybox gradient, shadow presence, skinning changes pixels |
+| Windowed/integration | Xvfb + scripted input | resize → swapchain recreate, play-mode snapshot/restore, editor smoke (panels open, viewport non-empty) |
+| Determinism | CI harness | seeded scenario, 600 fixed steps, state hash equality across runs |
+| Golden images | perceptual diff (python, SSIM-ish) | M1–M3 demo screenshots with tolerance thresholds |
+| Validation | Vulkan validation layers, `-Werror`, ASan/UBSan presets | zero-error gates on CI |
+
+Runner: `tools/run_tests.py` (mirrors `gfx`'s `run_window_test.py`
+pattern: build, run, capture PNG/readback, compare). Milestone demos
+double as integration tests.
+
+---
+
+## 18. Conventions
+
+- **Style**: follow the Goose stdlib/samples — `snake_case` functions,
+  `PascalCase` structs/enums, `UPPER_CASE` constants, doc comments on
+  every public function with a runnable example (R-NF-7, R-EXT-6).
+- **Namespaces**: one per module file, short and lowercase
+  (`render`, `scene`, …) following the `gfx`/`audio`/`ui` precedent;
+  C symbols prefixed `eng_`; Slang entries `camelCase` with explicit
+  `[shader("...")]`-style registration via build tooling.
+- **Files**: modules flat at package root (§2); shims grouped under
+  `src/<subsystem>/`; one CMake object library per shim.
+- **Handles**: `u64` opaque (native), `u32` packed gen-index (entities),
+  typed indices for assets (`AssetRef`).
+- **Errors**: `bool`/trailing-bool returns at the Goose layer; assert +
+  log for invariant violations; no panics across the C boundary.
+- **Decisions**: every spike outcome gets an ADR in `docs/decisions/`.
+
+---
+
+## 19. Open Items & Verification Queue
+
+| # | Item | Resolved by |
+|---|---|---|
+| 1 | External import of sibling modules (`import engine.scene;`) and bare-namespace visibility inside the package — docs say `import name.other;`, gfx examples suggest bare imports work in-package; confirm exact syntax | M0-T2 |
+| 2 | `vec` package (gfx depends on it) vs stdlib `mat`/`quat`: decide the engine's vector type source; verify `vec` availability offline | M0-T1 |
+| 3 | Engine's public name (working name: package `engine`, namespaces as listed) — rename touches entry file + import lines only | before M7 tag |
+| 4 | cimgui vs hand-rolled ImGui shim | M6-T1 spike |
+| 5 | cgltf shim vs porting a minimal glTF parser to Goose | M1-T3 spike |
+| 6 | Per-type generic component stores (upgrade path for §10.3) | M5-T2 spike |
+| 7 | Slang runtime hot-reload shim feasibility & size | M6-T14 spike |
+| 8 | JoltC vs custom Jolt shim coverage | M4-T2 spike |
+| 9 | SPIR-V target version & Vulkan memory model (GLSL450 default vs Vulkan MM opt-in) | M0-T9 |
+| 10 | Sparse-set vs dense-only ECS storage per component density | M5 profiling |
