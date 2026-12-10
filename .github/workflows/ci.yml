@@ -1,0 +1,80 @@
+# CI (M0-T3): build + ctest + Goose suite on Ubuntu with lavapipe (SwiftShader)
+# and Xvfb. PLAN.md M0-T3 test criteria: `xvfb-run` + `vulkaninfo --summary`
+# succeed in the job, and tools/run_tests.py runs green.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux (build, ctest, Goose tests, lavapipe)
+    runs-on: ubuntu-latest
+    env:
+      GOOSE_VERSION: v2026.6
+      # SHA256 of goose-v2026.6-linux-x64.tar.gz (release SHA256SUMS).
+      GOOSE_SHA256: 76a4b32b72f8af6e2dbe117a7bcb39318a95781c1f0292e27bc946a83702640b
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # X11 dev headers so the GLFW fetch is not skipped (M0-T4);
+          # mesa-vulkan-drivers = lavapipe; vulkan-tools for vulkaninfo;
+          # xvfb for windowed tests.
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake python3 \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            mesa-vulkan-drivers vulkan-tools xvfb
+
+      - name: Install Goose ${{ env.GOOSE_VERSION }}
+        run: |
+          curl -fsSL -o /tmp/goose.tar.gz \
+            "https://github.com/aardappel/goose/releases/download/${GOOSE_VERSION}/goose-${GOOSE_VERSION}-linux-x64.tar.gz"
+          echo "${GOOSE_SHA256}  /tmp/goose.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/goose-extract
+          tar -xzf /tmp/goose.tar.gz -C /tmp/goose-extract
+          # The archive may or may not carry a single top-level directory.
+          if [ -x /tmp/goose-extract/goose ]; then
+            SRC=/tmp/goose-extract
+          else
+            SRC="$(echo /tmp/goose-extract/*)"
+          fi
+          mkdir -p "$HOME/.local/goose"
+          cp -a "$SRC"/. "$HOME/.local/goose/"
+          echo "$HOME/.local/goose" >> "$GITHUB_PATH"
+
+      - name: Goose version
+        run: goose version
+
+      - name: Configure (ci preset)
+        run: cmake --preset ci
+
+      - name: Build native (engine_native + test_core)
+        run: cmake --build --preset ci
+
+      - name: ctest (native shim units)
+        run: ctest --test-dir build/ci --output-on-failure
+
+      - name: Vulkan reachable (lavapipe)
+        run: |
+          vulkaninfo --summary
+          xvfb-run -a vulkaninfo --summary
+
+      - name: goose check (examples)
+        run: |
+          for f in examples/*/game.goose; do goose check "$f"; done
+
+      - name: Goose test suite (test/unit, test/integration)
+        run: python3 tools/run_tests.py -v
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: build/test-results/
+          if-no-files-found: ignore

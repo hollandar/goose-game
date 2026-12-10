@@ -96,6 +96,38 @@ Select a different C compiler with `--cc clang`, `GOOSE_CC`, or
 
 ---
 
+## Tests
+
+Two layers, both wired into CI (`.github/workflows/ci.yml`):
+
+**Native shim units** run under ctest, from any preset:
+
+```bash
+cmake --preset ci && cmake --build --preset ci
+ctest --test-dir build/ci --output-on-failure
+```
+
+**Goose-side tests** live under `test/unit/` and `test/integration/`, one
+directory per test holding a `game.goose` root file plus an optional
+`expected.txt` (exact stdout to compare) and `*.png` screenshots. Run them
+with the harness, which archives logs and PNGs under `build/test-results/`:
+
+```bash
+python3 tools/run_tests.py          # run all
+python3 tools/run_tests.py -v       # echo each test's stdout
+python3 tools/run_tests.py --filter scene   # subset by name
+python3 tools/run_tests.py --list   # list discovered tests
+```
+
+On Linux the windowed/integration tests need a virtual display and a
+software Vulkan driver (CI uses Xvfb + lavapipe):
+
+```bash
+xvfb-run -a python3 tools/run_tests.py
+```
+
+---
+
 ## Using the engine from your own game
 
 A game is a Goose program whose root file declares the engine package —
@@ -152,8 +184,8 @@ goose build examples/00_triangle/game.goose && ./examples/00_triangle/game
 cmake --preset asan && cmake --build --preset asan
 ```
 
-- Every task in `PLAN.md` lists its test criteria; tests land with
-  milestone M0-T3 (harness + CI) and grow from there.
+- Every task in `PLAN.md` lists its test criteria; the harness and CI
+  landed with M0-T3 and tests grow from there.
 - Spike outcomes are recorded as ADRs in `docs/decisions/`.
 - Code style: Goose stdlib conventions (`snake_case` functions,
   `PascalCase` structs, `eng_` C prefix) — DESIGN.md §18.

@@ -105,3 +105,15 @@ target_include_directories(engine_native PUBLIC src/include)
 # Propagate the section-splitting link flag to whatever links this archive
 # (the Goose wrapper takes the target's full link line).
 target_link_options(engine_native INTERFACE "-Wl,--gc-sections")
+
+# --- Tests (M0-T3, DESIGN.md §17) ---------------------------------------------
+# Native shim units run under ctest in every preset; the Goose-side suite
+# (test/unit/, test/integration/) is driven by tools/run_tests.py, which
+# CI runs after this build.
+option(ENGINE_BUILD_TESTS "Build native unit tests for ctest" ON)
+if(ENGINE_BUILD_TESTS)
+  enable_testing()
+  add_executable(test_core test/native/test_core.c)
+  target_link_libraries(test_core PRIVATE engine_native)
+  add_test(NAME core COMMAND test_core)
+endif()
