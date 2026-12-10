@@ -44,8 +44,10 @@ endif()
 # machine-independence pattern as the headless window stub.
 # Runtime-only systems (libvulkan1 without -dev) ship the soname but no
 # libvulkan.so symlink; find_library misses those, so fall back to the
-# versioned file (linking a full-path shared lib is fine).
-find_library(ENGINE_VULKAN_LIB NAMES vulkan)
+# versioned file (linking a full-path shared lib is fine). On Windows the
+# Vulkan SDK's import library is vulkan-1.lib, so that name is a candidate
+# too (harmless elsewhere — no vulkan-1 import lib exists on Linux/macOS).
+find_library(ENGINE_VULKAN_LIB NAMES vulkan vulkan-1)
 if(NOT ENGINE_VULKAN_LIB)
   find_file(ENGINE_VULKAN_LIB NAMES libvulkan.so.1)
 endif()
@@ -171,14 +173,19 @@ endif()
 # --- Shim-wide compile flags ------------------------------------------------------
 set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
-  target_compile_options(${tgt} PRIVATE -ffunction-sections -fdata-sections)
   if(MSVC)
-    target_compile_options(${tgt} PRIVATE /W4)
+    # /Gy: function-level linking — MSVC's equivalent of
+    # -ffunction-sections/-fdata-sections; the linker's /OPT:REF (on by
+    # default in Release) then drops unreferenced shim code, the same
+    # dead-code stripping --gc-sections does on ELF. -ffunction-sections
+    # is a GCC/Clang-only flag and must not reach cl.exe.
+    target_compile_options(${tgt} PRIVATE /Gy /W4)
     if(ENGINE_WERROR)
       target_compile_options(${tgt} PRIVATE /WX)
     endif()
   else()
-    target_compile_options(${tgt} PRIVATE -Wall -Wextra)
+    target_compile_options(${tgt} PRIVATE
+      -ffunction-sections -fdata-sections -Wall -Wextra)
     if(ENGINE_WERROR)
       target_compile_options(${tgt} PRIVATE -Werror)
     endif()
@@ -192,9 +199,16 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_vk>
   $<TARGET_OBJECTS:eng_render>)
 target_include_directories(engine_native PUBLIC src/include)
-# Propagate the section-splitting link flag to whatever links this archive
-# (the Goose wrapper takes the target's full link line).
-target_link_options(engine_native INTERFACE "-Wl,--gc-sections")
+# Propagate the dead-code-stripping link flag to whatever links this archive
+# (the Goose wrapper takes the target's full link line). -Wl,--gc-sections is
+# a GCC/ld flag; MSVC's equivalents are /OPT:REF (drop unreferenced
+# functions/data — pairs with the /Gy above) + /OPT:ICF (fold identical
+# COMDATs). On by default in MSVC Release, set explicitly for parity.
+if(MSVC)
+  target_link_options(engine_native INTERFACE /OPT:REF /OPT:ICF)
+else()
+  target_link_options(engine_native INTERFACE "-Wl,--gc-sections")
+endif()
 # Object libraries do not carry their link deps through $<TARGET_OBJECTS>,
 # so the archive must propagate them itself: the Vulkan loader (eng_vk.o
 # references vk* symbols when ENGINE_HAS_VULKAN) and GLFW (eng_window_glfw.o
