@@ -1,0 +1,162 @@
+# Engine — a 3D game engine in Goose
+
+A memory-safe 3D game engine written in the [Goose programming
+language](https://aardappel.github.io/goose/), rendering through **Vulkan**,
+with **Slang** shaders, **Jolt** physics and a built-in **Dear ImGui**
+editor. Goose is also the game/extension language: games are Goose
+programs that import this engine as a package.
+
+**Status:** early development (milestone M0 — see `PLAN.md`). Currently:
+build skeleton, package sidecar and a version-reporting stub demo.
+
+| Document | What's in it |
+|---|---|
+| [`REQUIREMENTS.md`](REQUIREMENTS.md) | What the engine must do (features, NFRs, milestones M0–M7) |
+| [`DESIGN.md`](DESIGN.md) | Code structure, module map, native shim design, API model |
+| [`PLAN.md`](PLAN.md) | Fine-grained task breakdown with test criteria |
+
+---
+
+## Prerequisites
+
+| Tool | Version | Notes |
+|---|---|---|
+| [Goose](https://github.com/aardappel/goose) | v2026.6+ | See install below |
+| CMake | ≥ 3.27 | Builds the native layer |
+| C/C++ compiler | gcc 11+ / clang 14+ / MSVC 2022 | C11 + C++20; `goose toolchain` shows what Goose picks |
+| git | any recent | FetchContent + package cache |
+| Python 3 | ≥ 3.10 | Tooling & test runners (from M0-T3) |
+| X11 or Wayland dev headers | — | **Linux only, for GLFW**: `libx11-dev` (or `libwayland-dev` + `libxkbcommon-dev`). Without them the GLFW fetch is skipped with a warning; everything else still builds |
+
+### Installing Goose
+
+Prebuilt compilers are on the
+[releases page](https://github.com/aardappel/goose/releases) (Linux x64,
+Windows x64, macOS). Unpack and put the directory on your PATH — the
+compiler finds its stdlib and runtime beside itself:
+
+```bash
+tar -xzf goose-v2026.6-linux-x64.tar.gz
+# e.g. keep the tree together and symlink the binary:
+mv goose-v2026.6-linux-x64 ~/.local/goose
+ln -s ~/.local/goose/goose ~/.local/bin/goose
+goose --version    # goose v2026.6
+```
+
+On macOS: `brew install goose-lang`. Goose keeps everything it builds
+(cached packages, native parts, program objects) under `~/.goose`
+(`GOOSE_HOME` moves it); deleting that directory loses nothing a build
+cannot recreate.
+
+---
+
+## Build
+
+### 1. Native layer (optional standalone build)
+
+The native shims (`src/`, one object library per subsystem, bundled into
+the static lib `engine_native`) build with plain CMake:
+
+```bash
+cmake --preset dev            # configure (fetches Vulkan headers; GLFW if headers present)
+cmake --build --preset dev    # → build/dev/libengine_native.a
+```
+
+Presets: `dev` (RelWithDebInfo), `ci` (Release, all deps), `asan`
+(Debug + AddressSanitizer/UBSan).
+
+You normally don't need this step by hand — `goose build` configures and
+builds the native part for you through the package sidecar
+(`engine.build` → `cmake_target = "engine_native"`), cached per C
+compiler under `~/.goose/build`.
+
+### 2. Build & run an example
+
+```bash
+goose build examples/00_triangle/game.goose
+./examples/00_triangle/game
+# engine v0.1.0
+# engine initialized
+# bye
+```
+
+`goose build` compiles the whole program to C, builds the package's
+native part with CMake, and links an executable beside the root file.
+Useful variants:
+
+```bash
+goose run examples/00_triangle/game.goose        # compile in-process, no C compiler needed
+goose check engine.goose                          # typecheck only
+goose toolchain                                   # which C compiler builds will use
+goose build --dry-run examples/00_triangle/game.goose   # print commands instead
+```
+
+Select a different C compiler with `--cc clang`, `GOOSE_CC`, or
+`cc = "clang";` in `~/.goose/config`.
+
+---
+
+## Using the engine from your own game
+
+A game is a Goose program whose root file declares the engine package —
+by path while developing, by git tag/commit for release:
+
+```goose
+import engine from "../engine";                    // path (live edit)
+// import engine from "github.com/you/engine@v1";  // or a pinned git ref
+
+fn main() {
+    var v: u8[>..] = [];
+    engine::version(v);
+    print("engine ", v);
+}
+```
+
+The first build fetches/builds the engine's native part automatically
+(needs git, CMake and a C compiler). Only root files declare package
+sources; dependencies stay flat and pinned (`docs/packages.md` in the
+Goose distribution covers this in full).
+
+---
+
+## Repository layout
+
+```
+engine.goose / engine.build   the package entry module + native sidecar
+CMakeLists.txt / CMakePresets.json   native build (shims → engine_native)
+src/                          native shim sources (eng_* C/C++, DESIGN.md §6)
+shaders/                      Slang shader sources (M0-T9 onward)
+tools/                        build/test scripts (M0-T3 onward)
+examples/                     demo programs, each a root file
+test/                         unit / native / integration tests (M0-T3 onward)
+docs/                         API docs & decision records (ADRs)
+```
+
+Module map (`engine`, `render`, `scene`, `assets`, `anim`, `physics`,
+`input`, `camera`, `editor`) and the rationale behind every structural
+choice: **DESIGN.md**.
+
+---
+
+## Development workflow
+
+```bash
+# after changing native code
+cmake --build --preset dev
+
+# after changing Goose code or the sidecar
+goose build examples/00_triangle/game.goose && ./examples/00_triangle/game
+
+# sanitizer check (native shims)
+cmake --preset asan && cmake --build --preset asan
+```
+
+- Every task in `PLAN.md` lists its test criteria; tests land with
+  milestone M0-T3 (harness + CI) and grow from there.
+- Spike outcomes are recorded as ADRs in `docs/decisions/`.
+- Code style: Goose stdlib conventions (`snake_case` functions,
+  `PascalCase` structs, `eng_` C prefix) — DESIGN.md §18.
+
+## License
+
+TBD before the first public release (M7-T4).
