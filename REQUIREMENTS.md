@@ -1,7 +1,7 @@
 # REQUIREMENTS — A 3D Game Engine in Goose
 
-Status: Draft v0.1 — 2026-12-10
-Language: Goose (v2026.6 target) · API: Vulkan · Windowing: GLFW
+Status: Draft v0.2 — 2026-12-10 (adopted Slang for shader compilation)
+Language: Goose (v2026.6 target) · API: Vulkan · Windowing: GLFW · Shaders: Slang
 
 ---
 
@@ -37,6 +37,7 @@ Build a 3D game engine where:
 |------------------|-------------------------------------|-------|
 | Engine language  | Goose v2026.6+                      | Whole-program compiler; emits one C file per program |
 | Graphics API     | Vulkan 1.2+                         | Validation layers in debug; device selection UI |
+| Shaders          | Slang → SPIR-V (`slangc`)           | HLSL 2020 dialect; build-time compile; editor-only runtime lib for hot-reload (risk §18.9) |
 | Windowing/input  | GLFW 3.4+                           | Window, monitor, input callbacks |
 | Physics          | Jolt Physics 5.x                    | C++ only → accessed through a C shim (§6.2) |
 | Editor UI        | Dear ImGui (docking branch)         | Vulkan backend + GLFW backend; C access via cimgui or a thin shim |
@@ -46,8 +47,9 @@ Build a 3D game engine where:
 | Build (Goose)    | `goose build` / Goose packages      | Engine API consumed as a Goose package |
 
 **Constraint C-1 (C interop):** Goose binds C symbols via `extern fn`.
-All C++ libraries (Jolt, ImGui) must be wrapped in an `extern "C"` shim
-compiled by the engine's CMake build. No C++ types may cross into Goose.
+All C++ libraries (Jolt, ImGui, and the editor-only Slang runtime) must
+be wrapped in an `extern "C"` shim compiled by the engine's CMake build.
+No C++ types may cross into Goose.
 
 **Constraint C-2 (whole-program compilation):** Goose compiles a whole
 program to one C file; there is no dynamic library loading or runtime
@@ -232,7 +234,10 @@ extension model is **compile-time composition**, not runtime plugins:
   without restart (poll or inotify).
 - **R-ASSET-7** A **material asset** shall be authorable in the editor and
   saved as a sidecar file (e.g., `.mat`): PBR parameters, texture slots,
-  tiling/offset, and shader permutation selection.
+  tiling/offset, and shader variant selection. The `.mat` schema and the
+  renderer's binding layout for a material shall be derived from the
+  Slang reflection of its shader entry point (R-REN-10), so parameters
+  and textures stay in sync automatically.
 - **R-ASSET-8** Loading shall be async-capable in the API design (v1 may
   implement synchronous loading behind the same interface) with progress
   reporting for editor use.
@@ -281,10 +286,14 @@ end-to-end.
   (AABB/sphere) draw, light/frustum gizmos, depth prepass visualization,
   statistics overlay (draw calls, triangles, ms/frame, GPU timing via
   timestamps where available).
-- **R-REN-10** Shader pipeline: shaders authored in GLSL → SPIR-V at build
-  time (glslc), compiled into the package; pipeline cache persisted;
-  specialization constants or permutations for material features
-  (normals on/off, shadows, skinning, IBL).
+- **R-REN-10** Shader pipeline: shaders authored in **Slang** (HLSL 2020
+  dialect), compiled to SPIR-V at build time with `slangc` and bundled
+  into the package; pipeline cache persisted. Material features (normals
+  on/off, shadows, skinning, IBL) use Slang generics and specialization
+  arguments instead of `#ifdef` permutation chains. The engine shall
+  consume Slang **reflection** to derive descriptor-set layouts and
+  material parameter metadata rather than hand-maintained binding
+  tables.
 - **R-REN-11** Memory: allocators via Vulkan memory allocation with
   device-local/host-visible selection per usage; no per-frame allocation
   churn in steady state (frame-scope arenas/pools).
@@ -417,7 +426,10 @@ branch) with its Vulkan + GLFW backends, accessed through a C shim
   are discarded or committed per user choice.
 - **R-EDIT-7** **Material editor**: edit PBR material parameters and
   texture assignments with live preview on a sphere/plane; save to
-  `.mat` (R-ASSET-7).
+  `.mat` (R-ASSET-7). Parameter UI is generated from Slang reflection
+  (R-REN-10). Shader source edits shall recompile live in the editor via
+  the editor-only Slang runtime (C shim); fallback: restart the editor
+  (risk §18.9).
 - **R-EDIT-8** **Animation preview**: select an animated mesh, preview
   clips in a viewport with scrubbing, speed, and loop controls; edit
   state-machine graphs (v1.1 may ship a simplified linear list first).
@@ -494,7 +506,7 @@ branch) with its Vulkan + GLFW backends, accessed through a C shim
 | # | Milestone | Deliverable | Key requirements |
 |---|-----------|-------------|------------------|
 | M0 | Skeleton | GLFW window + Vulkan swapchain + triangle + frame loop | R-PLAT-1..5, R-REN-1, R-LOOP-1 |
-| M1 | Look at something | glTF loader, PBR material, first-person camera, skybox, IBL | R-ASSET-1..5, R-REN-3/4/8, R-CAM-1/2 |
+| M1 | Look at something | glTF loader, Slang shader build step, PBR material, first-person camera, skybox, IBL | R-ASSET-1..5, R-REN-3/4/8/10, R-CAM-1/2 |
 | M2 | Light it | Directional + point/spot lights, shadow maps, tonemap/FXAA | R-REN-5/6/7 |
 | M3 | Bring it to life | Skeletal animation, GPU skinning, blending, state machine | R-ANIM-1..6 |
 | M4 | Make it solid | Jolt C shim, rigid bodies, character controller, sync | R-PHY-1..9 |
@@ -535,6 +547,12 @@ Each milestone ends with a runnable demo scene and its tests green.
 7. **glTF parsing**: no Goose glTF library exists yet; plan a C shim
    (cgltf or tinygltf) or port a minimal parser to Goose in M1.
 8. **KTX2/mip/streaming** are deferred; v1 loads whole assets into VRAM.
+9. **Slang editor runtime**: build-time `slangc` compilation is
+   low-risk, but live shader hot-reload requires linking the (heavy,
+   C++) Slang runtime library behind a C shim, editor builds only. If
+   the shim proves painful, fall back to build-time-only shaders with
+   editor restart on shader changes. Decision point: spike in M6
+   alongside the ImGui shim.
 
 ---
 
@@ -550,6 +568,11 @@ Each milestone ends with a runnable demo scene and its tests green.
   coverage, opaque-handle design, RefTarget AddRef/Release discipline.
 - Dear ImGui: <https://github.com/ocornut/imgui> — Vulkan + GLFW
   backends, docking branch; bindings wiki for non-C++ languages.
+- Slang shading language: <https://shader-slang.org/> ·
+  <https://github.com/shader-slang/slang> — NVIDIA-developed, HLSL 2020
+  dialect, first-class SPIR-V/Vulkan target, reflection API, ships with
+  the Vulkan SDK; see the Vulkan guide page
+  <https://docs.vulkan.org/guide/latest/slang.html>.
 - Engine architecture survey: Godot 4 asset pipeline docs, Bevy ECS +
   render graph, Nau Engine internals (ECS, render graph, scripting,
   animation, physics module breakdown), kateusz/GameEngine scene
