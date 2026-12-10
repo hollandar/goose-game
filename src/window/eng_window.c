@@ -1,6 +1,7 @@
 // Engine window/lifecycle shim — M0-T1 stubs + error reporting.
-// The GLFW window itself lives in eng_window_glfw.c (compiled only when
-// ENGINE_BUILD_GLFW is on; see CMakeLists.txt). See eng_window.h.
+// The window backend itself lives in eng_window_glfw.c (real GLFW) or
+// eng_window_stub.c (headless), exactly one of which CMake compiles
+// alongside this file; see CMakeLists.txt. See eng_window.h.
 #include "eng_window.h"
 
 #include <stdio.h>

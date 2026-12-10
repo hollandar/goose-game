@@ -1,0 +1,10 @@
+close -> Closed
+resize -> Resized 640x480
+key -> Key 65 1 1
+char -> Char 233
+mouse -> Button 0 2 0
+cursor -> Cursor 12.5 37.25
+scroll -> Scroll 0.0 -1.5
+unknown -> Unknown 99
+unknown -> Unknown 0
+decode ok

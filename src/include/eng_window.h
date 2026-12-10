@@ -51,7 +51,8 @@ typedef enum EngEventKind {
 } EngEventKind;
 
 // Flat, fixed-size (24 bytes): no pointers, no padding surprises. The
-// Goose-side mirror (M0-T5, platform.goose) declares matching fields.
+// Goose-side mirror (M0-T5, platform section of engine.goose: EngEventRaw)
+// declares matching fields.
 typedef struct EngEvent {
     uint32_t kind;    // EngEventKind
     uint32_t code;    // key / button / codepoint, per kind
@@ -61,12 +62,23 @@ typedef struct EngEvent {
     float y;
 } EngEvent;
 
+// A Goose `EngEvent[:]` slice arrives at C as { data, len } (packages.md):
+// `data` points at `len` writable EngEvent slots. Mirrors the physics
+// package's generated *_slice structs — the blessed C->Goose array pattern.
+typedef struct { EngEvent* data; int64_t len; } EngEventSlice;
+
+// A Goose `const u8[:]` (string) slice arrives at C as { data, len } too
+// (the runtime's sl_u8 layout). Not NUL-terminated; shims copy it into a
+// bounded buffer when a C string is needed (glfw takes char*).
+typedef struct { const char* data; int64_t len; } EngStr;
+
 // --- Window API ----------------------------------------------------------------
 
 // Create a window. Width/height <= 0 fall back to the R-PLAT-5 default
-// (1280x720); title NULL falls back to "engine". Returns an opaque handle
-// (0 on failure, message via eng_last_error). Up to 8 windows (R-PLAT-3).
-uint64_t eng_window_create(int32_t width, int32_t height, const char* title);
+// (1280x720); an empty title falls back to "engine" (longer titles are
+// truncated to 255 bytes). Returns an opaque handle (0 on failure, message
+// via eng_last_error). Up to 8 windows (R-PLAT-3).
+uint64_t eng_window_create(int32_t width, int32_t height, EngStr title);
 
 // Destroy a window; frees its event queue. Destroying an invalid handle
 // (or double-destroying) is a safe no-op.
@@ -76,10 +88,13 @@ void eng_window_destroy(uint64_t handle);
 // sees a clean teardown). Safe to call with no windows.
 void eng_window_term(void);
 
-// Pump GLFW's event queue and drain up to `max` queued events into `out`.
-// Returns the number drained, or ENG_ERR_BAD_ARG. This is the once-per-
-// frame pump (DESIGN.md §6.2: no C->Goose callbacks).
-int32_t eng_window_poll_events(uint64_t handle, EngEvent* out, uint32_t max);
+// Pump GLFW's event queue and drain queued events into `out` (up to
+// out.len), returning how many were drained — or ENG_ERR_BAD_ARG. This is
+// the once-per-frame pump (DESIGN.md §6.2: no C->Goose callbacks). Goose
+// calls it as `eng_window_poll_events(handle, out: EngEventRaw[:])`, which
+// arrives as this { data, len } slice; the caller pre-sizes `out` with the
+// capacity it can hold (physics-package pattern).
+int32_t eng_window_poll_events(uint64_t handle, EngEventSlice out);
 
 // 1 if the window was asked to close, 0 if not, ENG_ERR_BAD_ARG.
 int32_t eng_window_should_close(uint64_t handle);

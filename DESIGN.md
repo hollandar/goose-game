@@ -278,7 +278,7 @@ ordering (FIFO per kind), no allocation in steady state (pools).
 
 | Shim | Language | Wraps | Exposes (sketch) |
 |---|---|---|---|
-| `eng_window_*` | C | GLFW 3.4 | create/destroy/should_close/poll/size/title/vsync/cursor-capture; **event queue**: `eng_window_poll_events(win, out: eng_event[], max) -> n` |
+| `eng_window_*` | C | GLFW 3.5.1 (or headless stub) | create/destroy/should_close/poll/size/title/vsync/cursor-capture; **event queue**: `eng_window_poll_events(win, out: EngEventSlice) -> n` (C fills `out.data` up to `out.len`, physics-package slice pattern) |
 | `eng_vk_*` | C | Vulkan loader + headers | instance, device selection, queues, swapchain, command buffers, sync, descriptor/pipeline creation from flat param structs |
 | `eng_render_*` | C | (thin) | pipeline layout/pso creation helpers, debug-line geometry upload, GPU timestamp queries |
 | `eng_assets_*` | C | cgltf (vendored), stb_image (vendored) | `eng_gltf_load(path) -> eng_gltf_meshes[], eng_gltf_anims[], ...` flat descriptors; `eng_image_load(path) -> {rgba8, w, h}` |
@@ -290,6 +290,15 @@ All shims are compiled into **one static library `engine_native`** via
 the root CMakeLists (sidecar: `cmake_target = "engine_native"`).
 Per-shim object files + `-ffunction-sections -Wl,--gc-sections` keep
 unreferenced editor/native code out of shipping games (§15.5).
+
+The window shim has **two mutually exclusive backends** (M0-T5):
+`eng_window_glfw.c` (real GLFW, compiled when the GLFW library target
+exists) and `eng_window_stub.c` (headless: in-memory windows, same
+1-based table handles, same 512-slot drop-newest event ring, same
+per-kind field meanings, `eng_window_inject_resize` still queues a
+RESIZE). The stub keeps every program linking — and the Goose event
+tests running with identical expected output — on machines without
+X11/Wayland; CI exercises the real backend under Xvfb.
 
 ### 6.2 C API conventions
 
@@ -304,10 +313,12 @@ unreferenced editor/native code out of shipping games (§15.5).
   as `{data, len}` natively). **Never** declare a Goose struct as a C
   layout: Goose structs are *packed*, not naturally aligned, and C
   uniform blocks are std140 (§6.3).
-- **No C→Goose callbacks.** GLFW callbacks live in the shim and push into
-  a fixed event array the shim owns; Goose drains it once per frame
-  (`input::pump()`). Same pattern for any future async source. This also
-  keeps everything `main_thread_only` (sidecar flag, like `gfx.build`).
+- **No C→Goose callbacks.** Backend callbacks live in the shim and push
+  into a fixed event array the shim owns; Goose drains it once per frame
+  (`engine::pump()` decodes the raw events into an `engine::Event`
+  snapshot, M0-T5; `input::pump()` layers action state on top, §14).
+  Same pattern for any future async source. This also keeps everything
+  `main_thread_only` (sidecar flag, like `gfx.build`).
 - **Builders**: where a shim appends text/bytes into a Goose growable
   string, use the runtime's `gs_rref`/`gs_bld_append` from `goose.h`
   (documented in packages.md) — the only sanctioned way C writes into
@@ -330,7 +341,7 @@ unreferenced editor/native code out of shipping games (§15.5).
 
 | Dep | Version | Used by | Notes |
 |---|---|---|---|
-| GLFW | 3.5.1 (tag) | window | vendored via FetchContent; skipped without X11/Wayland headers |
+| GLFW | 3.5.1 (tag) | window | vendored via FetchContent; without X11/Wayland headers the headless window stub stands in (§6.1) |
 | Vulkan-Headers + vulkan-loader | latest release | vulkan/render | loader dynamic on Linux, static-ish elsewhere |
 | Jolt Physics | 5.x tag | physics | submodule or FetchContent; MIT |
 | Dear ImGui | docking branch tag | editor | + our Vulkan/GLFW backend wiring |
@@ -587,7 +598,9 @@ with the M5-T2 generic-store spike).
 
 - **Drain**: `input::pump()` pulls the shim's event array into a Goose
   event buffer once per frame (single snapshot → deterministic systems,
-  R-INP-7).
+  R-INP-7). The raw drain beneath it is `engine::pump()` (M0-T5): it
+  calls the shim's poll, decodes each raw event into the `engine::Event`
+  enum, and stores the snapshot on the `engine::Window`.
 - **Actions**: declarative table built at startup: `Action { name,
   contexts[], axis? }`; bindings map action → raw input (key/button/axis
   + modifier). Per frame: `input::update()` computes action states
@@ -692,7 +705,10 @@ a second package/repo — noted as the fallback.)
 
 Runner: `tools/run_tests.py` (mirrors `gfx`'s `run_window_test.py`
 pattern: build, run, capture PNG/readback, compare). Milestone demos
-double as integration tests.
+double as integration tests. Windowed Goose tests (`test/integration/
+10_window`) run under Xvfb in CI against the real GLFW backend, and
+against the headless stub backend on display-less machines — same
+expected output either way (§6.1).
 
 ---
 

@@ -81,7 +81,11 @@ jobs:
           for f in examples/*/game.goose; do goose check "$f"; done
 
       - name: Goose test suite (test/unit, test/integration)
-        run: python3 tools/run_tests.py -v
+        # Under Xvfb: CI builds the real GLFW backend (X11 headers are
+        # installed above), so test/integration/10_window opens a real
+        # window. On display-less machines the headless stub backend runs
+        # the same test with identical expected output.
+        run: xvfb-run -a python3 tools/run_tests.py -v
 
       - name: Upload test results
         if: failure()

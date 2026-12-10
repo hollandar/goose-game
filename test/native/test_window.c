@@ -8,9 +8,20 @@
 #include "check.h"
 #include "eng_window.h"
 
+#include <string.h>
+
+// Build an EngStr (the { data, len } slice Goose's `const u8[:]` arrives as)
+// from a C string literal, for the create call below.
+static EngStr engstr(const char* s) {
+    EngStr r;
+    r.data = s;
+    r.len = (int64_t)strlen(s);
+    return r;
+}
+
 int main(void) {
     // --- create (M0-T1 stubs aside, this is the first real GLFW use) ---
-    uint64_t win = eng_window_create(320, 240, "engine window test");
+    uint64_t win = eng_window_create(320, 240, engstr("engine window test"));
     CHECK(win != 0);
     if (win == 0) {
         fprintf(stderr, "create error: %s\n", eng_last_error());
@@ -20,15 +31,18 @@ int main(void) {
     CHECK(eng_window_should_close(win) == 0);
 
     // --- pump 10 iterations: poll must be stable with an empty queue ---
+    // The Goose-facing slice pattern: a { data, len } buffer C fills up to
+    // len and returns how many it drained (physics *_events_into shape).
     EngEvent evs[64];
+    EngEventSlice out = { .data = evs, .len = 64 };
     for (int i = 0; i < 10; i++) {
-        int32_t n = eng_window_poll_events(win, evs, 64);
+        int32_t n = eng_window_poll_events(win, out);
         CHECK(n >= 0);
     }
 
     // --- synthetic resize through the same path as the GLFW callback ---
     eng_window_inject_resize(win, 640, 480);
-    int32_t n = eng_window_poll_events(win, evs, 64);
+    int32_t n = eng_window_poll_events(win, out);
     CHECK(n == 1);
     CHECK(evs[0].kind == ENG_EVENT_RESIZE);
     CHECK(evs[0].x == 640.0f);
@@ -51,14 +65,15 @@ int main(void) {
     CHECK(eng_window_size(win, &ww, &wh) == ENG_OK);
     CHECK(ww >= 1 && wh >= 1);
 
-    // --- bad handles are errors, not crashes ---
-    CHECK(eng_window_poll_events(9999, evs, 64) == ENG_ERR_BAD_ARG);
+    // --- bad handles / null buffer are errors, not crashes ---
+    EngEventSlice null_out = { .data = NULL, .len = 64 };
+    CHECK(eng_window_poll_events(9999, out) == ENG_ERR_BAD_ARG);
     CHECK(eng_window_should_close(9999) == ENG_ERR_BAD_ARG);
-    CHECK(eng_window_poll_events(0, evs, 64) == ENG_ERR_BAD_ARG);
-    CHECK(eng_window_poll_events(win, NULL, 64) == ENG_ERR_BAD_ARG);
+    CHECK(eng_window_poll_events(0, out) == ENG_ERR_BAD_ARG);
+    CHECK(eng_window_poll_events(win, null_out) == ENG_ERR_BAD_ARG);
 
     // --- a second window gets a different handle; destroys are clean ---
-    uint64_t win2 = eng_window_create(64, 64, "second");
+    uint64_t win2 = eng_window_create(64, 64, engstr("second"));
     CHECK(win2 != 0 && win2 != win);
     eng_window_destroy(win2);
     eng_window_destroy(win);

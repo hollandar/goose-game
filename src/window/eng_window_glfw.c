@@ -108,7 +108,7 @@ static int eng_glfw_cursor_for(int32_t mode) {
 
 // --- public API ------------------------------------------------------------------
 
-uint64_t eng_window_create(int32_t width, int32_t height, const char* title) {
+uint64_t eng_window_create(int32_t width, int32_t height, EngStr title) {
     if (!g_glfw_ready) {
         if (!glfwInit()) {
             eng__set_last_error("glfwInit failed (no display / no GLFW backends?)");
@@ -127,9 +127,19 @@ uint64_t eng_window_create(int32_t width, int32_t height, const char* title) {
     }
 
     if (width <= 0 || height <= 0) { width = 1280, height = 720; } // R-PLAT-5
-    if (!title) title = "engine";
 
-    GLFWwindow* win = glfwCreateWindow(width, height, title, NULL, NULL);
+    // The title arrives as a { data, len } slice (Goose `const u8[:]`);
+    // GLFW wants a NUL-terminated char*, so copy into a bounded buffer.
+    char title_buf[256];
+    const char* title_cstr = "engine";
+    if (title.data && title.len > 0) {
+        int64_t n = title.len < 255 ? title.len : 255;
+        memcpy(title_buf, title.data, (size_t)n);
+        title_buf[n] = '\0';
+        title_cstr = title_buf;
+    }
+
+    GLFWwindow* win = glfwCreateWindow(width, height, title_cstr, NULL, NULL);
     if (!win) {
         eng__set_last_error("glfwCreateWindow failed");
         return 0;
@@ -173,19 +183,22 @@ void eng_window_term(void) {
     }
 }
 
-int32_t eng_window_poll_events(uint64_t handle, EngEvent* out, uint32_t max) {
+int32_t eng_window_poll_events(uint64_t handle, EngEventSlice out) {
     EngWindow* w = eng_window_find(handle);
-    if (!w || !out) return ENG_ERR_BAD_ARG;
+    if (!w || !out.data) return ENG_ERR_BAD_ARG;
 
     glfwPollEvents(); // pump first: callbacks may queue more events
 
-    uint32_t n = w->count < max ? w->count : max;
-    for (uint32_t i = 0; i < n; i++) {
-        out[i] = w->ring[w->head];
+    // Drain as many queued events as fit in the caller's slice (physics
+    // package's *_events_into pattern: copy min(count, len), return count).
+    int32_t n = 0;
+    while (n < out.len && w->count > 0) {
+        out.data[n] = w->ring[w->head];
         w->head = (w->head + 1) % ENG_EVENT_RING;
         w->count--;
+        n++;
     }
-    return (int32_t)n;
+    return n;
 }
 
 int32_t eng_window_should_close(uint64_t handle) {

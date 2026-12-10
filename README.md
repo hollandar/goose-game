@@ -7,7 +7,8 @@ editor. Goose is also the game/extension language: games are Goose
 programs that import this engine as a package.
 
 **Status:** early development (milestone M0 — see `PLAN.md`). Currently:
-build skeleton, package sidecar and a version-reporting stub demo.
+build skeleton, package sidecar, the window/event platform layer (real
+GLFW backend or headless stub — DESIGN.md §6.1) and a version demo.
 
 | Document | What's in it |
 |---|---|
@@ -26,7 +27,7 @@ build skeleton, package sidecar and a version-reporting stub demo.
 | C/C++ compiler | gcc 11+ / clang 14+ / MSVC 2022 | C11 + C++20; `goose toolchain` shows what Goose picks |
 | git | any recent | FetchContent + package cache |
 | Python 3 | ≥ 3.10 | Tooling & test runners (from M0-T3) |
-| X11 or Wayland dev headers | — | **Linux only, for GLFW**: `libx11-dev` (or `libwayland-dev` + `libxkbcommon-dev`). Without them the GLFW fetch is skipped with a warning; everything else still builds |
+| X11 or Wayland dev headers | — | **Linux only, for GLFW**: `libx11-dev` (or `libwayland-dev` + `libxkbcommon-dev`). Without them the GLFW fetch is skipped with a warning and the headless window stub stands in (same API, in-memory windows); everything else still builds |
 
 ### Installing Goose
 
@@ -119,8 +120,10 @@ python3 tools/run_tests.py --filter scene   # subset by name
 python3 tools/run_tests.py --list   # list discovered tests
 ```
 
-On Linux the windowed/integration tests need a virtual display and a
-software Vulkan driver (CI uses Xvfb + lavapipe):
+The windowed integration test (`test/integration/10_window`) runs
+against the headless stub backend on display-less machines and against
+the real GLFW backend under a virtual display — same expected output
+either way. CI uses Xvfb + lavapipe for everything windowed:
 
 ```bash
 xvfb-run -a python3 tools/run_tests.py

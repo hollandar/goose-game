@@ -52,8 +52,9 @@ if(ENGINE_BUILD_GLFW AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(NOT ENGINE_X11_INCLUDE AND NOT ENGINE_WAYLAND_INCLUDE)
     message(WARNING
       "ENGINE_BUILD_GLFW=ON but neither X11 nor Wayland headers were found; "
-      "skipping GLFW, the window shim and the window test. Install libx11-dev "
-      "(or wayland/xkbcommon dev packages), or configure with "
+      "skipping GLFW and the window test — the headless window stub "
+      "(src/window/eng_window_stub.c) stands in. Install libx11-dev (or "
+      "wayland/xkbcommon dev packages), or configure with "
       "-DENGINE_BUILD_GLFW=OFF.")
   else()
     set(ENGINE_GLFW_FULL ON)
@@ -93,6 +94,14 @@ if(TARGET glfw)
   target_sources(eng_window PRIVATE src/window/eng_window_glfw.c)
   target_compile_definitions(eng_window PRIVATE ENGINE_HAS_GLFW=1 GLFW_INCLUDE_NONE=1)
   target_link_libraries(eng_window PUBLIC glfw)
+else()
+  # Headless backend (M0-T5): same window API + event ring as the GLFW
+  # shim, in-memory instead of on-screen. Keeps every program that links
+  # engine_native linkable (and the Goose event tests runnable) on
+  # machines without X11/Wayland; CI exercises the real backend under
+  # Xvfb. The two backends are mutually exclusive — never compiled
+  # together.
+  target_sources(eng_window PRIVATE src/window/eng_window_stub.c)
 endif()
 
 # --- Shim-wide compile flags ---------------------------------------------------
