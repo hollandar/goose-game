@@ -12,8 +12,12 @@ import engine.camera;
 import engine.editor;
 
 fn main() {
-    // Lifecycle stubs must succeed (M0-T4/T6 replace them with real work).
-    guard engine::init() else { print("FAIL: engine::init"); exit(1); }
+    // The M0-T8 lifecycle: init(cfg) opens a window (stub backend locally,
+    // GLFW under Xvfb on CI) and degrades gracefully without a Vulkan
+    // runtime; it must succeed on any machine the test runs on.
+    guard engine::init(engine::default_config()) else {
+        print("FAIL: engine::init"); exit(1);
+    }
 
     var v: u8[>..] = [];
     engine::version(v);

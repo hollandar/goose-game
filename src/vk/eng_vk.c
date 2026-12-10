@@ -40,6 +40,12 @@
 #define ENG_VK_MAX_SURFACES  4
 #define ENG_VK_MAX_SWAPCHAINS 8
 
+// M0-T8: frames in flight. The CPU runs at most this many frames ahead of
+// the GPU; each has its own acquire/present semaphore pair + fence so a
+// slot can be reused the moment its fence signals. K=2 is the canonical
+// choice (one frame rendering while the previous presents); see DESIGN §9.
+#define ENG_VK_FRAMES_IN_FLIGHT 2
+
 // --- tables (1-based handles; 0 = invalid) --------------------------------------
 
 typedef struct EngVkInstance {
@@ -87,8 +93,22 @@ typedef struct EngVkSwapchain {
     VkSurfaceKHR surf;       // for recreate (extent/format re-query)
     VkPhysicalDevice pd;
     int32_t graphics_family;
-    VkSemaphore acquire_sem; // acquire -> empty submit -> present
+    VkSemaphore acquire_sem; // T7 acquire/present pair (empty submit path)
     VkSemaphore present_sem;
+    // M0-T8 frame-in-flight slots (begin_frame/end_frame path). K=2: the
+    // CPU runs at most two frames ahead of the GPU. Each slot owns the
+    // semaphore pair + fence that frame's acquire/submit/present use, so
+    // reusing a slot (K frames later) is gated on its fence having signalled
+    // (the GPU finished that frame). Command buffers land here at M0-T9;
+    // for now end_frame's submit is empty (commandBufferCount 0), which is
+    // legal and still exercises the fence/semaphore cadence.
+    VkSemaphore frame_acquire_sem[ENG_VK_FRAMES_IN_FLIGHT];
+    VkSemaphore frame_present_sem[ENG_VK_FRAMES_IN_FLIGHT];
+    VkFence     frame_fence[ENG_VK_FRAMES_IN_FLIGHT];
+    int32_t     frame_pending[ENG_VK_FRAMES_IN_FLIGHT]; // 1 = slot has an unwaited submit
+    int32_t     frame_index;   // monotonically increasing; slot = % K
+    int32_t     current_slot;  // slot begin_frame last selected (end_frame uses it)
+    int32_t     current_image; // image index acquired for current_slot
     EngVkSwapchainInfo info; // last-known flat state (extent, format, ...)
     int32_t suboptimal;      // last acquire/present said SUBOPTIMAL
 #endif
@@ -918,21 +938,58 @@ uint64_t eng_vk_swapchain_create(uint64_t instance, uint64_t surface,
         return 0;
     }
 
-    // Acquire/present semaphores (M0-T7 work item). The acquire semaphore
-    // is consumed by present's empty submit, which signals the present
-    // semaphore the queue present then waits on — balanced per frame, no
-    // command buffers needed until M0-T8.
+    // Scratch for the frames-in-flight sync objects (M0-T8); moved into
+    // the slot table on success, unwound on failure.
+    struct {
+        VkSemaphore aq[ENG_VK_FRAMES_IN_FLIGHT];
+        VkSemaphore pr[ENG_VK_FRAMES_IN_FLIGHT];
+        VkFence     fence[ENG_VK_FRAMES_IN_FLIGHT];
+    } sc_slots;
+    memset(&sc_slots, 0, sizeof(sc_slots));
+
+    // Sync objects. Two groups:
+    //   * the T7 acquire/present pair, used by the standalone acquire/
+    //     present path (empty submit; kept so M0-T7's tests are unchanged);
+    //   * K frames-in-flight slots (M0-T8), each an acquire/present
+    //     semaphore pair + fence, used by begin_frame/end_frame.
+    // Any failure unwinds everything created so far.
     VkSemaphore aq = VK_NULL_HANDLE, pr = VK_NULL_HANDLE;
     VkSemaphoreCreateInfo sci;
     memset(&sci, 0, sizeof(sci));
     sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
     r = vkCreateSemaphore(vd->dev, &sci, NULL, &aq);
     if (r == VK_SUCCESS) r = vkCreateSemaphore(vd->dev, &sci, NULL, &pr);
+
+    VkFenceCreateInfo fci;
+    memset(&fci, 0, sizeof(fci));
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    for (int i = 0; r == VK_SUCCESS && i < ENG_VK_FRAMES_IN_FLIGHT; i++) {
+        r = vkCreateSemaphore(vd->dev, &sci, NULL, &sc_slots.aq[i]);
+        if (r == VK_SUCCESS) {
+            r = vkCreateSemaphore(vd->dev, &sci, NULL, &sc_slots.pr[i]);
+        }
+        if (r == VK_SUCCESS) {
+            r = vkCreateFence(vd->dev, &fci, NULL, &sc_slots.fence[i]);
+        }
+    }
     if (r != VK_SUCCESS) {
         if (aq != VK_NULL_HANDLE) vkDestroySemaphore(vd->dev, aq, NULL);
+        if (pr != VK_NULL_HANDLE) vkDestroySemaphore(vd->dev, pr, NULL);
+        for (int i = 0; i < ENG_VK_FRAMES_IN_FLIGHT; i++) {
+            if (sc_slots.aq[i] != VK_NULL_HANDLE) {
+                vkDestroySemaphore(vd->dev, sc_slots.aq[i], NULL);
+            }
+            if (sc_slots.pr[i] != VK_NULL_HANDLE) {
+                vkDestroySemaphore(vd->dev, sc_slots.pr[i], NULL);
+            }
+            if (sc_slots.fence[i] != VK_NULL_HANDLE) {
+                vkDestroyFence(vd->dev, sc_slots.fence[i], NULL);
+            }
+        }
         vkDestroySwapchainKHR(vd->dev, sc, NULL);
         char msg[128];
-        snprintf(msg, sizeof(msg), "vkCreateSemaphore: %s", eng_vk_result_str(r));
+        snprintf(msg, sizeof(msg), "vkCreateSemaphore/Fence: %s",
+                 eng_vk_result_str(r));
         eng__set_last_error(msg);
         return 0;
     }
@@ -952,6 +1009,13 @@ uint64_t eng_vk_swapchain_create(uint64_t instance, uint64_t surface,
     vsc->graphics_family = vd->graphics_family;
     vsc->acquire_sem = aq;
     vsc->present_sem = pr;
+    for (int i = 0; i < ENG_VK_FRAMES_IN_FLIGHT; i++) {
+        vsc->frame_acquire_sem[i] = sc_slots.aq[i];
+        vsc->frame_present_sem[i] = sc_slots.pr[i];
+        vsc->frame_fence[i] = sc_slots.fence[i];
+    }
+    vsc->current_slot = -1;
+    vsc->current_image = -1;
     vsc->info = info;
     return (uint64_t)(slot + 1);
 #endif
@@ -966,6 +1030,23 @@ void eng_vk_swapchain_destroy(uint64_t swapchain) {
     }
     vkDestroySemaphore(vsc->dev, vsc->acquire_sem, NULL);
     vkDestroySemaphore(vsc->dev, vsc->present_sem, NULL);
+    // M0-T8 frames-in-flight slots. A pending fence means the GPU may
+    // still reference these objects — wait it out (bounded; a hang here
+    // is a driver bug, not something destroy can fix).
+    VkFence pending[ENG_VK_FRAMES_IN_FLIGHT];
+    int npending = 0;
+    for (int i = 0; i < ENG_VK_FRAMES_IN_FLIGHT; i++) {
+        if (vsc->frame_pending[i]) pending[npending++] = vsc->frame_fence[i];
+    }
+    if (npending > 0) {
+        vkWaitForFences(vsc->dev, (uint32_t)npending, pending, VK_TRUE,
+                        1000000000ull); // 1 s; best-effort
+    }
+    for (int i = 0; i < ENG_VK_FRAMES_IN_FLIGHT; i++) {
+        vkDestroySemaphore(vsc->dev, vsc->frame_acquire_sem[i], NULL);
+        vkDestroySemaphore(vsc->dev, vsc->frame_present_sem[i], NULL);
+        vkDestroyFence(vsc->dev, vsc->frame_fence[i], NULL);
+    }
 #else
     (void)swapchain;
 #endif
@@ -981,6 +1062,13 @@ int32_t eng_vk_swapchain_recreate(uint64_t swapchain, int32_t width, int32_t hei
 #else
     EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
     if (!vsc) return ENG_ERR_BAD_ARG;
+
+    // M0-T8: make sure no frames-in-flight work (empty submits for now,
+    // command buffers from M0-T9 on) still references the old swapchain
+    // before it is retired. Cheap: recreate only happens on resize.
+    vkDeviceWaitIdle(vsc->dev);
+    vsc->current_slot = -1;
+    vsc->current_image = -1;
 
     VkSwapchainKHR nsc = VK_NULL_HANDLE;
     EngVkSwapchainInfo info;
@@ -1093,6 +1181,147 @@ int32_t eng_vk_swapchain_present(uint64_t swapchain, int64_t image_index) {
     if (r != VK_SUCCESS) {
         char msg[128];
         snprintf(msg, sizeof(msg), "vkQueuePresentKHR: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
+    return ENG_OK;
+#endif
+}
+
+int64_t eng_vk_swapchain_begin_frame(uint64_t swapchain, int64_t timeout_ns) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)swapchain; (void)timeout_ns;
+    return ENG_ERR_NO_VULKAN;
+#else
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc || vsc->sc == VK_NULL_HANDLE) return ENG_ERR_BAD_ARG;
+    if (vsc->current_slot >= 0) {
+        // Previous frame never ended — its slot is still mid-flight.
+        eng__set_last_error("begin_frame before end_frame");
+        return ENG_ERR_BAD_ARG;
+    }
+
+    int slot = (int)(vsc->frame_index % ENG_VK_FRAMES_IN_FLIGHT);
+
+    // Gate slot reuse: the GPU must have finished the frame that used this
+    // slot K frames ago (its fence signals when that submit completes).
+    // Only slots with an unwaited submit need the wait; a fresh fence is
+    // unsignaled but never executed, so waiting on it would hang.
+    if (vsc->frame_pending[slot]) {
+        VkResult w = vkWaitForFences(vsc->dev, 1, &vsc->frame_fence[slot],
+                                     VK_TRUE,
+                                     timeout_ns < 0 ? UINT64_MAX
+                                                    : (uint64_t)timeout_ns);
+        if (w == VK_TIMEOUT) {
+            eng__set_last_error("frame fence timeout (GPU not keeping up)");
+            return ENG_ERR_VK_CALL;
+        }
+        if (w != VK_SUCCESS) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "vkWaitForFences: %s",
+                     eng_vk_result_str(w));
+            eng__set_last_error(msg);
+            return ENG_ERR_VK_CALL;
+        }
+        vkResetFences(vsc->dev, 1, &vsc->frame_fence[slot]);
+        vsc->frame_pending[slot] = 0;
+    }
+
+    uint32_t index = 0;
+    VkResult r = vkAcquireNextImageKHR(vsc->dev, vsc->sc,
+                                       timeout_ns < 0 ? UINT64_MAX
+                                                      : (uint64_t)timeout_ns,
+                                       vsc->frame_acquire_sem[slot],
+                                       VK_NULL_HANDLE, &index);
+    vsc->current_slot = slot;
+    vsc->current_image = (int32_t)index;
+    vsc->frame_index++;
+    if (r == VK_SUBOPTIMAL_KHR) {
+        // Still a valid image — present works, but recreate soon.
+        vsc->suboptimal = 1;
+        vsc->info.suboptimal = 1;
+        return (int64_t)index;
+    }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+        vsc->current_slot = -1; // no frame to end; caller recreates
+        vsc->current_image = -1;
+        return ENG_ERR_OUT_OF_DATE;
+    }
+    if (r != VK_SUCCESS) {
+        vsc->current_slot = -1;
+        vsc->current_image = -1;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkAcquireNextImageKHR: %s",
+                 eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
+    vsc->suboptimal = 0;
+    vsc->info.suboptimal = 0;
+    return (int64_t)index;
+#endif
+}
+
+int32_t eng_vk_swapchain_end_frame(uint64_t swapchain, int64_t image_index) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)swapchain; (void)image_index;
+    return ENG_ERR_NO_VULKAN;
+#else
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc || vsc->sc == VK_NULL_HANDLE) return ENG_ERR_BAD_ARG;
+    int slot = vsc->current_slot;
+    if (slot < 0) {
+        eng__set_last_error("end_frame without begin_frame");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (image_index < 0 || (uint64_t)image_index >= vsc->info.image_count) {
+        return ENG_ERR_BAD_ARG;
+    }
+
+    // Submit: wait this slot's acquire semaphore, signal its present
+    // semaphore, signal its fence. commandBufferCount is 0 until M0-T9
+    // records the render pass here; the fence cadence is what gates slot
+    // reuse either way. Everything rides the single graphics queue, so
+    // queue order keeps the binary semaphores' signal/consume pairing
+    // intact across K-frame reuse (standard frames-in-flight pattern).
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.waitSemaphoreCount = 1;
+    si.pWaitSemaphores = &vsc->frame_acquire_sem[slot];
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &vsc->frame_present_sem[slot];
+    VkResult r = vkQueueSubmit(vsc->queue, 1, &si, vsc->frame_fence[slot]);
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkQueueSubmit: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
+    vsc->frame_pending[slot] = 1;
+
+    VkPresentInfoKHR pi;
+    memset(&pi, 0, sizeof(pi));
+    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &vsc->frame_present_sem[slot];
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &vsc->sc;
+    uint32_t idx = (uint32_t)image_index;
+    pi.pImageIndices = &idx;
+    r = vkQueuePresentKHR(vsc->queue, &pi);
+    vsc->current_slot = -1; // frame done; a second end_frame would error
+    vsc->current_image = -1;
+    if (r == VK_SUBOPTIMAL_KHR) {
+        vsc->suboptimal = 1;
+        vsc->info.suboptimal = 1;
+        return ENG_OK;
+    }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) return ENG_ERR_OUT_OF_DATE;
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkQueuePresentKHR: %s",
+                 eng_vk_result_str(r));
         eng__set_last_error(msg);
         return ENG_ERR_VK_CALL;
     }

@@ -151,6 +151,23 @@ int64_t eng_vk_swapchain_acquire(uint64_t swapchain, int64_t timeout_ns);
 // ENG_OK / ENG_ERR_OUT_OF_DATE (recreate) / ENG_ERR_BAD_ARG / other.
 int32_t eng_vk_swapchain_present(uint64_t swapchain, int64_t image_index);
 
+// M0-T8 frames-in-flight pair (K = ENG_VK_FRAMES_IN_FLIGHT = 2 slots,
+// each with its own acquire/present semaphores + fence). begin_frame
+// picks the next slot, waits its fence when that slot still has unwaited
+// GPU work (gating CPU-ahead-of-GPU at K frames), and acquires an image,
+// signalling the slot's acquire semaphore. end_frame submits the frame's
+// work (an empty submit until M0-T9 records command buffers), signals the
+// slot's fence, and presents waiting on the slot's present semaphore.
+// Call begin_frame exactly once per frame, then end_frame with the index
+// begin_frame returned; a begin without an end (or the reverse) is an
+// ENG_ERR_BAD_ARG. Do not mix with the standalone acquire/present pair
+// above on the same swapchain. Returns: begin_frame — image index (>= 0;
+// SUBOPTIMAL still yields one, check the info flag), ENG_ERR_OUT_OF_DATE
+// (recreate), or another error; end_frame — ENG_OK /
+// ENG_ERR_OUT_OF_DATE / ENG_ERR_BAD_ARG / other.
+int64_t eng_vk_swapchain_begin_frame(uint64_t swapchain, int64_t timeout_ns);
+int32_t eng_vk_swapchain_end_frame(uint64_t swapchain, int64_t image_index);
+
 // Flat info (fills out; ENG_OK / ENG_ERR_BAD_ARG).
 int32_t eng_vk_swapchain_info(uint64_t swapchain, EngVkSwapchainInfo* out);
 

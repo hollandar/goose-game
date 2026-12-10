@@ -196,6 +196,8 @@ extern fn eng_vk_swapchain_destroy(swapchain: u64) = "eng_vk_swapchain_destroy";
 extern fn eng_vk_swapchain_recreate(swapchain: u64, width: i32, height: i32) -> i32 = "eng_vk_swapchain_recreate";
 extern fn eng_vk_swapchain_acquire(swapchain: u64, timeout_ns: i64) -> i64 = "eng_vk_swapchain_acquire";
 extern fn eng_vk_swapchain_present(swapchain: u64, image_index: i64) -> i32 = "eng_vk_swapchain_present";
+extern fn eng_vk_swapchain_begin_frame(swapchain: u64, timeout_ns: i64) -> i64 = "eng_vk_swapchain_begin_frame";
+extern fn eng_vk_swapchain_end_frame(swapchain: u64, image_index: i64) -> i32 = "eng_vk_swapchain_end_frame";
 extern fn eng_vk_swapchain_info(swapchain: u64, out: SwapchainInfo&) -> i32 = "eng_vk_swapchain_info";
 
 // Mirror of C's EngVkSwapchainInfo: flat 4-byte fields, matching order
@@ -349,6 +351,31 @@ fn acquire(sc: Swapchain&, timeout_ns: i64) -> i64 {
 fn present(sc: Swapchain&, image_index: i64) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
     return eng_vk_swapchain_present(sc.handle, image_index);
+}
+
+/// Begin one frames-in-flight frame (M0-T8): picks the next slot of the
+/// K=2 ring, waits that slot's fence when it still has unwaited GPU work
+/// (gating the CPU at most K frames ahead), and acquires an image. Same
+/// return contract as acquire(): >= 0 image index, ERR_OUT_OF_DATE
+/// (recreate), another negative code on failure. Call exactly once per
+/// frame, then end_frame() with the returned index — and do NOT mix with
+/// the standalone acquire/present pair on the same swapchain.
+/// Example:
+///     let idx = render::begin_frame(sc, -1);
+fn begin_frame(sc: Swapchain&, timeout_ns: i64) -> i64 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_vk_swapchain_begin_frame(sc.handle, timeout_ns);
+}
+
+/// End the frame begun by begin_frame(): submits its work (an empty
+/// submit until M0-T9 records command buffers), signals the slot's fence
+/// and presents. ENG_OK / ERR_OUT_OF_DATE (recreate) / ERR_BAD_ARG /
+/// other negative codes.
+/// Example:
+///     render::end_frame(sc, idx);
+fn end_frame(sc: Swapchain&, image_index: i64) -> i32 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_vk_swapchain_end_frame(sc.handle, image_index);
 }
 
 /// Current swapchain info from the shim (zeroed when the handle is

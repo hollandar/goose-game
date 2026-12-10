@@ -2,16 +2,21 @@
 //
 // M0-T1 skeleton (PLAN.md): engine lifecycle stubs + version, proving the
 // package's native sidecar (engine.build → cmake_target "engine_native")
-// builds, links and runs. M0-T5 adds the platform layer at the bottom of
-// this file (window + event pump, per the M0-T2 ADR's placement note).
-// The real init/run/frame loop (engine::run with its trailing-block frame
-// callback) lands in M0-T8/M5-T9; see DESIGN.md §4 for the target shape.
+// builds, links and runs. M0-T5 adds the platform layer (window + event
+// pump). M0-T8 (this revision) adds the frame loop: engine::run() with
+// its per-frame block (Goose §7.6 trailing-block sugar), the time
+// services (frame count, time scale, pause), the fixed-step accumulator
+// (60 Hz default, interpolation hook for M4 physics), and the clean
+// init -> run -> shutdown lifecycle over window + swapchain (DESIGN.md
+// §4/§5).
 //
 // Everything here is main-thread only (engine.build sets
 // main_thread_only = true), matching the native shims behind it.
 namespace engine;
 
 import std;
+import render; // sibling module (packages.md §4): the frame loop drives
+               // the swapchain through render's begin_frame/end_frame.
 
 // --- Native lifecycle stubs (src/window/eng_window.c) -----------------------
 
@@ -21,18 +26,110 @@ extern fn eng_shutdown() = "eng_shutdown";
 // Packed version: major<<32 | minor<<16 | patch (src/core/eng_core.c).
 extern fn eng_version() -> u64 = "eng_version";
 
+// Monotonic nanosecond clock (src/core/eng_core.c, M0-T8): the frame
+// loop's dt source — never runs backwards, ignores wall-clock steps.
+extern fn eng_now_ns() -> u64 = "eng_now_ns";
+
 // --- Public API ---------------------------------------------------------------
 
-/// Initialize engine subsystems. Stub in M0-T1: always returns true.
+/// Initialize the engine: window first (GLFW's required Vulkan instance
+/// extensions are enabled at instance creation, so the window must exist
+/// before render::init — DESIGN §9), then Vulkan device + window surface
+/// + swapchain. Vulkan failures are graceful (logged, window-only mode:
+/// the frame loop, timing and the game block still run — machines without
+/// a loader/ICD behave identically to the headless window stub). Returns
+/// false only when the window itself could not be created. Call run()
+/// after a true, shutdown() after run() returns.
 /// Example:
-///     guard engine::init() else { return; }
-fn init() -> bool { eng_init() }
+///     guard engine::init(engine::default_config()) else { return; }
+fn init(cfg: Config) -> bool {
+    // Defensive: a previous run that forgot shutdown() must not leak its
+    // window/device into this one.
+    if g_window.handle != 0 { close(g_window); }
+    if g_device.handle != 0 { render::shutdown(g_device); }
 
-/// Shut down engine subsystems, releasing native resources. Stub in
-/// M0-T1: no-op. Call once after the frame loop ends.
+    g_window = open(cfg);
+    if g_window.handle == 0 {
+        log("window creation failed (no display, or backend missing)");
+        return false;
+    }
+    eng_init();
+
+    // Track the framebuffer size so check_resize() only recreates on an
+    // actual change (the swapchain extent can be clamped by the surface's
+    // capabilities, so it must not be compared against the window size).
+    var fw: i32 = 0;
+    var fh: i32 = 0;
+    framebuffer_size(g_window, fw, fh);
+    g_fw = fw;
+    g_fh = fh;
+
+    g_device = render::init(cfg.validation, cfg.vulkan_device);
+    if g_device.handle == 0 {
+        log("no Vulkan device — running window-only (frame loop still live)");
+        return true;
+    }
+    if render::window_surface_supported() {
+        g_surface = render::surface_from_window(g_device, g_window.handle);
+    }
+    if g_surface != 0 {
+        g_swapchain = render::swapchain_create(g_device, g_surface,
+                                               g_window.width, g_window.height);
+        if g_swapchain.handle == 0 {
+            log("no swapchain — running window-only");
+        }
+    }
+    return true;
+}
+
+/// Shut down everything init() created, in reverse order: swapchain ->
+/// surface -> device -> instance, then the window and the windowing
+/// backend. Module state resets, so init() can run again (tests do).
+/// Safe to call when init() failed or never ran.
 /// Example:
 ///     engine::shutdown();
-fn shutdown() { eng_shutdown(); }
+fn shutdown() {
+    render::swapchain_destroy(g_swapchain);
+    if g_surface != 0 {
+        render::surface_destroy(g_surface);
+        g_surface = 0;
+    }
+    render::shutdown(g_device); // device, then instance; no-op on failure
+    close(g_window);
+    window_term();
+    eng_shutdown();
+
+    // Fresh state for the next init/run cycle.
+    g_window = Window {
+        handle: 0, width: 0, height: 0, closed: false, events: [],
+    };
+    g_device = render::VkDevice {
+        instance: 0, handle: 0, api_version: 0, vendor_id: 0, device_id: 0,
+        device_type: 0, graphics_family: -1, present_family: -1,
+        compute_family: -1, queue_family_count: 0, name_len: -1,
+        name: [0; 256], error: [],
+    };
+    g_swapchain = render::Swapchain {
+        surface: 0, handle: 0, width: 0, height: 0, image_count: 0,
+        format: 0, color_space: 0, present_mode: 0, error: [],
+    };
+    g_frame_count = 0;
+    g_time_scale = 1.0;
+    g_paused = false;
+    g_fixed = acc_new(DEFAULT_FIXED_STEP_HZ);
+    g_interp_alpha = 0.0;
+    g_last_steps = 0;
+    g_fw = -1;
+    g_fh = -1;
+}
+
+/// Log a lifecycle message to stderr (the engine log facade, M1-T10, will
+/// replace this; stderr keeps test stdout comparisons clean).
+fn log(msg: const u8[:]) {
+    var line: u8[>..] = [];
+    format(line, "engine: ", msg, "\n");
+    write_stderr(line);
+}
 
 /// Append the engine version as text (e.g. "v0.1.0") to `out`.
 /// Example:
@@ -129,21 +226,27 @@ extern fn eng_window_framebuffer_size(handle: u64, w: i32&, h: i32&) -> i32 = "e
 
 // --- Config & window -----------------------------------------------------------
 
-// Window configuration. Defaults per R-PLAT-5: 1280x720, vsync on,
-// title "engine". (Grows with the engine-wide fields of DESIGN.md §4 at
-// M0-T8: validation, vulkan_device, scene, editor.)
+// Window + engine configuration. Defaults per R-PLAT-5: 1280x720, vsync
+// on, title "engine". M0-T8 grows it with the engine-wide fields of
+// DESIGN.md §4 that init() consumes now (validation, vulkan_device);
+// scene/editor land with the systems that read them (M5/M6).
 struct Config {
     title: const u8[:] = "engine",
     width: i32 = 1280,
     height: i32 = 720,
     vsync: bool = true,
+    validation: bool = false,     // Vulkan validation layer + debug messenger
+    vulkan_device: const u8[:] = "", // substring device-name override ("")
 }
 
 /// The R-PLAT-5 default config.
 /// Example:
 ///     var cfg = engine::default_config();   // 1280x720, vsync, "engine"
 fn default_config() -> Config {
-    Config { title: "engine", width: 1280, height: 720, vsync: true }
+    Config {
+        title: "engine", width: 1280, height: 720, vsync: true,
+        validation: false, vulkan_device: "",
+    }
 }
 
 // A window: the shim's opaque handle (0 = invalid) plus the events
@@ -249,6 +352,262 @@ fn framebuffer_size(w: Window&, out_w: i32&, out_h: i32&) -> bool {
 }
 
 /// Terminate the windowing backend once no windows remain (clean process
-/// exit; safe with zero windows). The frame loop's shutdown calls this
-/// (M0-T8).
+/// exit; safe with zero windows). The frame loop's shutdown calls this.
 fn window_term() { eng_window_term(); }
+
+// === Fixed-step accumulator (M0-T8; R-PHY-2 harness) ============================
+//
+// Simulation runs on a fixed step (60 Hz default) while rendering runs at
+// the display rate: acc_advance() converts elapsed (scaled) time into a
+// whole number of steps and keeps the remainder as interpolation carry.
+// M4 physics plugs its ticks into run()'s step hook and interpolates
+// render transforms with interp_alpha(); until then the steps are only
+// counted. Pure functions over plain state: unit-testable without a
+// window or Vulkan (test/unit/40_accumulator).
+//
+// Declared before the frame-loop state below: g_fixed's initializer runs
+// at module init, and globals initialize in declaration order (§11.1).
+
+/// Default fixed step rate (PLAN M0-T8: 60 Hz).
+const DEFAULT_FIXED_STEP_HZ: f64 = 60.0;
+
+/// Upper bound on one frame's raw dt (seconds): after a stall (alt-tab,
+/// debugger) the accumulator catches up at most this much simulated time
+/// — the classic spiral-of-death guard.
+const MAX_FRAME_DT: f64 = 0.25;
+
+struct Accumulator {
+    carry: f64,   // unconsumed time, kept below one step
+    step: f64,    // fixed step period in seconds
+    steps: u64,   // total steps consumed since acc_new (diagnostics)
+}
+
+/// Fresh accumulator at the given rate (Hz).
+/// Example:
+///     var a = engine::acc_new(60.0);
+fn acc_new(step_hz: f64) -> Accumulator {
+    return Accumulator { carry: 0.0, step: 1.0 / step_hz, steps: 0 };
+}
+
+/// Add dt to the carry and return how many fixed steps it produced
+/// (steps * step <= carry + dt, within float error). The caller runs
+/// that many ticks; the remainder stays for the next call. Negative dt
+/// counts as 0.
+/// Example:
+///     let steps = engine::acc_advance(a, dt);
+fn acc_advance(a: Accumulator&, dt: f64) -> i32 {
+    let d = if dt < 0.0 { 0.0 } else { dt };
+    a.carry = a.carry + d;
+    var steps: i32 = 0;
+    while a.carry >= a.step {
+        a.carry = a.carry - a.step;
+        steps = steps + 1;
+        a.steps = a.steps + 1;
+    }
+    return steps;
+}
+
+/// Interpolation alpha in [0, 1): how far the carry sits into the next
+/// step — render transforms lerp between previous and current physics
+/// state with it (M4; DESIGN §13).
+/// Example:
+///     let alpha = engine::acc_alpha(a);
+fn acc_alpha(a: Accumulator&) -> f64 {
+    if a.step <= 0.0 { return 0.0; }
+    return a.carry / a.step;
+}
+
+/// Interpolation alpha of the most recent frame (0 outside a run).
+fn interp_alpha() -> f64 { g_interp_alpha }
+
+/// Fixed steps the most recent frame consumed (0 outside a run). The M4
+/// physics hook runs exactly this many ticks.
+fn last_fixed_steps() -> i32 { g_last_steps }
+
+// === Frame-loop state (M0-T8) ===================================================
+//
+// Top-level `var`s: module state owned by init/run/shutdown, reset by
+// shutdown() so the next init() starts fresh (tests run several cycles).
+// The window/device/swapchain structs carry resizable tails (events,
+// error) — verified to work as top-level state.
+
+var g_window: Window = Window {
+    handle: 0, width: 0, height: 0, closed: false, events: [],
+};
+var g_device: render::VkDevice = render::VkDevice {
+    instance: 0, handle: 0, api_version: 0, vendor_id: 0, device_id: 0,
+    device_type: 0, graphics_family: -1, present_family: -1,
+    compute_family: -1, queue_family_count: 0, name_len: -1,
+    name: [0; 256], error: [],
+};
+var g_surface: u64 = 0; // 0 = no surface (window-only mode)
+var g_swapchain: render::Swapchain = render::Swapchain {
+    surface: 0, handle: 0, width: 0, height: 0, image_count: 0,
+    format: 0, color_space: 0, present_mode: 0, error: [],
+};
+var g_frame_count: u64 = 0;
+var g_time_scale: f64 = 1.0;
+var g_paused: bool = false;
+var g_last_ns: u64 = 0;      // monotonic clock at the previous frame
+var g_fixed: Accumulator = acc_new(DEFAULT_FIXED_STEP_HZ);
+var g_interp_alpha: f64 = 0.0;
+var g_last_steps: i32 = 0;  // fixed steps the last frame consumed
+var g_fw: i32 = -1;         // last-seen framebuffer size (resize edge
+var g_fh: i32 = -1;         // detection — see check_resize)
+
+// === Time services (M0-T8; DESIGN §4) ===========================================
+
+/// Simulation time scale (1.0 = real time). The block receives scaled dt
+/// and the fixed-step accumulator consumes scaled time; negative scales
+/// clamp to 0 (time does not run backwards).
+/// Example:
+///     engine::set_time_scale(0.5);   // half speed
+fn time_scale() -> f64 { g_time_scale }
+
+fn set_time_scale(s: f64) {
+    g_time_scale = if s < 0.0 { 0.0 } else { s };
+}
+
+/// Freeze simulation time: dt becomes 0. The block and presenting keep
+/// running — pause is a simulation state, not a stopped engine.
+/// Example:
+///     engine::pause();
+fn pause() { g_paused = true; }
+
+/// Resume after pause().
+/// Example:
+///     engine::unpause();
+fn unpause() { g_paused = false; }
+
+/// Frames run() has delivered this session — 1-based, so inside the
+/// block it is the current frame number (a block can stop the run at an
+/// exact count with engine::request_close()). Resets on shutdown().
+/// Example:
+///     if engine::frame_count() >= 100 { engine::request_close(); }
+fn frame_count() -> u64 { g_frame_count }
+
+/// Ask the frame loop to stop: the current frame finishes and run()
+/// returns. Equivalent to the user closing the window (pump() sets
+/// closed on a CLOSE event).
+/// Example:
+///     engine::request_close();
+fn request_close() { g_window.closed = true; }
+
+// === The frame loop (M0-T8; DESIGN §4/§5.1) =====================================
+//
+// run() takes the game's per-frame logic as a generic block parameter —
+// Goose function values are compile-time entities (§7.6), so the engine
+// passes callbacks at the single entry point instead of a registration
+// API. The real sugar (verified against goose v2026.6) is:
+//
+//     engine::run() { dt => { ... } };   // or the implicit `it` form
+//
+// (DESIGN §5.1's `frame(dt) { ... }` spelling was an idealization; the
+// docs were updated to match.) Per frame: monotonic dt (clamped) ->
+// scale/pause -> pump events -> resize check -> fixed-step accumulator
+// -> begin_frame (acquire) -> the block -> interpolation alpha ->
+// end_frame (submit + present). The loop ends when the window closes
+// (user, or request_close() from the block). Without a swapchain
+// (window-only mode: no loader/ICD, or surface/swapchain failure) the
+// loop is pure logic + timing — games and tests run identically
+// everywhere.
+
+/// Run the frame loop until the window closes. The block runs once per
+/// frame with the scaled frame delta; engine::frame_count() is 1-based
+/// inside it. Returns when the loop ends; call shutdown() after.
+/// Example:
+///     engine::run() { dt => { my_update(dt); } };
+fn run<F: fn(f64)>() {
+    if g_window.handle == 0 { return; } // init() failed or never ran
+    // `closed` is this run's stop flag (set by pump() on a CLOSE event or
+    // by request_close()); a previous run's close must not turn this run
+    // into a no-op. A genuinely closed window is re-closed by pump() on
+    // the first frame — the backend's should_close() reports it.
+    g_window.closed = false;
+    g_last_ns = eng_now_ns();           // first dt starts from now
+    while !g_window.closed {
+        // 1. Real dt from the monotonic clock, clamped (spiral-of-death
+        //    guard: a stall catches up at most MAX_FRAME_DT of sim time).
+        let now = eng_now_ns();
+        var raw_dt = (now - g_last_ns) as f64 * 1.0e-9;
+        g_last_ns = now;
+        if raw_dt < 0.0 { raw_dt = 0.0; }
+        if raw_dt > MAX_FRAME_DT { raw_dt = MAX_FRAME_DT; }
+
+        // 2. Scaled dt: pause freezes sim time (the block still runs —
+        //    the engine keeps presenting), time_scale stretches it.
+        let sdt = if g_paused { 0.0 } else { raw_dt * g_time_scale };
+
+        // 3. Events: close/resize/key/... (pump sets g_window.closed).
+        pump(g_window);
+
+        // 4. Window framebuffer moved -> recreate the swapchain to match.
+        check_resize();
+
+        // 5. Fixed step BEFORE the block (DESIGN §4). M4 physics ticks
+        //    run here; until then the steps are counted only.
+        g_last_steps = acc_advance(g_fixed, sdt);
+
+        // 6. Frame boundary: acquire before the block so M9 records draws
+        //    inside it; present after. Window-only mode skips both.
+        var idx: i64 = -1;
+        if g_swapchain.handle != 0 {
+            idx = render::begin_frame(g_swapchain, -1);
+            if idx < 0 {
+                if idx == render::ERR_OUT_OF_DATE as i64 {
+                    recreate_swapchain();
+                    continue; // retry: pump + resize already ran this pass
+                }
+                // Device lost or other failure: stop cleanly, not spin.
+                request_close();
+                continue;
+            }
+        }
+
+        // 7. The game block. frame_count() is 1-based and already counts
+        //    this frame, so a block can stop the run at an exact count.
+        g_frame_count = g_frame_count + 1;
+        F(sdt);
+
+        // 8. Interpolation hook (DESIGN §13): alpha for render
+        //    transforms, computed after the block; M4 reads interp_alpha.
+        g_interp_alpha = acc_alpha(g_fixed);
+
+        // 9. Present.
+        if idx >= 0 {
+            let pr = render::end_frame(g_swapchain, idx);
+            if pr == render::ERR_OUT_OF_DATE { recreate_swapchain(); }
+        }
+    }
+}
+
+/// Recreate the swapchain at the window's current framebuffer size — the
+/// resize / out-of-date path. Minimized (0x0): nothing valid to recreate
+/// to, the restore triggers the recreate. A failed recreation stops the
+/// loop cleanly rather than spin on a dead swapchain.
+fn recreate_swapchain() {
+    if g_swapchain.handle == 0 { return; }
+    var fw: i32 = 0;
+    var fh: i32 = 0;
+    if !framebuffer_size(g_window, fw, fh) { return; }
+    if fw <= 0 || fh <= 0 { return; }
+    g_fw = fw;
+    g_fh = fh;
+    if !render::recreate(g_swapchain, fw, fh) {
+        request_close();
+    }
+}
+
+/// Per-frame resize check: the window's framebuffer size vs. the last
+/// one seen. Only an actual change recreates — the swapchain extent can
+/// be clamped by the surface's capabilities, so comparing against it
+/// would recreate every frame. Minimized (0x0) is skipped.
+fn check_resize() {
+    if g_swapchain.handle == 0 { return; }
+    var fw: i32 = 0;
+    var fh: i32 = 0;
+    if !framebuffer_size(g_window, fw, fh) { return; }
+    if fw <= 0 || fh <= 0 { return; }
+    if fw == g_fw && fh == g_fh { return; }
+    recreate_swapchain();
+}

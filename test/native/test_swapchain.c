@@ -1,4 +1,4 @@
-// Swapchain lifecycle test (M0-T7, PLAN.md test criteria):
+// Swapchain lifecycle test (M0-T7 + M0-T8, PLAN.md test criteria):
 //   * headless offscreen variant (VK_EXT_headless_surface): swapchain
 //     create/info, a few acquires, one recreate — no window system needed;
 //     skipped gracefully when the loader/ICD does not expose the extension;
@@ -6,13 +6,17 @@
 //     FIRST (the instance must enable GLFW's required extensions), surface
 //     from the window, 640x480 swapchain, info asserts, a 30-frame
 //     acquire/present loop (out-of-date -> recreate), then a scripted
-//     resize to 800x600 -> recreate at the new extent -> more frames, and
-//     finally zero validation errors (messenger gate);
+//     resize to 800x600 -> recreate at the new extent -> more frames;
+//   * M0-T8 frames-in-flight: a fresh swapchain runs a 100-frame
+//     begin_frame/end_frame loop (50 rotations of the K=2 slot ring,
+//     fence gating exercised) plus the call-order guards (end without
+//     begin, begin without end, bad image index);
 //   * everywhere else (no loader, stub window backend, no display) the
 //     graceful skip paths are exercised and must exit 0.
 //
 // Registered unconditionally; hard assertions only run where a runtime
-// (loader + ICD + surface) actually exists.
+// (loader + ICD + surface) actually exists. The final validation-error
+// gate (zero errors) covers every lifecycle above, M0-T8 included.
 #define _POSIX_C_SOURCE 199309L // nanosleep under strict -std=c11
 #include "check.h"
 #include "eng_vk.h"
@@ -46,6 +50,20 @@ static int present_one_frame(uint64_t sc, EngVkSwapchainInfo* si) {
     CHECK(idx >= 0);
     CHECK((uint64_t)idx < si->image_count);
     int32_t pr = eng_vk_swapchain_present(sc, idx);
+    if (pr == ENG_ERR_OUT_OF_DATE) return 0;
+    CHECK(pr == ENG_OK);
+    return 1;
+}
+
+// M0-T8 frames-in-flight variant of present_one_frame: begin_frame
+// (fence-gated slot pick + acquire) then end_frame (empty submit +
+// present). Same return contract: 1 presented, 0 out-of-date.
+static int present_one_frame_fif(uint64_t sc, EngVkSwapchainInfo* si) {
+    int64_t idx = eng_vk_swapchain_begin_frame(sc, 1000000000 /* 1s */);
+    if (idx == ENG_ERR_OUT_OF_DATE) return 0;
+    CHECK(idx >= 0);
+    CHECK((uint64_t)idx < si->image_count);
+    int32_t pr = eng_vk_swapchain_end_frame(sc, idx);
     if (pr == ENG_ERR_OUT_OF_DATE) return 0;
     CHECK(pr == ENG_OK);
     return 1;
@@ -97,6 +115,8 @@ int main(void) {
     CHECK(eng_vk_swapchain_info(0, &si) == ENG_ERR_BAD_ARG);
     CHECK(eng_vk_swapchain_acquire(0, -1) == ENG_ERR_BAD_ARG);
     CHECK(eng_vk_swapchain_present(0, 0) == ENG_ERR_BAD_ARG);
+    CHECK(eng_vk_swapchain_begin_frame(0, -1) == ENG_ERR_BAD_ARG);
+    CHECK(eng_vk_swapchain_end_frame(0, 0) == ENG_ERR_BAD_ARG);
     CHECK(eng_vk_swapchain_recreate(0, 1, 1) == ENG_ERR_BAD_ARG);
     CHECK(eng_vk_surface_create(inst, 9999) == 0); // invalid window handle
 
@@ -188,9 +208,42 @@ int main(void) {
                 presented++;
             }
             CHECK(presented == 5);
+            eng_vk_swapchain_destroy(sc); // M0-T8 section gets a fresh one
 
-            eng_vk_swapchain_destroy(sc);
-            eng_vk_swapchain_destroy(sc); // double-destroy: safe no-op
+            // --- M0-T8: frames-in-flight begin/end loop ----------------------
+            // Fresh swapchain (the standalone acquire/present path above and
+            // the begin/end path must not share one). 100 frames = 50 full
+            // rotations of the K=2 slot ring, so every frame's fence gating
+            // is exercised; out-of-date anywhere -> recreate and continue.
+            uint64_t sc2 = eng_vk_swapchain_create(inst, surf, dev, fw, fh);
+            CHECK(sc2 != 0);
+            EngVkSwapchainInfo fi;
+            memset(&fi, 0, sizeof(fi));
+            CHECK(eng_vk_swapchain_info(sc2, &fi) == ENG_OK);
+            presented = 0;
+            for (int attempt = 0; attempt < 1000 && presented < 100; attempt++) {
+                if (!present_one_frame_fif(sc2, &fi)) {
+                    CHECK(eng_vk_swapchain_recreate(sc2, fw, fh) == ENG_OK);
+                    CHECK(eng_vk_swapchain_info(sc2, &fi) == ENG_OK);
+                    continue;
+                }
+                presented++;
+            }
+            CHECK(presented == 100); // PLAN M0-T8: 100-frame run
+
+            // Call-order guards: end without begin, begin without end, and
+            // a bad image index are all clean errors, not crashes.
+            CHECK(eng_vk_swapchain_end_frame(sc2, 0) == ENG_ERR_BAD_ARG);
+            int64_t gidx = eng_vk_swapchain_begin_frame(sc2, -1);
+            CHECK(gidx >= 0 || gidx == ENG_ERR_OUT_OF_DATE);
+            if (gidx >= 0) {
+                CHECK(eng_vk_swapchain_begin_frame(sc2, -1) == ENG_ERR_BAD_ARG);
+                CHECK(eng_vk_swapchain_end_frame(sc2, -1) == ENG_ERR_BAD_ARG);
+                CHECK(eng_vk_swapchain_end_frame(sc2, gidx) == ENG_OK);
+            }
+
+            eng_vk_swapchain_destroy(sc2);
+            eng_vk_swapchain_destroy(sc2); // double-destroy: safe no-op
             eng_vk_surface_destroy(surf);
             eng_vk_surface_destroy(surf); // double-destroy: safe no-op
         }

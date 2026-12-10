@@ -186,11 +186,19 @@ fn version() -> u8[:];
 // at 60 Hz with accumulator) *before* the block runs, and interpolation of
 // render transforms after. Time-scale and pause are engine state the block
 // may query/modify.
-fn run() { frame(dt: f64) { ... }; }   // trailing-block sugar; see §5.1
+fn run() { dt => { ... } };           // §7.6 trailing-block sugar; see §5.1
 
 fn time_scale() -> f64;  fn set_time_scale(f64);
 fn pause();              fn unpause();
-fn frame_count() -> u64;
+fn frame_count() -> u64; fn request_close();   // stop the run at an exact frame
+fn interp_alpha() -> f64;                   // fixed-step interpolation hook (§13)
+
+// Fixed-step accumulator (R-PHY-2 harness; M4 physics plugs into run()):
+struct Accumulator { carry: f64, step: f64, steps: u64 }
+fn acc_new(step_hz: f64) -> Accumulator;
+fn acc_advance(a: Accumulator&, dt: f64) -> i32; // whole steps carried by dt
+fn acc_alpha(a: Accumulator&) -> f64;            // carry / step, in [0, 1)
+
 fn log(level: i32, msg: u8[:]);        // facade over the log shim/stdlib
 ```
 
@@ -200,6 +208,24 @@ takes callbacks as generic parameters at the single entry point instead
 of a registration API (§5.1). Everything else (systems, event handling)
 is driven from inside the block by calling module functions directly.
 
+**M0-T8 implementation notes.** The block sugar is Goose §7.6's real
+form — `run() { dt => { ... } }` (or the implicit-`it` form) — not the
+`frame(dt) { ... }` spelling idealized above; §5.1/§5.2 were updated to
+match (verified against goose v2026.6). Per frame `run()` does:
+monotonic dt (`eng_now_ns`, CLOCK_MONOTONIC) clamped to 0.25 s
+(spiral-of-death guard) → scale/pause → pump events → resize check
+(framebuffer edge detection → swapchain recreate) → fixed-step
+accumulator → `render::begin_frame` (acquire) → the block →
+interpolation alpha → `render::end_frame` (submit + present). Without a
+swapchain — no Vulkan runtime, or surface/swapchain failure — the loop
+is **window-only**: identical timing and logic semantics, no
+acquire/present, so games and tests run the same everywhere (the
+graceful-degradation pattern of §9). `frame_count()` is 1-based inside
+the block; `request_close()` stops the run at an exact count. `closed`
+is a per-run stop flag: `run()` resets it on entry (a genuinely closed
+window is re-closed by the first pump via the backend's should_close),
+so several run() calls per session work — tests rely on this.
+
 ---
 
 ## 5. Public API & Extension Model
@@ -208,9 +234,11 @@ is driven from inside the block by calling module functions directly.
 
 Goose forbids storing function values. Consequences for the API:
 
-- **One entry point**: `engine::run() { frame(dt) { ... } }`. The game's
-  per-frame logic lives in this block; it calls into `scene`, `input`,
-  `physics`, `render` freely.
+- **One entry point**: `engine::run() { dt => { ... } }` — Goose §7.6's
+  trailing-block sugar (named block param `dt`, or the implicit `it`);
+  the earlier `frame(dt) { ... }` sketch was an idealization that does
+  not parse. The game's per-frame logic lives in this block; it calls
+  into `scene`, `input`, `physics`, `render` freely.
 - **Per-entity iteration** uses generic functions with blocks, compiling
   to direct loops (Goose stdlib style):
 
@@ -240,11 +268,11 @@ fn main() {
     cfg.scene = "assets/level.glb";
     guard engine::init(cfg) else { return; }
 
-    engine::run() { frame(dt) {
+    engine::run() { dt => {
         input::pump();                       // drain GLFW events → actions
         pickups_update(dt);                  // plain Goose systems on side tables
         // physics stepped + transforms interpolated by the engine before this block
-    }; }
+    } };
     engine::shutdown();
 }
 ```
@@ -468,14 +496,25 @@ feed `swapchain_create(d, surface, w, h) -> Swapchain` — same graceful
 conventions (handle 0 + `error`). Extent clamped to the surface's
 capabilities; format preference 10-bit HDR → RGBA8 with sRGB preferred;
 MAILBOX present mode, FIFO fallback; one acquire/present semaphore pair
-per swapchain. The frame cycle is acquire → **empty** `vkQueueSubmit`
-(consumes the acquire signal, signals the present semaphore;
-commandBufferCount 0 is legal) → `vkQueuePresentKHR`; M0-T8 drops the
-real command buffers into that submit. Out-of-date anywhere in the cycle
-returns `ERR_OUT_OF_DATE` (-7) → `recreate(sc, w, h)` (old swapchain
-handed to `vkCreateSwapchainKHR`, destroy-first fallback for drivers
-that refuse the handover). Teardown order: swapchain → surface → device
-→ instance (instance destroy cascades regardless).
+per swapchain. The standalone frame cycle is acquire → **empty**
+`vkQueueSubmit` (consumes the acquire signal, signals the present
+semaphore; commandBufferCount 0 is legal) → `vkQueuePresentKHR`.
+**Frame sync (M0-T8):** the frame loop uses the frames-in-flight pair
+instead — K = 2 slots, each an acquire/present semaphore pair + fence.
+`begin_frame` picks the next slot, waits its fence when that slot still
+has unwaited GPU work (gating the CPU at most K frames ahead), and
+acquires; `end_frame` submits the frame's work (an **empty submit until
+M0-T9** records command buffers here), signals the fence and presents.
+Everything rides the single graphics queue, so queue order keeps the
+binary semaphores' signal/consume pairing intact across K-frame reuse.
+`recreate` waits the device idle before retiring the old swapchain;
+destroy waits pending fences. Call-order violations (begin without end,
+end without begin, bad image index) are clean `ERR_BAD_ARG`s. Out-of-date
+anywhere in the cycle returns `ERR_OUT_OF_DATE` (-7) →
+`recreate(sc, w, h)` (old swapchain handed to `vkCreateSwapchainKHR`,
+destroy-first fallback for drivers that refuse the handover). Teardown
+order: swapchain → surface → device → instance (instance destroy cascades
+regardless).
 
 Frame graph (R-REN-2), single-threaded command recording:
 

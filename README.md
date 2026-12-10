@@ -11,7 +11,9 @@ build skeleton, package sidecar, the window/event platform layer (real
 GLFW backend or headless stub — DESIGN.md §6.1), the Vulkan device layer
 (optional loader link, graceful without one), window + headless surfaces
 and the swapchain lifecycle (create/recreate, acquire/present, resize →
-recreate), and a version demo.
+recreate), the frame loop (`engine::run()` with its per-frame block,
+time services, fixed-step accumulator, frames-in-flight sync) and a
+120-frame demo.
 
 | Document | What's in it |
 |---|---|
@@ -114,10 +116,12 @@ ctest --test-dir build/ci --output-on-failure
 The `vk` / `vk_no_icd` tests (M0-T6) hard-assert when a physical device
 is present (lavapipe on CI) and skip gracefully without one, so ctest is
 green on machines with no Vulkan runtime too. The `swapchain` test
-(M0-T7) drives the full lifecycle — headless offscreen variant wherever
+(M0-T7/T8) drives the full lifecycle — headless offscreen variant wherever
 `VK_EXT_headless_surface` exists, plus a windowed variant under `xvfb-run`
-(create → 30 presented frames → resize → recreate → zero validation
-errors) — and skips gracefully on machines without a runtime or display.
+(create → 30 presented frames → resize → recreate → a fresh swapchain's
+100-frame `begin_frame`/`end_frame` loop exercising the frames-in-flight
+fence cadence → call-order guards → zero validation errors) — and skips
+gracefully on machines without a runtime or display.
 
 **Goose-side tests** live under `test/unit/` and `test/integration/`, one
 directory per test holding a `game.goose` root file plus an optional
@@ -131,10 +135,13 @@ python3 tools/run_tests.py --filter scene   # subset by name
 python3 tools/run_tests.py --list   # list discovered tests
 ```
 
-The windowed integration test (`test/integration/10_window`) runs
-against the headless stub backend on display-less machines and against
-the real GLFW backend under a virtual display — same expected output
-either way. CI uses Xvfb + lavapipe for everything windowed:
+The windowed integration tests (`test/integration/10_window`,
+`test/integration/20_run`) run against the headless stub backend on
+display-less machines and against the real GLFW backend under a virtual
+display — same expected output either way. `20_run` is the M0-T8 frame
+loop: a 100-frame run with frame counter == 100, pause/zero-scale dt
+freeze and shutdown reset, asserted identically with or without Vulkan
+(window-only mode). CI uses Xvfb + lavapipe for everything windowed:
 
 ```bash
 xvfb-run -a python3 tools/run_tests.py
@@ -153,9 +160,12 @@ import engine from "../engine";                    // path (live edit)
 import engine.scene;                               // sibling modules (ADR-01)
 
 fn main() {
-    var v: u8[>..] = [];
-    engine::version(v);
-    print("engine ", v);
+    guard engine::init(engine::default_config()) else { return; }
+    engine::run() { dt => {                        // once per frame (§7.6 sugar)
+        // game logic here; engine::frame_count() is 1-based,
+        // engine::request_close() stops the run
+    } };
+    engine::shutdown();
 }
 ```
 
