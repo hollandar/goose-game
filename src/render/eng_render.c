@@ -19,9 +19,12 @@
 //
 // Main-thread only (engine.build sidecar), like every shim here.
 #include "eng_render.h"
+#include "eng_vk.h" // error codes (ENG_ERR_NO_VULKAN/... — the no-loader stubs below use them)
 #include "eng_vk_raw.h"
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef ENGINE_HAS_VULKAN
@@ -33,6 +36,7 @@
 #define ENG_RENDER_MAX_RPS    8
 #define ENG_RENDER_MAX_FBS    16
 #define ENG_RENDER_MAX_PIPES  16
+#define ENG_RENDER_MAX_RB     4
 
 typedef struct EngRenderPass {
     int32_t used;
@@ -48,7 +52,8 @@ typedef struct EngRenderFramebuffer {
     int32_t used;
 #ifdef ENGINE_HAS_VULKAN
     VkFramebuffer fb;
-    VkDevice dev; // owning device (destroy ordering)
+    VkImageView view; // attachment view: must outlive the framebuffer
+    VkDevice dev;     // owning device (destroy ordering)
     VkRenderPass rp;
 #endif
 } EngRenderFramebuffer;
@@ -69,9 +74,27 @@ typedef struct EngRenderPipeline {
 #endif
 } EngRenderPipeline;
 
+// M0-T11: readback target — a host-visible staging buffer the frame's
+// command buffer copies a swapchain image into (golden screenshot). The
+// mapping stays live from create to destroy; save_ppm reads it after the
+// caller waited the swapchain idle.
+typedef struct EngRenderReadback {
+    int32_t used;
+#ifdef ENGINE_HAS_VULKAN
+    VkDevice dev;
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    void* mapped;          // persistent host mapping (save_ppm reads it)
+    VkDeviceSize size;     // width*height*4 (RGBA8 source)
+    int32_t width, height;
+    uint32_t family;       // graphics queue family (readback barriers)
+#endif
+} EngRenderReadback;
+
 static EngRenderPass        g_rp[ENG_RENDER_MAX_RPS];
 static EngRenderFramebuffer g_fb[ENG_RENDER_MAX_FBS];
 static EngRenderPipeline    g_pipe[ENG_RENDER_MAX_PIPES];
+static EngRenderReadback    g_rb[ENG_RENDER_MAX_RB];
 
 #ifndef ENGINE_HAS_VULKAN
 
@@ -134,6 +157,21 @@ int32_t eng_render_end_pass(uint64_t swapchain) {
     (void)swapchain;
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
 }
+uint64_t eng_render_readback_create(uint64_t device, uint64_t swapchain,
+                                    int32_t width, int32_t height) {
+    (void)device; (void)swapchain; (void)width; (void)height;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+int32_t eng_render_readback_record(uint64_t readback, uint64_t swapchain,
+                                   int32_t image_index) {
+    (void)readback; (void)swapchain; (void)image_index;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
+int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path) {
+    (void)readback; (void)path;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
+void eng_render_readback_destroy(uint64_t readback) { (void)readback; }
 
 #else // ENGINE_HAS_VULKAN
 
@@ -188,6 +226,12 @@ static EngRenderPipeline* eng_render_find_pipe(uint64_t handle) {
     if (handle == 0 || handle > ENG_RENDER_MAX_PIPES) return NULL;
     EngRenderPipeline* p = &g_pipe[handle - 1];
     return p->used ? p : NULL;
+}
+
+static EngRenderReadback* eng_render_find_rb(uint64_t handle) {
+    if (handle == 0 || handle > ENG_RENDER_MAX_RB) return NULL;
+    EngRenderReadback* r = &g_rb[handle - 1];
+    return r->used ? r : NULL;
 }
 
 // The frame command buffer eng_vk began for this swapchain, or NULL with
@@ -358,8 +402,8 @@ uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
         fi.height = (uint32_t)height;
         fi.layers = 1;
         VkResult r = vkCreateFramebuffer(dev, &fi, NULL, &fb);
-        vkDestroyImageView(dev, view, NULL); // framebuffer keeps a reference
         if (r != VK_SUCCESS) {
+            vkDestroyImageView(dev, view, NULL);
             char msg[128];
             snprintf(msg, sizeof(msg), "vkCreateFramebuffer: %s",
                      eng_render_result_str(r));
@@ -368,10 +412,15 @@ uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
         }
     }
 
+    // The view outlives nothing by itself: a framebuffer stores the raw
+    // attachment handles, so the view must stay alive until the framebuffer
+    // is destroyed (Vulkan does no reference counting). It is stored in the
+    // slot and destroyed by eng_render_framebuffer_destroy.
     EngRenderFramebuffer* p = &g_fb[slot];
     memset(p, 0, sizeof(*p));
     p->used = 1;
     p->fb = fb;
+    p->view = view;
     p->dev = dev;
     p->rp = rp->rp;
     return (uint64_t)(slot + 1);
@@ -381,11 +430,13 @@ void eng_render_framebuffer_destroy(uint64_t framebuffer) {
     EngRenderFramebuffer* p = eng_render_find_fb(framebuffer);
     if (!p) return; // invalid/double-destroy: safe no-op
     vkDestroyFramebuffer(p->dev, p->fb, NULL);
+    vkDestroyImageView(p->dev, p->view, NULL); // view dies with its framebuffer
     memset(p, 0, sizeof(*p));
 }
 
-// Allocate + bind + persistently map a uniform buffer: host-visible
-// (CPU writes every frame via eng_render_bind_uniform), host-coherent
+// Allocate + bind + persistently map a host-visible buffer: host-visible
+// (the uniform buffers are CPU-written every frame via eng_render_bind_uniform;
+// the M0-T11 staging buffer is CPU-read after wait_idle), host-coherent
 // when the device offers it. `device` is the eng_vk u64 handle (the raw
 // surface exposes the physical device for memory-type queries).
 // Returns VK_SUCCESS or a VkResult error.
@@ -845,6 +896,230 @@ int32_t eng_render_end_pass(uint64_t swapchain) {
     }
     vkCmdEndRenderPass(cb);
     return ENG_OK;
+}
+
+// --- readback / golden screenshot (M0-T11) ------------------------------------
+
+uint64_t eng_render_readback_create(uint64_t device, uint64_t swapchain,
+                                    int32_t width, int32_t height) {
+    VkDevice dev = eng_vk_raw_device(device);
+    if (!dev) {
+        eng__set_last_error("invalid device handle");
+        return 0;
+    }
+    if (eng_vk_raw_image(swapchain, 0) == VK_NULL_HANDLE) {
+        eng__set_last_error("invalid swapchain handle");
+        return 0;
+    }
+    if (width <= 0 || height <= 0) {
+        eng__set_last_error("readback extent must be positive");
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_RB; i++) {
+        if (!g_rb[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("readback table full (ENG_RENDER_MAX_RB)");
+        return 0;
+    }
+
+    VkBuffer buf = VK_NULL_HANDLE;
+    {
+        VkBufferCreateInfo bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = (VkDeviceSize)width * (VkDeviceSize)height * 4; // RGBA8 source
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkResult r = vkCreateBuffer(dev, &bi, NULL, &buf);
+        if (r != VK_SUCCESS) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "vkCreateBuffer: %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+    }
+
+    // Host-visible staging memory + persistent mapping (same selection as
+    // the uniform buffers: coherent preferred, first visible as fallback).
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = NULL;
+    VkResult r = eng_render_alloc_uniform_mem(device, dev, buf,
+                                              (int64_t)width * height * 4,
+                                              &mem, &mapped);
+    if (r != VK_SUCCESS) {
+        vkDestroyBuffer(dev, buf, NULL);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "staging allocation: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
+    int32_t fam = eng_vk_raw_graphics_family(device);
+    if (fam < 0) {
+        vkUnmapMemory(dev, mem);
+        vkFreeMemory(dev, mem, NULL);
+        vkDestroyBuffer(dev, buf, NULL);
+        eng__set_last_error("device has no graphics queue family");
+        return 0;
+    }
+
+    EngRenderReadback* p = &g_rb[slot];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    p->dev = dev;
+    p->buf = buf;
+    p->mem = mem;
+    p->mapped = mapped;
+    p->size = (VkDeviceSize)width * (VkDeviceSize)height * 4;
+    p->width = width;
+    p->height = height;
+    p->family = (uint32_t)fam;
+    return (uint64_t)(slot + 1);
+}
+
+int32_t eng_render_readback_record(uint64_t readback, uint64_t swapchain,
+                                   int32_t image_index) {
+    EngRenderReadback* p = eng_render_find_rb(readback);
+    if (!p) {
+        eng__set_last_error("invalid readback handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    const char* why = NULL;
+    VkCommandBuffer cb = eng_render_frame_cb(swapchain, &why);
+    if (!cb) {
+        eng__set_last_error(why);
+        return ENG_ERR_BAD_ARG;
+    }
+    VkImage img = eng_vk_raw_image(swapchain, image_index);
+    if (img == VK_NULL_HANDLE) {
+        eng__set_last_error("invalid swapchain/image index");
+        return ENG_ERR_BAD_ARG;
+    }
+
+    // CONCURRENT-sharing swapchain images: the family indices are stamped
+    // with the graphics family (valid under both exclusive/concurrent
+    // rules) — the pattern test/native/test_render.c proves on lavapipe.
+    // PRESENT_SRC is the render pass's finalLayout, so the first barrier
+    // is present-ready -> transfer-src; the copy goes to the staging
+    // buffer, then the image goes back for end_frame's present.
+    uint32_t fam = p->family;
+    VkImageMemoryBarrier b1;
+    memset(&b1, 0, sizeof(b1));
+    b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    b1.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b1.image = img;
+    b1.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b1.subresourceRange.levelCount = 1;
+    b1.subresourceRange.layerCount = 1;
+    b1.srcQueueFamilyIndex = fam;
+    b1.dstQueueFamilyIndex = fam;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, NULL, 0, NULL, 1, &b1);
+    VkBufferImageCopy region;
+    memset(&region, 0, sizeof(region));
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent.width = (uint32_t)p->width;
+    region.imageExtent.height = (uint32_t)p->height;
+    region.imageExtent.depth = 1;
+    vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           p->buf, 1, &region);
+    VkImageMemoryBarrier b2;
+    memset(&b2, 0, sizeof(b2));
+    b2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b2.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    b2.image = img;
+    b2.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b2.subresourceRange.levelCount = 1;
+    b2.subresourceRange.layerCount = 1;
+    b2.srcQueueFamilyIndex = fam;
+    b2.dstQueueFamilyIndex = fam;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                         0, NULL, 0, NULL, 1, &b2);
+    return ENG_OK;
+}
+
+int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path) {
+    EngRenderReadback* p = eng_render_find_rb(readback);
+    if (!p) {
+        eng__set_last_error("invalid readback handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (!path.data || path.len <= 0 || path.len >= 512) {
+        eng__set_last_error("output path must be 1..511 bytes");
+        return ENG_ERR_BAD_ARG;
+    }
+    // Goose strings are not NUL-terminated (EngStr slice): copy into a
+    // bounded buffer, the GLFW backend's title pattern.
+    char path_buf[512];
+    memcpy(path_buf, path.data, (size_t)path.len);
+    path_buf[path.len] = '\0';
+
+    // P6 PPM: the staging buffer is RGBA8 (the M0 swapchain format
+    // preference); alpha is dropped. The mapping has been live since
+    // create — the caller guarantees the recorded copy completed
+    // (eng_vk_swapchain_wait_idle) before reading it here.
+    FILE* f = fopen(path_buf, "wb");
+    if (!f) {
+        char msg[832]; // path (<= 511) + strerror + prose
+        snprintf(msg, sizeof(msg), "cannot open '%s' for writing: %s",
+                 path_buf, strerror(errno));
+        eng__set_last_error(msg);
+        return ENG_ERR_CREATE;
+    }
+    if (fprintf(f, "P6\n%d %d\n255\n", p->width, p->height) < 0 ||
+        ferror(f)) {
+        fclose(f);
+        eng__set_last_error("PPM header write failed");
+        return ENG_ERR_CREATE;
+    }
+    size_t row_bytes = (size_t)p->width * 3;
+    uint8_t* row = (uint8_t*)malloc(row_bytes ? row_bytes : 1);
+    if (!row) {
+        fclose(f);
+        eng__set_last_error("out of memory (PPM row buffer)");
+        return ENG_ERR_CREATE;
+    }
+    const uint8_t* px = (const uint8_t*)p->mapped;
+    for (int32_t y = 0; y < p->height; y++) {
+        const uint8_t* src = px + (size_t)y * (size_t)p->width * 4;
+        for (int32_t x = 0; x < p->width; x++) {
+            row[(size_t)x * 3 + 0] = src[(size_t)x * 4 + 0];
+            row[(size_t)x * 3 + 1] = src[(size_t)x * 4 + 1];
+            row[(size_t)x * 3 + 2] = src[(size_t)x * 4 + 2];
+        }
+        if (fwrite(row, 1, row_bytes, f) != row_bytes) {
+            free(row);
+            fclose(f);
+            eng__set_last_error("PPM pixel write failed");
+            return ENG_ERR_CREATE;
+        }
+    }
+    free(row);
+    if (fclose(f) != 0) {
+        eng__set_last_error("PPM close failed");
+        return ENG_ERR_CREATE;
+    }
+    return ENG_OK;
+}
+
+void eng_render_readback_destroy(uint64_t readback) {
+    EngRenderReadback* p = eng_render_find_rb(readback);
+    if (!p) return; // invalid/double-destroy: safe no-op
+    vkUnmapMemory(p->dev, p->mem);
+    vkFreeMemory(p->dev, p->mem, NULL);
+    vkDestroyBuffer(p->dev, p->buf, NULL);
+    memset(p, 0, sizeof(*p));
 }
 
 #endif // ENGINE_HAS_VULKAN

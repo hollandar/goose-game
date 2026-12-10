@@ -19,6 +19,11 @@ VkDevice eng_vk_raw_device(uint64_t device);
 // type queries (eng_render's uniform-buffer allocation).
 VkPhysicalDevice eng_vk_raw_physical(uint64_t device);
 
+// The selected graphics queue family index (-1 when invalid) — the family
+// eng_vk submits to and stamped into swapchain image barriers (eng_render's
+// readback barriers use it as src/dst queue family).
+int32_t eng_vk_raw_graphics_family(uint64_t device);
+
 // Swapchain images (M0-T9): count + handle by index.
 int32_t eng_vk_raw_image_count(uint64_t swapchain);
 VkImage eng_vk_raw_image(uint64_t swapchain, int32_t index);

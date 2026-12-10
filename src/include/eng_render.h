@@ -54,6 +54,42 @@ uint64_t eng_render_framebuffer_create(uint64_t device,
                                        int32_t width, int32_t height);
 void eng_render_framebuffer_destroy(uint64_t framebuffer);
 
+// --- Readback / golden screenshot (M0-T11) -----------------------------------
+//
+// Copies a swapchain image into a host-visible staging buffer so a frame
+// can be saved as a PPM (CI's golden screenshot + headless verification).
+// The barrier + copy are recorded into the swapchain's frame command
+// buffer, so they share the frame's submit: call eng_render_readback_record
+// after the render pass and BEFORE eng_vk_swapchain_end_frame. After
+// end_frame + eng_vk_swapchain_wait_idle, eng_render_readback_save_ppm
+// maps the staging and writes a P6 PPM (RGBA8 source, alpha dropped).
+// Assumes an RGBA8 swapchain (the M0 format preference); the extent is the
+// one given at create.
+
+// Create a readback target: a host-visible staging buffer of
+// width*height*4 bytes. `device` is the eng_vk u64 handle. Returns a
+// 1-based handle (0 = failure + eng_last_error). The graphics queue family
+// is captured here for the record barriers.
+uint64_t eng_render_readback_create(uint64_t device, uint64_t swapchain,
+                                    int32_t width, int32_t height);
+
+// Record this frame's readback for `image_index` into the swapchain's
+// current frame command buffer: barrier PRESENT_SRC->TRANSFER_SRC, copy
+// image->staging (full extent), barrier TRANSFER_SRC->PRESENT_SRC. Call
+// after the render pass, before end_frame. ENG_OK / ENG_ERR_BAD_ARG
+// (outside the frame window, bad handle, or index out of range).
+int32_t eng_render_readback_record(uint64_t readback, uint64_t swapchain,
+                                   int32_t image_index);
+
+// After end_frame + wait_idle: write the staging buffer (persistently
+// mapped since create) as a P6 PPM (width*height from create, RGB per
+// pixel, alpha dropped) to `path`. ENG_OK / ENG_ERR_BAD_ARG (bad
+// handle/path) / ENG_ERR_CREATE (file open/write failed).
+int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path);
+
+// Destroy the readback target (unmap + free); double-destroy is safe.
+void eng_render_readback_destroy(uint64_t readback);
+
 // --- Frame recording (into the swapchain's frame command buffer) ----------
 //
 // Valid between eng_vk_swapchain_begin_frame and end_frame; outside that

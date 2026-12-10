@@ -199,6 +199,7 @@ extern fn eng_vk_swapchain_acquire(swapchain: u64, timeout_ns: i64) -> i64 = "en
 extern fn eng_vk_swapchain_present(swapchain: u64, image_index: i64) -> i32 = "eng_vk_swapchain_present";
 extern fn eng_vk_swapchain_begin_frame(swapchain: u64, timeout_ns: i64) -> i64 = "eng_vk_swapchain_begin_frame";
 extern fn eng_vk_swapchain_end_frame(swapchain: u64, image_index: i64) -> i32 = "eng_vk_swapchain_end_frame";
+extern fn eng_vk_swapchain_wait_idle(swapchain: u64, timeout_ns: i64) -> i32 = "eng_vk_swapchain_wait_idle";
 extern fn eng_vk_swapchain_info(swapchain: u64, out: SwapchainInfo&) -> i32 = "eng_vk_swapchain_info";
 
 // Mirror of C's EngVkSwapchainInfo: flat 4-byte fields, matching order
@@ -379,6 +380,17 @@ fn end_frame(sc: Swapchain&, image_index: i64) -> i32 {
     return eng_vk_swapchain_end_frame(sc.handle, image_index);
 }
 
+/// Wait until every submitted frame of `sc` has completed (all pending
+/// fences signalled). ENG_OK / ERR_BAD_ARG / ERR_VK_CALL (timeout included;
+/// detail in last_error). Call after the last end_frame() and before
+/// reading back anything the frames wrote (M0-T11's golden screenshot).
+/// Example:
+///     render::wait_idle(sc, 1000000000);
+fn wait_idle(sc: Swapchain&, timeout_ns: i64) -> i32 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_vk_swapchain_wait_idle(sc.handle, timeout_ns);
+}
+
 /// Current swapchain info from the shim (zeroed when the handle is
 /// invalid). The frame loop compares width/height against the window's
 /// framebuffer size to decide recreation (M0-T8).
@@ -441,7 +453,7 @@ extern fn eng_render_framebuffer_create(device: u64, render_pass: u64, swapchain
 extern fn eng_render_framebuffer_destroy(framebuffer: u64) = "eng_render_framebuffer_destroy";
 extern fn eng_render_begin_pass(swapchain: u64, render_pass: u64, framebuffer: u64, x: i32, y: i32, width: u32, height: u32, clear_r: f32, clear_g: f32, clear_b: f32, clear_a: f32) -> i32 = "eng_render_begin_pass";
 extern fn eng_render_bind_pipeline(swapchain: u64, pipeline: u64) -> i32 = "eng_render_bind_pipeline";
-extern fn eng_render_bind_uniform(swapchain: u64, pipeline: u64, data: f32[:]) -> i64 = "eng_render_bind_uniform";
+extern fn eng_render_bind_uniform(swapchain: u64, pipeline: u64, data: const f32[:]) -> i64 = "eng_render_bind_uniform";
 extern fn eng_render_draw(swapchain: u64, vertex_count: i32) -> i32 = "eng_render_draw";
 extern fn eng_render_end_pass(swapchain: u64) -> i32 = "eng_render_end_pass";
 
@@ -594,7 +606,7 @@ fn bind_pipeline(sc: Swapchain&, p: Pipeline&) -> i32 {
 /// the number of floats copied; a short copy sets last_error.
 /// Example:
 ///     render::bind_uniform(sc, p, render::triangle_uniforms(1, 0, 0, 1));
-fn bind_uniform(sc: Swapchain&, p: Pipeline&, data: f32[:]) -> i64 {
+fn bind_uniform(sc: Swapchain&, p: Pipeline&, data: const f32[:]) -> i64 {
     if sc.handle == 0 { return ERR_BAD_ARG; } // i32 widens to i64 implicitly
     return eng_render_bind_uniform(sc.handle, p.handle, data);
 }
@@ -625,4 +637,76 @@ fn end_pass(sc: Swapchain&) -> i32 {
 ///     render::bind_uniform(sc, p, render::triangle_uniforms(1.0, 0.0, 0.0, 1.0));
 fn triangle_uniforms(r: f32, g: f32, b: f32, a: f32) -> f32[4] {
     return [r, g, b, a];
+}
+
+// --- Readback / golden screenshot (M0-T11) ------------------------------------
+//
+// Copies a swapchain image into a host-visible staging buffer so a frame
+// can be saved as a PPM — the M0 demo's golden screenshot (CI uploads it)
+// and the headless-render verification. The flow mirrors the native
+// test_render.c: create once, record() the copy into the frame's command
+// buffer after the render pass (before end_frame), then after the loop
+// wait_idle() + save_ppm(). Recording every frame is cheap (one image
+// copy); the staging buffer simply keeps the most recent one.
+
+extern fn eng_render_readback_create(device: u64, swapchain: u64, width: i32, height: i32) -> u64 = "eng_render_readback_create";
+extern fn eng_render_readback_record(readback: u64, swapchain: u64, image_index: i32) -> i32 = "eng_render_readback_record";
+extern fn eng_render_readback_save_ppm(readback: u64, path: const u8[:]) -> i32 = "eng_render_readback_save_ppm";
+extern fn eng_render_readback_destroy(readback: u64) = "eng_render_readback_destroy";
+
+// A readback target: host-visible staging buffer + persistent mapping.
+// Destroy before the device it was created on (no cascade).
+struct Readback {
+    handle: u64,       // 0 = creation failed (see error)
+    error:  u8[>..],   // "" on success; the failure reason otherwise
+}
+
+/// Create a readback target: a host-visible staging buffer of
+/// width*height*4 bytes for `sc`'s images. handle == 0 on failure: error
+/// set + logged.
+/// Example:
+///     var rb = render::readback_create(d, sc, sc.width, sc.height);
+fn readback_create(d: VkDevice&, sc: Swapchain&, width: i32, height: i32) -> Readback {
+    var rb = Readback { handle: 0, error: [] };
+    if sc.handle == 0 {
+        rb.error = "no swapchain";
+        return rb;
+    }
+    rb.handle = eng_render_readback_create(d.handle, sc.handle, width, height);
+    if rb.handle == 0 {
+        rb.error = last_error();
+        log("readback creation failed", rb.error);
+    }
+    return rb;
+}
+
+/// Record this frame's readback of `sc`'s image `image_index` into the
+/// frame's command buffer: barrier + copy image->staging + barrier back.
+/// Call after the render pass, before end_frame. ENG_OK / ERR_BAD_ARG
+/// (outside the frame window, bad handle, or index out of range).
+/// Example:
+///     render::readback_record(rb, sc, idx);
+fn readback_record(rb: Readback&, sc: Swapchain&, image_index: i32) -> i32 {
+    if rb.handle == 0 || sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_readback_record(rb.handle, sc.handle, image_index);
+}
+
+/// After wait_idle(): write the staging buffer as a P6 PPM (RGB per
+/// pixel, alpha dropped) to `path`. ENG_OK / ERR_BAD_ARG / ENG_ERR_CREATE
+/// (file open/write failed; reason in last_error).
+/// Example:
+///     render::readback_save_ppm(rb, "golden.ppm");
+fn readback_save_ppm(rb: Readback&, path: const u8[:]) -> i32 {
+    if rb.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_readback_save_ppm(rb.handle, path);
+}
+
+/// Destroy a readback target (unmap + free); destroying twice is safe.
+/// Example:
+///     render::readback_destroy(rb);
+fn readback_destroy(rb: Readback&) {
+    if rb.handle != 0 {
+        eng_render_readback_destroy(rb.handle);
+        rb.handle = 0;
+    }
 }

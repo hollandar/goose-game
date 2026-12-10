@@ -35,12 +35,16 @@ extern fn eng_now_ns() -> u64 = "eng_now_ns";
 
 /// Initialize the engine: window first (GLFW's required Vulkan instance
 /// extensions are enabled at instance creation, so the window must exist
-/// before render::init — DESIGN §9), then Vulkan device + window surface
-/// + swapchain. Vulkan failures are graceful (logged, window-only mode:
-/// the frame loop, timing and the game block still run — machines without
-/// a loader/ICD behave identically to the headless window stub). Returns
-/// false only when the window itself could not be created. Call run()
-/// after a true, shutdown() after run() returns.
+/// before render::init — DESIGN §9), then Vulkan device + surface +
+/// swapchain. The surface is the window's when one exists and the backend
+/// supports it; otherwise init falls back to VK_EXT_headless_surface and
+/// the engine renders offscreen (CI's headless variant — display-less
+/// machines, the headless window stub, GLFW-less builds). Vulkan failures
+/// are graceful (logged, window-only mode: the frame loop, timing and the
+/// game block still run — machines without a loader/ICD behave identically
+/// to the headless window stub). Returns false only when there is nothing
+/// to run (no window AND no Vulkan device). Call run() after a true,
+/// shutdown() after run() returns.
 /// Example:
 ///     guard engine::init(engine::default_config()) else { return; }
 fn init(cfg: Config) -> bool {
@@ -49,12 +53,29 @@ fn init(cfg: Config) -> bool {
     if g_window.handle != 0 { close(g_window); }
     if g_device.handle != 0 { render::shutdown(g_device); }
 
-    g_window = open(cfg);
-    if g_window.handle == 0 {
-        log("window creation failed (no display, or backend missing)");
-        return false;
-    }
+    // Ordering (§9): the window opens before render::init — eng_vk's
+    // instance creation asks GLFW for the required extensions, and GLFW
+    // probes its platform when the first window is created. cfg's string
+    // fields are views (config-file / CLI strings); §5.1 rejects a
+    // whole-assignment to a resizable-tailed global (§4.4's
+    // clear-then-construct) while a mixed-provenance struct like cfg can
+    // still be read — so its view field is extracted first, cfg dies at
+    // its last read (open), and the extracted view dies inside the call
+    // that consumes it. Window holds no views of its own, so it is
+    // built first and assigned after (copy(): variable-size, §4.1).
+    let pref = cfg.vulkan_device;
+    let validation = cfg.validation;
+    let w = open(cfg); // cfg dies here
     eng_init();
+    let d = render::init(validation, pref);
+    g_window = copy(w);
+    g_device = copy(d);
+
+    if g_window.handle == 0 {
+        // Not fatal by itself: with a Vulkan device the engine still runs
+        // headless (VK_EXT_headless_surface below).
+        log("window creation failed (no display, or backend missing)");
+    }
 
     // Track the framebuffer size so check_resize() only recreates on an
     // actual change (the swapchain extent can be clamped by the surface's
@@ -65,13 +86,25 @@ fn init(cfg: Config) -> bool {
     g_fw = fw;
     g_fh = fh;
 
-    g_device = render::init(cfg.validation, cfg.vulkan_device);
     if g_device.handle == 0 {
+        if g_window.handle == 0 {
+            log("no window and no Vulkan device — nothing to run");
+            return false;
+        }
         log("no Vulkan device — running window-only (frame loop still live)");
         return true;
     }
-    if render::window_surface_supported() {
+    if g_window.handle != 0 && render::window_surface_supported() {
         g_surface = render::surface_from_window(g_device, g_window.handle);
+    }
+    if g_surface == 0 {
+        // No window surface: display-less machine, the headless window
+        // stub, or no window at all. VK_EXT_headless_surface keeps the
+        // engine rendering offscreen (R-LOOP-6) instead of window-only.
+        g_surface = render::headless_surface(g_device);
+        if g_surface != 0 {
+            log("headless surface — offscreen rendering (no window surface)");
+        }
     }
     if g_surface != 0 {
         g_swapchain = render::swapchain_create(g_device, g_surface,
@@ -115,6 +148,7 @@ fn shutdown() {
         format:  0, color_space: 0, present_mode: 0, error: [],
     };
     g_frame_count = 0;
+    g_frame_index = -1;
     g_time_scale = 1.0;
     g_paused = false;
     g_fixed = acc_new(DEFAULT_FIXED_STEP_HZ);
@@ -582,9 +616,11 @@ fn config_apply_arg(cfg: Config&, arg: const u8[:]) -> i32 {
 /// args[0] (the program name) and delegates each to config_apply_arg.
 /// Returns the number of arguments applied. Unknown flags are ignored.
 /// (The arg type is a read-only slice of read-only string slices — what
-/// an array literal infers; os::args()[..] converts too.)
+/// an array literal infers. `import os;` then `args()` hands out MUTABLE
+/// slices: copy them into a `(const u8[:])[>..]` and pass `cli[..]` —
+/// examples/00_triangle shows the pattern.)
 /// Example:
-///     engine::config_apply_args(cfg, os::args()[..]);
+///     engine::config_apply_args(cfg, cli[..]);
 fn config_apply_args(cfg: Config&, args: const (const u8[:])[:]) -> i64 {
     var n: i64 = 0;
     var i = 1;
@@ -792,6 +828,7 @@ var g_swapchain: render::Swapchain = render::Swapchain {
     format:  0, color_space: 0, present_mode: 0, error: [],
 };
 var g_frame_count:  u64         = 0;
+var g_frame_index:  i64         = -1; // image the current frame acquired (-1 = none)
 var g_time_scale:   f64         = 1.0;
 var g_paused:       bool        = false;
 var g_last_ns:      u64         = 0; // monotonic clock at the previous frame
@@ -839,6 +876,35 @@ fn frame_count() -> u64 { g_frame_count }
 ///     engine::request_close();
 fn request_close() { g_window.closed = true; }
 
+// === Frame context (M0-T11; DESIGN §5.1) ======================================
+//
+// The run() block receives only dt, but DESIGN §5.1 has it "call into
+// render freely" — so the engine exposes the frame's live context: the
+// swapchain + device references (recreate mutates g_swapchain in place,
+// so the references stay valid across a resize) and the image index the
+// current frame acquired (begin_frame's return value — the block uses it
+// to pick the framebuffer/readback target). Handles are 0 / -1 in
+// window-only mode: blocks must guard.
+
+/// The live swapchain (reference — the frame loop mutates it in place on
+/// recreate; re-read width/height/image_count each frame, don't cache
+/// them across a resize). handle == 0: window-only mode.
+/// Example:
+///     var sc = engine::swapchain();
+fn swapchain() -> render::Swapchain& { return g_swapchain; }
+
+/// The live Vulkan device (reference). handle == 0: window-only mode.
+/// Example:
+///     var d = engine::device();
+fn device() -> render::VkDevice& { return g_device; }
+
+/// The swapchain image index the current frame acquired (begin_frame's
+/// return value); -1 outside a frame or in window-only mode. Valid only
+/// inside the run() block.
+/// Example:
+///     let idx = engine::frame_image_index();
+fn frame_image_index() -> i64 { g_frame_index }
+
 // === The frame loop (M0-T8; DESIGN §4/§5.1) =====================================
 //
 // run() takes the game's per-frame logic as a generic block parameter —
@@ -864,7 +930,9 @@ fn request_close() { g_window.closed = true; }
 /// Example:
 ///     engine::run() { dt => { my_update(dt); } };
 fn run<F: fn(f64)>() {
-    if g_window.handle == 0 { return; } // init() failed or never ran
+    if g_window.handle == 0 && g_swapchain.handle == 0 {
+        return; // init() failed or never ran (no window, no headless swapchain)
+    }
     // `closed` is this run's stop flag (set by pump() on a CLOSE event or
     // by request_close()); a previous run's close must not turn this run
     // into a no-op. A genuinely closed window is re-closed by pump() on
@@ -897,6 +965,7 @@ fn run<F: fn(f64)>() {
         // 6. Frame boundary: acquire before the block so M9 records draws
         //    inside it; present after. Window-only mode skips both.
         var idx: i64 = -1;
+        g_frame_index = -1;
         if g_swapchain.handle != 0 {
             idx = render::begin_frame(g_swapchain, -1);
             if idx < 0 {
@@ -908,6 +977,7 @@ fn run<F: fn(f64)>() {
                 request_close();
                 continue;
             }
+            g_frame_index = idx;
         }
 
         // 7. The game block. frame_count() is 1-based and already counts

@@ -12,8 +12,13 @@ GLFW backend or headless stub — DESIGN.md §6.1), the Vulkan device layer
 (optional loader link, graceful without one), window + headless surfaces
 and the swapchain lifecycle (create/recreate, acquire/present, resize →
 recreate), the frame loop (`engine::run()` with its per-frame block,
-time services, fixed-step accumulator, frames-in-flight sync) and a
-120-frame demo.
+time services, fixed-step accumulator, frames-in-flight sync), the Slang
+shader build step (pinned `slangc` → SPIR-V + reflection tables with a
+CI drift gate) and the triangle render pass (pipeline from SPIR-V,
+uniform buffer, golden-screenshot readback), logging & typed config
+(layers: defaults → JSON file → CLI), and the M0 demo
+(`examples/00_triangle`) that renders the triangle and saves its last
+frame as `golden.ppm`.
 
 | Document | What's in it |
 |---|---|
@@ -79,19 +84,37 @@ compiler under `~/.goose/build`.
 ### 2. Build & run an example
 
 ```bash
-goose build examples/00_triangle/game.goose
-./examples/00_triangle/game
-# engine v0.1.0
-# engine initialized
+goose run examples/00_triangle/game.goose
+# engine v0.1.0 · M0 demo: triangle
+# INFO   engine: headless surface — offscreen rendering (no window surface)
+# swapchain: 1280x720 · 4 images · fmt 37
+# frames: 120 · sim time: 0.05...
+# golden screenshot: golden.ppm (1280x720)
 # bye
 ```
 
+The demo runs the full lifecycle — config → `engine::init` → a 120-frame
+run block that renders the triangle pass → `engine::shutdown` — and saves
+the last frame as `golden.ppm` (a P6 PPM in the working directory: red
+triangle on the dark-blue clear color). Rendering adapts to the machine:
+windowed with a real display + Vulkan surface, offscreen via
+`VK_EXT_headless_surface` otherwise (display-less CI, the headless window
+stub), and window-only (loop without rendering) when there is no Vulkan
+runtime at all. Any of the demo's settings can be overridden on the CLI:
+
+```bash
+goose run examples/00_triangle/game.goose -- --window-size=640x360 --vsync
+```
+
+`goose run` compiles in-process (no separate C compiler needed); the
+shaders must exist first — `python3 tools/build_shaders.py` (fetches the
+pinned `slangc`, compiles `shaders/passes/triangle.slang` → `shaders/spv/`).
 `goose build` compiles the whole program to C, builds the package's
 native part with CMake, and links an executable beside the root file.
 Useful variants:
 
 ```bash
-goose run examples/00_triangle/game.goose        # compile in-process, no C compiler needed
+goose build examples/00_triangle/game.goose && ./examples/00_triangle/game
 goose check engine.goose                          # typecheck only
 goose toolchain                                   # which C compiler builds will use
 goose build --dry-run examples/00_triangle/game.goose   # print commands instead
@@ -104,7 +127,12 @@ Select a different C compiler with `--cc clang`, `GOOSE_CC`, or
 
 ## Tests
 
-Two layers, both wired into CI (`.github/workflows/ci.yml`):
+Two layers, both wired into CI (`.github/workflows/ci.yml`). Rendering
+tests need the Slang shader step first — `python3 tools/build_shaders.py`
+(fetches the pinned `slangc`, compiles `shaders/passes/triangle.slang` →
+`shaders/spv/`, regenerates `render_bindings.goose`); CI re-runs it with
+`--check` as a drift gate so the committed binding tables can never fall
+behind the shaders.
 
 **Native shim units** run under ctest, from any preset:
 

@@ -1608,6 +1608,11 @@ VkPhysicalDevice eng_vk_raw_physical(uint64_t device) {
     return vd ? vd->pd : VK_NULL_HANDLE;
 }
 
+int32_t eng_vk_raw_graphics_family(uint64_t device) {
+    EngVkDevice* vd = eng_vk_find_dev(device);
+    return vd ? vd->graphics_family : -1;
+}
+
 int32_t eng_vk_raw_image_count(uint64_t swapchain) {
     EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
     return vsc ? vsc->n_images : 0;
