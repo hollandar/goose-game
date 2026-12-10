@@ -311,17 +311,21 @@ def compile_pass(slangc, passdef, spv_dir, refl_dir):
 
         # Reflection: one slangc invocation per variant (global parameters
         # are stage-independent; the entry point only picks the module
-        # slangc compiles alongside). Compile to a throwaway .spv.
+        # slangc compiles alongside). slangc requires an -o output even
+        # for a reflection-only run — a throwaway path inside the temp
+        # refl dir. NOT a NamedTemporaryFile: on Windows that holds the
+        # file open while the subprocess runs and slangc's write is
+        # denied (E00004); Linux's sharing rules hide the problem.
         stage, entry = sorted(stages.items())[0]
         refl_path = os.path.join(refl_dir, f"{name}.{variant}.json")
-        with tempfile.NamedTemporaryFile(suffix=".spv") as t:
-            r = subprocess.run(
-                [slangc, "-target", "spirv", "-stage", stage, "-entry", entry,
-                 "-fvk-use-entrypoint-name",
-                 "-reflection-json", refl_path, "-o", t.name, src],
-                capture_output=True, text=True)
-            if r.returncode != 0:
-                fail(f"{name}/{variant} reflection:\n{r.stdout}{r.stderr}")
+        throwaway_spv = os.path.join(refl_dir, f"{name}.{variant}.spv")
+        r = subprocess.run(
+            [slangc, "-target", "spirv", "-stage", stage, "-entry", entry,
+             "-fvk-use-entrypoint-name",
+             "-reflection-json", refl_path, "-o", throwaway_spv, src],
+            capture_output=True, text=True)
+        if r.returncode != 0:
+            fail(f"{name}/{variant} reflection:\n{r.stdout}{r.stderr}")
         with open(refl_path) as f:
             refl = json.load(f)
         os.unlink(refl_path)
