@@ -1,0 +1,557 @@
+# REQUIREMENTS — A 3D Game Engine in Goose
+
+Status: Draft v0.1 — 2026-12-10
+Language: Goose (v2026.6 target) · API: Vulkan · Windowing: GLFW
+
+---
+
+## 1. Vision & Goals
+
+Build a 3D game engine where:
+
+- The engine core is written in **Goose** and renders through **Vulkan**.
+- **Goose is the extension/gameplay language**: games and tools are Goose
+  programs that import the engine as a package, exactly like `goose_gfx` or
+  `goose_physics` do today.
+- It ships with a built-in **editor mode** (Dear ImGui) for building scenes,
+  authoring materials, and testing bindings without leaving the engine.
+- It covers the features needed to build a first/third-person 3D game:
+  PBR rendering, lighting with shadows, skeletal animation, model loading,
+  rigid-body physics (Jolt), an entity framework, a skybox, a first-person
+  camera, and user-rebindable actions.
+
+### Non-goals (for v1)
+
+- Networking / multiplayer.
+- Audio (out of scope; the engine API must leave room for it later).
+- VR/AR, ray tracing, Nanite-style geometry, global illumination.
+- A visual scripting language — Goose *is* the script layer.
+- Cross-platform mobile (Linux is the primary target; Windows/macOS are
+  best-effort, see §9).
+
+---
+
+## 2. Technology Stack & Hard Constraints
+
+| Component        | Choice                              | Notes |
+|------------------|-------------------------------------|-------|
+| Engine language  | Goose v2026.6+                      | Whole-program compiler; emits one C file per program |
+| Graphics API     | Vulkan 1.2+                         | Validation layers in debug; device selection UI |
+| Windowing/input  | GLFW 3.4+                           | Window, monitor, input callbacks |
+| Physics          | Jolt Physics 5.x                    | C++ only → accessed through a C shim (§6.2) |
+| Editor UI        | Dear ImGui (docking branch)         | Vulkan backend + GLFW backend; C access via cimgui or a thin shim |
+| Model format     | glTF 2.0 (`.gltf` / `.glb`)         | Plus textures (`.png/.jpg/.ktx2`), materials embedded in glTF |
+| Math             | Engine math module in Goose         | Vec/Mat/Quat/AABB/Ray, SIMD-friendly flat layouts |
+| Build (native)   | CMake ≥ 3.27                        | Builds GLFW, Vulkan loader, Jolt shim, ImGui shim, engine static libs |
+| Build (Goose)    | `goose build` / Goose packages      | Engine API consumed as a Goose package |
+
+**Constraint C-1 (C interop):** Goose binds C symbols via `extern fn`.
+All C++ libraries (Jolt, ImGui) must be wrapped in an `extern "C"` shim
+compiled by the engine's CMake build. No C++ types may cross into Goose.
+
+**Constraint C-2 (whole-program compilation):** Goose compiles a whole
+program to one C file; there is no dynamic library loading or runtime
+plugin system in v1. "Extension" therefore means: *a game is a Goose
+program/package that imports the engine package and is compiled against
+it*. The engine API must be designed accordingly (see §7).
+
+**Constraint C-3 (Goose memory model):** Engine data passed across the
+boundary must be flat/POD-like (no references at any depth) where Goose
+threads or C callbacks are involved. The ECS and asset formats are chosen
+to match this (see §5, §8).
+
+---
+
+## 3. Architecture Overview
+
+```
+┌────────────────────────────────────────────────────────────┐
+│  Game / Tool code (Goose package importing the engine)     │
+│  Editor mode (Goose + ImGui shim)                          │
+├────────────────────────────────────────────────────────────┤
+│  Engine API surface (Goose package: engine/)               │
+│  ┌──────────┬───────────┬───────────┬──────────────────┐   │
+│  │ Entity   │ Scene     │ Input/    │ Asset pipeline   │   │
+│  │ framework│ streaming │ Actions   │ (glTF, textures) │   │
+│  ├──────────┼───────────┼───────────┼──────────────────┤   │
+│  │ Render   │ Animation │ Physics   │ Camera & sky     │   │
+│  │ (Vulkan) │ (skin/    │ (Jolt C   │ (FP camera,      │   │
+│  │          │  blend)   │  shim)    │  skybox, IBL)    │   │
+│  └──────────┴───────────┴───────────┴──────────────────┘   │
+├────────────────────────────────────────────────────────────┤
+│  Native layer (C/C++, CMake): GLFW · Vulkan loader ·       │
+│  Jolt shim · ImGui/cimgui shim · stb/ktx · gltf parser    │
+└────────────────────────────────────────────────────────────┘
+```
+
+Module responsibilities:
+
+- **R-ARCH-1** The engine shall be structured as a Goose package
+  (`engine/`) with a stable public API, plus a `native/` C/C++ tree built
+  by CMake and linked through Goose's package/sidecar mechanism.
+- **R-ARCH-2** Each subsystem (renderer, physics, animation, input,
+  assets, scene) shall be a separate module with a narrow API; no module
+  may reach into another module's internals.
+- **R-ARCH-3** The engine shall expose a frame callback API so that game
+  code (Goose) drives `update(dt)` per frame while the engine owns the
+  window, swapchain, and timing.
+
+---
+
+## 4. Platform & Window Layer
+
+- **R-PLAT-1** Create and manage the GLFW window: size, resize, min/max
+  size, fullscreen/windowed toggle, title, close request.
+- **R-PLAT-2** Forward all GLFW input events (keyboard, mouse, cursor
+  position, scroll, game controller hot-plug/state) into the engine input
+  system (§10).
+- **R-PLAT-3** Support multiple windows/swapchains in the future; v1 ships
+  one game window plus the editor's viewports rendered into it.
+- **R-PLAT-4** Handle Vulkan surface creation from the GLFW window,
+  swapchain recreation on resize/focus loss, and vsync toggle.
+- **R-PLAT-5** Engine shall start with a sane default: 1280×720, resizable,
+  vsync on, debug validation layers on in debug builds.
+
+---
+
+## 5. Entity Framework & Scene
+
+The engine uses a **flat-data ECS** (entity = integer id, components =
+plain structs, systems = functions over sparse sets). This matches Goose's
+inline, pointer-free data model and keeps everything serializable.
+
+- **R-ENT-1** Entities shall be lightweight ids (generation-checked, so a
+  stale handle is a detectable error, not UB).
+- **R-ENT-2** Components shall be plain data structs registered with the
+  ECS at compile time; the engine ships at minimum: `Transform` (local),
+  `WorldTransform` (cached), `MeshRenderer`, `SkinnedMesh`, `Animation`,
+  `Light`, `Camera`, `RigidBody`, `CharacterController`, `Script`/tag
+  components for game code.
+- **R-ENT-3** A scene shall support parent/child transform hierarchies
+  (entity or scene-node based); world transforms shall be recomputed
+  correctly on hierarchy change, dirty-flag driven.
+- **R-ENT-4** Scenes shall be saveable/loadable to a text or binary scene
+  format (v1: a flat, versioned binary or JSON-like format) including
+  entity ids, components, hierarchy, and asset references (by path +
+  stable id, not raw pointers).
+- **R-ENT-5** The ECS API shall be usable from game Goose code: query,
+  add/remove components, iterate systems, and attach game logic via a
+  registered system callback (see §7 for the scripting model).
+- **R-ENT-6** Prefabs/instantiation: a saved scene fragment shall be
+  instantiable as a template with overrides.
+- **R-ENT-7** Deleting an entity shall invalidate its handles safely and
+  remove all its components and physics proxies.
+
+---
+
+## 6. Physics (Jolt)
+
+- **R-PHY-1** Integrate Jolt Physics 5.x behind a **C shim** (`extern "C"`
+  wrappers over the JoltC-style API, or a purpose-built shim if JoltC's
+  coverage is insufficient). Goose code must never see C++ types.
+- **R-PHY-2** Physics shall run on a **fixed timestep** (default 60 Hz)
+  decoupled from render framerate, with accumulator + interpolation of
+  render transforms to avoid jitter.
+- **R-PHY-3** Support rigid bodies: static, kinematic, and dynamic;
+  box/capsule/sphere/convex-mesh/trimesh shapes; mass and inertia from
+  shape or explicit; damping; friction/restitution per material.
+- **R-PHY-4** Support constraints/joints: hinged, slider, cone,
+  point-to-point, and vehicle-friendly six-dof (v1 minimum: point-to-point
+  and hinge).
+- **R-PHY-5** Character movement shall use Jolt's character controller
+  (kinematic, with slope limit, step offset, auto-step) for the
+  first-person camera body (§11).
+- **R-PHY-6** Ray casts and shape casts shall be exposed (for interaction,
+  camera collision, editor gizmos) returning hit distance, normal, and
+  entity id.
+- **R-PHY-7** Physics bodies shall sync to/from the ECS: a `RigidBody`
+  component maps 1:1 to a Jolt body; transforms are written back to the
+  `Transform` component each physics step.
+- **R-PHY-8** Broadphase settings, body filters/collision layers, and
+  object-vs-object collision enable masks shall be configurable per body.
+- **R-PHY-9** The physics world shall be resettable (clear all bodies) for
+  editor "stop playing" and level restart.
+- **R-PHY-10** Physics stepping shall be deterministic given the same
+  inputs and step order (no dependence on wall-clock time inside Jolt).
+
+---
+
+## 7. Extension Language: Goose as the Game Scripting Layer
+
+Because Goose is a whole-program compiler (Constraint C-2), the engine's
+extension model is **compile-time composition**, not runtime plugins:
+
+- **R-EXT-1** The engine shall be consumable as a Goose package
+  (`import engine from "..."`) exposing: scene/ECS API, asset loading,
+  input/actions, camera control, physics queries, rendering settings, and
+  the frame callback.
+- **R-EXT-2** A game shall be a Goose program that imports the engine,
+  registers its systems/components, and is built with `goose build`
+  against the engine package. The engine's native libs link through the
+  package mechanism.
+- **R-EXT-3** Game code shall attach behavior to entities via registered
+  system callbacks (ECS systems) and/or per-entity component data; no
+  inheritance/vtables are required (matches Goose's ADT-only polymorphism).
+- **R-EXT-4** The engine shall provide a **reload workflow** for iteration:
+  the editor's "Play" mode shall rebuild the game package (or a designated
+  game entry point) and hot-swap the world without restarting the engine
+  process, where Goose tooling allows. Document the limits honestly.
+- **R-EXT-5** All engine↔game boundaries shall use flat Goose values
+  (arrays, structs, slices) — no references crossing into native code or
+  across `thread_fn` queues (Constraint C-3).
+- **R-EXT-6** The engine API shall be documented like the Goose stdlib:
+  every public function with an example, following the style of
+  `docs/stdlib.md`.
+- **R-EXT-7** Optional (v1.1): a small interpreted "game logic" layer is
+  explicitly *not* planned; if hot-reload limits prove painful, revisit
+  with a data-driven behavior tree/component-graph instead.
+
+---
+
+## 8. Assets & Model Loading
+
+- **R-ASSET-1** Import **glTF 2.0** (`.gltf` + external buffers/textures,
+  and binary `.glb`): meshes (positions, normals, tangents, UVs,
+  morph targets if feasible), materials (PBR metallic-roughness),
+  skeletons, skins, and animations.
+- **R-ASSET-2** Texture loading: PNG/JPEG at minimum (via stb), sRGB
+  decode for albedo, linear for data maps; mipmaps generated; optional
+  KTX2/Basis precompressed textures (v1.1).
+- **R-ASSET-3** GPU upload shall use staging buffers + fence synchronization;
+  no per-draw `memcpy` of vertex data.
+- **R-ASSET-4** An **asset registry** shall map logical paths → loaded
+  assets with reference counting, so a mesh/texture/animation is loaded
+  once and shared; assets shall be unloadable when unreferenced (v1:
+  manual unload API + automatic on scene unload).
+- **R-ASSET-5** Model import shall produce engine-native mesh buffers
+  (interleaved or planar vertex formats chosen per use) and a material
+  instance referencing textures; the original glTF stays the source of
+  truth (re-import on change).
+- **R-ASSET-6** Asset pipeline shall support **watch/re-import**: editing a
+  `.glb` on disk and saving shall update the loaded asset in the editor
+  without restart (poll or inotify).
+- **R-ASSET-7** A **material asset** shall be authorable in the editor and
+  saved as a sidecar file (e.g., `.mat`): PBR parameters, texture slots,
+  tiling/offset, and shader permutation selection.
+- **R-ASSET-8** Loading shall be async-capable in the API design (v1 may
+  implement synchronous loading behind the same interface) with progress
+  reporting for editor use.
+
+---
+
+## 9. Renderer (Vulkan)
+
+Forward renderer with a light-list; deferred is a possible v2. HDR pipeline
+end-to-end.
+
+- **R-REN-1** Vulkan setup: instance + physical device selection (with
+  fallback and a `--vulkan-device` override), logical device, queues
+  (graphics/compute/transfer where available), swapchain with HDR
+  (`RGBA16G16B16A16_SRGB`-class format when supported, else RGBA8 +
+  tonemap to LDR), depth attachment, render passes/descriptors per
+  Vulkan 1.2 (or dynamic rendering if cleaner).
+- **R-REN-2** Frame graph: the engine shall own a simple render-graph
+  abstraction (passes with declared inputs/outputs, automatic barrier
+  inference or explicit barriers) ordering: depth prepass (optional) →
+  shadow passes → opaque PBR → skybox → transparent → post → UI/editor.
+- **R-REN-3** **PBR shading**: metallic-roughness workflow,
+  Cook-Torrance GGX specular + Lambert/energy-conserving diffuse, albedo /
+  metallic-roughness / normal (with tangent-space or octahedral
+  fallback) / emissive / occlusion textures, sRGB-correct blending,
+  per-material constants.
+- **R-REN-4** **Image-based lighting** (v1 minimum): diffuse + specular IBL
+  from a prefiltered environment (either shipped prefiltered cubemaps or a
+  runtime prefilter pass); roughness-based LOD selection; optional
+  BRDF LUT. This doubles as the skybox lighting source.
+- **R-REN-5** **Lights**: directional (sun) with configurable color/intensity;
+  point and spot lights with range/attenuation, color, intensity, and
+  cast-shadow flags; lights culled per-view via a light list (tiled or
+  clustered forward; v1 may use a simple per-object light list +
+  forward+ style for the sun).
+- **R-REN-6** **Shadows**: directional shadow map(s) — cascaded shadow maps
+  preferred, minimum one 2048² map fitting the view; PCF or PCSS filtering;
+  bias/slope-scale controls; point/spot shadows via cube/omni maps for a
+  configurable light budget (v1: point shadows optional, spot shadows
+  expected).
+- **R-REN-7** **Post-processing**: HDR → tonemapping (ACES or equivalent,
+  selectable), exposure adaptation (optional v1.1), FXAA or TAA (v1: FXAA
+  minimum), optional vignette/color-grading hooks.
+- **R-REN-8** **Skybox**: see §12.
+- **R-REN-9** Debug/inspector rendering: wireframe overlay, bounds
+  (AABB/sphere) draw, light/frustum gizmos, depth prepass visualization,
+  statistics overlay (draw calls, triangles, ms/frame, GPU timing via
+  timestamps where available).
+- **R-REN-10** Shader pipeline: shaders authored in GLSL → SPIR-V at build
+  time (glslc), compiled into the package; pipeline cache persisted;
+  specialization constants or permutations for material features
+  (normals on/off, shadows, skinning, IBL).
+- **R-REN-11** Memory: allocators via Vulkan memory allocation with
+  device-local/host-visible selection per usage; no per-frame allocation
+  churn in steady state (frame-scope arenas/pools).
+- **R-REN-12** The renderer shall run identically under the editor and in
+  a packaged game (editor adds gizmo/overlay passes only).
+
+---
+
+## 10. Input & Bindable Actions
+
+- **R-INP-1** Raw input shall arrive from GLFW (keys, mouse buttons,
+  cursor delta/position, scroll, gamepad via GLFW joystick API) and be
+  normalized into engine events.
+- **R-INP-2** **Actions**: game code and the editor bind *actions*
+  (semantic names, e.g. `move_forward`, `jump`, `fire`, `flashlight`) to
+  raw inputs. Actions report state (pressed/released/held) and per-frame
+  value (axis-like, e.g. mouse look delta, analog trigger).
+- **R-INP-3** **Rebinding**: users shall rebind any action at runtime from
+  the editor or an in-game menu; bindings persist to a config file
+  (versioned, human-readable) per profile; "reset to defaults" supported.
+- **R-INP-4** **Action contexts/mapping sets**: input shall be grouped
+  (e.g. `game`, `editor`, `vehicle`) so the same physical key can mean
+  different things per context, with context stack semantics.
+- **R-INP-5** Mouse capture modes: captured (FPS look, cursor hidden,
+  relative motion) vs. free (editor UI), switched by an action.
+- **R-INP-6** Gamepad support: standard mapping (Xbox-style), deadzones,
+  vibration hooks (pass-through to GLFW/Jolt-agnostic), hot-plug events.
+- **R-INP-7** Input shall be queryable by systems deterministically
+  (same-frame consistency: one input snapshot per frame).
+
+---
+
+## 11. Camera & First-Person Controller
+
+- **R-CAM-1** A `Camera` component shall define projection (perspective
+  with fov/near/far, ortho option), view transform, and render flags
+  (main/scene/editor-viewport tags).
+- **R-CAM-2** **First-person camera**: WASD (+modifier sprint/crouch)
+  movement relative to yaw, mouse-look yaw/pitch with clamped pitch,
+  configurable sensitivity, invert-Y, FOV; movement driven either by a
+  kinematic rigid body via the Jolt character controller (R-PHY-5) or a
+  built-in fallback controller with simple AABB collision against the
+  scene.
+- **R-CAM-3** Camera shall support: gravity/jump toggle, fly/no-clip mode
+  (editor default), and smooth follow modes (for third-person later).
+- **R-CAM-4** Multiple cameras shall be renderable simultaneously
+  (editor viewport + scene view + picture-in-picture), each with its own
+  view/projection and render-target setup.
+- **R-CAM-5** Camera shake/impulse hooks (API-level; effects authored in
+  game code) — v1 API surface only.
+
+---
+
+## 12. Skybox & Atmosphere
+
+- **R-SKY-1** Skybox from an equirectangular or cubemap texture (HDR
+  preferred, e.g. `.hdr`/`.ktx2`), rendered as a background pass with
+  depth-write off, sampled with the same IBL chain as lighting (R-REN-4)
+  so reflections match the sky.
+- **R-SKY-2** Sky parameters exposed: rotation, intensity/exposure,
+  blur-for-reflections amount.
+- **R-SKY-3** (Stretch) Procedural sky (Preetham/Hosek-style or a
+  physically-based atmosphere) generating both the visible sky and the
+  IBL source at runtime; day/night cycle hook (sun direction drives
+  directional light + sky).
+- **R-SKY-4** Fog options: exponential height fog with color tied to sky,
+  applied in the PBR shader (v1 minimum: distance fog).
+
+---
+
+## 13. Animation
+
+- **R-ANIM-1** Import glTF skeletal animation: joints, inverse bind
+  matrices, keyframe tracks (translation/rotation/scale, quaternion
+  slerp), and morph target animation tracks.
+- **R-ANIM-2** **GPU skinning**: skinning computed in the vertex shader
+  from a bone palette uniform/storage buffer; support ≥ 64 bones per
+  mesh (palette sized per draw or per material group).
+- **R-ANIM-3** Animation playback: play/pause/stop, speed, loop modes,
+  start/end times, additive playback (v1.1), and event/notification
+  callbacks at keyframe boundaries or named markers (for footsteps,
+  attacks) surfaced to game code.
+- **R-ANIM-4** **Blending**: crossfade between any two clips over a
+  configurable duration; layered upper/lower body masks (v1.1);
+  animation-driven bone offsets applied on top of the skeleton.
+- **R-ANIM-5** **State machine**: clips organized into states with
+  transitions (conditions on normalized speed/time/event, blend in/out,
+  immediate vs. blended); editable in the editor; runnable from game
+  code.
+- **R-ANIM-6** Skeleton sharing: multiple meshes may share one skeleton;
+  instances of the same animated mesh shall not duplicate GPU buffers.
+- **R-ANIM-7** CPU evaluation option for physics-driven or editor-preview
+  use (e.g., evaluating a pose without GPU) — API-level, v1 may limit to
+  editor preview.
+- **R-ANIM-8** IK: v1 out of scope; the API (bone target constraints) may
+  be stubbed for v1.1 (two-bone IK for feet/arms is the expected first
+  step).
+
+---
+
+## 14. Editor (ImGui)
+
+The editor is a **mode of the engine**, built on Dear ImGui (docking
+branch) with its Vulkan + GLFW backends, accessed through a C shim
+(cimgui or equivalent). It shares the runtime renderer (R-REN-12).
+
+- **R-EDIT-1** **Multi-viewport layout**: docking windows with a 3D scene
+  viewport (the game camera or a free camera), hierarchy panel, inspector
+  panel, content browser, stats/profiler overlay, and console/log panel;
+  layout saved/restored per user.
+- **R-EDIT-2** **Scene viewport**: render the scene with the active camera
+  or a free-fly editor camera; overlay gizmos: transform gizmo
+  (translate/rotate/scale with snap), selection outline, light/frustum
+  and collider shapes, grid with configurable size/spacing; orbit/pan/zoom
+  navigation; pick entity by click (ray cast against bounds/meshes).
+- **R-EDIT-3** **Hierarchy panel**: tree view of the scene (entities with
+  names, parent/child), create/delete/rename entities, drag to reparent,
+  search/filter, visibility and lock toggles.
+- **R-EDIT-4** **Inspector panel**: edit any component of the selected
+  entity with typed widgets (numbers with drag+clamp, vectors, colors,
+  asset pickers for meshes/textures/animations/materials, enums,
+  checkboxes); changes apply live to the running scene; multi-select
+  shows shared components.
+- **R-EDIT-5** **Asset browser**: browse the project's asset directory,
+  preview meshes (turntable render) and textures, drag assets into the
+  scene/inspector, re-import on change (R-ASSET-6), show dependencies
+  (which scenes/materials use an asset).
+- **R-EDIT-6** **Play modes**: Play (run game logic + physics in the
+  current scene), Pause, Stop (restore pre-play state); play-mode edits
+  are discarded or committed per user choice.
+- **R-EDIT-7** **Material editor**: edit PBR material parameters and
+  texture assignments with live preview on a sphere/plane; save to
+  `.mat` (R-ASSET-7).
+- **R-EDIT-8** **Animation preview**: select an animated mesh, preview
+  clips in a viewport with scrubbing, speed, and loop controls; edit
+  state-machine graphs (v1.1 may ship a simplified linear list first).
+- **R-EDIT-9** **Physics debug draw**: render Jolt body shapes, contacts,
+  and constraints in the viewport (toggle).
+- **R-EDIT-10** **Profiler/stats**: CPU frame time breakdown per engine
+  system, GPU timestamp query results, draw call/triangle counts, memory
+  estimates; history graph over time.
+- **R-EDIT-11** **Console/log**: engine and game log messages with levels,
+  filter, source location (file:line from Goose where available), and
+  assertion/crash capture with stack if the platform allows.
+- **R-EDIT-12** **Keybindings panel**: rebind actions (R-INP-3) with
+  capture-next-input UX and conflict detection.
+- **R-EDIT-13** Editor state (open scenes, selection, camera, layout,
+  bindings) persists across sessions in a user config directory.
+- **R-EDIT-14** The editor shall be compilable *out* of a shipping game
+  build (feature flag), leaving only the runtime.
+
+---
+
+## 15. Game Loop & Engine Services
+
+- **R-LOOP-1** Fixed-timestep engine loop: physics at fixed 60 Hz
+  (configurable), rendering at display rate with interpolation; game
+  logic callback once per rendered frame with `dt`, plus a fixed-step
+  callback for deterministic gameplay if desired.
+- **R-LOOP-2** Time services: game time (scaled by time-scale slider /
+  slow-motion hook), unscaled time, frame counter; pause stops game time
+  but keeps editor/render time running.
+- **R-LOOP-3** A **signal/event bus** (typed, flat events) for decoupled
+  communication: entity spawned/destroyed, animation event, physics
+  contact, input action fired, asset loaded/failed.
+- **R-LOOP-4** Logging with levels, categories, and file sink; crash-safe
+  flush.
+- **R-LOOP-5** Configuration system: typed key/value config with layered
+  sources (defaults → file → command line), used for bindings, graphics
+  settings, and physics settings; hot-reload of config where safe.
+- **R-LOOP-6** Command-line parsing for the engine/game binary
+  (`--window-size`, `--vsync`, `--vulkan-device`, `--scene`, `--exec`
+  script hooks for headless/CI runs where feasible).
+
+---
+
+## 16. Non-Functional Requirements
+
+- **R-NF-1 Performance**: 60 FPS at 1080p on a mid-range discrete GPU
+  (~RTX 3060-class) for a reference scene: ≤ 200 skinned characters,
+  ≤ 2M triangles, 8 shadow-casting lights, full PBR + IBL + shadows.
+- **R-NF-2 Memory**: reference scene fits in ≤ 2 GB GPU memory; engine
+  steady-state allocations avoid per-frame churn (R-REN-11).
+- **R-NF-3 Safety**: memory safety per Goose (no `unsafe` in engine code);
+  native shim code shall build with `-Wall -Werror` in CI and pass
+  ASan/UBSan jobs; Vulkan validation layers clean in debug.
+- **R-NF-4 Determinism**: same inputs + same fixed steps → same physics
+  state (R-PHY-10); render output may vary with GPU.
+- **R-NF-5 Portability**: Linux (primary, glibc ≥ 2.35 / Vulkan 1.2
+  driver), Windows 10+ (best effort), macOS (best effort, Metal via
+  MoltenVK acceptable). CI on Linux at minimum.
+- **R-NF-6 Build**: one `cmake --preset` + `goose build` workflow; fresh
+  clone builds in ≤ 10 minutes on a 4-core machine; no manual dependency
+  hunting (deps vendored or fetched by CMake/Goose packages).
+- **R-NF-7 Documentation**: every public API documented with examples
+  (Goose stdlib style); an architecture doc per subsystem; a tutorial
+  "build your first game" guide.
+- **R-NF-8 Testing**: unit tests for ECS, math, scene serialization,
+  asset registry, action system; integration test that boots the engine
+  headless-ish (offscreen or dummy surface) and renders a frame; smoke
+  test loading the reference scene and stepping physics 600 steps.
+
+---
+
+## 17. Milestones
+
+| # | Milestone | Deliverable | Key requirements |
+|---|-----------|-------------|------------------|
+| M0 | Skeleton | GLFW window + Vulkan swapchain + triangle + frame loop | R-PLAT-1..5, R-REN-1, R-LOOP-1 |
+| M1 | Look at something | glTF loader, PBR material, first-person camera, skybox, IBL | R-ASSET-1..5, R-REN-3/4/8, R-CAM-1/2 |
+| M2 | Light it | Directional + point/spot lights, shadow maps, tonemap/FXAA | R-REN-5/6/7 |
+| M3 | Bring it to life | Skeletal animation, GPU skinning, blending, state machine | R-ANIM-1..6 |
+| M4 | Make it solid | Jolt C shim, rigid bodies, character controller, sync | R-PHY-1..9 |
+| M5 | Make it a game | ECS polish, scenes save/load, actions + rebinding, event bus | R-ENT-1..7, R-INP-1..7, R-LOOP-2..6 |
+| M6 | Make it editable | ImGui editor: viewports, hierarchy, inspector, gizmos, play modes | R-EDIT-1..6, R-EDIT-9..13 |
+| M7 | Make it yours | Engine-as-package API freeze, sample game, docs, CI | R-EXT-1..6, R-NF-* |
+
+Each milestone ends with a runnable demo scene and its tests green.
+
+---
+
+## 18. Risks & Open Questions
+
+1. **JoltC coverage is "work in progress"** (Jolt 5.6.0 snapshot). If its
+   API surface is insufficient (constraints, character controller,
+   filters), we write our own `extern "C"` shim over Jolt directly.
+   Decision point: spike in M4 week 1. *Mitigation:* physics behind a
+   thin engine-side interface so the shim can change.
+2. **Goose whole-program compilation vs. "extension language"
+   expectations.** No runtime loading of game code; iteration = rebuild.
+   R-EXT-4's hot-swap workflow needs a spike early (M5); if Goose
+   tooling can't support it, fall back to fast full rebuilds + editor
+   restart, and document.
+3. **ImGui in Goose**: cimgui exists but is a large generated surface; a
+   hand-rolled shim covering only the widgets the editor needs may be
+   leaner and safer. Decide in M6 by prototyping both.
+4. **Goose threading model**: `thread_fn` workers are separate programs
+   with queue communication — a Bevy-style parallel job system inside the
+   engine is not directly expressible. Renderer stays single-threaded
+   command recording in v1; revisit if profiling demands it (native-side
+   threads behind the shim are allowed but add complexity).
+5. **Recursion limits**: recursive systems (scene hierarchy walks,
+   glTF node trees) must be written iteratively or with pools per Goose
+   rules; asset parsers should be designed for this up front.
+6. **Variable-size arrays can't be indexed** in Goose — ECS component
+   storage and asset buffers must use fixed-size elements or keep
+   reference-index arrays (R-ENT-2, §5 design note).
+7. **glTF parsing**: no Goose glTF library exists yet; plan a C shim
+   (cgltf or tinygltf) or port a minimal parser to Goose in M1.
+8. **KTX2/mip/streaming** are deferred; v1 loads whole assets into VRAM.
+
+---
+
+## 19. References (researched 2026-12-10)
+
+- Goose language: <https://aardappel.github.io/goose/> — tutorial (C
+  interop via `extern fn`, packages, threads, limitations), README
+  (build-from-source, prebuilt releases v2026.6), packages docs.
+- Jolt Physics: <https://github.com/jrouwe/JoltPhysics> — C++ only;
+  Godot Jolt / Horizon-style usage patterns.
+- JoltC (C wrapper for Jolt 5.6.0):
+  <https://github.com/SecondHalfGames/JoltC> — Apache-2.0/MIT, WIP
+  coverage, opaque-handle design, RefTarget AddRef/Release discipline.
+- Dear ImGui: <https://github.com/ocornut/imgui> — Vulkan + GLFW
+  backends, docking branch; bindings wiki for non-C++ languages.
+- Engine architecture survey: Godot 4 asset pipeline docs, Bevy ECS +
+  render graph, Nau Engine internals (ECS, render graph, scripting,
+  animation, physics module breakdown), kateusz/GameEngine scene
+  render pipeline (pass ordering: lights → directional shadow → opaque →
+  post).
