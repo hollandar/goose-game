@@ -47,9 +47,28 @@ endif()
 # versioned file (linking a full-path shared lib is fine). On Windows the
 # Vulkan SDK's import library is vulkan-1.lib, so that name is a candidate
 # too (harmless elsewhere — no vulkan-1 import lib exists on Linux/macOS).
-find_library(ENGINE_VULKAN_LIB NAMES vulkan vulkan-1)
+# The Windows SDK installs to C:\VulkanSDK\<version> (or sets $VULKAN_SDK)
+# — neither is on CMake's default prefix path, so hint both explicitly.
+# Glob matches are reversed so the newest SDK version is preferred.
+if(WIN32)
+  set(ENGINE_VULKAN_SDK_HINTS)
+  if(DEFINED ENV{VULKAN_SDK})
+    list(APPEND ENGINE_VULKAN_SDK_HINTS "$ENV{VULKAN_SDK}/Lib")
+  endif()
+  file(GLOB ENGINE_VULKAN_SDK_DIRS LIST_DIRECTORIES TRUE "C:/VulkanSDK/*")
+  list(REVERSE ENGINE_VULKAN_SDK_DIRS)
+  foreach(_sdk_dir IN LISTS ENGINE_VULKAN_SDK_DIRS)
+    list(APPEND ENGINE_VULKAN_SDK_HINTS "${_sdk_dir}/Lib")
+  endforeach()
+endif()
+find_library(ENGINE_VULKAN_LIB NAMES vulkan vulkan-1
+  HINTS ${ENGINE_VULKAN_SDK_HINTS})
 if(NOT ENGINE_VULKAN_LIB)
   find_file(ENGINE_VULKAN_LIB NAMES libvulkan.so.1)
+endif()
+if(ENGINE_VULKAN_LIB)
+  # Which loader got linked (sign-off evidence: SDK vs driver vs system).
+  message(STATUS "Vulkan loader: ${ENGINE_VULKAN_LIB}")
 endif()
 
 # --- GLFW ---------------------------------------------------------------------
