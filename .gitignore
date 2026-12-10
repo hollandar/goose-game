@@ -1,0 +1,13 @@
+# Build directories
+build/
+cmake-build-*/
+
+# Goose-built executables land beside their root file
+examples/*/game
+
+# Generated shader artifacts (regenerate: python3 tools/build_shaders.py)
+shaders/spv/
+
+# Local/editor state
+.cache/
+*.user

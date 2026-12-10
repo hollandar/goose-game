@@ -1,0 +1,6 @@
+// The engine package's native part: one CMake project (CMakeLists.txt at
+// the package root) whose target engine_native bundles every shim — GLFW,
+// Vulkan, Jolt, ImGui, Slang, cgltf/stb (DESIGN.md §6). Engine calls
+// belong on the main thread: window, Vulkan submission, physics stepping.
+cmake_target = "engine_native";
+main_thread_only = true;
