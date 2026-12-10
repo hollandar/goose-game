@@ -166,3 +166,213 @@ fn log(prefix: const u8[:], reason: const u8[:]) {
     format(line, "render: ", prefix, reason, "\n");
     write_stderr(line);
 }
+
+// === Surface & swapchain (M0-T7) ================================================
+//
+// Window + headless surfaces and the swapchain lifecycle: create/recreate,
+// acquire/present with the per-frame semaphore cycle (present's empty
+// submit consumes the acquire signal and produces the present signal;
+// M0-T8 swaps in the real command buffers), out-of-date handling. Same
+// graceful conventions as the device layer: handles are 0 on failure, the
+// reason lands in error (also logged to stderr) — games check, they don't
+// trap.
+//
+// Window surfaces need the GLFW+Vulkan build (window_surface_supported());
+// the headless surface (VK_EXT_headless_surface) needs a loader/ICD that
+// exposes it. Both degrade gracefully elsewhere.
+
+// acquire/present result codes (mirror eng_vk.h / eng_window.h's class
+// space; negative = failure, >= 0 from acquire = image index).
+const ERR_BAD_ARG: i32 = -2;
+const ERR_OUT_OF_DATE: i32 = -7; // swapchain no longer matches the surface
+const ERR_VK_CALL: i32 = -8;     // a vk* call failed (detail in last_error)
+
+extern fn eng_vk_window_surface_supported() -> i32 = "eng_vk_window_surface_supported";
+extern fn eng_vk_surface_create(instance: u64, window: u64) -> u64 = "eng_vk_surface_create";
+extern fn eng_vk_headless_surface_create(instance: u64) -> u64 = "eng_vk_headless_surface_create";
+extern fn eng_vk_surface_destroy(surface: u64) = "eng_vk_surface_destroy";
+extern fn eng_vk_swapchain_create(instance: u64, surface: u64, device: u64, width: i32, height: i32) -> u64 = "eng_vk_swapchain_create";
+extern fn eng_vk_swapchain_destroy(swapchain: u64) = "eng_vk_swapchain_destroy";
+extern fn eng_vk_swapchain_recreate(swapchain: u64, width: i32, height: i32) -> i32 = "eng_vk_swapchain_recreate";
+extern fn eng_vk_swapchain_acquire(swapchain: u64, timeout_ns: i64) -> i64 = "eng_vk_swapchain_acquire";
+extern fn eng_vk_swapchain_present(swapchain: u64, image_index: i64) -> i32 = "eng_vk_swapchain_present";
+extern fn eng_vk_swapchain_info(swapchain: u64, out: SwapchainInfo&) -> i32 = "eng_vk_swapchain_info";
+
+// Mirror of C's EngVkSwapchainInfo: flat 4-byte fields, matching order
+// (DESIGN.md §6.3); filled through the T& out-param.
+struct SwapchainInfo {
+    width: i32,
+    height: i32,
+    image_count: i32,
+    format: i32,       // VkFormat of the surface images
+    color_space: i32,  // VkColorSpaceKHR
+    present_mode: i32, // VK_PRESENT_MODE_* (MAILBOX preferred, FIFO fallback)
+    suboptimal: i32,   // last acquire/present reported VK_SUBOPTIMAL_KHR
+}
+
+// A swapchain: handle + cached info + error (same conventions as
+// VkDevice). Destroy before the device it was created on.
+struct Swapchain {
+    surface: u64,      // surface it lives on (0 = creation failed)
+    handle: u64,       // 0 = creation failed (see error)
+    width: i32,
+    height: i32,
+    image_count: i32,
+    format: i32,
+    color_space: i32,
+    present_mode: i32,
+    error: u8[>..],    // "" on success; the failure reason otherwise
+}
+
+/// 1 -> true when window-surface creation is compiled in (GLFW + Vulkan
+/// loader both present); the headless stub window build and loader-less
+/// machines get false. Gate surface_from_window on this.
+/// Example:
+///     if render::window_surface_supported() { ... }
+fn window_surface_supported() -> bool {
+    return eng_vk_window_surface_supported() == 1;
+}
+
+/// Surface from a platform window handle (platform::Window.handle). The
+/// window must have been created BEFORE render::init (GLFW's required
+/// instance extensions are enabled at instance creation). 0 = failure
+/// (reason logged); last_error() carries the message.
+/// Example:
+///     var s = render::surface_from_window(d, w.handle);
+fn surface_from_window(d: VkDevice&, window: u64) -> u64 {
+    if d.instance == 0 { return 0; }
+    let s = eng_vk_surface_create(d.instance, window);
+    if s == 0 { log("surface creation failed", last_error()); }
+    return s;
+}
+
+/// Offscreen surface via VK_EXT_headless_surface — no window system
+/// needed (CI's headless variant). 0 = failure (extension/loader absent;
+/// reason logged).
+/// Example:
+///     var s = render::headless_surface(d);
+fn headless_surface(d: VkDevice&) -> u64 {
+    if d.instance == 0 { return 0; }
+    let s = eng_vk_headless_surface_create(d.instance);
+    if s == 0 { log("headless surface creation failed", last_error()); }
+    return s;
+}
+
+/// Destroy a surface (window or headless). Invalid handle: safe no-op.
+/// Teardown order: swapchains first, then surfaces, then devices, then
+/// instances (the shim cascades on instance destroy regardless).
+fn surface_destroy(surface: u64) {
+    eng_vk_surface_destroy(surface);
+}
+
+/// Create a swapchain on (d, surface) with the desired extent (clamped to
+/// the surface's capabilities; format preference HDR -> RGBA8, sRGB color
+/// space preferred). handle == 0 on failure: error set + logged, same
+/// graceful convention as init().
+/// Example:
+///     var sc = render::swapchain_create(d, s, 1280, 720);
+///     if sc.handle == 0 { print("no swapchain: ", sc.error); }
+fn swapchain_create(d: VkDevice&, surface: u64, width: i32, height: i32) -> Swapchain {
+    var sc = Swapchain {
+        surface: surface, handle: 0, width: 0, height: 0, image_count: 0,
+        format: 0, color_space: 0, present_mode: 0, error: [],
+    };
+    sc.handle = eng_vk_swapchain_create(d.instance, surface, d.handle, width, height);
+    if sc.handle == 0 {
+        sc.error = last_error();
+        log("swapchain creation failed", sc.error);
+        return sc;
+    }
+    var info = SwapchainInfo {
+        width: 0, height: 0, image_count: 0, format: 0, color_space: 0,
+        present_mode: 0, suboptimal: 0,
+    };
+    if eng_vk_swapchain_info(sc.handle, info) == 0 {
+        sc.width = info.width;
+        sc.height = info.height;
+        sc.image_count = info.image_count;
+        sc.format = info.format;
+        sc.color_space = info.color_space;
+        sc.present_mode = info.present_mode;
+    }
+    return sc;
+}
+
+/// Recreate in place (same handle) at a new extent — the resize /
+/// out-of-date path. false + error set on failure (reason logged);
+/// updates the cached info on success.
+/// Example:
+///     render::recreate(sc, fw, fh);
+fn recreate(sc: Swapchain&, width: i32, height: i32) -> bool {
+    if sc.handle == 0 { return false; }
+    let r = eng_vk_swapchain_recreate(sc.handle, width, height);
+    if r != 0 {
+        sc.error = last_error();
+        log("swapchain recreate failed", sc.error);
+        return false;
+    }
+    var info = SwapchainInfo {
+        width: 0, height: 0, image_count: 0, format: 0, color_space: 0,
+        present_mode: 0, suboptimal: 0,
+    };
+    if eng_vk_swapchain_info(sc.handle, info) == 0 {
+        sc.width = info.width;
+        sc.height = info.height;
+        sc.image_count = info.image_count;
+        sc.format = info.format;
+        sc.color_space = info.color_space;
+        sc.present_mode = info.present_mode;
+    }
+    return true;
+}
+
+/// Acquire the next image: >= 0 image index, ERR_OUT_OF_DATE when the
+/// swapchain no longer matches the surface (recreate and retry), another
+/// negative code on failure (detail in last_error; SUBOPTIMAL still yields
+/// a valid index — see info()'s suboptimal). timeout_ns < 0 = infinite.
+/// Not logged: OUT_OF_DATE is control flow, and callers already see the
+/// code.
+/// Example:
+///     let idx = render::acquire(sc, -1);
+///     if idx == render::ERR_OUT_OF_DATE { render::recreate(sc, fw, fh); }
+fn acquire(sc: Swapchain&, timeout_ns: i64) -> i64 {
+    if sc.handle == 0 { return ERR_BAD_ARG; } // i32 widens to i64 implicitly
+    return eng_vk_swapchain_acquire(sc.handle, timeout_ns);
+}
+
+/// Present one acquired image. ENG_OK / ERR_OUT_OF_DATE (recreate) /
+/// ERR_BAD_ARG / other negative codes. The per-frame sync (empty submit
+/// wiring the acquire -> present semaphores) happens inside the shim;
+/// M0-T8 inserts the real command buffers there.
+/// Example:
+///     render::present(sc, idx);
+fn present(sc: Swapchain&, image_index: i64) -> i32 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_vk_swapchain_present(sc.handle, image_index);
+}
+
+/// Current swapchain info from the shim (zeroed when the handle is
+/// invalid). The frame loop compares width/height against the window's
+/// framebuffer size to decide recreation (M0-T8).
+/// Example:
+///     var info = render::info(sc);
+fn info(sc: Swapchain&) -> SwapchainInfo {
+    var out = SwapchainInfo {
+        width: 0, height: 0, image_count: 0, format: 0, color_space: 0,
+        present_mode: 0, suboptimal: 0,
+    };
+    if sc.handle == 0 { return out; }
+    eng_vk_swapchain_info(sc.handle, out);
+    return out;
+}
+
+/// Destroy the swapchain and invalidate the handle; destroying twice is
+/// safe. Destroy it BEFORE the surface/device it lives on.
+/// Example:
+///     render::swapchain_destroy(sc);
+fn swapchain_destroy(sc: Swapchain&) {
+    if sc.handle != 0 {
+        eng_vk_swapchain_destroy(sc.handle);
+        sc.handle = 0;
+    }
+}

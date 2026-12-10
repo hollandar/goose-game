@@ -1,4 +1,4 @@
-// Engine Vulkan device shim — M0-T6 (PLAN.md; R-REN-1, R-PLAT-4).
+// Engine Vulkan device shim — M0-T6/T7 (PLAN.md; R-REN-1, R-PLAT-4).
 //
 // Two compile modes (CMakeLists.txt picks):
 //   * ENGINE_HAS_VULKAN — the Vulkan loader (libvulkan) was found at
@@ -7,6 +7,10 @@
 //     (ENG_ERR_NO_VULKAN + eng_last_error message), so programs and tests
 //     link and run on machines without a Vulkan runtime. Same
 //     machine-independence pattern as the headless window stub.
+//
+// On top of that, ENGINE_GLFW_VK (loader AND the GLFW target present)
+// adds window surfaces via glfwCreateWindowSurface (M0-T7). Headless
+// surfaces (VK_EXT_headless_surface) only need the loader.
 //
 // Main-thread only (engine.build sidecar), like every shim here.
 #include "eng_vk.h"
@@ -18,9 +22,23 @@
 #include <vulkan/vulkan.h>
 #endif
 
+// GLFW's Vulkan integration (M0-T7): glfw3.h must see GLFW_INCLUDE_VULKAN
+// before it pulls in the Vulkan types; eng_window_glfw.c compiles with
+// GLFW_INCLUDE_NONE, this TU with the Vulkan flavor (per-TU defines).
+// NOTE: GLFW 3.5.1's default-GL include branch does NOT check
+// GLFW_INCLUDE_VULKAN — both defines are required to keep GL/gl.h out
+// (verified against the pinned 3.5.1 header).
+#if defined(ENGINE_HAS_VULKAN) && defined(ENGINE_GLFW_VK)
+#define GLFW_INCLUDE_VULKAN
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+#endif
+
 #define ENG_VK_MAX_INSTANCES 4
 #define ENG_VK_MAX_DEVICES   4
 #define ENG_VK_MAX_PHYS      16 // physical devices probed per selection
+#define ENG_VK_MAX_SURFACES  4
+#define ENG_VK_MAX_SWAPCHAINS 8
 
 // --- tables (1-based handles; 0 = invalid) --------------------------------------
 
@@ -31,6 +49,7 @@ typedef struct EngVkInstance {
     int32_t validation;      // as requested at create
     int32_t messenger;       // debug messenger active
     int32_t error_count;     // messenger errors so far (validation gate)
+    int32_t headless_ext;    // VK_EXT_headless_surface enabled at create
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger;
     VkDebugUtilsMessengerEXT messenger_ext;
 #endif
@@ -38,6 +57,7 @@ typedef struct EngVkInstance {
 
 typedef struct EngVkDevice {
     int32_t used;
+    uint64_t inst_handle;    // owning instance (cascade on instance destroy)
 #ifdef ENGINE_HAS_VULKAN
     VkDevice dev;
     VkPhysicalDevice pd;     // the selected physical device
@@ -46,8 +66,38 @@ typedef struct EngVkDevice {
 #endif
 } EngVkDevice;
 
-static EngVkInstance g_inst[ENG_VK_MAX_INSTANCES];
-static EngVkDevice   g_dev[ENG_VK_MAX_DEVICES];
+// M0-T7: surfaces and swapchains. Both tables cascade-destroy with their
+// instance (vkDestroyInstance with live objects is a validation error).
+typedef struct EngVkSurface {
+    int32_t used;
+    uint64_t inst_handle;
+#ifdef ENGINE_HAS_VULKAN
+    VkSurfaceKHR surf;
+    int32_t headless;        // 1 = VK_EXT_headless_surface (no window)
+#endif
+} EngVkSurface;
+
+typedef struct EngVkSwapchain {
+    int32_t used;
+    uint64_t inst_handle;
+#ifdef ENGINE_HAS_VULKAN
+    VkSwapchainKHR sc;
+    VkDevice dev;            // owning logical device (destroy order)
+    VkQueue queue;           // graphics queue (present target)
+    VkSurfaceKHR surf;       // for recreate (extent/format re-query)
+    VkPhysicalDevice pd;
+    int32_t graphics_family;
+    VkSemaphore acquire_sem; // acquire -> empty submit -> present
+    VkSemaphore present_sem;
+    EngVkSwapchainInfo info; // last-known flat state (extent, format, ...)
+    int32_t suboptimal;      // last acquire/present said SUBOPTIMAL
+#endif
+} EngVkSwapchain;
+
+static EngVkInstance   g_inst[ENG_VK_MAX_INSTANCES];
+static EngVkDevice     g_dev[ENG_VK_MAX_DEVICES];
+static EngVkSurface    g_surf[ENG_VK_MAX_SURFACES];
+static EngVkSwapchain  g_sc[ENG_VK_MAX_SWAPCHAINS];
 
 #ifdef ENGINE_HAS_VULKAN
 
@@ -61,6 +111,18 @@ static EngVkDevice* eng_vk_find_dev(uint64_t handle) {
     if (handle == 0 || handle > ENG_VK_MAX_DEVICES) return NULL;
     EngVkDevice* vd = &g_dev[handle - 1];
     return vd->used ? vd : NULL;
+}
+
+static EngVkSurface* eng_vk_find_surf(uint64_t handle) {
+    if (handle == 0 || handle > ENG_VK_MAX_SURFACES) return NULL;
+    EngVkSurface* vs = &g_surf[handle - 1];
+    return vs->used ? vs : NULL;
+}
+
+static EngVkSwapchain* eng_vk_find_sc(uint64_t handle) {
+    if (handle == 0 || handle > ENG_VK_MAX_SWAPCHAINS) return NULL;
+    EngVkSwapchain* vs = &g_sc[handle - 1];
+    return vs->used ? vs : NULL;
 }
 
 // --- Vulkan-side helpers ---------------------------------------------------------
@@ -169,20 +231,50 @@ uint64_t eng_vk_instance_create(int32_t validation) {
 
     // Validation is best-effort: missing layer or extension degrades to a
     // note on stderr, never a failure (CI images vary).
-    const char* layers[1] = { "VK_LAYER_KHRONOS_validation" };
-    const char* exts[1]   = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME };
-    uint32_t layer_count = 0, ext_count = 0;
-    if (validation) {
-        int layer_ok = eng_vk_has_instance_layer(layers[0]);
-        int ext_ok = eng_vk_has_instance_extension(exts[0]);
-        if (layer_ok) layer_count = 1;
-        if (ext_ok) ext_count = 1;
-        if (!layer_ok || !ext_ok) {
-            fprintf(stderr,
-                "[vulkan] validation requested but %s — continuing without it\n",
-                !layer_ok ? "layer VK_LAYER_KHRONOS_validation is absent"
-                          : "extension VK_EXT_debug_utils is absent");
+    //
+    // Extension list (M0-T7): VK_EXT_debug_utils when validation is asked
+    // for and available; the GLFW-required platform surface extensions
+    // (glfwGetRequiredInstanceExtensions — always includes VK_KHR_surface;
+    // needed by glfwCreateWindowSurface, so the window must be created
+    // before this call for GLFW to have probed its platform); and
+    // VK_EXT_headless_surface for offscreen surfaces when the loader
+    // exposes it.
+    const char* exts[8];
+    uint32_t ext_count = 0;
+    int debug_ext_on = 0;
+    if (validation && eng_vk_has_instance_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+        exts[ext_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+        debug_ext_on = 1;
+    } else if (validation) {
+        fprintf(stderr,
+            "[vulkan] validation requested but extension VK_EXT_debug_utils "
+            "is absent — continuing without it\n");
+    }
+#if defined(ENGINE_GLFW_VK)
+    {
+        uint32_t glfw_count = 0;
+        const char** glfw_exts = glfwGetRequiredInstanceExtensions(&glfw_count);
+        for (uint32_t i = 0; i < glfw_count && ext_count < 8; i++) {
+            exts[ext_count++] = glfw_exts[i];
         }
+    }
+#endif
+    int headless_on = 0;
+    if (eng_vk_has_instance_extension(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME)
+        && ext_count < 8) {
+        exts[ext_count++] = VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME;
+        headless_on = 1;
+    }
+
+    // Validation layer (separate from extensions; best-effort as above).
+    const char* layers[1] = { "VK_LAYER_KHRONOS_validation" };
+    uint32_t layer_count = 0;
+    if (validation && eng_vk_has_instance_layer(layers[0])) {
+        layer_count = 1;
+    } else if (validation) {
+        fprintf(stderr,
+            "[vulkan] validation requested but layer VK_LAYER_KHRONOS_validation "
+            "is absent — continuing without it\n");
     }
 
     VkApplicationInfo app;
@@ -213,8 +305,9 @@ uint64_t eng_vk_instance_create(int32_t validation) {
     vi->used = 1;
     vi->inst = inst;
     vi->validation = validation;
+    vi->headless_ext = headless_on;
 
-    if (layer_count && ext_count) {
+    if (debug_ext_on) {
         PFN_vkCreateDebugUtilsMessengerEXT create = (PFN_vkCreateDebugUtilsMessengerEXT)
             (intptr_t)vkGetInstanceProcAddr(inst, "vkCreateDebugUtilsMessengerEXT");
         if (create) {
@@ -245,6 +338,32 @@ void eng_vk_instance_destroy(uint64_t instance) {
 #ifdef ENGINE_HAS_VULKAN
     EngVkInstance* vi = eng_vk_find_inst(instance);
     if (!vi) return; // invalid/double-destroy: safe no-op
+    // Cascade: swapchains (need the device alive) -> devices -> surfaces ->
+    // messenger -> instance.vkDestroyInstance with live objects is a
+    // validation error, so tests that destroy explicitly still pass through
+    // here as safe no-ops (the tables are already cleared).
+    for (int i = 0; i < ENG_VK_MAX_SWAPCHAINS; i++) {
+        if (g_sc[i].used && g_sc[i].inst_handle == instance) {
+            if (g_sc[i].sc != VK_NULL_HANDLE) {
+                vkDestroySwapchainKHR(g_sc[i].dev, g_sc[i].sc, NULL);
+            }
+            vkDestroySemaphore(g_sc[i].dev, g_sc[i].acquire_sem, NULL);
+            vkDestroySemaphore(g_sc[i].dev, g_sc[i].present_sem, NULL);
+            memset(&g_sc[i], 0, sizeof(g_sc[i]));
+        }
+    }
+    for (int i = 0; i < ENG_VK_MAX_DEVICES; i++) {
+        if (g_dev[i].used && g_dev[i].inst_handle == instance) {
+            vkDestroyDevice(g_dev[i].dev, NULL);
+            memset(&g_dev[i], 0, sizeof(g_dev[i]));
+        }
+    }
+    for (int i = 0; i < ENG_VK_MAX_SURFACES; i++) {
+        if (g_surf[i].used && g_surf[i].inst_handle == instance) {
+            vkDestroySurfaceKHR(vi->inst, g_surf[i].surf, NULL);
+            memset(&g_surf[i], 0, sizeof(g_surf[i]));
+        }
+    }
     if (vi->messenger && vi->destroy_messenger) {
         vi->destroy_messenger(vi->inst, vi->messenger_ext, NULL);
     }
@@ -401,6 +520,7 @@ uint64_t eng_vk_device_create(uint64_t instance, EngStr device_pref) {
     EngVkDevice* vd = &g_dev[slot];
     memset(vd, 0, sizeof(*vd));
     vd->used = 1;
+    vd->inst_handle = instance;
     vd->dev = dev;
     vd->pd = phys[chosen];
     vd->graphics_family = gfx;
@@ -471,5 +591,524 @@ int32_t eng_vk_validation_errors(uint64_t instance) {
 #else
     EngVkInstance* vi = eng_vk_find_inst(instance);
     return vi ? vi->error_count : ENG_ERR_BAD_ARG;
+#endif
+}
+
+// --- Surface (M0-T7) -----------------------------------------------------------
+
+int32_t eng_vk_window_surface_supported(void) {
+#if defined(ENGINE_HAS_VULKAN) && defined(ENGINE_GLFW_VK)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+uint64_t eng_vk_surface_create(uint64_t instance, uint64_t window) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)instance; (void)window;
+    eng__set_last_error("Vulkan loader not linked (no libvulkan found at configure time)");
+    return 0;
+#elif !defined(ENGINE_GLFW_VK)
+    (void)instance; (void)window;
+    eng__set_last_error("window surfaces need the GLFW+Vulkan build "
+                        "(ENGINE_GLFW_VK); use eng_vk_headless_surface_create");
+    return 0;
+#else
+    EngVkInstance* vi = eng_vk_find_inst(instance);
+    if (!vi) {
+        eng__set_last_error("invalid instance handle");
+        return 0;
+    }
+    GLFWwindow* win = (GLFWwindow*)eng_window_native(window);
+    if (!win) {
+        eng__set_last_error("window handle invalid, or the headless window "
+                            "stub is linked (no native window to surface)");
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_VK_MAX_SURFACES; i++) {
+        if (!g_surf[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("surface table full (ENG_VK_MAX_SURFACES)");
+        return 0;
+    }
+    VkSurfaceKHR surf = VK_NULL_HANDLE;
+    VkResult r = glfwCreateWindowSurface(vi->inst, win, NULL, &surf);
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "glfwCreateWindowSurface: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+    EngVkSurface* vs = &g_surf[slot];
+    memset(vs, 0, sizeof(*vs));
+    vs->used = 1;
+    vs->inst_handle = instance;
+    vs->surf = surf;
+    vs->headless = 0;
+    return (uint64_t)(slot + 1);
+#endif
+}
+
+uint64_t eng_vk_headless_surface_create(uint64_t instance) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)instance;
+    eng__set_last_error("Vulkan loader not linked (no libvulkan found at configure time)");
+    return 0;
+#else
+    EngVkInstance* vi = eng_vk_find_inst(instance);
+    if (!vi) {
+        eng__set_last_error("invalid instance handle");
+        return 0;
+    }
+    if (!vi->headless_ext) {
+        eng__set_last_error("VK_EXT_headless_surface not enabled on this "
+                            "instance (loader/ICD does not expose it)");
+        return 0;
+    }
+    PFN_vkCreateHeadlessSurfaceEXT create =
+        (PFN_vkCreateHeadlessSurfaceEXT)(intptr_t)
+        vkGetInstanceProcAddr(vi->inst, "vkCreateHeadlessSurfaceEXT");
+    if (!create) {
+        eng__set_last_error("vkCreateHeadlessSurfaceEXT not exposed by the loader");
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_VK_MAX_SURFACES; i++) {
+        if (!g_surf[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("surface table full (ENG_VK_MAX_SURFACES)");
+        return 0;
+    }
+    VkHeadlessSurfaceCreateInfoEXT ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
+    VkSurfaceKHR surf = VK_NULL_HANDLE;
+    VkResult r = create(vi->inst, &ci, NULL, &surf);
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkCreateHeadlessSurfaceEXT: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+    EngVkSurface* vs = &g_surf[slot];
+    memset(vs, 0, sizeof(*vs));
+    vs->used = 1;
+    vs->inst_handle = instance;
+    vs->surf = surf;
+    vs->headless = 1;
+    return (uint64_t)(slot + 1);
+#endif
+}
+
+void eng_vk_surface_destroy(uint64_t surface) {
+#ifdef ENGINE_HAS_VULKAN
+    EngVkSurface* vs = eng_vk_find_surf(surface);
+    if (!vs) return; // invalid/double-destroy: safe no-op
+    EngVkInstance* vi = eng_vk_find_inst(vs->inst_handle);
+    if (vi) vkDestroySurfaceKHR(vi->inst, vs->surf, NULL);
+#else
+    (void)surface;
+#endif
+    if (surface >= 1 && surface <= ENG_VK_MAX_SURFACES) {
+        memset(&g_surf[surface - 1], 0, sizeof(g_surf[0]));
+    }
+}
+
+// --- Swapchain (M0-T7) ----------------------------------------------------------
+
+#ifdef ENGINE_HAS_VULKAN
+
+// Format preference: HDR-capable first (M0-T7 work item: "HDR-when-
+// available fallback to RGBA8"), then 8-bit fallbacks. Per format, prefer
+// the sRGB color space when the surface offers it (tonemapped output goes
+// straight to the display); otherwise the first offered space.
+static const VkFormat eng_vk_fmt_pref[] = {
+    VK_FORMAT_A2B10G10R10_UNORM_PACK32, // 10-bit/channel HDR-capable
+    VK_FORMAT_R8G8B8A8_UNORM,           // RGBA8 fallback
+    VK_FORMAT_B8G8R8A8_UNORM,
+};
+
+static int eng_vk_pick_format(VkPhysicalDevice pd, VkSurfaceKHR surf,
+                              VkFormat* out_fmt, VkColorSpaceKHR* out_cs) {
+    uint32_t n = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surf, &n, NULL);
+    if (n == 0 || n > 32) return 0;
+    VkSurfaceFormatKHR formats[32]; // surface formats are few
+    if (vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surf, &n, formats) != VK_SUCCESS) return 0;
+    for (size_t p = 0; p < sizeof(eng_vk_fmt_pref) / sizeof(eng_vk_fmt_pref[0]); p++) {
+        const VkSurfaceFormatKHR* first = NULL;
+        for (uint32_t i = 0; i < n; i++) {
+            if (formats[i].format != eng_vk_fmt_pref[p]) continue;
+            if (formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                *out_fmt = formats[i].format;
+                *out_cs = formats[i].colorSpace;
+                return 1;
+            }
+            if (!first) first = &formats[i];
+        }
+        if (first) {
+            *out_fmt = first->format;
+            *out_cs = first->colorSpace;
+            return 1;
+        }
+    }
+    // None preferred: take whatever the surface offers (sRGB first).
+    for (uint32_t i = 0; i < n; i++) {
+        if (formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            *out_fmt = formats[i].format;
+            *out_cs = formats[i].colorSpace;
+            return 1;
+        }
+    }
+    *out_fmt = formats[0].format;
+    *out_cs = formats[0].colorSpace;
+    return 1;
+}
+
+// MAILBOX preferred (tearing-free, lowest latency), FIFO fallback (the one
+// mode every surface must offer).
+static int eng_vk_pick_present_mode(VkPhysicalDevice pd, VkSurfaceKHR surf,
+                                    VkPresentModeKHR* out) {
+    uint32_t n = 0;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &n, NULL);
+    if (n == 0 || n > 8) return 0;
+    VkPresentModeKHR modes[8];
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &n, modes) != VK_SUCCESS) return 0;
+    static const VkPresentModeKHR want[2] = {
+        VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR,
+    };
+    for (int i = 0; i < 2; i++) {
+        for (uint32_t m = 0; m < n; m++) {
+            if (modes[m] == want[i]) { *out = want[i]; return 1; }
+        }
+    }
+    *out = modes[0];
+    return 1;
+}
+
+static uint32_t eng_vk_clamp1(uint32_t v, uint32_t lo, uint32_t hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+// Shared by create + recreate: query capabilities, pick format/present
+// mode, clamp the extent, create. `old` is handed to vkCreateSwapchainKHR
+// (atomic transition on recreate; VK_NULL_HANDLE for the first create).
+static VkResult eng_vk_build_swapchain(VkDevice dev, VkPhysicalDevice pd,
+                                       int32_t gfx_family, VkSurfaceKHR surf,
+                                       VkSwapchainKHR old, int32_t w, int32_t h,
+                                       VkSwapchainKHR* out_sc,
+                                       EngVkSwapchainInfo* out_info) {
+    VkSurfaceCapabilitiesKHR cap;
+    VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &cap);
+    if (r != VK_SUCCESS) return r;
+
+    VkFormat fmt;
+    VkColorSpaceKHR cs;
+    if (!eng_vk_pick_format(pd, surf, &fmt, &cs)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    VkPresentModeKHR pm;
+    if (!eng_vk_pick_present_mode(pd, surf, &pm)) return VK_ERROR_SURFACE_LOST_KHR;
+
+    // Extent: fixed-size surfaces (currentExtent set) win; otherwise clamp
+    // the request to the surface's min/max.
+    VkExtent2D ext;
+    if (cap.currentExtent.width != UINT32_MAX && cap.currentExtent.height != UINT32_MAX) {
+        ext = cap.currentExtent;
+    } else {
+        ext.width = eng_vk_clamp1((uint32_t)w, cap.minImageExtent.width,
+                                  cap.maxImageExtent.width);
+        ext.height = eng_vk_clamp1((uint32_t)h, cap.minImageExtent.height,
+                                   cap.maxImageExtent.height);
+    }
+
+    uint32_t count = cap.minImageCount;
+    if (count < 1) count = 1;
+    if (cap.maxImageCount > 0 && count > cap.maxImageCount) count = cap.maxImageCount;
+
+    VkCompositeAlphaFlagBitsKHR alpha =
+        (cap.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+            ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
+            : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+
+    VkSwapchainCreateInfoKHR ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    ci.surface = surf;
+    ci.minImageCount = count;
+    ci.imageFormat = fmt;
+    ci.imageColorSpace = cs;
+    ci.imageExtent = ext;
+    ci.imageArrayLayers = 1;
+    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    uint32_t fam = (uint32_t)gfx_family;
+    // CONCURRENT with one family: safe everywhere; M1 may switch to
+    // EXCLUSIVE when the present family splits from graphics.
+    ci.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+    ci.queueFamilyIndexCount = 1;
+    ci.pQueueFamilyIndices = &fam;
+    ci.preTransform = cap.currentTransform;
+    ci.compositeAlpha = alpha;
+    ci.presentMode = pm;
+    ci.clipped = VK_TRUE;
+    ci.oldSwapchain = old;
+
+    r = vkCreateSwapchainKHR(dev, &ci, NULL, out_sc);
+    if (r != VK_SUCCESS) return r;
+
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->width = ext.width;
+    out_info->height = ext.height;
+    out_info->image_count = count;
+    out_info->format = (uint32_t)fmt;
+    out_info->color_space = (uint32_t)cs;
+    out_info->present_mode = (int32_t)pm;
+    out_info->suboptimal = 0;
+    return VK_SUCCESS;
+}
+
+#endif // ENGINE_HAS_VULKAN
+
+uint64_t eng_vk_swapchain_create(uint64_t instance, uint64_t surface,
+                                 uint64_t device, int32_t width, int32_t height) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)instance; (void)surface; (void)device; (void)width; (void)height;
+    eng__set_last_error("Vulkan loader not linked (no libvulkan found at configure time)");
+    return 0;
+#else
+    EngVkInstance* vi = eng_vk_find_inst(instance);
+    if (!vi) {
+        eng__set_last_error("invalid instance handle");
+        return 0;
+    }
+    EngVkSurface* vs = eng_vk_find_surf(surface);
+    if (!vs || vs->inst_handle != instance) {
+        eng__set_last_error("invalid surface handle");
+        return 0;
+    }
+    EngVkDevice* vd = eng_vk_find_dev(device);
+    if (!vd || vd->inst_handle != instance) {
+        eng__set_last_error("invalid device handle");
+        return 0;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < ENG_VK_MAX_SWAPCHAINS; i++) {
+        if (!g_sc[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("swapchain table full (ENG_VK_MAX_SWAPCHAINS)");
+        return 0;
+    }
+
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    EngVkSwapchainInfo info;
+    memset(&info, 0, sizeof(info));
+    VkResult r = eng_vk_build_swapchain(vd->dev, vd->pd, vd->graphics_family,
+                                        vs->surf, VK_NULL_HANDLE,
+                                        width, height, &sc, &info);
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkCreateSwapchainKHR: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
+    // Acquire/present semaphores (M0-T7 work item). The acquire semaphore
+    // is consumed by present's empty submit, which signals the present
+    // semaphore the queue present then waits on — balanced per frame, no
+    // command buffers needed until M0-T8.
+    VkSemaphore aq = VK_NULL_HANDLE, pr = VK_NULL_HANDLE;
+    VkSemaphoreCreateInfo sci;
+    memset(&sci, 0, sizeof(sci));
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    r = vkCreateSemaphore(vd->dev, &sci, NULL, &aq);
+    if (r == VK_SUCCESS) r = vkCreateSemaphore(vd->dev, &sci, NULL, &pr);
+    if (r != VK_SUCCESS) {
+        if (aq != VK_NULL_HANDLE) vkDestroySemaphore(vd->dev, aq, NULL);
+        vkDestroySwapchainKHR(vd->dev, sc, NULL);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkCreateSemaphore: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
+    VkQueue queue;
+    vkGetDeviceQueue(vd->dev, (uint32_t)vd->graphics_family, 0, &queue);
+
+    EngVkSwapchain* vsc = &g_sc[slot];
+    memset(vsc, 0, sizeof(*vsc));
+    vsc->used = 1;
+    vsc->inst_handle = instance;
+    vsc->sc = sc;
+    vsc->dev = vd->dev;
+    vsc->queue = queue;
+    vsc->surf = vs->surf;
+    vsc->pd = vd->pd;
+    vsc->graphics_family = vd->graphics_family;
+    vsc->acquire_sem = aq;
+    vsc->present_sem = pr;
+    vsc->info = info;
+    return (uint64_t)(slot + 1);
+#endif
+}
+
+void eng_vk_swapchain_destroy(uint64_t swapchain) {
+#ifdef ENGINE_HAS_VULKAN
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc) return; // invalid/double-destroy: safe no-op
+    if (vsc->sc != VK_NULL_HANDLE) {
+        vkDestroySwapchainKHR(vsc->dev, vsc->sc, NULL);
+    }
+    vkDestroySemaphore(vsc->dev, vsc->acquire_sem, NULL);
+    vkDestroySemaphore(vsc->dev, vsc->present_sem, NULL);
+#else
+    (void)swapchain;
+#endif
+    if (swapchain >= 1 && swapchain <= ENG_VK_MAX_SWAPCHAINS) {
+        memset(&g_sc[swapchain - 1], 0, sizeof(g_sc[0]));
+    }
+}
+
+int32_t eng_vk_swapchain_recreate(uint64_t swapchain, int32_t width, int32_t height) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)swapchain; (void)width; (void)height;
+    return ENG_ERR_NO_VULKAN;
+#else
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc) return ENG_ERR_BAD_ARG;
+
+    VkSwapchainKHR nsc = VK_NULL_HANDLE;
+    EngVkSwapchainInfo info;
+    memset(&info, 0, sizeof(info));
+    VkSwapchainKHR old = vsc->sc;
+    VkResult r = eng_vk_build_swapchain(vsc->dev, vsc->pd, vsc->graphics_family,
+                                        vsc->surf, old, width, height,
+                                        &nsc, &info);
+    if (r != VK_SUCCESS) {
+        // Old swapchain handover failed (some drivers refuse it after the
+        // surface went away): destroy and create fresh.
+        vkDestroySwapchainKHR(vsc->dev, old, NULL);
+        old = VK_NULL_HANDLE;
+        r = eng_vk_build_swapchain(vsc->dev, vsc->pd, vsc->graphics_family,
+                                   vsc->surf, VK_NULL_HANDLE, width, height,
+                                   &nsc, &info);
+        if (r != VK_SUCCESS) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "swapchain recreate failed: %s",
+                     eng_vk_result_str(r));
+            eng__set_last_error(msg);
+            vsc->sc = VK_NULL_HANDLE; // slot stays allocated; calls error out
+            return ENG_ERR_VK_CALL;
+        }
+    }
+    if (old != VK_NULL_HANDLE) vkDestroySwapchainKHR(vsc->dev, old, NULL);
+    vsc->sc = nsc;
+    vsc->info = info;
+    vsc->suboptimal = 0;
+    return ENG_OK;
+#endif
+}
+
+int64_t eng_vk_swapchain_acquire(uint64_t swapchain, int64_t timeout_ns) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)swapchain; (void)timeout_ns;
+    return ENG_ERR_NO_VULKAN;
+#else
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc || vsc->sc == VK_NULL_HANDLE) return ENG_ERR_BAD_ARG;
+    uint32_t index = 0;
+    VkResult r = vkAcquireNextImageKHR(vsc->dev, vsc->sc,
+                                       timeout_ns < 0 ? UINT64_MAX
+                                                      : (uint64_t)timeout_ns,
+                                       vsc->acquire_sem, VK_NULL_HANDLE, &index);
+    if (r == VK_SUBOPTIMAL_KHR) {
+        // Still a valid image — present works, but recreate soon.
+        vsc->suboptimal = 1;
+        vsc->info.suboptimal = 1;
+        return (int64_t)index;
+    }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) return ENG_ERR_OUT_OF_DATE;
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkAcquireNextImageKHR: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
+    vsc->suboptimal = 0;
+    vsc->info.suboptimal = 0;
+    return (int64_t)index;
+#endif
+}
+
+int32_t eng_vk_swapchain_present(uint64_t swapchain, int64_t image_index) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)swapchain; (void)image_index;
+    return ENG_ERR_NO_VULKAN;
+#else
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc || vsc->sc == VK_NULL_HANDLE) return ENG_ERR_BAD_ARG;
+    if (image_index < 0 || (uint64_t)image_index >= vsc->info.image_count) {
+        return ENG_ERR_BAD_ARG;
+    }
+
+    // Empty submit: consume the acquire semaphore's signal, produce the
+    // present semaphore's signal (commandBufferCount = 0 is legal). M0-T8
+    // puts the real render-pass command buffers in this slot.
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.waitSemaphoreCount = 1;
+    si.pWaitSemaphores = &vsc->acquire_sem;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &vsc->present_sem;
+    VkResult r = vkQueueSubmit(vsc->queue, 1, &si, VK_NULL_HANDLE);
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkQueueSubmit: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
+
+    VkPresentInfoKHR pi;
+    memset(&pi, 0, sizeof(pi));
+    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &vsc->present_sem;
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &vsc->sc;
+    uint32_t idx = (uint32_t)image_index;
+    pi.pImageIndices = &idx;
+    r = vkQueuePresentKHR(vsc->queue, &pi);
+    if (r == VK_SUBOPTIMAL_KHR) {
+        vsc->suboptimal = 1;
+        vsc->info.suboptimal = 1;
+        return ENG_OK;
+    }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) return ENG_ERR_OUT_OF_DATE;
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkQueuePresentKHR: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
+    return ENG_OK;
+#endif
+}
+
+int32_t eng_vk_swapchain_info(uint64_t swapchain, EngVkSwapchainInfo* out) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)swapchain; (void)out;
+    return ENG_ERR_NO_VULKAN;
+#else
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc || !out) return ENG_ERR_BAD_ARG;
+    *out = vsc->info;
+    out->suboptimal = vsc->suboptimal;
+    return ENG_OK;
 #endif
 }

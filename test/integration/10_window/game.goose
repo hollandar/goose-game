@@ -54,6 +54,23 @@ fn main() {
         _ => { print("FAIL: resize did not decode as Resized"); exit(1); }
     }
 
+    // M0-T7: resize() + framebuffer_size() — the pair the frame loop
+    // (M0-T8) uses to drive swapchain recreation. Both backends apply the
+    // resize and report positive dimensions; exact framebuffer values are
+    // backend-dependent (the inject above moved the stub's stored size,
+    // the real window's is its own), so the invariants are what's
+    // compared — the exact-extent asserts live in test/native/test_swapchain.c.
+    if !engine::resize(w, 640, 480) {
+        print("FAIL: resize rejected");
+        exit(1);
+    }
+    var fw: i32 = 0; var fh: i32 = 0;
+    if !engine::framebuffer_size(w, fw, fh) || fw <= 0 || fh <= 0 {
+        print("FAIL: framebuffer_size ", fw, "x", fh);
+        exit(1);
+    }
+    print("resize ok");
+
     // Not closed yet; close cleanly; the handle invalidates; a second
     // close must be a safe no-op.
     if w.closed {
@@ -63,6 +80,12 @@ fn main() {
     engine::close(w);
     engine::close(w);
     print("close ok ", w.handle == 0);
+
+    // Guards on the invalidated handle: both queries refuse, and
+    // framebuffer_size zeroes its out params.
+    var cw: i32 = 1; var ch: i32 = 1;
+    print("closed guards ", engine::framebuffer_size(w, cw, ch) == false &&
+          cw == 0 && ch == 0 && engine::resize(w, 1, 1) == false);
 
     engine::window_term();
     print("window ok");

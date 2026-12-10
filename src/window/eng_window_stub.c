@@ -126,6 +126,25 @@ int32_t eng_window_size(uint64_t handle, int32_t* w, int32_t* h) {
     return eng_window_framebuffer_size(handle, w, h);
 }
 
+int32_t eng_window_resize(uint64_t handle, int32_t width, int32_t height) {
+    // Headless: same semantics as inject_resize — update the stored size
+    // and queue a RESIZE event (the GLFW backend's glfwSetWindowSize path
+    // surfaces through the framebuffer-size callback instead).
+    EngStubWindow* w = eng_window_find(handle);
+    if (!w) return ENG_ERR_BAD_ARG;
+    w->width = width;
+    w->height = height;
+    eng_window_push(w, ENG_EVENT_RESIZE, 0, 0, 0, (float)width, (float)height);
+    return ENG_OK;
+}
+
+void* eng_window_native(uint64_t handle) {
+    // No native window in the headless backend (eng_vk_surface_create
+    // reports this gracefully; window surfaces need the GLFW build).
+    (void)handle;
+    return NULL;
+}
+
 void eng_window_set_title(uint64_t handle, const char* title) {
     EngStubWindow* w = eng_window_find(handle);
     if (w && title) {

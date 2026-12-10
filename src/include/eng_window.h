@@ -106,6 +106,19 @@ int32_t eng_window_framebuffer_size(uint64_t handle, int32_t* w, int32_t* h);
 // Window size in screen coordinates (same error convention).
 int32_t eng_window_size(uint64_t handle, int32_t* w, int32_t* h);
 
+// Resize the window (M0-T7: the swapchain test drives scripted resizes).
+// ENG_OK / ENG_ERR_BAD_ARG. The GLFW backend calls glfwSetWindowSize (the
+// size change surfaces through the framebuffer-size callback -> RESIZE
+// event); the stub updates its stored size and queues RESIZE, same as
+// eng_window_inject_resize.
+int32_t eng_window_resize(uint64_t handle, int32_t width, int32_t height);
+
+// The backend's native window object as void* (M0-T7): the GLFW backend
+// returns the GLFWwindow* (eng_vk casts it back for glfwCreateWindowSurface);
+// the headless stub returns NULL (no native window exists). Never call
+// through the result unless you know which backend is linked.
+void* eng_window_native(uint64_t handle);
+
 void eng_window_set_title(uint64_t handle, const char* title);
 
 // Min/max size limits; -1 means "no limit" (GLFW_DONT_CARE).

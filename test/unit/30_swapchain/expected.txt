@@ -1,0 +1,7 @@
+acquire guard: true
+present guard: true
+recreate guard: true
+info guard: true
+bogus device: true
+headless: true
+swapchain ok

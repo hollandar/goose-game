@@ -1,0 +1,214 @@
+// Swapchain lifecycle test (M0-T7, PLAN.md test criteria):
+//   * headless offscreen variant (VK_EXT_headless_surface): swapchain
+//     create/info, a few acquires, one recreate — no window system needed;
+//     skipped gracefully when the loader/ICD does not expose the extension;
+//   * windowed variant (GLFW + Vulkan build, under Xvfb on CI): window
+//     FIRST (the instance must enable GLFW's required extensions), surface
+//     from the window, 640x480 swapchain, info asserts, a 30-frame
+//     acquire/present loop (out-of-date -> recreate), then a scripted
+//     resize to 800x600 -> recreate at the new extent -> more frames, and
+//     finally zero validation errors (messenger gate);
+//   * everywhere else (no loader, stub window backend, no display) the
+//     graceful skip paths are exercised and must exit 0.
+//
+// Registered unconditionally; hard assertions only run where a runtime
+// (loader + ICD + surface) actually exists.
+#define _POSIX_C_SOURCE 199309L // nanosleep under strict -std=c11
+#include "check.h"
+#include "eng_vk.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+// Build an EngStr (the { data, len } slice Goose's `const u8[:]` arrives
+// as) from a C string literal — same helper shape as test_vk.c.
+static EngStr engstr(const char* s) {
+    EngStr r;
+    r.data = s;
+    r.len = (int64_t)strlen(s);
+    return r;
+}
+
+static void sleep_ms(int ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000 * 1000;
+    nanosleep(&ts, NULL);
+}
+
+// Acquire + present one frame. Returns 1 when the frame was presented,
+// 0 when the swapchain went out of date (caller must recreate), and
+// hard-fails on any other error (a real failure, not a missing runtime).
+static int present_one_frame(uint64_t sc, EngVkSwapchainInfo* si) {
+    int64_t idx = eng_vk_swapchain_acquire(sc, 1000000000 /* 1s */);
+    if (idx == ENG_ERR_OUT_OF_DATE) return 0;
+    CHECK(idx >= 0);
+    CHECK((uint64_t)idx < si->image_count);
+    int32_t pr = eng_vk_swapchain_present(sc, idx);
+    if (pr == ENG_ERR_OUT_OF_DATE) return 0;
+    CHECK(pr == ENG_OK);
+    return 1;
+}
+
+int main(void) {
+    // --- bad handles are errors, not crashes (only meaningful with a
+    // loader linked; without one every call returns ENG_ERR_NO_VULKAN). --
+    EngVkSwapchainInfo si;
+    memset(&si, 0, sizeof(si));
+
+    uint64_t win = 0;
+    if (eng_vk_window_surface_supported()) {
+        // Window FIRST: eng_vk_instance_create enables GLFW's required
+        // instance extensions (VK_KHR_surface + the platform surface
+        // extension), which it can only do once a window exists.
+        win = eng_window_create(640, 480, engstr("swapchain-test"));
+        if (win == 0) {
+            printf("skip: window create failed (%s)\n", eng_last_error());
+            return 0;
+        }
+    }
+
+    uint64_t inst = eng_vk_instance_create(1); // validation on: messenger gate below
+    if (inst == 0) {
+        if (win) eng_window_destroy(win);
+        printf("skip: no Vulkan instance (%s)\n", eng_last_error());
+        return 0;
+    }
+
+    int32_t phys = eng_vk_physical_count(inst);
+    CHECK(phys >= 0);
+    if (phys == 0) {
+        printf("skip: no Vulkan ICD (instance ok, 0 physical devices)\n");
+        if (win) eng_window_destroy(win);
+        eng_vk_instance_destroy(inst);
+        return 0;
+    }
+
+    uint64_t dev = eng_vk_device_create(inst, engstr(""));
+    if (dev == 0) {
+        printf("skip: no Vulkan device (%s)\n", eng_last_error());
+        if (win) eng_window_destroy(win);
+        eng_vk_instance_destroy(inst);
+        return 0;
+    }
+
+    // Bad handles: now that a loader exists, these must be clean errors.
+    CHECK(eng_vk_swapchain_info(0, &si) == ENG_ERR_BAD_ARG);
+    CHECK(eng_vk_swapchain_acquire(0, -1) == ENG_ERR_BAD_ARG);
+    CHECK(eng_vk_swapchain_present(0, 0) == ENG_ERR_BAD_ARG);
+    CHECK(eng_vk_swapchain_recreate(0, 1, 1) == ENG_ERR_BAD_ARG);
+    CHECK(eng_vk_surface_create(inst, 9999) == 0); // invalid window handle
+
+    // --- headless offscreen variant (VK_EXT_headless_surface) ---------------
+    uint64_t hsurf = eng_vk_headless_surface_create(inst);
+    if (hsurf == 0) {
+        printf("note: headless surface unavailable (%s)\n", eng_last_error());
+    } else {
+        uint64_t hsc = eng_vk_swapchain_create(inst, hsurf, dev, 320, 240);
+        CHECK(hsc != 0);
+        EngVkSwapchainInfo hi;
+        memset(&hi, 0, sizeof(hi));
+        CHECK(eng_vk_swapchain_info(hsc, &hi) == ENG_OK);
+        CHECK(hi.width > 0 && hi.height > 0);
+        CHECK(hi.image_count >= 1);
+        CHECK(hi.format != 0);
+        CHECK(hi.present_mode != 0);
+        printf("headless swapchain: %ux%u x%u fmt=%u mode=%d\n",
+               hi.width, hi.height, hi.image_count, hi.format, hi.present_mode);
+        // A few acquires (no present: offscreen surface, and M0-T7's
+        // criterion is the acquire/recreate lifecycle here).
+        for (int i = 0; i < 5; i++) {
+            int64_t idx = eng_vk_swapchain_acquire(hsc, 1000000000);
+            CHECK(idx >= 0);
+            CHECK((uint64_t)idx < hi.image_count);
+        }
+        // Recreate in place (same handle), then verify the new extent.
+        CHECK(eng_vk_swapchain_recreate(hsc, 640, 480) == ENG_OK);
+        CHECK(eng_vk_swapchain_info(hsc, &hi) == ENG_OK);
+        CHECK(hi.width > 0 && hi.height > 0);
+        eng_vk_swapchain_destroy(hsc);
+        eng_vk_swapchain_destroy(hsc); // double-destroy: safe no-op
+        eng_vk_surface_destroy(hsurf);
+        eng_vk_surface_destroy(hsurf); // double-destroy: safe no-op
+    }
+
+    // --- windowed variant ---------------------------------------------------
+    if (win != 0) {
+        uint64_t surf = eng_vk_surface_create(inst, win);
+        if (surf == 0) {
+            printf("note: window surface unavailable (%s)\n", eng_last_error());
+        } else {
+            uint64_t sc = eng_vk_swapchain_create(inst, surf, dev, 640, 480);
+            CHECK(sc != 0);
+            memset(&si, 0, sizeof(si));
+            CHECK(eng_vk_swapchain_info(sc, &si) == ENG_OK);
+            CHECK(si.width > 0 && si.height > 0);
+            CHECK(si.image_count >= 1);
+            CHECK(si.format != 0);
+            CHECK(si.present_mode != 0);
+            printf("window swapchain: %ux%u x%u fmt=%u mode=%d\n",
+                   si.width, si.height, si.image_count, si.format, si.present_mode);
+
+            // 30 frames presented (M0-T7 criterion). Out-of-date anywhere
+            // in the cycle -> recreate and continue.
+            int presented = 0;
+            for (int attempt = 0; attempt < 300 && presented < 30; attempt++) {
+                if (!present_one_frame(sc, &si)) {
+                    CHECK(eng_vk_swapchain_recreate(sc, 640, 480) == ENG_OK);
+                    CHECK(eng_vk_swapchain_info(sc, &si) == ENG_OK);
+                    continue;
+                }
+                presented++;
+            }
+            CHECK(presented == 30);
+
+            // Scripted resize -> out of date -> recreate at the new extent.
+            CHECK(eng_window_resize(win, 800, 600) == ENG_OK);
+            int32_t fw = 0, fh = 0;
+            for (int i = 0; i < 200; i++) { // settle: Xvfb has no WM, so the
+                eng_window_framebuffer_size(win, &fw, &fh); // resize lands
+                if (fw == 800 && fh == 600) break;          // promptly
+                sleep_ms(10);
+            }
+            CHECK(fw == 800 && fh == 600);
+            CHECK(eng_vk_swapchain_recreate(sc, fw, fh) == ENG_OK);
+            CHECK(eng_vk_swapchain_info(sc, &si) == ENG_OK);
+            CHECK(si.width == 800 && si.height == 600);
+            printf("resized swapchain: %ux%u\n", si.width, si.height);
+
+            // The new swapchain must present too.
+            presented = 0;
+            for (int attempt = 0; attempt < 100 && presented < 5; attempt++) {
+                if (!present_one_frame(sc, &si)) {
+                    CHECK(eng_vk_swapchain_recreate(sc, fw, fh) == ENG_OK);
+                    CHECK(eng_vk_swapchain_info(sc, &si) == ENG_OK);
+                    continue;
+                }
+                presented++;
+            }
+            CHECK(presented == 5);
+
+            eng_vk_swapchain_destroy(sc);
+            eng_vk_swapchain_destroy(sc); // double-destroy: safe no-op
+            eng_vk_surface_destroy(surf);
+            eng_vk_surface_destroy(surf); // double-destroy: safe no-op
+        }
+        eng_window_destroy(win);
+        eng_window_destroy(win); // double-destroy: safe no-op
+    }
+
+    // --- validation gate (M0-T7 criterion): a clean swapchain lifecycle
+    // produces zero validation-layer errors. Without the layer installed
+    // the messenger (and thus the counter) is absent, so this holds too.
+    int32_t verr = eng_vk_validation_errors(inst);
+    CHECK(verr >= 0);
+    printf("validation errors: %d\n", verr);
+    CHECK(verr == 0);
+
+    eng_vk_device_destroy(dev);
+    eng_vk_instance_destroy(inst);
+    eng_window_term();
+    printf("swapchain ok\n");
+    return 0;
+}

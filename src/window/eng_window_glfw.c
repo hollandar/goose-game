@@ -139,6 +139,11 @@ uint64_t eng_window_create(int32_t width, int32_t height, EngStr title) {
         title_cstr = title_buf;
     }
 
+    // Vulkan-only engine (DESIGN.md §2): no OpenGL context. GLFW_NO_API is
+    // also what glfwCreateWindowSurface requires of the window (M0-T7);
+    // hints apply at glfwCreateWindow, so setting per call is harmless.
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+
     GLFWwindow* win = glfwCreateWindow(width, height, title_cstr, NULL, NULL);
     if (!win) {
         eng__set_last_error("glfwCreateWindow failed");
@@ -219,6 +224,23 @@ int32_t eng_window_size(uint64_t handle, int32_t* w, int32_t* h) {
     if (!win || !w || !h) return ENG_ERR_BAD_ARG;
     glfwGetWindowSize(win->win, w, h);
     return ENG_OK;
+}
+
+int32_t eng_window_resize(uint64_t handle, int32_t width, int32_t height) {
+    // M0-T7: scripted resizes for the swapchain test (and games resizing
+    // their window). The size change surfaces through GLFW's framebuffer-
+    // size callback -> RESIZE event, exactly like a user drag.
+    EngWindow* win = eng_window_find(handle);
+    if (!win) return ENG_ERR_BAD_ARG;
+    glfwSetWindowSize(win->win, width, height);
+    return ENG_OK;
+}
+
+void* eng_window_native(uint64_t handle) {
+    // The GLFWwindow* behind a handle, for the Vulkan shim's surface
+    // creation (eng_vk_surface_create). NULL for an invalid handle.
+    EngWindow* win = eng_window_find(handle);
+    return win ? (void*)win->win : NULL;
 }
 
 void eng_window_set_title(uint64_t handle, const char* title) {

@@ -279,7 +279,7 @@ ordering (FIFO per kind), no allocation in steady state (pools).
 | Shim | Language | Wraps | Exposes (sketch) |
 |---|---|---|---|
 | `eng_window_*` | C | GLFW 3.5.1 (or headless stub) | create/destroy/should_close/poll/size/title/vsync/cursor-capture; **event queue**: `eng_window_poll_events(win, out: EngEventSlice) -> n` (C fills `out.data` up to `out.len`, physics-package slice pattern) |
-| `eng_vk_*` | C | Vulkan loader + headers (loader link optional) | instance (+ debug messenger), physical device selection (`--vulkan-device` substring override, type-preference fallback), logical device, queue families; swapchain/command buffers/sync from M0-T7 on |
+| `eng_vk_*` | C | Vulkan loader + headers (loader link optional) | instance (+ debug messenger), physical device selection (`--vulkan-device` substring override, type-preference fallback), logical device, queue families; window + headless surfaces and swapchain lifecycle (create/recreate, acquire/present semaphores, out-of-date) from M0-T7; command buffers + real sync M0-T8 |
 | `eng_render_*` | C | (thin) | pipeline layout/pso creation helpers, debug-line geometry upload, GPU timestamp queries |
 | `eng_assets_*` | C | cgltf (vendored), stb_image (vendored) | `eng_gltf_load(path) -> eng_gltf_meshes[], eng_gltf_anims[], ...` flat descriptors; `eng_image_load(path) -> {rgba8, w, h}` |
 | `eng_jolt_*` | C++ (`extern "C"`) | Jolt Physics 5.x | opaque handles, system/memory, body & shape create, step, character controller, casts, constraints (§13) |
@@ -457,9 +457,25 @@ discrete→integrated→virtual→cpu fallback otherwise) and logical device
 with graphics + compute queue families. Failures are **graceful**: the
 returned `VkDevice` has `handle == 0` and `error` holding the reason
 (also logged to stderr); games check the handle, they don't trap.
-Surface creation + swapchain are M0-T7 — until then `present_family`
-is -1. Device name/info come back as a fixed `name: u8[256]` buffer +
+Device name/info come back as a fixed `name: u8[256]` buffer +
 `name_len` (Goose structs allow exactly one resizable field, last).
+
+**Surface + swapchain (M0-T7, `render.goose`):** `surface_from_window`
+(GLFW build only — `window_surface_supported()` gates it; the window must
+exist *before* `init` so GLFW's required instance extensions are enabled)
+and `headless_surface` (VK_EXT_headless_surface, CI's offscreen variant)
+feed `swapchain_create(d, surface, w, h) -> Swapchain` — same graceful
+conventions (handle 0 + `error`). Extent clamped to the surface's
+capabilities; format preference 10-bit HDR → RGBA8 with sRGB preferred;
+MAILBOX present mode, FIFO fallback; one acquire/present semaphore pair
+per swapchain. The frame cycle is acquire → **empty** `vkQueueSubmit`
+(consumes the acquire signal, signals the present semaphore;
+commandBufferCount 0 is legal) → `vkQueuePresentKHR`; M0-T8 drops the
+real command buffers into that submit. Out-of-date anywhere in the cycle
+returns `ERR_OUT_OF_DATE` (-7) → `recreate(sc, w, h)` (old swapchain
+handed to `vkCreateSwapchainKHR`, destroy-first fallback for drivers
+that refuse the handover). Teardown order: swapchain → surface → device
+→ instance (instance destroy cascades regardless).
 
 Frame graph (R-REN-2), single-threaded command recording:
 

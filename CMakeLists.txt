@@ -142,6 +142,14 @@ else()
     "ENG_ERR_NO_VULKAN). Install libvulkan1 + libvulkan-dev for real "
     "Vulkan, or develop headless.")
 endif()
+# Window surfaces (M0-T7) need the loader AND GLFW: eng_vk.c then includes
+# glfw3.h with GLFW_INCLUDE_VULKAN and calls glfwCreateWindowSurface.
+# Linking glfw here only pulls in its include dirs (the library itself is
+# propagated below, via engine_native).
+if(ENGINE_VULKAN_LIB AND TARGET glfw)
+  target_compile_definitions(eng_vk PRIVATE ENGINE_GLFW_VK=1)
+  target_link_libraries(eng_vk PRIVATE glfw)
+endif()
 
 # --- Shim-wide compile flags ---------------------------------------------------
 set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk)
@@ -169,6 +177,18 @@ target_include_directories(engine_native PUBLIC src/include)
 # Propagate the section-splitting link flag to whatever links this archive
 # (the Goose wrapper takes the target's full link line).
 target_link_options(engine_native INTERFACE "-Wl,--gc-sections")
+# Object libraries do not carry their link deps through $<TARGET_OBJECTS>,
+# so the archive must propagate them itself: the Vulkan loader (eng_vk.o
+# references vk* symbols when ENGINE_HAS_VULKAN) and GLFW (eng_window_glfw.o
+# + eng_vk.o's window-surface path). Without this, binaries linking
+# engine_native fail to resolve those symbols wherever the real backends
+# are built (CI).
+if(ENGINE_VULKAN_LIB)
+  target_link_libraries(engine_native PUBLIC ${ENGINE_VULKAN_LIB})
+endif()
+if(TARGET glfw)
+  target_link_libraries(engine_native PUBLIC glfw)
+endif()
 
 # --- Tests (M0-T3, DESIGN.md §17) ---------------------------------------------
 # Native shim units run under ctest in every preset; the Goose-side suite
@@ -205,5 +225,19 @@ if(ENGINE_BUILD_TESTS)
     else()
       message(STATUS "no xvfb-run and no DISPLAY: window test not registered")
     endif()
+  endif()
+
+  # Swapchain test (M0-T7): builds everywhere; the window path runs only
+  # with the GLFW+Vulkan build and a display (xvfb-run wrapper, same as the
+  # window test), the headless offscreen variant (VK_EXT_headless_surface)
+  # wherever the loader+ICD expose it. Everything else skips gracefully —
+  # the test never fails just for lacking a runtime.
+  add_executable(test_swapchain test/native/test_swapchain.c)
+  target_link_libraries(test_swapchain PRIVATE engine_native)
+  find_program(XVFB_RUN_SC xvfb-run)
+  if(XVFB_RUN_SC)
+    add_test(NAME swapchain COMMAND ${XVFB_RUN_SC} -a $<TARGET_FILE:test_swapchain>)
+  else()
+    add_test(NAME swapchain COMMAND test_swapchain)
   endif()
 endif()

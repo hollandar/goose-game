@@ -124,6 +124,8 @@ extern fn eng_window_should_close(handle: u64) -> i32 = "eng_window_should_close
 extern fn eng_window_set_vsync(handle: u64, on: i32) -> i32 = "eng_window_set_vsync";
 extern fn eng_window_set_cursor_mode(handle: u64, mode: i32) -> i32 = "eng_window_set_cursor_mode";
 extern fn eng_window_inject_resize(handle: u64, width: i32, height: i32) = "eng_window_inject_resize";
+extern fn eng_window_resize(handle: u64, width: i32, height: i32) -> i32 = "eng_window_resize";
+extern fn eng_window_framebuffer_size(handle: u64, w: i32&, h: i32&) -> i32 = "eng_window_framebuffer_size";
 
 // --- Config & window -----------------------------------------------------------
 
@@ -219,6 +221,31 @@ fn inject_resize(w: Window&, width: i32, height: i32) {
     if w.handle != 0 {
         eng_window_inject_resize(w.handle, width, height);
     }
+}
+
+/// Resize the window (M0-T7): the GLFW backend calls glfwSetWindowSize
+/// (the change surfaces as a RESIZE event on the next pump), the stub
+/// updates its stored size and queues the event. false on a zero handle
+/// or an invalid size. The frame loop (M0-T8) pairs this with
+/// framebuffer_size to drive swapchain recreation.
+/// Example:
+///     engine::resize(w, 800, 600);
+fn resize(w: Window&, width: i32, height: i32) -> bool {
+    if w.handle == 0 { return false; }
+    return eng_window_resize(w.handle, width, height) == 0;
+}
+
+/// Framebuffer size in pixels (0x0 while minimized). false on a zero
+/// handle. Compare against the swapchain extent to decide recreation
+/// (M0-T8's frame loop does exactly this).
+/// Example:
+///     var fw: i32 = 0; var fh: i32 = 0;
+///     if engine::framebuffer_size(w, fw, fh) { ... }
+fn framebuffer_size(w: Window&, out_w: i32&, out_h: i32&) -> bool {
+    out_w = 0;
+    out_h = 0;
+    if w.handle == 0 { return false; }
+    return eng_window_framebuffer_size(w.handle, out_w, out_h) == 0;
 }
 
 /// Terminate the windowing backend once no windows remain (clean process

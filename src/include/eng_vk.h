@@ -1,10 +1,12 @@
-// Engine Vulkan device shim — M0-T6 (PLAN.md; R-REN-1, R-PLAT-4).
+// Engine Vulkan device shim — M0-T6/T7 (PLAN.md; R-REN-1, R-PLAT-4).
 //
-// Scope (T6): instance (+ debug messenger when validation is asked for),
+// Scope: instance (+ debug messenger when validation is asked for),
 // physical device enumeration & selection (substring override, type-preference
-// fallback), logical device, queue family info. Surface creation and the
-// swapchain are M0-T7's (a surface is what makes present_family meaningful;
-// until then present_family is -1).
+// fallback), logical device, queue family info (M0-T6); window + headless
+// surfaces and the swapchain lifecycle — create/recreate, acquire/present
+// with semaphores, out-of-date handling (M0-T7). present_family in the
+// device info stays -1: the swapchain presents on the graphics family
+// (single-family devices; lavapipe included).
 //
 // Conventions as everywhere (DESIGN.md §6): eng_vk_ prefix, opaque u64
 // handles (1-based table indices, 0 = invalid), i32 returns (ENG_OK = 0,
@@ -27,6 +29,8 @@
 #define ENG_ERR_NO_VULKAN (-4) // loader not linked, or instance creation failed
 #define ENG_ERR_NO_DEVICE (-5) // no physical device (no ICD / override mismatch)
 #define ENG_ERR_NO_QUEUES (-6) // device lacks a graphics queue family
+#define ENG_ERR_OUT_OF_DATE (-7) // swapchain out of date (resize) — recreate
+#define ENG_ERR_VK_CALL (-8)     // a vk* call failed (detail in eng_last_error)
 
 // Flat physical-device info. All fields 4 bytes, no pointers: the Goose
 // mirror (render.goose, VkDeviceInfo) declares matching field order and is
@@ -83,5 +87,71 @@ int64_t eng_vk_device_name(uint64_t device, EngU8Slice out);
 // validation off, or the layer was unavailable). Lets tests gate on
 // "zero validation errors" (M0-T7's swapchain test uses this).
 int32_t eng_vk_validation_errors(uint64_t instance);
+
+// --- Surface (M0-T7) ----------------------------------------------------------
+
+// 1 when window-surface creation is compiled in (GLFW + Vulkan loader
+// both present), 0 otherwise (headless stub window, or no loader). Callers
+// gate on this before eng_vk_surface_create.
+int32_t eng_vk_window_surface_supported(void);
+
+// Surface from a window-shim handle (eng_window_create's u64). Only with
+// ENGINE_GLFW_VK compiled in; the window must already exist (create the
+// window first — GLFW needs its platform extensions enabled at instance
+// creation, which eng_vk_instance_create does when built with GLFW).
+// Returns a handle (0 = failure + eng_last_error).
+uint64_t eng_vk_surface_create(uint64_t instance, uint64_t window);
+
+// Offscreen surface via VK_EXT_headless_surface (enabled at instance
+// creation when the ICD/loader exposes it; 0 + message when not). No
+// window system needed — the CI "headless offscreen variant".
+uint64_t eng_vk_headless_surface_create(uint64_t instance);
+
+// Destroy a surface (window or headless). Invalid handle: safe no-op.
+void eng_vk_surface_destroy(uint64_t surface);
+
+// --- Swapchain (M0-T7) ----------------------------------------------------------
+
+// Flat swapchain description (fills EngVkSwapchainInfo via out-param).
+typedef struct EngVkSwapchainInfo {
+    uint32_t width;         // extent after surface-capability clamping
+    uint32_t height;
+    uint32_t image_count;   // acquired images in rotation
+    uint32_t format;        // VkFormat of the surface images
+    uint32_t color_space;   // VkColorSpaceKHR
+    int32_t  present_mode;  // VK_PRESENT_MODE_* (MAILBOX preferred, FIFO fallback)
+    int32_t  suboptimal;    // last acquire/present reported VK_SUBOPTIMAL_KHR
+} EngVkSwapchainInfo;
+
+// Create a swapchain on (instance, surface) with the logical device's
+// graphics queue. width/height are the desired extent (clamped to the
+// surface's currentExtent / min-max). Format preference: HDR first
+// (B10G11R11R11A1, A2B10G11R10), then RGBA8-class fallbacks; sRGB color
+// space preferred when offered. Returns a handle (0 = failure + message).
+uint64_t eng_vk_swapchain_create(uint64_t instance, uint64_t surface,
+                                 uint64_t device, int32_t width, int32_t height);
+
+// Destroy a swapchain (semaphores included). Invalid handle: safe no-op.
+void eng_vk_swapchain_destroy(uint64_t swapchain);
+
+// Recreate in place (same handle): new extent, old swapchain handed to
+// vkCreateSwapchainKHR as oldSwapchain. ENG_OK / error codes.
+int32_t eng_vk_swapchain_recreate(uint64_t swapchain, int32_t width, int32_t height);
+
+// Acquire the next image (timeout_ns; negative = infinite). Returns the
+// image index (>= 0; VK_SUBOPTIMAL_KHR still yields a valid index — check
+// eng_vk_swapchain_info's suboptimal flag) or ENG_ERR_OUT_OF_DATE when
+// the swapchain no longer matches the surface (resize — recreate), or
+// another negative error code.
+int64_t eng_vk_swapchain_acquire(uint64_t swapchain, int64_t timeout_ns);
+
+// Present one acquired image. Sync per frame (no command buffers yet,
+// M0-T8 adds them): an empty submit waits the acquire semaphore and
+// signals the present semaphore, then the queue presents waiting on it.
+// ENG_OK / ENG_ERR_OUT_OF_DATE (recreate) / ENG_ERR_BAD_ARG / other.
+int32_t eng_vk_swapchain_present(uint64_t swapchain, int64_t image_index);
+
+// Flat info (fills out; ENG_OK / ENG_ERR_BAD_ARG).
+int32_t eng_vk_swapchain_info(uint64_t swapchain, EngVkSwapchainInfo* out);
 
 #endif // ENG_VK_H
