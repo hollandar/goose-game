@@ -170,7 +170,7 @@ Public surface (sketch; signatures evolve in implementation):
 namespace engine;
 
 struct Config {
-    window_title: u8[>..], width: i32, height: i32,
+    title: u8[>..], width: i32, height: i32,
     vsync: bool, validation: bool, vulkan_device: u8[>..],
     scene: u8[>..],           // scene file to load, "" = empty
     editor: bool,             // start in editor mode
@@ -199,7 +199,26 @@ fn acc_new(step_hz: f64) -> Accumulator;
 fn acc_advance(a: Accumulator&, dt: f64) -> i32; // whole steps carried by dt
 fn acc_alpha(a: Accumulator&) -> f64;            // carry / step, in [0, 1)
 
-fn log(level: i32, msg: u8[:]);        // facade over the log shim/stdlib
+fn log(msg: u8[:]);                 // INFO, category "engine" (facade)
+fn log_at(level: i32, category: u8[:], msg: u8[:], cat_mask: i64);
+fn log_set_level(i32); fn log_level() -> i32;
+fn log_set_category_mask(i64); fn log_category_mask() -> i64;
+fn log_add_file_sink(path: u8[:]) -> bool; fn log_remove_file_sink();
+// Levels LOG_DEBUG/INFO/WARN/ERROR; categories are an i64 bitmask
+// (LOG_CAT_DEFAULT/GFX/PHYSICS/ALL). Sinks are DATA, not callbacks —
+// Goose v1 function values cannot be stored (§7.6), so the file sink is
+// a path in a global and M6's editor console reads messages through it.
+// PLAN's "thread-safe single-writer queue drained by pump" is deferred to
+// M4 (the first threading consumer); direct append-per-line is crash-safe
+// (R-LOOP-4) and the engine is main-thread-only today (engine.build).
+
+// Layered config (R-LOOP-5/6): defaults -> JSON file -> CLI.
+fn load_config_file(cfg: Config&, path: u8[:]) -> bool;
+fn save_config_file(cfg: Config&, path: u8[:]) -> bool;  // round-trips load
+fn config_apply_args(cfg: Config&, args: const (const u8[:])[:]) -> i64;
+// CLI flags: --title, --window-size=WxH, --vsync/--no-vsync,
+// --validation/--no-validation, --vulkan-device, --scene, --editor,
+// --log-level. Unknown flags/positionals are ignored (R-LOOP-6).
 ```
 
 `run()` is generic over the block parameter — function values are
@@ -264,7 +283,7 @@ struct Pickup { value: i32, collected: bool }   // game component (§10.3)
 
 fn main() {
     let cfg = engine::default_config();
-    cfg.window_title = "My Game";
+    cfg.title = "My Game";
     cfg.scene = "assets/level.glb";
     guard engine::init(cfg) else { return; }
 
