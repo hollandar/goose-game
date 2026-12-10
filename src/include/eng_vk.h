@@ -154,10 +154,12 @@ int32_t eng_vk_swapchain_present(uint64_t swapchain, int64_t image_index);
 // M0-T8 frames-in-flight pair (K = ENG_VK_FRAMES_IN_FLIGHT = 2 slots,
 // each with its own acquire/present semaphores + fence). begin_frame
 // picks the next slot, waits its fence when that slot still has unwaited
-// GPU work (gating CPU-ahead-of-GPU at K frames), and acquires an image,
-// signalling the slot's acquire semaphore. end_frame submits the frame's
-// work (an empty submit until M0-T9 records command buffers), signals the
-// slot's fence, and presents waiting on the slot's present semaphore.
+// GPU work (gating CPU-ahead-of-GPU at K frames), acquires an image,
+// signals the slot's acquire semaphore, and resets + begins recording the
+// slot's frame command buffer (M0-T9). Record into it via eng_render_* (or
+// eng_vk_raw_frame_cb); end_frame ends the buffer, submits it waiting on
+// the slot's acquire semaphore, signals the slot's fence and present
+// semaphore, and presents.
 // Call begin_frame exactly once per frame, then end_frame with the index
 // begin_frame returned; a begin without an end (or the reverse) is an
 // ENG_ERR_BAD_ARG. Do not mix with the standalone acquire/present pair
@@ -167,6 +169,11 @@ int32_t eng_vk_swapchain_present(uint64_t swapchain, int64_t image_index);
 // ENG_ERR_OUT_OF_DATE / ENG_ERR_BAD_ARG / other.
 int64_t eng_vk_swapchain_begin_frame(uint64_t swapchain, int64_t timeout_ns);
 int32_t eng_vk_swapchain_end_frame(uint64_t swapchain, int64_t image_index);
+
+// Wait until every submitted frame of this swapchain has completed (all
+// pending fences signalled; M0-T9). ENG_OK / ENG_ERR_BAD_ARG /
+// ENG_ERR_VK_CALL (timeout included, with eng_last_error).
+int32_t eng_vk_swapchain_wait_idle(uint64_t swapchain, int64_t timeout_ns);
 
 // Flat info (fills out; ENG_OK / ENG_ERR_BAD_ARG).
 int32_t eng_vk_swapchain_info(uint64_t swapchain, EngVkSwapchainInfo* out);

@@ -152,7 +152,24 @@ if(ENGINE_VULKAN_LIB AND TARGET glfw)
 endif()
 
 # --- Shim-wide compile flags ---------------------------------------------------
-set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk)
+# Render shim (M0-T9): pipeline creation + frame pass recording on top of
+# eng_vk (raw accessors in eng_vk_raw.h). Same headers-always / loader-
+# optional pattern as eng_vk; without the loader every entry point takes
+# the graceful no-loader path.
+add_library(eng_render OBJECT src/render/eng_render.c)
+target_include_directories(eng_render PUBLIC src/include)
+if(TARGET Vulkan::Headers)
+  target_link_libraries(eng_render PUBLIC Vulkan::Headers)
+else()
+  target_link_libraries(eng_render PUBLIC Vulkan::Vulkan)
+endif()
+if(ENGINE_VULKAN_LIB)
+  target_compile_definitions(eng_render PRIVATE ENGINE_HAS_VULKAN=1)
+  target_link_libraries(eng_render PUBLIC ${ENGINE_VULKAN_LIB})
+endif()
+
+# --- Shim-wide compile flags ------------------------------------------------------
+set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   target_compile_options(${tgt} PRIVATE -ffunction-sections -fdata-sections)
   if(MSVC)
@@ -172,7 +189,8 @@ endforeach()
 add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_core>
   $<TARGET_OBJECTS:eng_window>
-  $<TARGET_OBJECTS:eng_vk>)
+  $<TARGET_OBJECTS:eng_vk>
+  $<TARGET_OBJECTS:eng_render>)
 target_include_directories(engine_native PUBLIC src/include)
 # Propagate the section-splitting link flag to whatever links this archive
 # (the Goose wrapper takes the target's full link line).
@@ -240,4 +258,17 @@ if(ENGINE_BUILD_TESTS)
   else()
     add_test(NAME swapchain COMMAND test_swapchain)
   endif()
+
+  # Render test (M0-T9): headless offscreen render -> readback -> pixel
+  # asserts + committed golden image. Needs the loader + an ICD exposing
+  # VK_EXT_headless_surface; skips gracefully otherwise (never fails just
+  # for lacking a runtime). SPIR-V comes from shaders/spv/ (build_shaders.
+  # py must have run first — tools/run_tests.py and CI do), the golden
+  # image from test/native/golden/.
+  add_executable(test_render test/native/test_render.c)
+  target_link_libraries(test_render PRIVATE engine_native)
+  target_compile_definitions(test_render PRIVATE
+    ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv"
+    ENG_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/native/golden")
+  add_test(NAME render COMMAND test_render)
 endif()

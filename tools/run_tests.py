@@ -81,6 +81,27 @@ def run_one(test_dir: Path) -> tuple[bool, str]:
     return True, f"ok ({dt:.1f}s)"
 
 
+def build_shaders() -> bool:
+    """Ensure shaders/spv/ + render_bindings.goose are current before any
+    Goose compile: render.goose embeds the triangle SPIR-V at compile time
+    (embed_file), so a missing/stale spv/ breaks every test that imports the
+    engine package. build_shaders.py is idempotent and fetches the pinned
+    slangc on first run (tools/slang/, gitignored)."""
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "build_shaders.py")],
+            cwd=ROOT, capture_output=True, text=True, timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        print("shader build timed out (600s)", file=sys.stderr)
+        return False
+    if proc.returncode != 0:
+        print("shader build failed:\n" + proc.stdout + proc.stderr,
+              file=sys.stderr)
+        return False
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("-v", "--verbose", action="store_true",
@@ -97,6 +118,12 @@ def main() -> int:
         return 0
     if not tests:
         print("no tests found under test/", file=sys.stderr)
+        return 1
+
+    # Shaders first: embed_file reads shaders/spv/ at Goose compile time
+    # (M0-T9). Fail fast with the build output instead of a wall of
+    # import/compile errors from every engine-importing test.
+    if not build_shaders():
         return 1
 
     passed = failed = 0

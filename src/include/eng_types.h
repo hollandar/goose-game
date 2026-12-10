@@ -19,4 +19,8 @@ typedef struct { const char* data; int64_t len; } EngStr;
 // pattern).
 typedef struct { uint8_t* data; int64_t len; } EngU8Slice;
 
+// A Goose `const f32[:]` (read-only float slice — same { data, len }
+// marshaling; eng_render_bind_uniform's uniform data).
+typedef struct { const float* data; int64_t len; } EngF32Slice;
+
 #endif // ENG_TYPES_H

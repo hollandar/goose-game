@@ -822,5 +822,5 @@ expected output either way (§6.1).
 | 6 | Per-type generic component stores (upgrade path for §10.3) | M5-T2 spike |
 | 7 | Slang runtime hot-reload shim feasibility & size | M6-T14 spike |
 | 8 | JoltC vs custom Jolt shim coverage | M4-T2 spike |
-| 9 | SPIR-V target version & Vulkan memory model (GLSL450 default vs Vulkan MM opt-in) | M0-T9 |
+| 9 | ~~SPIR-V target version & Vulkan memory model (GLSL450 default vs Vulkan MM opt-in)~~ — **closed by ADR-02**: slangc default (SPIR-V 1.5, `Logical GLSL450`) is valid Vulkan and the only option (no CLI switch exists); pinned via sha256-pinned slangc release + `--check` drift gate | M0-T9 ✓ |
 | 10 | Sparse-set vs dense-only ECS storage per component density | M5 profiling |

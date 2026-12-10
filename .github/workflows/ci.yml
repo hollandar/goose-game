@@ -51,6 +51,20 @@ jobs:
       - name: Goose version
         run: goose version
 
+      - name: Shader drift gate (generated tables vs committed)
+        # M0-T9: regenerates into a temp dir and diffs render_bindings.goose
+        # (the committed drift baseline, DESIGN.md §8.3 / ADR-02). Must run
+        # BEFORE the in-place build below, which would otherwise overwrite a
+        # stale committed table and mask the drift.
+        run: python3 tools/build_shaders.py --check
+
+      - name: Build shaders (slangc fetch + SPIR-V + reflection tables)
+        # test_render reads shaders/spv/ at runtime and render.goose embeds
+        # it at Goose compile time, so this must precede ctest and every
+        # goose step. Fetches the pinned slangc (tools/slang/, sha256-
+        # verified) on a cold cache.
+        run: python3 tools/build_shaders.py
+
       - name: Configure (ci preset)
         run: cmake --preset ci
 

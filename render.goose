@@ -8,6 +8,7 @@ namespace render;
 
 import std;
 import os;
+import render_bindings; // generated reflection tables (M0-T9; tools/gen_reflection.py)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "render" }
@@ -29,13 +30,13 @@ fn name() -> u8[:] { "render" }
 // Mirror of C's EngVkDeviceInfo: all fields 4 bytes, no pointers, matching
 // field order (DESIGN.md §6.3); filled through the T& out-param.
 struct VkDeviceInfo {
-    api_version: i32,        // raw VK version word (major<<22|minor<<12|patch)
-    vendor_id: i32,
-    device_id: i32,
-    device_type: i32,        // 0 other, 1 integrated, 2 discrete, 3 virtual, 4 cpu
-    graphics_family: i32,    // queue family index, -1 = none
-    present_family: i32,     // -1 until a surface exists (M0-T7)
-    compute_family: i32,
+    api_version:        i32, // raw VK version word (major<<22|minor<<12|patch)
+    vendor_id:          i32,
+    device_id:          i32,
+    device_type:        i32, // 0 other, 1 integrated, 2 discrete, 3 virtual, 4 cpu
+    graphics_family:    i32, // queue family index, -1 = none
+    present_family:     i32, // -1 until a surface exists (M0-T7)
+    compute_family:     i32,
     queue_family_count: i32,
 }
 
@@ -64,19 +65,19 @@ fn last_error() -> u8[>..] {
 // it must be last, so the name is a fixed buffer + length (not NUL-
 // terminated; name_len == -1 when init failed).
 struct VkDevice {
-    instance: u64,        // 0 = instance creation failed (see error)
-    handle: u64,          // logical device; 0 = selection/creation failed
-    api_version: i32,
-    vendor_id: i32,
-    device_id: i32,
-    device_type: i32,     // 0 other, 1 integrated, 2 discrete, 3 virtual, 4 cpu
-    graphics_family: i32, // queue family index, -1 = none
-    present_family: i32,  // -1 until a surface exists (M0-T7)
-    compute_family: i32,
+    instance:           u64, // 0 = instance creation failed (see error)
+    handle:             u64, // logical device; 0 = selection/creation failed
+    api_version:        i32,
+    vendor_id:          i32,
+    device_id:          i32,
+    device_type:        i32, // 0 other, 1 integrated, 2 discrete, 3 virtual, 4 cpu
+    graphics_family:    i32, // queue family index, -1 = none
+    present_family:     i32, // -1 until a surface exists (M0-T7)
+    compute_family:     i32,
     queue_family_count: i32,
-    name_len: i32,        // full name length (-1 = failed; buffer may truncate)
-    name: u8[256],        // physical device name bytes (no NUL written)
-    error: u8[>..],       // "" on success; the failure reason otherwise
+    name_len:           i32,     // full name length (-1 = failed; buffer may truncate)
+    name:               u8[256], // physical device name bytes (no NUL written)
+    error:              u8[>..], // "" on success; the failure reason otherwise
 }
 
 /// Initialize Vulkan: instance, physical device selection and logical
@@ -91,10 +92,10 @@ struct VkDevice {
 ///     if d.handle == 0 { print("no Vulkan: ", d.error); }
 fn init(validation: bool, device_pref: const u8[:]) -> VkDevice {
     var d = VkDevice {
-        instance: 0, handle: 0, api_version: 0, vendor_id: 0, device_id: 0,
-        device_type: 0, graphics_family: -1, present_family: -1,
+        instance:       0, handle: 0, api_version: 0, vendor_id: 0, device_id: 0,
+        device_type:    0, graphics_family: -1, present_family: -1,
         compute_family: -1, queue_family_count: 0, name_len: -1,
-        name: [0; 256], error: [],
+        name:           [0; 256], error: [],
     };
     d.instance = eng_vk_instance_create(if validation { 1 } else { 0 });
     if d.instance == 0 {
@@ -113,8 +114,8 @@ fn init(validation: bool, device_pref: const u8[:]) -> VkDevice {
     d.name_len = (eng_vk_device_name(d.handle, d.name) as i32);
 
     var info = VkDeviceInfo {
-        api_version: 0, vendor_id: 0, device_id: 0, device_type: 0,
-        graphics_family: 0, present_family: 0, compute_family: 0,
+        api_version:        0, vendor_id: 0, device_id: 0, device_type: 0,
+        graphics_family:    0, present_family: 0, compute_family: 0,
         queue_family_count: 0,
     };
     if eng_vk_device_info(d.handle, info) == 0 {
@@ -183,9 +184,9 @@ fn log(prefix: const u8[:], reason: const u8[:]) {
 
 // acquire/present result codes (mirror eng_vk.h / eng_window.h's class
 // space; negative = failure, >= 0 from acquire = image index).
-const ERR_BAD_ARG: i32 = -2;
+const ERR_BAD_ARG:     i32 = -2;
 const ERR_OUT_OF_DATE: i32 = -7; // swapchain no longer matches the surface
-const ERR_VK_CALL: i32 = -8;     // a vk* call failed (detail in last_error)
+const ERR_VK_CALL:     i32 = -8; // a vk* call failed (detail in last_error)
 
 extern fn eng_vk_window_surface_supported() -> i32 = "eng_vk_window_surface_supported";
 extern fn eng_vk_surface_create(instance: u64, window: u64) -> u64 = "eng_vk_surface_create";
@@ -203,27 +204,27 @@ extern fn eng_vk_swapchain_info(swapchain: u64, out: SwapchainInfo&) -> i32 = "e
 // Mirror of C's EngVkSwapchainInfo: flat 4-byte fields, matching order
 // (DESIGN.md §6.3); filled through the T& out-param.
 struct SwapchainInfo {
-    width: i32,
-    height: i32,
-    image_count: i32,
-    format: i32,       // VkFormat of the surface images
-    color_space: i32,  // VkColorSpaceKHR
+    width:        i32,
+    height:       i32,
+    image_count:  i32,
+    format:       i32, // VkFormat of the surface images
+    color_space:  i32, // VkColorSpaceKHR
     present_mode: i32, // VK_PRESENT_MODE_* (MAILBOX preferred, FIFO fallback)
-    suboptimal: i32,   // last acquire/present reported VK_SUBOPTIMAL_KHR
+    suboptimal:   i32, // last acquire/present reported VK_SUBOPTIMAL_KHR
 }
 
 // A swapchain: handle + cached info + error (same conventions as
 // VkDevice). Destroy before the device it was created on.
 struct Swapchain {
-    surface: u64,      // surface it lives on (0 = creation failed)
-    handle: u64,       // 0 = creation failed (see error)
-    width: i32,
-    height: i32,
-    image_count: i32,
-    format: i32,
-    color_space: i32,
+    surface:      u64, // surface it lives on (0 = creation failed)
+    handle:       u64, // 0 = creation failed (see error)
+    width:        i32,
+    height:       i32,
+    image_count:  i32,
+    format:       i32,
+    color_space:  i32,
     present_mode: i32,
-    error: u8[>..],    // "" on success; the failure reason otherwise
+    error:        u8[>..], // "" on success; the failure reason otherwise
 }
 
 /// 1 -> true when window-surface creation is compiled in (GLFW + Vulkan
@@ -277,7 +278,7 @@ fn surface_destroy(surface: u64) {
 fn swapchain_create(d: VkDevice&, surface: u64, width: i32, height: i32) -> Swapchain {
     var sc = Swapchain {
         surface: surface, handle: 0, width: 0, height: 0, image_count: 0,
-        format: 0, color_space: 0, present_mode: 0, error: [],
+        format:  0, color_space: 0, present_mode: 0, error: [],
     };
     sc.handle = eng_vk_swapchain_create(d.instance, surface, d.handle, width, height);
     if sc.handle == 0 {
@@ -286,7 +287,7 @@ fn swapchain_create(d: VkDevice&, surface: u64, width: i32, height: i32) -> Swap
         return sc;
     }
     var info = SwapchainInfo {
-        width: 0, height: 0, image_count: 0, format: 0, color_space: 0,
+        width:        0, height: 0, image_count: 0, format: 0, color_space: 0,
         present_mode: 0, suboptimal: 0,
     };
     if eng_vk_swapchain_info(sc.handle, info) == 0 {
@@ -314,7 +315,7 @@ fn recreate(sc: Swapchain&, width: i32, height: i32) -> bool {
         return false;
     }
     var info = SwapchainInfo {
-        width: 0, height: 0, image_count: 0, format: 0, color_space: 0,
+        width:        0, height: 0, image_count: 0, format: 0, color_space: 0,
         present_mode: 0, suboptimal: 0,
     };
     if eng_vk_swapchain_info(sc.handle, info) == 0 {
@@ -385,7 +386,7 @@ fn end_frame(sc: Swapchain&, image_index: i64) -> i32 {
 ///     var info = render::info(sc);
 fn info(sc: Swapchain&) -> SwapchainInfo {
     var out = SwapchainInfo {
-        width: 0, height: 0, image_count: 0, format: 0, color_space: 0,
+        width:        0, height: 0, image_count: 0, format: 0, color_space: 0,
         present_mode: 0, suboptimal: 0,
     };
     if sc.handle == 0 { return out; }
@@ -402,4 +403,226 @@ fn swapchain_destroy(sc: Swapchain&) {
         eng_vk_swapchain_destroy(sc.handle);
         sc.handle = 0;
     }
+}
+
+// === Shaders & pipelines (M0-T9) ================================================
+//
+// SPIR-V pipeline creation + frame recording on top of the eng_render shim
+// (src/include/eng_render.h). Shaders are built at compile time by
+// tools/build_shaders.py (pinned slangc) into shaders/spv/ +
+// shaders/reflection.json; the binding tables land in render_bindings.goose
+// (GENERATED — do not hand-edit; CI diffs it as the drift gate). The
+// runtime consumes the SPIR-V + tables only, never the Slang sources
+// (DESIGN.md §8.2-8.3).
+//
+// M0-T9 ships exactly one pass: the triangle (shaders/passes/triangle.slang,
+// R-REN-10). M1's pass system generalizes this shape: per-pass render
+// passes + pipelines from the same generated tables, recorded between
+// begin_frame/end_frame (eng_vk owns the frame command buffer; every
+// recording call below is invalid outside that window).
+//
+// embed_file reads the SPIR-V at compile time, so shaders/spv/ must exist
+// before this module compiles — tools/run_tests.py and CI run
+// build_shaders.py first. Graceful conventions as everywhere: handles are
+// 0 on failure, the reason lands in error (also logged to stderr).
+
+// Triangle pass SPIR-V, named <pass>__<variant>.<stage>.spv by the build
+// step (shaders/passes/triangle.slang, variant 'default').
+let TRIANGLE_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/triangle__default.vertex.spv");
+let TRIANGLE_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/triangle__default.fragment.spv");
+
+extern fn eng_render_render_pass_create(device: u64, color_format: i32, depth_format: i32) -> u64 = "eng_render_render_pass_create";
+extern fn eng_render_render_pass_destroy(render_pass: u64) = "eng_render_render_pass_destroy";
+extern fn eng_render_pipeline_create(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], uniform_size: i64) -> u64 = "eng_render_pipeline_create";
+extern fn eng_render_pipeline_destroy(pipeline: u64) = "eng_render_pipeline_destroy";
+extern fn eng_render_framebuffer_create(device: u64, render_pass: u64, swapchain: u64, image_index: i32, width: i32, height: i32) -> u64 = "eng_render_framebuffer_create";
+extern fn eng_render_framebuffer_destroy(framebuffer: u64) = "eng_render_framebuffer_destroy";
+extern fn eng_render_begin_pass(swapchain: u64, render_pass: u64, framebuffer: u64, x: i32, y: i32, width: u32, height: u32, clear_r: f32, clear_g: f32, clear_b: f32, clear_a: f32) -> i32 = "eng_render_begin_pass";
+extern fn eng_render_bind_pipeline(swapchain: u64, pipeline: u64) -> i32 = "eng_render_bind_pipeline";
+extern fn eng_render_bind_uniform(swapchain: u64, pipeline: u64, data: f32[:]) -> i64 = "eng_render_bind_uniform";
+extern fn eng_render_draw(swapchain: u64, vertex_count: i32) -> i32 = "eng_render_draw";
+extern fn eng_render_end_pass(swapchain: u64) -> i32 = "eng_render_end_pass";
+
+// A render pass: one color attachment (+ optional depth). Destroy before
+// the device it was created on (no cascade).
+struct RenderPass {
+    handle: u64,       // 0 = creation failed (see error)
+    error:  u8[>..],   // "" on success; the failure reason otherwise
+}
+
+// A graphics pipeline. uniform_size: the reflected set-0/binding-0 uniform
+// buffer size the pipeline was built with (render_bindings tables; 0 = no
+// uniform buffer) — callers fill exactly this many floats per draw.
+struct Pipeline {
+    handle:       u64, // 0 = creation failed (see error)
+    uniform_size: i64,
+    error:        u8[>..],
+}
+
+// A framebuffer: render pass + one swapchain image at the swapchain's
+// extent. One per image index the frame loop may present (M1 caches them).
+struct Framebuffer {
+    handle: u64,       // 0 = creation failed (see error)
+    error:  u8[>..],
+}
+
+/// Create a render pass: color attachment (a VkFormat, from the swapchain's
+/// info().format) + optional depth (0 = none). The pass clears its color
+/// attachment (loadOp CLEAR) and ends present-ready (finalLayout
+/// PRESENT_SRC_KHR); a readback copy needs its own barriers (the native
+/// test shows the pattern). handle == 0 on failure: error set + logged.
+/// Example:
+///     var rp = render::render_pass_create(d, sc.info(sc).format, 0);
+fn render_pass_create(d: VkDevice&, color_format: i32, depth_format: i32) -> RenderPass {
+    var rp = RenderPass { handle: 0, error: [] };
+    rp.handle = eng_render_render_pass_create(d.handle, color_format, depth_format);
+    if rp.handle == 0 {
+        rp.error = last_error();
+        log("render pass creation failed", rp.error);
+    }
+    return rp;
+}
+
+/// Destroy a render pass; destroying twice is safe.
+/// Example:
+///     render::render_pass_destroy(rp);
+fn render_pass_destroy(rp: RenderPass&) {
+    if rp.handle != 0 {
+        eng_render_render_pass_destroy(rp.handle);
+        rp.handle = 0;
+    }
+}
+
+/// Graphics pipeline from whole SPIR-V modules (word-aligned, as slangc
+/// emits them) + a render pass. uniform_size: the reflected size of the
+/// set-0/binding-0 uniform buffer (render_bindings tables); 0 = pipeline
+/// without one. Dynamic viewport + scissor, no depth state when the render
+/// pass has none, no vertex input (SV_VertexID-style passes). handle == 0
+/// on failure: error set + logged.
+/// Example:
+///     var p = render::pipeline_create(d, rp, my_vert_spv, my_frag_spv, uni_size);
+fn pipeline_create(d: VkDevice&, rp: RenderPass&, vert_spv: const u8[:], frag_spv: const u8[:], uniform_size: i64) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: uniform_size, error: [] };
+    p.handle = eng_render_pipeline_create(d.handle, rp.handle, vert_spv, frag_spv, uniform_size);
+    if p.handle == 0 {
+        p.error = last_error();
+        log("pipeline creation failed", p.error);
+    }
+    return p;
+}
+
+/// The M0-T9 triangle pass pipeline (shaders/passes/triangle.slang, variant
+/// 'default'): the embedded SPIR-V above + the reflected uniform size from
+/// render_bindings. Draws with 3 vertices, no vertex input (the pass
+/// expands SV_VulkanVertexID).
+/// Example:
+///     var p = render::triangle_pipeline(d, rp);
+fn triangle_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    return pipeline_create(d, rp, TRIANGLE_VERTEX_SPV, TRIANGLE_FRAGMENT_SPV,
+                           render_bindings::TRIANGLE_DEFAULT_UNIFORMS_SIZE);
+}
+
+/// Destroy a pipeline; destroying twice is safe.
+/// Example:
+///     render::pipeline_destroy(p);
+fn pipeline_destroy(p: Pipeline&) {
+    if p.handle != 0 {
+        eng_render_pipeline_destroy(p.handle);
+        p.handle = 0;
+    }
+}
+
+/// Framebuffer over swapchain image `image_index` at the swapchain's current
+/// extent. handle == 0 on failure: error set + logged.
+/// Example:
+///     var fb = render::framebuffer_create(d, rp, sc, idx);
+fn framebuffer_create(d: VkDevice&, rp: RenderPass&, sc: Swapchain&, image_index: i32) -> Framebuffer {
+    var fb = Framebuffer { handle: 0, error: [] };
+    fb.handle = eng_render_framebuffer_create(d.handle, rp.handle, sc.handle,
+                                              image_index, sc.width, sc.height);
+    if fb.handle == 0 {
+        fb.error = last_error();
+        log("framebuffer creation failed", fb.error);
+    }
+    return fb;
+}
+
+/// Destroy a framebuffer; destroying twice is safe.
+/// Example:
+///     render::framebuffer_destroy(fb);
+fn framebuffer_destroy(fb: Framebuffer&) {
+    if fb.handle != 0 {
+        eng_render_framebuffer_destroy(fb.handle);
+        fb.handle = 0;
+    }
+}
+
+// --- Frame recording -------------------------------------------------------
+//
+// Recorded into the swapchain's frame command buffer between
+// begin_frame/end_frame; every call returns ERR_BAD_ARG outside that
+// window or on a bad handle (detail in last_error). The frame command
+// buffer itself is ended + submitted by end_frame().
+
+/// Begin the frame's render pass on `fb`: clear the color attachment to
+/// (clear_r, clear_g, clear_b, clear_a) and set the dynamic viewport +
+/// scissor to (x, y, width, height).
+/// Example:
+///     render::begin_pass(sc, rp, fb, 0, 0, w, h, 0.05, 0.05, 0.15, 1.0);
+fn begin_pass(sc: Swapchain&, rp: RenderPass&, fb: Framebuffer&,
+              x: i32, y: i32, width: u32, height: u32,
+              clear_r: f32, clear_g: f32, clear_b: f32, clear_a: f32) -> i32 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_begin_pass(sc.handle, rp.handle, fb.handle,
+                                 x, y, width, height,
+                                 clear_r, clear_g, clear_b, clear_a);
+}
+
+/// Bind a pipeline (and its descriptor set, when it has one).
+/// Example:
+///     render::bind_pipeline(sc, p);
+fn bind_pipeline(sc: Swapchain&, p: Pipeline&) -> i32 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_bind_pipeline(sc.handle, p.handle);
+}
+
+/// Copy uniform data into the pipeline's set-0/binding-0 buffer; `data.len`
+/// is in floats (the triangle pass wants exactly 4 — one vec4 color at
+/// offset 0; see triangle_uniforms + the render_bindings tables). Returns
+/// the number of floats copied; a short copy sets last_error.
+/// Example:
+///     render::bind_uniform(sc, p, render::triangle_uniforms(1, 0, 0, 1));
+fn bind_uniform(sc: Swapchain&, p: Pipeline&, data: f32[:]) -> i64 {
+    if sc.handle == 0 { return ERR_BAD_ARG; } // i32 widens to i64 implicitly
+    return eng_render_bind_uniform(sc.handle, p.handle, data);
+}
+
+/// Draw `vertex_count` vertices (no vertex input: SV_VertexID-style passes;
+/// one instance). The triangle pass draws 3.
+/// Example:
+///     render::draw(sc, 3);
+fn draw(sc: Swapchain&, vertex_count: i32) -> i32 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_draw(sc.handle, vertex_count);
+}
+
+/// End the render pass begun by begin_pass() (the frame command buffer is
+/// ended + submitted by eng_vk's end_frame, not here).
+/// Example:
+///     render::end_pass(sc);
+fn end_pass(sc: Swapchain&) -> i32 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_end_pass(sc.handle);
+}
+
+/// The triangle pass's uniform data: one vec4 color at offset 0 (the
+/// reflected std140 layout — render_bindings::TRIANGLE_DEFAULT_UNIFORMS_*;
+/// 16 bytes = 4 floats). Linear color; the swapchain format decides whether
+/// sRGB encoding happens on present.
+/// Example:
+///     render::bind_uniform(sc, p, render::triangle_uniforms(1.0, 0.0, 0.0, 1.0));
+fn triangle_uniforms(r: f32, g: f32, b: f32, a: f32) -> f32[4] {
+    return [r, g, b, a];
 }

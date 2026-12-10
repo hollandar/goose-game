@@ -40,6 +40,7 @@
 #define ENG_VK_MAX_PHYS      16 // physical devices probed per selection
 #define ENG_VK_MAX_SURFACES  4
 #define ENG_VK_MAX_SWAPCHAINS 8
+#define ENG_VK_MAX_SC_IMAGES 16 // swapchain images stored per swapchain
 
 // M0-T8: frames in flight. The CPU runs at most this many frames ahead of
 // the GPU; each has its own acquire/present semaphore pair + fence so a
@@ -94,15 +95,24 @@ typedef struct EngVkSwapchain {
     VkSurfaceKHR surf;       // for recreate (extent/format re-query)
     VkPhysicalDevice pd;
     int32_t graphics_family;
+    int32_t headless;        // 1 = VK_EXT_headless_surface (see begin_frame)
     VkSemaphore acquire_sem; // T7 acquire/present pair (empty submit path)
     VkSemaphore present_sem;
-    // M0-T8 frame-in-flight slots (begin_frame/end_frame path). K=2: the
-    // CPU runs at most two frames ahead of the GPU. Each slot owns the
-    // semaphore pair + fence that frame's acquire/submit/present use, so
-    // reusing a slot (K frames later) is gated on its fence having signalled
-    // (the GPU finished that frame). Command buffers land here at M0-T9;
-    // for now end_frame's submit is empty (commandBufferCount 0), which is
-    // legal and still exercises the fence/semaphore cadence.
+    // M0-T9: actual swapchain images (vkGetSwapchainImagesKHR at create +
+    // recreate; info.image_count tracks the real count) and the frame
+    // command-buffer machinery: one command pool + one primary command
+    // buffer per frames-in-flight slot. begin_frame resets + begins the
+    // slot's buffer (recording state); eng_render_* records into it;
+    // end_frame ends + submits it.
+    VkImage images[ENG_VK_MAX_SC_IMAGES];
+    int32_t n_images;
+    VkCommandPool cmd_pool;
+    VkCommandBuffer frame_cb[ENG_VK_FRAMES_IN_FLIGHT];
+    // M0-T8 frame-in-flight slots. K=2: the CPU runs at most two frames
+    // ahead of the GPU. Each slot owns the semaphore pair + fence that
+    // frame's acquire/submit/present use; reusing a slot K frames later is
+    // gated on its fence having signalled (the GPU finished that frame),
+    // so its command buffer (above) is free to reset + re-record.
     VkSemaphore frame_acquire_sem[ENG_VK_FRAMES_IN_FLIGHT];
     VkSemaphore frame_present_sem[ENG_VK_FRAMES_IN_FLIGHT];
     VkFence     frame_fence[ENG_VK_FRAMES_IN_FLIGHT];
@@ -883,7 +893,9 @@ static VkResult eng_vk_build_swapchain(VkDevice dev, VkPhysicalDevice pd,
                                        int32_t gfx_family, VkSurfaceKHR surf,
                                        VkSwapchainKHR old, int32_t w, int32_t h,
                                        VkSwapchainKHR* out_sc,
-                                       EngVkSwapchainInfo* out_info) {
+                                       EngVkSwapchainInfo* out_info,
+                                       VkImage* out_images,
+                                       int32_t* out_n_images) {
     VkSurfaceCapabilitiesKHR cap;
     VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &cap);
     if (r != VK_SUCCESS) return r;
@@ -924,7 +936,11 @@ static VkResult eng_vk_build_swapchain(VkDevice dev, VkPhysicalDevice pd,
     ci.imageColorSpace = cs;
     ci.imageExtent = ext;
     ci.imageArrayLayers = 1;
-    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    // COLOR_ATTACHMENT for rendering; TRANSFER_SRC for the M0-T9
+    // readback path (copy the rendered image to a staging buffer). Both
+    // are harmless on drivers that never read back.
+    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                  | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     uint32_t fam = (uint32_t)gfx_family;
     // CONCURRENT with one family: safe everywhere; M1 may switch to
     // EXCLUSIVE when the present family splits from graphics.
@@ -940,10 +956,25 @@ static VkResult eng_vk_build_swapchain(VkDevice dev, VkPhysicalDevice pd,
     r = vkCreateSwapchainKHR(dev, &ci, NULL, out_sc);
     if (r != VK_SUCCESS) return r;
 
+    // Real image list: the requested count may be clamped by the driver,
+    // and M0-T9's readback needs the actual VkImage handles anyway.
+    uint32_t real_count = 0;
+    r = vkGetSwapchainImagesKHR(dev, *out_sc, &real_count, NULL);
+    if (r != VK_SUCCESS) return r;
+    if (out_images && real_count > 0 &&
+        (int32_t)real_count <= ENG_VK_MAX_SC_IMAGES) {
+        r = vkGetSwapchainImagesKHR(dev, *out_sc, &real_count, out_images);
+        if (r != VK_SUCCESS) return r;
+        if (out_n_images) *out_n_images = (int32_t)real_count;
+    } else {
+        real_count = 0;
+        if (out_n_images) *out_n_images = 0;
+    }
+
     memset(out_info, 0, sizeof(*out_info));
     out_info->width = ext.width;
     out_info->height = ext.height;
-    out_info->image_count = count;
+    out_info->image_count = (int32_t)real_count;
     out_info->format = (uint32_t)fmt;
     out_info->color_space = (uint32_t)cs;
     out_info->present_mode = (int32_t)pm;
@@ -988,9 +1019,12 @@ uint64_t eng_vk_swapchain_create(uint64_t instance, uint64_t surface,
     VkSwapchainKHR sc = VK_NULL_HANDLE;
     EngVkSwapchainInfo info;
     memset(&info, 0, sizeof(info));
+    VkImage sc_images[ENG_VK_MAX_SC_IMAGES];
+    int32_t sc_n_images = 0;
     VkResult r = eng_vk_build_swapchain(vd->dev, vd->pd, vd->graphics_family,
                                         vs->surf, VK_NULL_HANDLE,
-                                        width, height, &sc, &info);
+                                        width, height, &sc, &info,
+                                        sc_images, &sc_n_images);
     if (r != VK_SUCCESS) {
         char msg[128];
         snprintf(msg, sizeof(msg), "vkCreateSwapchainKHR: %s", eng_vk_result_str(r));
@@ -1054,6 +1088,54 @@ uint64_t eng_vk_swapchain_create(uint64_t instance, uint64_t surface,
         return 0;
     }
 
+    // M0-T9: command pool + one primary command buffer per frames-in-flight
+    // slot. The pool outlives swapchain recreates (it references no
+    // swapchain objects); buffers are reset + re-recorded every begin_frame.
+    VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer frame_cbs[ENG_VK_FRAMES_IN_FLIGHT];
+    memset(frame_cbs, 0, sizeof(frame_cbs));
+    {
+        VkCommandPoolCreateInfo pci;
+        memset(&pci, 0, sizeof(pci));
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.queueFamilyIndex = (uint32_t)vd->graphics_family;
+        // RESET_COMMAND_BUFFER_BIT: begin_frame resets each slot's buffer
+        // every frame (vkResetCommandBuffer is invalid — UB — without it).
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        r = vkCreateCommandPool(vd->dev, &pci, NULL, &cmd_pool);
+        if (r == VK_SUCCESS) {
+            VkCommandBufferAllocateInfo cai;
+            memset(&cai, 0, sizeof(cai));
+            cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            cai.commandPool = cmd_pool;
+            cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cai.commandBufferCount = ENG_VK_FRAMES_IN_FLIGHT;
+            r = vkAllocateCommandBuffers(vd->dev, &cai, frame_cbs);
+        }
+    }
+    if (r != VK_SUCCESS) {
+        if (cmd_pool != VK_NULL_HANDLE) vkDestroyCommandPool(vd->dev, cmd_pool, NULL);
+        if (aq != VK_NULL_HANDLE) vkDestroySemaphore(vd->dev, aq, NULL);
+        if (pr != VK_NULL_HANDLE) vkDestroySemaphore(vd->dev, pr, NULL);
+        for (int i = 0; i < ENG_VK_FRAMES_IN_FLIGHT; i++) {
+            if (sc_slots.aq[i] != VK_NULL_HANDLE) {
+                vkDestroySemaphore(vd->dev, sc_slots.aq[i], NULL);
+            }
+            if (sc_slots.pr[i] != VK_NULL_HANDLE) {
+                vkDestroySemaphore(vd->dev, sc_slots.pr[i], NULL);
+            }
+            if (sc_slots.fence[i] != VK_NULL_HANDLE) {
+                vkDestroyFence(vd->dev, sc_slots.fence[i], NULL);
+            }
+        }
+        vkDestroySwapchainKHR(vd->dev, sc, NULL);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkCreateCommandPool/CommandBuffers: %s",
+                 eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
     VkQueue queue;
     vkGetDeviceQueue(vd->dev, (uint32_t)vd->graphics_family, 0, &queue);
 
@@ -1067,13 +1149,18 @@ uint64_t eng_vk_swapchain_create(uint64_t instance, uint64_t surface,
     vsc->surf = vs->surf;
     vsc->pd = vd->pd;
     vsc->graphics_family = vd->graphics_family;
+    vsc->headless = vs->headless;
     vsc->acquire_sem = aq;
     vsc->present_sem = pr;
     for (int i = 0; i < ENG_VK_FRAMES_IN_FLIGHT; i++) {
         vsc->frame_acquire_sem[i] = sc_slots.aq[i];
         vsc->frame_present_sem[i] = sc_slots.pr[i];
         vsc->frame_fence[i] = sc_slots.fence[i];
+        vsc->frame_cb[i] = frame_cbs[i];
     }
+    for (int i = 0; i < sc_n_images; i++) vsc->images[i] = sc_images[i];
+    vsc->n_images = sc_n_images;
+    vsc->cmd_pool = cmd_pool;
     vsc->current_slot = -1;
     vsc->current_image = -1;
     vsc->info = info;
@@ -1107,6 +1194,12 @@ void eng_vk_swapchain_destroy(uint64_t swapchain) {
         vkDestroySemaphore(vsc->dev, vsc->frame_present_sem[i], NULL);
         vkDestroyFence(vsc->dev, vsc->frame_fence[i], NULL);
     }
+    // M0-T9: command pool (takes its command buffers with it). Pending
+    // fences were waited on above, so no buffer is in flight.
+    if (vsc->cmd_pool != VK_NULL_HANDLE) {
+        vkDestroyCommandPool(vsc->dev, vsc->cmd_pool, NULL);
+        vsc->cmd_pool = VK_NULL_HANDLE;
+    }
 #else
     (void)swapchain;
 #endif
@@ -1123,8 +1216,8 @@ int32_t eng_vk_swapchain_recreate(uint64_t swapchain, int32_t width, int32_t hei
     EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
     if (!vsc) return ENG_ERR_BAD_ARG;
 
-    // M0-T8: make sure no frames-in-flight work (empty submits for now,
-    // command buffers from M0-T9 on) still references the old swapchain
+    // M0-T8: make sure no frames-in-flight work (command buffers recorded
+    // between begin_frame/end_frame) still references the old swapchain
     // before it is retired. Cheap: recreate only happens on resize.
     vkDeviceWaitIdle(vsc->dev);
     vsc->current_slot = -1;
@@ -1133,10 +1226,12 @@ int32_t eng_vk_swapchain_recreate(uint64_t swapchain, int32_t width, int32_t hei
     VkSwapchainKHR nsc = VK_NULL_HANDLE;
     EngVkSwapchainInfo info;
     memset(&info, 0, sizeof(info));
+    VkImage sc_images[ENG_VK_MAX_SC_IMAGES];
+    int32_t sc_n_images = 0;
     VkSwapchainKHR old = vsc->sc;
     VkResult r = eng_vk_build_swapchain(vsc->dev, vsc->pd, vsc->graphics_family,
                                         vsc->surf, old, width, height,
-                                        &nsc, &info);
+                                        &nsc, &info, sc_images, &sc_n_images);
     if (r != VK_SUCCESS) {
         // Old swapchain handover failed (some drivers refuse it after the
         // surface went away): destroy and create fresh.
@@ -1144,7 +1239,7 @@ int32_t eng_vk_swapchain_recreate(uint64_t swapchain, int32_t width, int32_t hei
         old = VK_NULL_HANDLE;
         r = eng_vk_build_swapchain(vsc->dev, vsc->pd, vsc->graphics_family,
                                    vsc->surf, VK_NULL_HANDLE, width, height,
-                                   &nsc, &info);
+                                   &nsc, &info, sc_images, &sc_n_images);
         if (r != VK_SUCCESS) {
             char msg[128];
             snprintf(msg, sizeof(msg), "swapchain recreate failed: %s",
@@ -1158,6 +1253,11 @@ int32_t eng_vk_swapchain_recreate(uint64_t swapchain, int32_t width, int32_t hei
     vsc->sc = nsc;
     vsc->info = info;
     vsc->suboptimal = 0;
+    // Refresh the image table (device was idle above, so no command buffer
+    // references the old images; framebuffers built from them are the
+    // caller's to rebuild — eng_render's are keyed by image handle).
+    for (int i = 0; i < sc_n_images; i++) vsc->images[i] = sc_images[i];
+    vsc->n_images = sc_n_images;
     return ENG_OK;
 #endif
 }
@@ -1288,26 +1388,33 @@ int64_t eng_vk_swapchain_begin_frame(uint64_t swapchain, int64_t timeout_ns) {
     }
 
     uint32_t index = 0;
+    // Headless workaround (lavapipe/Mesa 26.2): vkQueueSubmit SEGFAULTS
+    // inside lavapipe when it waits on a binary semaphore signalled by
+    // vkAcquireNextImageKHR (reproduced with raw Vulkan; the same pattern
+    // works on real drivers and windowed surfaces). Headless surfaces are
+    // a Mesa extension used only by the offscreen tests, and their acquire
+    // is synchronous, so skip the acquire semaphore entirely there:
+    // acquire with VK_NULL_HANDLE, and end_frame omits the wait. Windowed
+    // paths keep the standard semaphore pattern.
+    VkSemaphore acq_sem = vsc->headless ? VK_NULL_HANDLE
+                                        : vsc->frame_acquire_sem[slot];
     VkResult r = vkAcquireNextImageKHR(vsc->dev, vsc->sc,
                                        timeout_ns < 0 ? UINT64_MAX
                                                       : (uint64_t)timeout_ns,
-                                       vsc->frame_acquire_sem[slot],
+                                       acq_sem,
                                        VK_NULL_HANDLE, &index);
     vsc->current_slot = slot;
     vsc->current_image = (int32_t)index;
     vsc->frame_index++;
     if (r == VK_SUBOPTIMAL_KHR) {
-        // Still a valid image — present works, but recreate soon.
+        // Still a valid frame — proceed; the caller should recreate soon.
         vsc->suboptimal = 1;
         vsc->info.suboptimal = 1;
-        return (int64_t)index;
-    }
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+    } else if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         vsc->current_slot = -1; // no frame to end; caller recreates
         vsc->current_image = -1;
         return ENG_ERR_OUT_OF_DATE;
-    }
-    if (r != VK_SUCCESS) {
+    } else if (r != VK_SUCCESS) {
         vsc->current_slot = -1;
         vsc->current_image = -1;
         char msg[128];
@@ -1315,9 +1422,32 @@ int64_t eng_vk_swapchain_begin_frame(uint64_t swapchain, int64_t timeout_ns) {
                  eng_vk_result_str(r));
         eng__set_last_error(msg);
         return ENG_ERR_VK_CALL;
+    } else {
+        vsc->suboptimal = 0;
+        vsc->info.suboptimal = 0;
     }
-    vsc->suboptimal = 0;
-    vsc->info.suboptimal = 0;
+
+    // M0-T9: the slot's fence gated reuse above, so this command buffer is
+    // free: reset it (initial state) and begin recording. eng_render_* and
+    // any caller-with-raw-CB code records into it until end_frame ends +
+    // submits it. ONE_TIME_SUBMIT: the buffer is reset every frame.
+    VkResult rr = vkResetCommandBuffer(vsc->frame_cb[slot], 0);
+    if (rr == VK_SUCCESS) {
+        VkCommandBufferBeginInfo bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        rr = vkBeginCommandBuffer(vsc->frame_cb[slot], &bi);
+    }
+    if (rr != VK_SUCCESS) {
+        vsc->current_slot = -1;
+        vsc->current_image = -1;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkReset/BeginCommandBuffer: %s",
+                 eng_vk_result_str(rr));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
     return (int64_t)index;
 #endif
 }
@@ -1338,19 +1468,39 @@ int32_t eng_vk_swapchain_end_frame(uint64_t swapchain, int64_t image_index) {
         return ENG_ERR_BAD_ARG;
     }
 
-    // Submit: wait this slot's acquire semaphore, signal its present
-    // semaphore, signal its fence. commandBufferCount is 0 until M0-T9
-    // records the render pass here; the fence cadence is what gates slot
-    // reuse either way. Everything rides the single graphics queue, so
-    // queue order keeps the binary semaphores' signal/consume pairing
-    // intact across K-frame reuse (standard frames-in-flight pattern).
+    // Submit: wait this slot's acquire semaphore (windowed only — headless
+    // skips it, see begin_frame), signal its present semaphore, signal its
+    // fence. M0-T9: end the frame command buffer
+    // (recorded between begin_frame/end_frame by eng_render_* or raw-CB
+    // callers) and submit it — the empty-submit era is over; the fence
+    // cadence still gates slot reuse either way. Everything rides the
+    // single graphics queue, so queue order keeps the binary semaphores'
+    // signal/consume pairing intact across K-frame reuse (standard
+    // frames-in-flight pattern).
+    VkResult re = vkEndCommandBuffer(vsc->frame_cb[slot]);
+    if (re != VK_SUCCESS) {
+        vsc->current_slot = -1;
+        vsc->current_image = -1;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkEndCommandBuffer: %s",
+                 eng_vk_result_str(re));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
     VkSubmitInfo si;
     memset(&si, 0, sizeof(si));
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.waitSemaphoreCount = 1;
-    si.pWaitSemaphores = &vsc->frame_acquire_sem[slot];
+    if (!vsc->headless) {
+        // Headless workaround (see begin_frame): no acquire semaphore was
+        // used, and lavapipe segfaults in vkQueueSubmit when it waits on
+        // one. Signal-only submits + present-wait are proven to work.
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &vsc->frame_acquire_sem[slot];
+    }
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &vsc->frame_present_sem[slot];
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &vsc->frame_cb[slot];
     VkResult r = vkQueueSubmit(vsc->queue, 1, &si, vsc->frame_fence[slot]);
     if (r != VK_SUCCESS) {
         char msg[128];
@@ -1401,3 +1551,80 @@ int32_t eng_vk_swapchain_info(uint64_t swapchain, EngVkSwapchainInfo* out) {
     return ENG_OK;
 #endif
 }
+
+// M0-T9: wait until every submitted frame of this swapchain has completed
+// (all pending fences signalled). Used by the offscreen readback test and
+// any caller that needs the GPU done before touching rendered output.
+int32_t eng_vk_swapchain_wait_idle(uint64_t swapchain, int64_t timeout_ns) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)swapchain; (void)timeout_ns;
+    return ENG_ERR_NO_VULKAN;
+#else
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc || vsc->sc == VK_NULL_HANDLE) return ENG_ERR_BAD_ARG;
+    VkFence pending[ENG_VK_FRAMES_IN_FLIGHT];
+    int npending = 0;
+    for (int i = 0; i < ENG_VK_FRAMES_IN_FLIGHT; i++) {
+        if (vsc->frame_pending[i]) pending[npending++] = vsc->frame_fence[i];
+    }
+    if (npending == 0) return ENG_OK;
+    VkResult r = vkWaitForFences(vsc->dev, (uint32_t)npending, pending,
+                                 VK_TRUE,
+                                 timeout_ns < 0 ? UINT64_MAX
+                                                : (uint64_t)timeout_ns);
+    if (r == VK_TIMEOUT) {
+        eng__set_last_error("wait_idle: frame fence timeout");
+        return ENG_ERR_VK_CALL;
+    }
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkWaitForFences: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
+    for (int i = 0; i < ENG_VK_FRAMES_IN_FLIGHT; i++) {
+        vsc->frame_pending[i] = 0;
+    }
+    return ENG_OK;
+#endif
+}
+
+// --- Raw accessors (M0-T9; declared in eng_vk_raw.h) --------------------------
+//
+// Cross-shim plumbing for eng_render.c and the native tests: Vulkan
+// objects eng_vk owns, exposed as-is. Not part of the Goose-facing API
+// (the u64-handle eng_render_* functions are); callers must respect
+// eng_vk's lifetimes (objects die with their instance/swapchain/device).
+
+#ifdef ENGINE_HAS_VULKAN
+
+VkDevice eng_vk_raw_device(uint64_t device) {
+    EngVkDevice* vd = eng_vk_find_dev(device);
+    return vd ? vd->dev : VK_NULL_HANDLE;
+}
+
+VkPhysicalDevice eng_vk_raw_physical(uint64_t device) {
+    EngVkDevice* vd = eng_vk_find_dev(device);
+    return vd ? vd->pd : VK_NULL_HANDLE;
+}
+
+int32_t eng_vk_raw_image_count(uint64_t swapchain) {
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    return vsc ? vsc->n_images : 0;
+}
+
+VkImage eng_vk_raw_image(uint64_t swapchain, int32_t index) {
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc || index < 0 || index >= vsc->n_images) return VK_NULL_HANDLE;
+    return vsc->images[index];
+}
+
+// The current frame's command buffer: valid (in recording state) between
+// begin_frame and end_frame; VK_NULL_HANDLE outside that window.
+VkCommandBuffer eng_vk_raw_frame_cb(uint64_t swapchain) {
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc || vsc->current_slot < 0) return VK_NULL_HANDLE;
+    return vsc->frame_cb[vsc->current_slot];
+}
+
+#endif // ENGINE_HAS_VULKAN
