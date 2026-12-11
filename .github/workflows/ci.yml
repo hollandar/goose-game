@@ -23,12 +23,17 @@ jobs:
         run: |
           sudo apt-get update
           # X11 dev headers so the GLFW fetch is not skipped (M0-T4);
+          # libxext-dev = XShape headers GLFW's X11 backend hard-requires,
+          # libxrender-dev = Xrender.h pulled in transitively by Xrandr.h.
+          # Wayland is pinned off in CMake (runners have no wayland-scanner
+          # and Xvfb is X11), so no Wayland tooling is needed.
           # mesa-vulkan-drivers = lavapipe ICD; libvulkan-dev = loader
           # (.so symlink; the runtime alone only ships libvulkan.so.1);
           # vulkan-tools for vulkaninfo; xvfb for windowed tests.
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake python3 \
-            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libx11-dev libxext-dev libxrender-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev \
             libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb
 
       - name: Install Goose ${{ env.GOOSE_VERSION }}
@@ -83,7 +88,12 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
             -DENGINE_BUILD_GLFW=ON
           cmake --build build/asan-glfw
+          # tools/lsan-suppressions.txt: the Mesa loader/ICD leaks a
+          # 128-byte process-lifetime singleton at exit (reproduced with a
+          # zero-engine-code program); engine leaks stay symbolized and
+          # still fail the step.
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            LSAN_OPTIONS=suppressions=${GITHUB_WORKSPACE}/tools/lsan-suppressions.txt \
             xvfb-run -a ctest --test-dir build/asan-glfw --output-on-failure
 
       - name: Vulkan reachable (lavapipe)

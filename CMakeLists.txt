@@ -103,6 +103,16 @@ if(ENGINE_GLFW_FULL)
   set(GLFW_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
   set(GLFW_BUILD_DOCS     OFF CACHE BOOL "" FORCE)
   set(GLFW_INSTALL        OFF CACHE BOOL "" FORCE)
+  # GLFW 3.5 defaults the Wayland backend ON on Linux, and its configure
+  # hard-fails without wayland-scanner + the wayland/xkbcommon dev libs
+  # ("Failed to find wayland-scanner", glfw src/CMakeLists.txt:77). CI
+  # images ship X11 headers but no Wayland tooling, and every windowed
+  # test here runs under Xvfb (X11), so when X11 headers are present pin
+  # the backend set to X11/Win32/Cocoa. Wayland-only machines keep GLFW's
+  # default; override with -DGLFW_BUILD_WAYLAND=ON.
+  if(ENGINE_X11_INCLUDE AND NOT DEFINED GLFW_BUILD_WAYLAND)
+    set(GLFW_BUILD_WAYLAND OFF CACHE BOOL "" FORCE)
+  endif()
   FetchContent_Declare(glfw
     GIT_REPOSITORY https://github.com/glfw/glfw.git
     GIT_TAG        ${ENGINE_GLFW_TAG}
