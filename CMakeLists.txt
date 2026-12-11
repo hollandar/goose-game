@@ -199,8 +199,23 @@ if(ENGINE_VULKAN_LIB)
   target_link_libraries(eng_render PUBLIC ${ENGINE_VULKAN_LIB})
 endif()
 
+# Assets shim (M1-T2): CPU image decode (vendored stb_image,
+# third_party/stb v2.34) + mip generation. Pure CPU — no Vulkan, builds
+# everywhere. The stb implementation lives in its own TU (stb_impl.c)
+# compiled with warnings off so the vendored code never trips the
+# ENGINE_WERROR gate; eng_assets.c only sees the declarations.
+add_library(eng_assets OBJECT src/assets/eng_assets.c)
+target_include_directories(eng_assets PRIVATE src/include third_party/stb)
+add_library(stb_impl OBJECT src/assets/stb_impl.c)
+target_include_directories(stb_impl PRIVATE third_party/stb)
+if(MSVC)
+  target_compile_options(stb_impl PRIVATE /w)
+else()
+  target_compile_options(stb_impl PRIVATE -w)
+endif()
+
 # --- Shim-wide compile flags ------------------------------------------------------
-set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render)
+set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render eng_assets)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   if(MSVC)
     # /Gy: function-level linking — MSVC's equivalent of
@@ -226,7 +241,15 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_core>
   $<TARGET_OBJECTS:eng_window>
   $<TARGET_OBJECTS:eng_vk>
-  $<TARGET_OBJECTS:eng_render>)
+  $<TARGET_OBJECTS:eng_render>
+  $<TARGET_OBJECTS:eng_assets>
+  $<TARGET_OBJECTS:stb_impl>)
+# stb_image's HDR path calls pow() (M1-T2): libm on ELF platforms; MSVC's
+# CRT has it built in. PUBLIC so every consumer (tests, the Goose
+# sidecar) inherits it.
+if(NOT MSVC)
+  target_link_libraries(engine_native PUBLIC m)
+endif()
 target_include_directories(engine_native PUBLIC src/include)
 # Propagate the dead-code-stripping link flag to whatever links this archive
 # (the Goose wrapper takes the target's full link line). -Wl,--gc-sections is
@@ -324,4 +347,13 @@ if(ENGINE_BUILD_TESTS)
     ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv"
     ENG_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/native/golden")
   add_test(NAME render COMMAND test_render)
+
+  # Assets test (M1-T2): fixture decode -> dimensions + pixel-hash
+  # goldens + hand-computed mip texels + error paths. Pure CPU (stb),
+  # runs everywhere — no loader, no display needed.
+  add_executable(test_assets test/native/test_assets.c)
+  target_link_libraries(test_assets PRIVATE engine_native)
+  target_compile_definitions(test_assets PRIVATE
+    ENG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")
+  add_test(NAME assets COMMAND test_assets)
 endif()

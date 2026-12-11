@@ -90,6 +90,77 @@ int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path);
 // Destroy the readback target (unmap + free); double-destroy is safe.
 void eng_render_readback_destroy(uint64_t readback);
 
+// --- Textures & samplers (M1-T2, R-ASSET-2/3) -----------------------------------
+//
+// GPU texture import: eng_render owns the VkImage + the upload path, the
+// assets shim (eng_assets) owns decode + mip generation, assets.goose
+// orchestrates (see assets.goose). Uploads go through a staging ring:
+// K = ENG_RENDER_STAGING_SLOTS host-visible slots, each with its own
+// command buffer + fence (R-ASSET-3: staging buffers + fence
+// synchronization, no per-draw memcpy). eng_render_texture_create
+// submits and returns WITHOUT waiting — call eng_render_texture_wait
+// before sampling, reading back, or destroying.
+//
+// Sampler filter/wrap constants mirror the Vk enums 1:1 (0-based):
+#define ENG_TEX_FILTER_NEAREST        0 // VK_FILTER_NEAREST
+#define ENG_TEX_FILTER_LINEAR         1 // VK_FILTER_LINEAR
+#define ENG_TEX_WRAP_REPEAT           0 // VK_SAMPLER_ADDRESS_MODE_REPEAT
+#define ENG_TEX_WRAP_MIRRORED_REPEAT  1 // VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
+#define ENG_TEX_WRAP_CLAMP_TO_EDGE    2 // VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+
+// Create a texture: RGBA8 (srgb ? VK_FORMAT_R8G8B8A8_SRGB :
+// VK_FORMAT_R8G8B8A8_UNORM — the sRGB flag is R-ASSET-2's albedo-vs-data
+// distinction; the hardware decodes SRGB on sample), `mip_levels` levels
+// (>= 1; 1 = no mips), uploaded from `chain` — the concatenated levels,
+// level 0 first (w*h*4, then halved per axis, min 1), exactly
+// eng_image_mip_total bytes for a chain built by eng_image_gen_mips (or
+// w*h*4 for a single level). The upload is async (see above). Returns a
+// 1-based handle (0 = failure + eng_last_error).
+//
+// Device lifetime: the staging ring binds to the first device it serves
+// (the engine is single-device per process, like every eng_render
+// object); a create against a different device handle fails gracefully.
+uint64_t eng_render_texture_create(uint64_t device, int32_t width,
+                                   int32_t height, int32_t srgb,
+                                   int32_t mip_levels, EngU8Slice chain);
+
+// Block until the texture's upload fence signals (idempotent; the ring
+// slot is reusable afterwards). ENG_OK / ENG_ERR_BAD_ARG.
+int32_t eng_render_texture_wait(uint64_t texture);
+
+// Non-blocking: 1 when the upload has been waited (or never submitted —
+// invalid handles report 0), 0 while the fence may still be pending.
+int32_t eng_render_texture_fence_done(uint64_t texture);
+
+// Copy one mip level (0 = full res) of `texture` back to the host: a
+// one-shot command buffer + staging buffer + fence, blocking. `out` must
+// hold exactly the level's w*h*4 bytes. The image returns to
+// SHADER_READ_ONLY_OPTIMAL afterwards (sampling unaffected). ENG_OK /
+// ENG_ERR_BAD_ARG / ENG_ERR_VK_CALL.
+int32_t eng_render_texture_readback(uint64_t texture, int32_t level,
+                                    EngU8Slice out);
+
+// Destroy the texture (waits a pending upload first); double-destroy is
+// a safe no-op.
+void eng_render_texture_destroy(uint64_t texture);
+
+// Create a sampler: min/mag filter + wrap mode from the constants above;
+// aniso 1 = off, > 1 = anisotropic filtering up to that factor (needs
+// the device's samplerAnisotropy feature — eng_vk enables it when the
+// physical device reports it; eng_render_sampler_aniso_max reports the
+// device cap, 0 when unsupported — values above the cap are clamped).
+// Returns a 1-based handle (0 = failure + eng_last_error).
+uint64_t eng_render_sampler_create(uint64_t device, int32_t min_filter,
+                                   int32_t mag_filter, int32_t wrap_u,
+                                   int32_t wrap_v, int32_t aniso);
+
+// The device's maxSamplerAnisotropy as an integer factor (0 = the
+// samplerAnisotropy feature is off). Invalid device: 0.
+int32_t eng_render_sampler_aniso_max(uint64_t device);
+
+// Destroy the sampler; double-destroy is a safe no-op.
+void eng_render_sampler_destroy(uint64_t sampler);
+
 // --- Frame recording (into the swapchain's frame command buffer) ----------
 //
 // Valid between eng_vk_swapchain_begin_frame and end_frame; outside that

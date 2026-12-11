@@ -69,6 +69,8 @@ typedef struct EngVkDevice {
 #ifdef ENGINE_HAS_VULKAN
     VkDevice dev;
     VkPhysicalDevice pd;     // the selected physical device
+    VkQueue queue;           // graphics queue (M1-T2: eng_render submits
+                             // texture uploads outside the frame window)
     int32_t graphics_family; // -1 = none (cannot happen: selection requires it)
     int32_t compute_family;  // -1 = none
 #endif
@@ -580,6 +582,16 @@ uint64_t eng_vk_device_create(uint64_t instance, EngStr device_pref) {
         }
     }
 
+    // samplerAnisotropy (M1-T2 samplers): enable only what the physical
+    // device reports — everything else stays off exactly as before (the
+    // field was NULL, i.e. no features enabled).
+    VkPhysicalDeviceFeatures pd_feats;
+    memset(&pd_feats, 0, sizeof(pd_feats));
+    vkGetPhysicalDeviceFeatures(phys[chosen], &pd_feats);
+    VkPhysicalDeviceFeatures dev_feats;
+    memset(&dev_feats, 0, sizeof(dev_feats));
+    dev_feats.samplerAnisotropy = pd_feats.samplerAnisotropy;
+
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -587,6 +599,7 @@ uint64_t eng_vk_device_create(uint64_t instance, EngStr device_pref) {
     dci.pQueueCreateInfos = qc;
     dci.enabledExtensionCount = dev_ext_count;
     dci.ppEnabledExtensionNames = dev_exts;
+    dci.pEnabledFeatures = &dev_feats;
 
     VkDevice dev = VK_NULL_HANDLE;
     VkResult r = vkCreateDevice(phys[chosen], &dci, NULL, &dev);
@@ -615,6 +628,9 @@ uint64_t eng_vk_device_create(uint64_t instance, EngStr device_pref) {
     vd->pd = phys[chosen];
     vd->graphics_family = gfx;
     vd->compute_family = compute;
+    // Graphics queue for submissions outside the frame window (eng_render's
+    // texture-upload ring, M1-T2). Same family the swapchain presents on.
+    vkGetDeviceQueue(dev, (uint32_t)gfx, 0, &vd->queue);
     return (uint64_t)(slot + 1);
 #endif
 }
@@ -1704,6 +1720,14 @@ VkPhysicalDevice eng_vk_raw_physical(uint64_t device) {
 int32_t eng_vk_raw_graphics_family(uint64_t device) {
     EngVkDevice* vd = eng_vk_find_dev(device);
     return vd ? vd->graphics_family : -1;
+}
+
+// The device's graphics queue (M1-T2): eng_render submits texture-upload
+// command buffers outside the swapchain frame window (eng_vk owns the
+// frame submits). VK_NULL_HANDLE when the device handle is invalid.
+VkQueue eng_vk_raw_queue(uint64_t device) {
+    EngVkDevice* vd = eng_vk_find_dev(device);
+    return vd ? vd->queue : VK_NULL_HANDLE;
 }
 
 int32_t eng_vk_raw_image_count(uint64_t swapchain) {

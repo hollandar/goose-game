@@ -37,6 +37,12 @@
 #define ENG_RENDER_MAX_FBS    16
 #define ENG_RENDER_MAX_PIPES  16
 #define ENG_RENDER_MAX_RB     4
+#define ENG_RENDER_MAX_TEX    16
+#define ENG_RENDER_MAX_SAMPLERS 16
+// M1-T2: staging ring for texture uploads (R-ASSET-3). Each slot owns a
+// host-visible buffer + command buffer + fence; uploads rotate through
+// the slots, so K textures can be in flight before any fence is waited.
+#define ENG_RENDER_STAGING_SLOTS 4
 
 typedef struct EngRenderPass {
     int32_t used;
@@ -91,10 +97,58 @@ typedef struct EngRenderReadback {
 #endif
 } EngRenderReadback;
 
+// M1-T2: GPU texture + the staging ring slot its upload runs on. The
+// slot persists (buffer/mem/cb/fence created on first use, kept for the
+// process); `pending` tracks the in-flight upload, `tex` the 1-based
+// texture handle that owns it (wait/destroy look it up).
+typedef struct EngRenderStaging {
+    int32_t used;          // slot allocated (buffer exists)
+    int32_t pending;       // upload submitted, fence not yet waited
+    int64_t tex;           // owning texture handle (1-based), 0 = free
+#ifdef ENGINE_HAS_VULKAN
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    void* mapped;          // persistent host mapping
+    int64_t cap;           // mapped buffer capacity (bytes)
+    VkCommandPool pool;
+    VkCommandBuffer cb;
+    VkFence fence;
+#endif
+} EngRenderStaging;
+
+// M1-T2: texture record. `slot` is the staging slot the upload ran on
+// (-1 before any upload — cannot happen: create always uploads).
+typedef struct EngRenderTexture {
+    int32_t used;
+    int32_t pending;       // upload fence not yet waited
+    int32_t slot;          // staging ring index
+#ifdef ENGINE_HAS_VULKAN
+    uint64_t device;       // eng_vk handle (memory-type + queue queries)
+    VkDevice dev;
+    VkImage img;
+    VkDeviceMemory mem;
+    VkFormat format;
+    int32_t width, height, mip_levels, srgb;
+#endif
+} EngRenderTexture;
+
+typedef struct EngRenderSampler {
+    int32_t used;
+#ifdef ENGINE_HAS_VULKAN
+    VkSampler s;
+    VkDevice dev;
+#endif
+} EngRenderSampler;
+
 static EngRenderPass        g_rp[ENG_RENDER_MAX_RPS];
 static EngRenderFramebuffer g_fb[ENG_RENDER_MAX_FBS];
 static EngRenderPipeline    g_pipe[ENG_RENDER_MAX_PIPES];
 static EngRenderReadback    g_rb[ENG_RENDER_MAX_RB];
+static EngRenderStaging     g_stage[ENG_RENDER_STAGING_SLOTS];
+static EngRenderTexture     g_tex[ENG_RENDER_MAX_TEX];
+static EngRenderSampler     g_samp[ENG_RENDER_MAX_SAMPLERS];
+// M1-T2: staging-ring round-robin cursor (next slot to hand out).
+static int32_t g_stage_cursor = 0;
 
 #ifndef ENGINE_HAS_VULKAN
 
@@ -173,6 +227,41 @@ int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path) {
 }
 void eng_render_readback_destroy(uint64_t readback) { (void)readback; }
 
+uint64_t eng_render_texture_create(uint64_t device, int32_t width,
+                                   int32_t height, int32_t srgb,
+                                   int32_t mip_levels, EngU8Slice chain) {
+    (void)device; (void)width; (void)height; (void)srgb; (void)mip_levels;
+    (void)chain;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+int32_t eng_render_texture_wait(uint64_t texture) {
+    (void)texture;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
+int32_t eng_render_texture_fence_done(uint64_t texture) {
+    (void)texture;
+    return 0;
+}
+int32_t eng_render_texture_readback(uint64_t texture, int32_t level,
+                                    EngU8Slice out) {
+    (void)texture; (void)level; (void)out;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
+void eng_render_texture_destroy(uint64_t texture) { (void)texture; }
+
+uint64_t eng_render_sampler_create(uint64_t device, int32_t min_filter,
+                                   int32_t mag_filter, int32_t wrap_u,
+                                   int32_t wrap_v, int32_t aniso) {
+    (void)device; (void)min_filter; (void)mag_filter; (void)wrap_u;
+    (void)wrap_v; (void)aniso;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+int32_t eng_render_sampler_aniso_max(uint64_t device) {
+    (void)device;
+    return 0;
+}
+void eng_render_sampler_destroy(uint64_t sampler) { (void)sampler; }
+
 #else // ENGINE_HAS_VULKAN
 
 // --- helpers ------------------------------------------------------------------
@@ -232,6 +321,18 @@ static EngRenderReadback* eng_render_find_rb(uint64_t handle) {
     if (handle == 0 || handle > ENG_RENDER_MAX_RB) return NULL;
     EngRenderReadback* r = &g_rb[handle - 1];
     return r->used ? r : NULL;
+}
+
+static EngRenderTexture* eng_render_find_tex(uint64_t handle) {
+    if (handle == 0 || handle > ENG_RENDER_MAX_TEX) return NULL;
+    EngRenderTexture* t = &g_tex[handle - 1];
+    return t->used ? t : NULL;
+}
+
+static EngRenderSampler* eng_render_find_samp(uint64_t handle) {
+    if (handle == 0 || handle > ENG_RENDER_MAX_SAMPLERS) return NULL;
+    EngRenderSampler* s = &g_samp[handle - 1];
+    return s->used ? s : NULL;
 }
 
 // The frame command buffer eng_vk began for this swapchain, or NULL with
@@ -1133,6 +1234,787 @@ void eng_render_readback_destroy(uint64_t readback) {
     vkUnmapMemory(p->dev, p->mem);
     vkFreeMemory(p->dev, p->mem, NULL);
     vkDestroyBuffer(p->dev, p->buf, NULL);
+    memset(p, 0, sizeof(*p));
+}
+
+// --- textures & samplers (M1-T2) --------------------------------------------------
+
+// Mip level dimensions: max(1, base >> level) per axis (same rule as
+// eng_assets' chain generator — the two must agree byte for byte).
+static void eng_render_tex_dim(int32_t w, int32_t h, int32_t level,
+                               int32_t* lw, int32_t* lh) {
+    *lw = w >> level; if (*lw < 1) *lw = 1;
+    *lh = h >> level; if (*lh < 1) *lh = 1;
+}
+
+// Byte offset of `level` in the concatenated chain layout (level 0
+// first), and the total chain size for `mips` levels.
+static int64_t eng_render_chain_offset(int32_t w, int32_t h, int32_t level) {
+    int64_t off = 0;
+    for (int32_t i = 0; i < level; i++) {
+        int32_t lw, lh;
+        eng_render_tex_dim(w, h, i, &lw, &lh);
+        off += (int64_t)lw * lh * 4;
+    }
+    return off;
+}
+
+static int64_t eng_render_chain_bytes(int32_t w, int32_t h, int32_t mips) {
+    return eng_render_chain_offset(w, h, mips);
+}
+
+static int32_t eng_render_wait_fence(VkDevice dev, VkFence fence) {
+    VkResult r = vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkWaitForFences: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
+    return ENG_OK;
+}
+
+// Error-message helper for the readback's goto-chain (fills + sets
+// eng_last_error from a VkResult).
+static void eng_render_vk_err(char* msg, size_t cap, const char* what,
+                              VkResult r) {
+    snprintf(msg, cap, "%s: %s", what, eng_render_result_str(r));
+    eng__set_last_error(msg);
+}
+
+// Give the staging slot its persistent resources (buffer/mem/pool/cb/
+// fence), sized to at least `need` bytes. Called only when the slot is
+// not pending (acquire's contract), so tearing down an undersized
+// buffer is safe. eng_render_alloc_uniform_mem picks host-visible
+// memory (coherent preferred) and maps `need` bytes of it.
+static VkResult eng_render_stage_ensure(int32_t slot, uint64_t device,
+                                        VkDevice dev, int64_t need) {
+    EngRenderStaging* s = &g_stage[slot];
+    if (s->used && s->cap >= need) return VK_SUCCESS;
+    if (s->used) {
+        vkUnmapMemory(dev, s->mem);
+        vkFreeMemory(dev, s->mem, NULL);
+        vkDestroyBuffer(dev, s->buf, NULL);
+        s->used = 0;
+    }
+
+    VkBufferCreateInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = (VkDeviceSize)need;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkResult r = vkCreateBuffer(dev, &bi, NULL, &s->buf);
+    if (r != VK_SUCCESS) return r;
+
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = NULL;
+    r = eng_render_alloc_uniform_mem(device, dev, s->buf, need,
+                                     &mem, &mapped);
+    if (r != VK_SUCCESS) {
+        vkDestroyBuffer(dev, s->buf, NULL);
+        s->buf = VK_NULL_HANDLE;
+        return r;
+    }
+
+    if (!s->pool) {
+        int32_t fam = eng_vk_raw_graphics_family(device);
+        if (fam < 0) {
+            vkUnmapMemory(dev, mem);
+            vkFreeMemory(dev, mem, NULL);
+            vkDestroyBuffer(dev, s->buf, NULL);
+            s->buf = VK_NULL_HANDLE;
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkCommandPoolCreateInfo ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        ci.queueFamilyIndex = (uint32_t)fam;
+        r = vkCreateCommandPool(dev, &ci, NULL, &s->pool);
+        if (r != VK_SUCCESS) {
+            vkUnmapMemory(dev, mem);
+            vkFreeMemory(dev, mem, NULL);
+            vkDestroyBuffer(dev, s->buf, NULL);
+            s->buf = VK_NULL_HANDLE;
+            return r;
+        }
+    }
+    if (!s->cb) {
+        VkCommandBufferAllocateInfo ai;
+        memset(&ai, 0, sizeof(ai));
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = s->pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        r = vkAllocateCommandBuffers(dev, &ai, &s->cb);
+        if (r != VK_SUCCESS) return r;
+    }
+    if (!s->fence) {
+        VkFenceCreateInfo fi;
+        memset(&fi, 0, sizeof(fi));
+        fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        r = vkCreateFence(dev, &fi, NULL, &s->fence);
+        if (r != VK_SUCCESS) return r;
+    }
+
+    s->used = 1;
+    s->mem = mem;
+    s->mapped = mapped;
+    s->cap = need;
+    return VK_SUCCESS;
+}
+
+// Acquire a staging slot for an upload of `need` bytes: round-robin from
+// the cursor; a pending slot is waited first (its texture's pending flag
+// clears too), so the ring is only "async" up to K textures in flight.
+static EngRenderStaging* eng_render_stage_acquire(uint64_t device,
+                                                  VkDevice dev, int64_t need,
+                                                  VkResult* err) {
+    for (int32_t i = 0; i < ENG_RENDER_STAGING_SLOTS; i++) {
+        int32_t slot = (g_stage_cursor + i) % ENG_RENDER_STAGING_SLOTS;
+        EngRenderStaging* s = &g_stage[slot];
+        if (s->pending) {
+            if (eng_render_wait_fence(dev, s->fence) != ENG_OK) {
+                *err = VK_ERROR_INITIALIZATION_FAILED;
+                return NULL;
+            }
+            s->pending = 0;
+            if (s->tex != 0) {
+                EngRenderTexture* ot = eng_render_find_tex((uint64_t)s->tex);
+                if (ot) ot->pending = 0;
+                s->tex = 0;
+            }
+        }
+        VkResult r = eng_render_stage_ensure(slot, device, dev, need);
+        if (r != VK_SUCCESS) { *err = r; return NULL; }
+        g_stage_cursor = (slot + 1) % ENG_RENDER_STAGING_SLOTS;
+        return s;
+    }
+    *err = VK_ERROR_INITIALIZATION_FAILED;
+    return NULL;
+}
+
+uint64_t eng_render_texture_create(uint64_t device, int32_t width,
+                                   int32_t height, int32_t srgb,
+                                   int32_t mip_levels, EngU8Slice chain) {
+    VkDevice dev = eng_vk_raw_device(device);
+    if (!dev) {
+        eng__set_last_error("invalid device handle");
+        return 0;
+    }
+    if (width <= 0 || height <= 0) {
+        eng__set_last_error("texture extent must be positive");
+        return 0;
+    }
+    if (mip_levels < 1 || mip_levels > 32) {
+        eng__set_last_error("mip_levels must be 1..32");
+        return 0;
+    }
+    int64_t need = eng_render_chain_bytes(width, height, mip_levels);
+    if (chain.len != need) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "chain size %lld != %lld bytes for %dx%d x %d mip levels "
+                 "(levels concatenated, level 0 first)",
+                 (long long)chain.len, (long long)need, width, height,
+                 mip_levels);
+        eng__set_last_error(msg);
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_TEX; i++) {
+        if (!g_tex[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("texture table full (ENG_RENDER_MAX_TEX)");
+        return 0;
+    }
+
+    VkFormat format = srgb ? VK_FORMAT_R8G8B8A8_SRGB
+                           : VK_FORMAT_R8G8B8A8_UNORM;
+
+    // Staging slot (round-robin; waits a pending one only when the ring
+    // wraps — see eng_render_stage_acquire).
+    VkResult sr = VK_SUCCESS;
+    EngRenderStaging* st = eng_render_stage_acquire(device, dev, need, &sr);
+    if (!st) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "staging slot: %s",
+                 eng_render_result_str(sr));
+        eng__set_last_error(msg);
+        return 0;
+    }
+    // The upload source: the caller's chain bytes into the slot's
+    // persistent host-visible mapping (coherent-preferred, so no flush
+    // needed before the submit below).
+    memcpy(st->mapped, chain.data, (size_t)need);
+
+    // The image itself: optimal-tilled, sampled + transfer, EXCLUSIVE
+    // sharing (single graphics family, like the swapchain images).
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    {
+        VkImageCreateInfo ii;
+        memset(&ii, 0, sizeof(ii));
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.extent = (VkExtent3D){ (uint32_t)width, (uint32_t)height, 1 };
+        ii.mipLevels = (uint32_t)mip_levels;
+        ii.arrayLayers = 1;
+        ii.format = format;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                 | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                 | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkResult r = vkCreateImage(dev, &ii, NULL, &img);
+        if (r != VK_SUCCESS) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "vkCreateImage: %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+
+        // Device-local preferred (sampling bandwidth); any visible type
+        // as fallback (software devices report unified heaps anyway).
+        VkPhysicalDevice pd = eng_vk_raw_physical(device);
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(dev, img, &req);
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+        uint32_t chosen = UINT32_MAX;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+            if (mp.memoryTypes[i].propertyFlags
+                    & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                chosen = i;
+                break;
+            }
+        }
+        if (chosen == UINT32_MAX) {
+            for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+                if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+                if (mp.memoryTypes[i].propertyFlags
+                        & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                    chosen = i;
+                    break;
+                }
+            }
+        }
+        if (chosen == UINT32_MAX) {
+            vkDestroyImage(dev, img, NULL);
+            eng__set_last_error("no suitable memory type for texture image");
+            return 0;
+        }
+        VkMemoryAllocateInfo ai;
+        memset(&ai, 0, sizeof(ai));
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = chosen;
+        r = vkAllocateMemory(dev, &ai, NULL, &mem);
+        if (r != VK_SUCCESS) {
+            vkDestroyImage(dev, img, NULL);
+            char msg[160];
+            snprintf(msg, sizeof(msg), "vkAllocateMemory: %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+        r = vkBindImageMemory(dev, img, mem, 0);
+        if (r != VK_SUCCESS) {
+            vkFreeMemory(dev, mem, NULL);
+            vkDestroyImage(dev, img, NULL);
+            char msg[160];
+            snprintf(msg, sizeof(msg), "vkBindImageMemory: %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+    }
+
+    // Record the upload: UNDEFINED -> TRANSFER_DST, one copy per level
+    // (chain offsets), then TRANSFER_DST -> SHADER_READ_ONLY for the
+    // whole mip range. EXCLUSIVE image on the single graphics family:
+    // barriers name the family for src+dst (no ownership transfer),
+    // same convention as the readback barriers above.
+    uint32_t fam = (uint32_t)eng_vk_raw_graphics_family(device);
+    vkResetCommandBuffer(st->cb, 0);
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VkResult r = vkBeginCommandBuffer(st->cb, &bi);
+    if (r != VK_SUCCESS) {
+        vkFreeMemory(dev, mem, NULL);
+        vkDestroyImage(dev, img, NULL);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "vkBeginCommandBuffer: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
+    VkImageMemoryBarrier b;
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.image = img;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = (uint32_t)mip_levels;
+    b.subresourceRange.layerCount = 1;
+    b.srcQueueFamilyIndex = fam;
+    b.dstQueueFamilyIndex = fam;
+    vkCmdPipelineBarrier(st->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, NULL, 0, NULL, 1, &b);
+
+    for (int32_t lv = 0; lv < mip_levels; lv++) {
+        int32_t lw, lh;
+        eng_render_tex_dim(width, height, lv, &lw, &lh);
+        VkBufferImageCopy region;
+        memset(&region, 0, sizeof(region));
+        region.bufferOffset = (VkDeviceSize)eng_render_chain_offset(
+            width, height, lv);
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.mipLevel = (uint32_t)lv;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent = (VkExtent3D){ (uint32_t)lw, (uint32_t)lh, 1 };
+        vkCmdCopyBufferToImage(st->cb, st->buf, img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               1, &region);
+    }
+
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.image = img;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = (uint32_t)mip_levels;
+    b.subresourceRange.layerCount = 1;
+    b.srcQueueFamilyIndex = fam;
+    b.dstQueueFamilyIndex = fam;
+    vkCmdPipelineBarrier(st->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                         0, NULL, 0, NULL, 1, &b);
+
+    r = vkEndCommandBuffer(st->cb);
+    if (r != VK_SUCCESS) {
+        vkFreeMemory(dev, mem, NULL);
+        vkDestroyImage(dev, img, NULL);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "vkEndCommandBuffer: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
+    // Submit on the graphics queue with the slot's fence — async: the
+    // caller waits via eng_render_texture_wait before sampling or
+    // destroying (R-ASSET-3).
+    vkResetFences(dev, 1, &st->fence);
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &st->cb;
+    r = vkQueueSubmit(eng_vk_raw_queue(device), 1, &si, st->fence);
+    if (r != VK_SUCCESS) {
+        vkFreeMemory(dev, mem, NULL);
+        vkDestroyImage(dev, img, NULL);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "vkQueueSubmit: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
+    st->pending = 1;
+    st->tex = (uint64_t)(slot + 1);
+    EngRenderTexture* t = &g_tex[slot];
+    memset(t, 0, sizeof(*t));
+    t->used = 1;
+    t->pending = 1;
+    t->slot = slot;
+    t->device = device;
+    t->dev = dev;
+    t->img = img;
+    t->mem = mem;
+    t->format = format;
+    t->width = width;
+    t->height = height;
+    t->mip_levels = mip_levels;
+    t->srgb = srgb;
+    return (uint64_t)(slot + 1);
+}
+
+int32_t eng_render_texture_wait(uint64_t texture) {
+    EngRenderTexture* t = eng_render_find_tex(texture);
+    if (!t) {
+        eng__set_last_error("invalid texture handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (!t->pending) return ENG_OK; // already waited (idempotent)
+    EngRenderStaging* s = &g_stage[t->slot];
+    int32_t r = eng_render_wait_fence(t->dev, s->fence);
+    if (r != ENG_OK) return r;
+    t->pending = 0;
+    s->pending = 0;
+    s->tex = 0;
+    return ENG_OK;
+}
+
+int32_t eng_render_texture_fence_done(uint64_t texture) {
+    EngRenderTexture* t = eng_render_find_tex(texture);
+    return (t && !t->pending) ? 1 : 0;
+}
+
+int32_t eng_render_texture_readback(uint64_t texture, int32_t level,
+                                    EngU8Slice out) {
+    EngRenderTexture* t = eng_render_find_tex(texture);
+    if (!t) {
+        eng__set_last_error("invalid texture handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (level < 0 || level >= t->mip_levels) {
+        eng__set_last_error("mip level out of range");
+        return ENG_ERR_BAD_ARG;
+    }
+    int32_t lw, lh;
+    eng_render_tex_dim(t->width, t->height, level, &lw, &lh);
+    int64_t need = (int64_t)lw * lh * 4;
+    if (out.len != need) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "readback buffer %lld != %lld bytes for level %d",
+                 (long long)out.len, (long long)need, level);
+        eng__set_last_error(msg);
+        return ENG_ERR_BAD_ARG;
+    }
+
+    // A pending upload must complete first (the image is not readable
+    // until its fence signals).
+    if (t->pending) {
+        EngRenderStaging* s = &g_stage[t->slot];
+        int32_t wr = eng_render_wait_fence(t->dev, s->fence);
+        if (wr != ENG_OK) return wr;
+        t->pending = 0;
+        s->pending = 0;
+        s->tex = 0;
+    }
+
+    // One-shot host-visible staging buffer + pool + cb + fence: submit,
+    // wait, copy out, tear down. (Blocking by design — readback is a
+    // test/debug path, not a per-frame one.)
+    VkDevice dev = t->dev;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = NULL;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    int32_t ret = ENG_ERR_VK_CALL;
+    char msg[160] = "";
+
+    {
+        VkBufferCreateInfo bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = (VkDeviceSize)need;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkResult r = vkCreateBuffer(dev, &bi, NULL, &buf);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback buffer", r);
+            goto done;
+        }
+        r = eng_render_alloc_uniform_mem(t->device, dev, buf, need,
+                                         &mem, &mapped);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback staging", r);
+            goto done;
+        }
+
+        int32_t fam_i = eng_vk_raw_graphics_family(t->device);
+        if (fam_i < 0) {
+            eng__set_last_error("device has no graphics queue family");
+            goto done;
+        }
+        uint32_t fam = (uint32_t)fam_i;
+        {
+            VkCommandPoolCreateInfo ci;
+            memset(&ci, 0, sizeof(ci));
+            ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            ci.queueFamilyIndex = fam;
+            VkResult r2 = vkCreateCommandPool(dev, &ci, NULL, &pool);
+            if (r2 != VK_SUCCESS) {
+                eng_render_vk_err(msg, sizeof(msg), "readback pool", r2);
+                goto done;
+            }
+        }
+        {
+            VkCommandBufferAllocateInfo ai;
+            memset(&ai, 0, sizeof(ai));
+            ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            ai.commandPool = pool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = 1;
+            VkResult r2 = vkAllocateCommandBuffers(dev, &ai, &cb);
+            if (r2 != VK_SUCCESS) {
+                eng_render_vk_err(msg, sizeof(msg), "readback cb", r2);
+                goto done;
+            }
+        }
+        {
+            VkFenceCreateInfo fi;
+            memset(&fi, 0, sizeof(fi));
+            fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            VkResult r2 = vkCreateFence(dev, &fi, NULL, &fence);
+            if (r2 != VK_SUCCESS) {
+                eng_render_vk_err(msg, sizeof(msg), "readback fence", r2);
+                goto done;
+            }
+        }
+
+        VkCommandBufferBeginInfo bi2;
+        memset(&bi2, 0, sizeof(bi2));
+        bi2.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        r = vkBeginCommandBuffer(cb, &bi2);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback begin", r);
+            goto done;
+        }
+
+        VkImageMemoryBarrier b;
+        memset(&b, 0, sizeof(b));
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b.image = t->img;
+        b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.subresourceRange.baseMipLevel = (uint32_t)level;
+        b.subresourceRange.levelCount = 1;
+        b.subresourceRange.layerCount = 1;
+        b.srcQueueFamilyIndex = fam;
+        b.dstQueueFamilyIndex = fam;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                             0, NULL, 0, NULL, 1, &b);
+
+        VkBufferImageCopy region;
+        memset(&region, 0, sizeof(region));
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.mipLevel = (uint32_t)level;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent = (VkExtent3D){ (uint32_t)lw, (uint32_t)lh, 1 };
+        vkCmdCopyImageToBuffer(cb, t->img,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               buf, 1, &region);
+
+        memset(&b, 0, sizeof(b));
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.image = t->img;
+        b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.subresourceRange.baseMipLevel = (uint32_t)level;
+        b.subresourceRange.levelCount = 1;
+        b.subresourceRange.layerCount = 1;
+        b.srcQueueFamilyIndex = fam;
+        b.dstQueueFamilyIndex = fam;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                             0, NULL, 0, NULL, 1, &b);
+
+        r = vkEndCommandBuffer(cb);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback end", r);
+            goto done;
+        }
+
+        VkSubmitInfo si;
+        memset(&si, 0, sizeof(si));
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        r = vkQueueSubmit(eng_vk_raw_queue(t->device), 1, &si, fence);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback submit", r);
+            goto done;
+        }
+
+        r = vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback wait", r);
+            goto done;
+        }
+
+        memcpy(out.data, mapped, (size_t)need);
+        ret = ENG_OK;
+    }
+
+done:
+    if (ret != ENG_OK && msg[0] == '\0') {
+        // A goto'd error without its own message: name the failing call
+        // generically (the per-step messages above cover the rest).
+        eng__set_last_error("texture readback failed");
+    }
+    if (fence != VK_NULL_HANDLE) vkDestroyFence(dev, fence, NULL);
+    if (cb != VK_NULL_HANDLE) vkFreeCommandBuffers(dev, pool, 1, &cb);
+    if (pool != VK_NULL_HANDLE) vkDestroyCommandPool(dev, pool, NULL);
+    if (mapped) vkUnmapMemory(dev, mem);
+    if (mem != VK_NULL_HANDLE) vkFreeMemory(dev, mem, NULL);
+    if (buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, buf, NULL);
+    return ret;
+}
+
+void eng_render_texture_destroy(uint64_t texture) {
+    EngRenderTexture* t = eng_render_find_tex(texture);
+    if (!t) return; // invalid/double-destroy: safe no-op
+    if (t->pending) {
+        // Best-effort wait: destroying an image with a pending upload
+        // would be a use-after-free on the GPU side.
+        EngRenderStaging* s = &g_stage[t->slot];
+        vkWaitForFences(t->dev, 1, &s->fence, VK_TRUE, UINT64_MAX);
+        s->pending = 0;
+        s->tex = 0;
+    }
+    vkDestroyImage(t->dev, t->img, NULL);
+    vkFreeMemory(t->dev, t->mem, NULL);
+    memset(t, 0, sizeof(*t));
+}
+
+uint64_t eng_render_sampler_create(uint64_t device, int32_t min_filter,
+                                   int32_t mag_filter, int32_t wrap_u,
+                                   int32_t wrap_v, int32_t aniso) {
+    VkDevice dev = eng_vk_raw_device(device);
+    if (!dev) {
+        eng__set_last_error("invalid device handle");
+        return 0;
+    }
+    if ((min_filter != ENG_TEX_FILTER_NEAREST &&
+         min_filter != ENG_TEX_FILTER_LINEAR) ||
+        (mag_filter != ENG_TEX_FILTER_NEAREST &&
+         mag_filter != ENG_TEX_FILTER_LINEAR)) {
+        eng__set_last_error("sampler filters must be nearest(0)/linear(1)");
+        return 0;
+    }
+    if (wrap_u < ENG_TEX_WRAP_REPEAT || wrap_u > ENG_TEX_WRAP_CLAMP_TO_EDGE ||
+        wrap_v < ENG_TEX_WRAP_REPEAT || wrap_v > ENG_TEX_WRAP_CLAMP_TO_EDGE) {
+        eng__set_last_error("sampler wrap modes must be 0..2");
+        return 0;
+    }
+    if (aniso < 1) {
+        eng__set_last_error("sampler aniso must be >= 1");
+        return 0;
+    }
+
+    VkPhysicalDevice pd = eng_vk_raw_physical(device);
+    VkPhysicalDeviceFeatures feats;
+    memset(&feats, 0, sizeof(feats));
+    vkGetPhysicalDeviceFeatures(pd, &feats);
+
+    // aniso 1 = off (no feature needed); > 1 needs samplerAnisotropy
+    // (eng_vk enables it when the physical device reports it) and is
+    // clamped to the device's maxSamplerAnisotropy.
+    VkBool32 aniso_enable = VK_FALSE;
+    float aniso_factor = 1.0f;
+    if (aniso > 1) {
+        if (!feats.samplerAnisotropy) {
+            eng__set_last_error(
+                "samplerAnisotropy not supported by this device");
+            return 0;
+        }
+        VkPhysicalDeviceProperties props;
+        memset(&props, 0, sizeof(props));
+        vkGetPhysicalDeviceProperties(pd, &props);
+        float cap = props.limits.maxSamplerAnisotropy;
+        float want = (float)aniso;
+        aniso_factor = want < cap ? want : cap;
+        aniso_enable = VK_TRUE;
+    }
+
+    VkSamplerCreateInfo ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    ci.magFilter = mag_filter == ENG_TEX_FILTER_LINEAR
+                       ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    ci.minFilter = min_filter == ENG_TEX_FILTER_LINEAR
+                       ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    ci.addressModeU = wrap_u == ENG_TEX_WRAP_REPEAT
+                          ? VK_SAMPLER_ADDRESS_MODE_REPEAT
+                          : (wrap_u == ENG_TEX_WRAP_MIRRORED_REPEAT
+                                 ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
+                                 : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    ci.addressModeV = wrap_v == ENG_TEX_WRAP_REPEAT
+                          ? VK_SAMPLER_ADDRESS_MODE_REPEAT
+                          : (wrap_v == ENG_TEX_WRAP_MIRRORED_REPEAT
+                                 ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
+                                 : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; // 2D: unused
+    ci.minLod = 0.0f;
+    ci.maxLod = VK_LOD_CLAMP_NONE;
+    ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    ci.unnormalizedCoordinates = VK_FALSE;
+    ci.anisotropyEnable = aniso_enable;
+    ci.maxAnisotropy = aniso_factor;
+
+    VkSampler s = VK_NULL_HANDLE;
+    VkResult r = vkCreateSampler(dev, &ci, NULL, &s);
+    if (r != VK_SUCCESS) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "vkCreateSampler: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_SAMPLERS; i++) {
+        if (!g_samp[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        vkDestroySampler(dev, s, NULL);
+        eng__set_last_error("sampler table full (ENG_RENDER_MAX_SAMPLERS)");
+        return 0;
+    }
+    EngRenderSampler* p = &g_samp[slot];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    p->s = s;
+    p->dev = dev;
+    return (uint64_t)(slot + 1);
+}
+
+int32_t eng_render_sampler_aniso_max(uint64_t device) {
+    VkPhysicalDevice pd = eng_vk_raw_physical(device);
+    if (pd == VK_NULL_HANDLE) return 0;
+    VkPhysicalDeviceFeatures feats;
+    memset(&feats, 0, sizeof(feats));
+    vkGetPhysicalDeviceFeatures(pd, &feats);
+    if (!feats.samplerAnisotropy) return 0;
+    VkPhysicalDeviceProperties props;
+    memset(&props, 0, sizeof(props));
+    vkGetPhysicalDeviceProperties(pd, &props);
+    int32_t m = (int32_t)props.limits.maxSamplerAnisotropy;
+    return m > 0 ? m : 0;
+}
+
+void eng_render_sampler_destroy(uint64_t sampler) {
+    EngRenderSampler* p = eng_render_find_samp(sampler);
+    if (!p) return; // invalid/double-destroy: safe no-op
+    vkDestroySampler(p->dev, p->s, NULL);
     memset(p, 0, sizeof(*p));
 }
 

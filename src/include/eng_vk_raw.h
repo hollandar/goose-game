@@ -24,6 +24,11 @@ VkPhysicalDevice eng_vk_raw_physical(uint64_t device);
 // readback barriers use it as src/dst queue family).
 int32_t eng_vk_raw_graphics_family(uint64_t device);
 
+// The device's graphics queue (M1-T2) — for eng_render's submissions
+// outside the frame window (texture-upload staging ring). The family
+// matches eng_vk_raw_graphics_family.
+VkQueue eng_vk_raw_queue(uint64_t device);
+
 // Swapchain images (M0-T9): count + handle by index.
 int32_t eng_vk_raw_image_count(uint64_t swapchain);
 VkImage eng_vk_raw_image(uint64_t swapchain, int32_t index);
