@@ -79,6 +79,10 @@ uint64_t eng_gltf_load_mem(EngStr data);
 // Destroy a doc (double-destroy / invalid handle: safe no-op).
 void eng_gltf_destroy(uint64_t doc);
 
+// Live doc slots in use (diagnostic: editor asset browser, registry
+// unload tests — M1-T4).
+int32_t eng_gltf_live_count(void);
+
 // --- counts ---------------------------------------------------------------------
 
 int32_t eng_gltf_mesh_count(uint64_t doc);

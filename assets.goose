@@ -5,11 +5,15 @@
 // upload — image decode (eng_assets: stb → RGBA8 + mip chains), GPU
 // upload through eng_render's staging ring + fence (R-ASSET-3), sampler
 // creation. M1-T3: glTF import (eng_gltf: vendored cgltf → flat
-// descriptors, R-ASSET-1). Registry/refcount + materials come with
-// M1-T4; the node → draw strategy lands with M1-T5 (ADR-04).
+// descriptors, R-ASSET-1). M1-T4: the registry (path → refcounted
+// handles, load-once + unload, R-ASSET-4). Materials (.mat) come with
+// M1-T6; the node → draw strategy lands with M1-T5 (ADR-04).
 namespace assets;
 
 import std;
+import dictionary; // registry key/value table (DESIGN §11)
+import os;         // read_file: content hashes (R-ASSET-4/6)
+import engine;     // log facade: registry errors are logged (M1-T4)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "assets" }
@@ -55,7 +59,7 @@ fn last_error() -> u8[>..] {
 /// A decoded image (handle 0 = load failed; last_error() has the reason).
 struct Image {
     handle: u64,
-    width: i32,
+    width:  i32,
     height: i32,
 }
 
@@ -63,8 +67,8 @@ struct Image {
 /// source, each next level the 2x2 box-filter average (truncated).
 struct Mips {
     handle: u64,
-    count: i32,  // floor(log2(max(w, h))) + 1
-    total: i64,  // bytes of the whole chain (levels concatenated)
+    count:  i32, // floor(log2(max(w, h))) + 1
+    total:  i64, // bytes of the whole chain (levels concatenated)
 }
 
 /// Load an image file as RGBA8 (PNG/JPEG/... — whatever stb decodes).
@@ -147,19 +151,19 @@ extern fn eng_render_sampler_destroy(sampler: u64) = "eng_render_sampler_destroy
 
 /// Sampler filter constants (mirror eng_render.h's ENG_TEX_*).
 const FILTER_NEAREST: i32 = 0;
-const FILTER_LINEAR: i32 = 1;
+const FILTER_LINEAR:  i32 = 1;
 /// Sampler wrap-mode constants.
-const WRAP_REPEAT: i32 = 0;
+const WRAP_REPEAT:          i32 = 0;
 const WRAP_MIRRORED_REPEAT: i32 = 1;
-const WRAP_CLAMP_TO_EDGE: i32 = 2;
+const WRAP_CLAMP_TO_EDGE:   i32 = 2;
 
 /// An uploaded GPU texture (handle 0 = upload failed; last_error() has
 /// the reason). Carries its geometry so readback can size itself. Wait
 /// with texture_wait() before first use.
 struct Texture {
-    handle: u64,
-    width: i32,
-    height: i32,
+    handle:     u64,
+    width:      i32,
+    height:     i32,
     mip_levels: i32,
 }
 
@@ -172,8 +176,8 @@ fn texture_upload(device: u64, img: Image, srgb: bool, want_mips: bool) -> Textu
     if img.handle == 0 || img.width <= 0 || img.height <= 0 {
         return Texture { 0, 0, 0, 0 };
     }
-    var chain: u8[>..] = [];
-    var levels: i32 = 1;
+    var chain:  u8[>..] = [];
+    var levels: i32     = 1;
     if want_mips {
         let m = image_mips(img);
         if m.handle == 0 { return Texture { 0, 0, 0, 0 }; }
@@ -334,27 +338,27 @@ extern fn eng_gltf_anim_values(doc: u64, anim: i32, chan: i32, out: f32[:]) -> i
 /// COLOR_i = 100 + i, JOINTS_i = 150 + i, WEIGHTS_i = 200 + i
 /// (i < 48); -1 = semantic the shim could not map.
 const ATTR_POSITION: i32 = 0;
-const ATTR_NORMAL: i32 = 1;
-const ATTR_TANGENT: i32 = 2;
+const ATTR_NORMAL:   i32 = 1;
+const ATTR_TANGENT:  i32 = 2;
 
 /// Animation channel target paths.
 const PATH_TRANSLATION: i32 = 0;
-const PATH_ROTATION: i32 = 1;
-const PATH_SCALE: i32 = 2;
-const PATH_WEIGHTS: i32 = 3;
+const PATH_ROTATION:    i32 = 1;
+const PATH_SCALE:       i32 = 2;
+const PATH_WEIGHTS:     i32 = 3;
 
 /// Animation interpolation modes.
-const INTERP_LINEAR: i32 = 0;
-const INTERP_STEP: i32 = 1;
+const INTERP_LINEAR:      i32 = 0;
+const INTERP_STEP:        i32 = 1;
 const INTERP_CUBICSPLINE: i32 = 2;
 
 /// Material texture slots. gltf_material_tex packs one slot entry into
 /// an i64: (slot << 32) | image index (-1 = the slot has no image).
-const TEX_BASE_COLOR: i32 = 0;
+const TEX_BASE_COLOR:     i32 = 0;
 const TEX_METALLIC_ROUGH: i32 = 1;
-const TEX_NORMAL: i32 = 2;
-const TEX_OCCLUSION: i32 = 3;
-const TEX_EMISSIVE: i32 = 4;
+const TEX_NORMAL:         i32 = 2;
+const TEX_OCCLUSION:      i32 = 3;
+const TEX_EMISSIVE:       i32 = 4;
 
 /// A loaded glTF document (handle 0 = load failed; last_error() has
 /// the reason). Destroy with gltf_destroy — double-destroy is a no-op.
@@ -605,3 +609,281 @@ fn gltf_anim_values(doc: GltfDoc, anim: i32, chan: i32) -> f32[>..] {
     if got != n { out.resize(0, 0.0); }
     return out;
 }
+
+// === asset registry (M1-T4, R-ASSET-4) =========================================
+//
+// path -> AssetRef {kind, handle, GPU slot, refcount, content hash}:
+// load once, share everywhere; unload when the last reference goes.
+// Pure Goose over the M1-T2/T3 shims (DESIGN §3 principle 1: engine
+// logic lives in Goose). The registry owns everything an asset costs:
+// the CPU handle it loaded (gltf doc / image) and the GPU texture slot
+// uploaded through it, so one registry_unload at refcount 0 frees all
+// of it (R-ASSET-4: manual unload now; the future scene-unload hook
+// just calls registry_unload per asset).
+//
+// Typed getters: registry_gltf hands back the GltfDoc whose mesh /
+// material / animation queries (gltf_mesh_count, gltf_material_pbr,
+// gltf_anim_chan_count, ...) are the typed sub-asset accessors — M1-T5
+// builds GPU meshes from exactly that pair. registry_image /
+// registry_texture cover the texture kind.
+//
+// Keys are inline u8[..256]: the dictionary copies keys by value (no
+// dangling slices into caller text), 255 bytes + NUL headroom; longer
+// or empty paths are rejected with a logged error. The content hash is
+// FNV-1a 64 over the file bytes — the baseline watch/re-import
+// compares against (R-ASSET-6, M2).
+
+extern fn eng_gltf_live_count() -> i32 = "eng_gltf_live_count";
+extern fn eng_assets_live_count() -> i32 = "eng_assets_live_count";
+extern fn eng_render_texture_live_count() -> i32 = "eng_render_texture_live_count";
+
+/// Asset kinds (AssetRef.kind).
+const KIND_NONE:    i32 = 0;
+const KIND_GLTF:    i32 = 1;
+const KIND_TEXTURE: i32 = 2;
+
+/// One registry entry. `handle` = the CPU handle loaded (gltf doc or
+/// image; 0 = none), `tex` = the entry's GPU texture slot (handle 0 =
+/// not uploaded), `hash` = FNV-1a over the file bytes at load time.
+struct AssetRef {
+    kind:     i32,
+    handle:   u64,
+    tex:      Texture,
+    refcount: i32,
+    hash:     u64,
+}
+
+var g_registry = dictionary<u8[..256], AssetRef> {};
+
+/// Path -> dictionary key. Empty arrays are invalid (the guard); the
+/// implicit u8[:] -> u8[..256] conversion zero-pads, so equal paths
+/// hash and compare equal (verified against the stdlib dictionary).
+fn registry_key(path: const u8[:]) -> u8[..256] {
+    guard path.len > 0 && path.len <= 255 else { return []; }
+    return path;
+}
+
+fn has_ext(path: const u8[:], ext: const u8[:]) -> bool {
+    if path.len < ext.len { return false; }
+    let off = path.len - ext.len;
+    for i in 0..ext.len {
+        var a = path[off + i];
+        var b = ext[i];
+        if a >= 65 && a <= 90 { a += 32; } // ASCII lower-case fold
+        if b >= 65 && b <= 90 { b += 32; }
+        if a != b { return false; }
+    }
+    return true;
+}
+
+fn is_gltf_path(path: const u8[:]) -> bool {
+    return has_ext(path, ".glb") || has_ext(path, ".gltf");
+}
+
+fn is_image_path(path: const u8[:]) -> bool {
+    return has_ext(path, ".png") || has_ext(path, ".jpg")
+        || has_ext(path, ".jpeg") || has_ext(path, ".bmp")
+        || has_ext(path, ".tga");
+}
+
+/// FNV-1a 64 over the file bytes; (0, false) when unreadable.
+fn file_hash(path: const u8[:]) -> u64, bool {
+    var buf: u8[>..] = [];
+    if !read_file(path, buf) { return 0, false; }
+    var h: u64 = 0xcbf29ce484222325;
+    for i in 0..buf.len {
+        h = h ^ buf[i];
+        h = h * 1099511628211;
+    }
+    return h, true;
+}
+
+fn registry_log(level: i32, msg: const u8[:]) {
+    engine::log(msg, level, "assets");
+}
+
+/// Load (or re-reference) `path`. true = the entry exists afterwards
+/// (refcount++ on an already-loaded path — same handle, one slot);
+/// false = nothing loaded and the reason is logged: unreadable file,
+/// unsupported extension, or a failed decode/parse.
+fn registry_load(path: const u8[:]) -> bool {
+    var key = registry_key(path);
+    if key.len == 0 {
+        registry_log(engine::LOG_ERROR,
+                     "asset path empty or longer than 255 bytes");
+        return false;
+    }
+    if g_registry.contains(key) {
+        g_registry.update(key, AssetRef { KIND_NONE, 0, Texture { 0, 0, 0, 0 }, 0, 0 }) {
+            it.refcount += 1;
+        }
+        return true;
+    }
+    var h, ok = file_hash(path);
+    if !ok {
+        var msg: u8[>..] = [];
+        format(msg, "asset not found or unreadable: ", path);
+        registry_log(engine::LOG_ERROR, msg);
+        return false;
+    }
+    if is_gltf_path(path) {
+        let doc = eng_gltf_load(path);
+        if doc == 0 {
+            var msg: u8[>..] = [];
+            format(msg, "gltf load failed: ", path, " (", last_error(), ")");
+            registry_log(engine::LOG_ERROR, msg);
+            return false;
+        }
+        g_registry.insert(key, AssetRef { KIND_GLTF, doc, Texture { 0, 0, 0, 0 }, 1, h });
+        return true;
+    }
+    if is_image_path(path) {
+        let ih = eng_image_load(path);
+        if ih == 0 {
+            var msg: u8[>..] = [];
+            format(msg, "image load failed: ", path, " (", last_error(), ")");
+            registry_log(engine::LOG_ERROR, msg);
+            return false;
+        }
+        g_registry.insert(key, AssetRef { KIND_TEXTURE, ih, Texture { 0, 0, 0, 0 }, 1, h });
+        return true;
+    }
+    var msg: u8[>..] = [];
+    format(msg, "unsupported asset type: ", path);
+    registry_log(engine::LOG_ERROR, msg);
+    return false;
+}
+
+/// Drop one reference. true = a reference was dropped (the entry may
+/// still be loaded); false = the path was not loaded (logged). At
+/// refcount 0 the entry is destroyed — GPU texture slot, then CPU
+/// handle — and removed from the registry.
+fn registry_unload(path: const u8[:]) -> bool {
+    var key = registry_key(path);
+    if key.len == 0 || !g_registry.contains(key) {
+        var msg: u8[>..] = [];
+        format(msg, "unload: asset not loaded: ", path);
+        registry_log(engine::LOG_WARN, msg);
+        return false;
+    }
+    var rc:   i32     = 0;
+    var kind: i32     = KIND_NONE;
+    var h:    u64     = 0;
+    var tex:  Texture = Texture { 0, 0, 0, 0 };
+    g_registry.update(key, AssetRef { KIND_NONE, 0, Texture { 0, 0, 0, 0 }, 0, 0 }) {
+        if it.refcount > 0 { it.refcount -= 1; }
+        rc = it.refcount;
+        kind = it.kind;
+        h = it.handle;
+        tex = it.tex;
+    }
+    if rc <= 0 {
+        if kind == KIND_TEXTURE { texture_destroy(tex); }
+        if kind == KIND_GLTF { eng_gltf_destroy(h); }
+        if kind == KIND_TEXTURE { eng_image_destroy(h); }
+        g_registry.remove(key);
+    }
+    return true;
+}
+
+/// Distinct loaded assets (diagnostics: editor asset browser, tests).
+fn registry_count() -> i32 { return g_registry.count as i32; }
+
+fn registry_kind(path: const u8[:]) -> i32 {
+    var key = registry_key(path);
+    if key.len == 0 { return KIND_NONE; }
+    let r = g_registry.get(key);
+    if r != null { return r.kind; }
+    return KIND_NONE;
+}
+
+/// Reference count (0 = not loaded).
+fn registry_refcount(path: const u8[:]) -> i32 {
+    var key = registry_key(path);
+    if key.len == 0 { return 0; }
+    let r = g_registry.get(key);
+    if r != null { return r.refcount; }
+    return 0;
+}
+
+/// Content hash from load time (0 = not loaded).
+fn registry_hash(path: const u8[:]) -> u64 {
+    var key = registry_key(path);
+    if key.len == 0 { return 0; }
+    let r = g_registry.get(key);
+    if r != null { return r.hash; }
+    return 0;
+}
+
+/// The glTF doc for a loaded .glb/.gltf path (handle 0 = not loaded or
+/// wrong kind). Mesh/material/animation queries hang off the doc.
+fn registry_gltf(path: const u8[:]) -> GltfDoc {
+    var key = registry_key(path);
+    if key.len == 0 { return GltfDoc { 0 }; }
+    let r = g_registry.get(key);
+    if r != null && r.kind == KIND_GLTF { return GltfDoc { r.handle }; }
+    return GltfDoc { 0 };
+}
+
+/// The decoded image for a loaded texture path (handle 0 = not loaded
+/// or wrong kind).
+fn registry_image(path: const u8[:]) -> Image {
+    var key = registry_key(path);
+    if key.len == 0 { return Image { 0, 0, 0 }; }
+    let r = g_registry.get(key);
+    if r != null && r.kind == KIND_TEXTURE && r.handle != 0 {
+        return Image { r.handle, eng_image_width(r.handle), eng_image_height(r.handle) };
+    }
+    return Image { 0, 0, 0 };
+}
+
+/// The entry's GPU texture slot (handle 0 = not uploaded).
+fn registry_texture(path: const u8[:]) -> Texture {
+    var key = registry_key(path);
+    if key.len == 0 { return Texture { 0, 0, 0, 0 }; }
+    let r = g_registry.get(key);
+    if r != null { return r.tex; }
+    return Texture { 0, 0, 0, 0 };
+}
+
+/// Upload the entry's image through `device` (R-ASSET-3) and own the
+/// GPU slot: the first upload stores it, later calls hand back the same
+/// handle (load once, share — R-ASSET-4), and registry_unload at
+/// refcount 0 destroys it. Empty Texture when the path is not loaded,
+/// is not a texture, or the upload failed (logged).
+fn registry_upload(path: const u8[:], device: u64, srgb: bool, want_mips: bool) -> Texture {
+    var key = registry_key(path);
+    if key.len == 0 || !g_registry.contains(key) {
+        var msg: u8[>..] = [];
+        format(msg, "upload: asset not loaded: ", path);
+        registry_log(engine::LOG_ERROR, msg);
+        return Texture { 0, 0, 0, 0 };
+    }
+    let have = g_registry.get(key);
+    if have != null && have.kind != KIND_TEXTURE {
+        var msg: u8[>..] = [];
+        format(msg, "upload: asset is not a texture: ", path);
+        registry_log(engine::LOG_ERROR, msg);
+        return Texture { 0, 0, 0, 0 };
+    }
+    if have != null && have.tex.handle != 0 { return have.tex; }
+    let tex = texture_upload(device, registry_image(path), srgb, want_mips);
+    if tex.handle != 0 {
+        g_registry.update(key, AssetRef { KIND_NONE, 0, Texture { 0, 0, 0, 0 }, 0, 0 }) {
+            it.tex = tex;
+        }
+    } else {
+        var msg: u8[>..] = [];
+        format(msg, "texture upload failed: ", path, " (", last_error(), ")");
+        registry_log(engine::LOG_ERROR, msg);
+    }
+    return tex;
+}
+
+/// Live glTF doc slots in use (shim diagnostic; the registry keeps the
+/// table at exactly the loaded gltf count).
+fn gltf_live_count() -> i32 { return eng_gltf_live_count(); }
+/// Live image + mip-chain slots in use (one shared table — eng_assets).
+fn image_live_count() -> i32 { return eng_assets_live_count(); }
+/// Live GPU texture slots in use (eng_render's table).
+fn texture_live_count() -> i32 { return eng_render_texture_live_count(); }

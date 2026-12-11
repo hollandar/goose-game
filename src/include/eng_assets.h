@@ -53,6 +53,10 @@ uint64_t eng_image_hash(uint64_t image);
 // Destroy an image (double-destroy / invalid handle: safe no-op).
 void eng_image_destroy(uint64_t image);
 
+// Live image + mip-chain slots in use (they share one table;
+// diagnostic — M1-T4 registry unload tests).
+int32_t eng_assets_live_count(void);
+
 // --- mip chains ------------------------------------------------------------------
 
 // Build the full mipmap chain for `image`: level 0 is a copy, each next

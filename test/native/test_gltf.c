@@ -284,10 +284,12 @@ int main(void) {
         CHECK(n > 1024);
         uint64_t mem = eng_gltf_load_mem((EngStr){ (char*)buf, (int64_t)n });
         CHECK(mem != 0);
-        CHECK(eng_gltf_mesh_count(mem) == eng_gltf_mesh_count(load_fixture("boxy.glb")));
+        uint64_t glb = load_fixture("boxy.glb");
+        CHECK(eng_gltf_mesh_count(mem) == eng_gltf_mesh_count(glb));
         CHECK(eng_gltf_anim_count(mem) == 1);
         CHECK(eng_gltf_node_count(mem) == 3);
         eng_gltf_destroy(mem);
+        eng_gltf_destroy(glb);
     }
 
     // --- load_mem of the .gltf: external buffer has no directory to resolve
@@ -403,6 +405,19 @@ int main(void) {
         eng_gltf_destroy(doc);
 
         eng_gltf_destroy(999); // safe no-op
+    }
+
+    // --- live-count diagnostic (M1-T4): tracks the doc table exactly ----
+    {
+        int32_t base = eng_gltf_live_count();
+        CHECK(base == 0); // every doc above was destroyed
+        uint64_t a = load_fixture("boxy.glb");
+        uint64_t b = load_fixture("boxy.gltf");
+        CHECK(eng_gltf_live_count() == base + 2);
+        eng_gltf_destroy(a);
+        CHECK(eng_gltf_live_count() == base + 1);
+        eng_gltf_destroy(b);
+        CHECK(eng_gltf_live_count() == base);
     }
 
     printf("gltf ok\n");

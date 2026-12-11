@@ -814,6 +814,14 @@ void eng_gltf_destroy(uint64_t doc) {
     eng_gltf_doc_free(d);
 }
 
+int32_t eng_gltf_live_count(void) {
+    int32_t n = 0;
+    for (int i = 0; i < ENG_GLTF_MAX_DOCS; i++) {
+        if (g_gltf[i].used) n++;
+    }
+    return n;
+}
+
 // --- counts ---------------------------------------------------------------------
 
 int32_t eng_gltf_mesh_count(uint64_t doc) {

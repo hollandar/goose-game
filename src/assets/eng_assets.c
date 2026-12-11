@@ -226,6 +226,14 @@ void eng_image_destroy(uint64_t image) {
     memset(a, 0, sizeof(*a));
 }
 
+int32_t eng_assets_live_count(void) {
+    int32_t n = 0;
+    for (int i = 0; i < ENG_ASSETS_MAX_IMAGES; i++) {
+        if (g_assets[i].used) n++;
+    }
+    return n;
+}
+
 // --- mip chains --------------------------------------------------------------------
 
 uint64_t eng_image_gen_mips(uint64_t image) {

@@ -248,6 +248,13 @@ int32_t eng_render_texture_readback(uint64_t texture, int32_t level,
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
 }
 void eng_render_texture_destroy(uint64_t texture) { (void)texture; }
+int32_t eng_render_texture_live_count(void) {
+    int32_t n = 0;
+    for (int i = 0; i < ENG_RENDER_MAX_TEX; i++) {
+        if (g_tex[i].used) n++;
+    }
+    return n;
+}
 
 uint64_t eng_render_sampler_create(uint64_t device, int32_t min_filter,
                                    int32_t mag_filter, int32_t wrap_u,
@@ -1894,6 +1901,14 @@ void eng_render_texture_destroy(uint64_t texture) {
     vkDestroyImage(t->dev, t->img, NULL);
     vkFreeMemory(t->dev, t->mem, NULL);
     memset(t, 0, sizeof(*t));
+}
+
+int32_t eng_render_texture_live_count(void) {
+    int32_t n = 0;
+    for (int i = 0; i < ENG_RENDER_MAX_TEX; i++) {
+        if (g_tex[i].used) n++;
+    }
+    return n;
 }
 
 uint64_t eng_render_sampler_create(uint64_t device, int32_t min_filter,

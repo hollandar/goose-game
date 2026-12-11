@@ -144,6 +144,10 @@ int32_t eng_render_texture_readback(uint64_t texture, int32_t level,
 // a safe no-op.
 void eng_render_texture_destroy(uint64_t texture);
 
+// Live texture slots in use (diagnostic: GPU stats, editor, registry
+// unload tests — M1-T4).
+int32_t eng_render_texture_live_count(void);
+
 // Create a sampler: min/mag filter + wrap mode from the constants above;
 // aniso 1 = off, > 1 = anisotropic filtering up to that factor (needs
 // the device's samplerAnisotropy feature — eng_vk enables it when the
