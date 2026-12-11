@@ -214,8 +214,22 @@ else()
   target_compile_options(stb_impl PRIVATE -w)
 endif()
 
+# glTF shim (M1-T3): vendored cgltf (third_party/cgltf, pinned commit —
+# ADR-03) parsed into flat descriptors behind a handle table. Pure CPU —
+# builds everywhere. Same warnings-off TU pattern as stb_impl for the
+# vendored parser; eng_gltf.c only sees the declarations.
+add_library(eng_gltf OBJECT src/assets/eng_gltf.c)
+target_include_directories(eng_gltf PRIVATE src/include third_party/cgltf)
+add_library(cgltf_impl OBJECT src/assets/cgltf_impl.c)
+target_include_directories(cgltf_impl PRIVATE third_party/cgltf)
+if(MSVC)
+  target_compile_options(cgltf_impl PRIVATE /w)
+else()
+  target_compile_options(cgltf_impl PRIVATE -w)
+endif()
+
 # --- Shim-wide compile flags ------------------------------------------------------
-set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render eng_assets)
+set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render eng_assets eng_gltf)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   if(MSVC)
     # /Gy: function-level linking — MSVC's equivalent of
@@ -243,7 +257,9 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_vk>
   $<TARGET_OBJECTS:eng_render>
   $<TARGET_OBJECTS:eng_assets>
-  $<TARGET_OBJECTS:stb_impl>)
+  $<TARGET_OBJECTS:stb_impl>
+  $<TARGET_OBJECTS:eng_gltf>
+  $<TARGET_OBJECTS:cgltf_impl>)
 # stb_image's HDR path calls pow() (M1-T2): libm on ELF platforms; MSVC's
 # CRT has it built in. PUBLIC so every consumer (tests, the Goose
 # sidecar) inherits it.
@@ -356,4 +372,14 @@ if(ENGINE_BUILD_TESTS)
   target_compile_definitions(test_assets PRIVATE
     ENG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")
   add_test(NAME assets COMMAND test_assets)
+
+  # glTF test (M1-T3): ground truth for boxy.glb + boxy.gltf/.bin
+  # (identical scene through both container paths) + 10 mutated corrupt
+  # fixtures that must return clean errors (ASan is the regression
+  # gate — ADR-03). Pure CPU, runs everywhere.
+  add_executable(test_gltf test/native/test_gltf.c)
+  target_link_libraries(test_gltf PRIVATE engine_native)
+  target_compile_definitions(test_gltf PRIVATE
+    ENG_GLTF_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/gltf")
+  add_test(NAME gltf COMMAND test_gltf)
 endif()

@@ -4,7 +4,9 @@
 // REQUIREMENTS R-ASSET-*; DESIGN.md §3/§11. M1-T2: texture import &
 // upload — image decode (eng_assets: stb → RGBA8 + mip chains), GPU
 // upload through eng_render's staging ring + fence (R-ASSET-3), sampler
-// creation. Registry/refcount + glTF + materials come with M1-T3/T4.
+// creation. M1-T3: glTF import (eng_gltf: vendored cgltf → flat
+// descriptors, R-ASSET-1). Registry/refcount + materials come with
+// M1-T4; the node → draw strategy lands with M1-T5 (ADR-04).
 namespace assets;
 
 import std;
@@ -253,4 +255,353 @@ fn sampler_aniso_max(device: u64) -> i32 {
 
 fn sampler_destroy(sampler: u64) {
     if sampler != 0 { eng_render_sampler_destroy(sampler); }
+}
+
+// === glTF import (eng_gltf shim, M1-T3) =========================================
+//
+// Vendored cgltf (pinned commit — ADR-03) parses .glb/.gltf into flat,
+// engine-owned descriptors behind 1-based u64 handles (0 = failure,
+// last_error() has the reason). Everything is flattened at load: node
+// tree as parent/child indices (DESIGN §11's iterative walk — no
+// pointer chasing, no Goose recursion), primitive attributes as dense
+// f32 arrays, material PBR factors + texture slots, skin joints +
+// inverse bind matrices, animation channel times/values. Malformed
+// input (bad container, invalid JSON, out-of-range bufferViews, sparse
+// accessors, Draco/meshopt compression) is a clean handle-0 error,
+// never a crash — the ASan fuzz gate in ctest is the regression test.
+//
+// Images are NOT decoded here: image_uri() exposes the reference (""
+// for embedded bufferView images); pair with image_load/image_load_mem
+// when the renderer needs pixels (M1-T5).
+
+extern fn eng_gltf_load(path: const u8[:]) -> u64 = "eng_gltf_load";
+extern fn eng_gltf_load_mem(data: const u8[:]) -> u64 = "eng_gltf_load_mem";
+extern fn eng_gltf_destroy(doc: u64) = "eng_gltf_destroy";
+
+extern fn eng_gltf_mesh_count(doc: u64) -> i32 = "eng_gltf_mesh_count";
+extern fn eng_gltf_prim_count(doc: u64, mesh: i32) -> i32 = "eng_gltf_prim_count";
+extern fn eng_gltf_material_count(doc: u64) -> i32 = "eng_gltf_material_count";
+extern fn eng_gltf_node_count(doc: u64) -> i32 = "eng_gltf_node_count";
+extern fn eng_gltf_scene_count(doc: u64) -> i32 = "eng_gltf_scene_count";
+extern fn eng_gltf_skin_count(doc: u64) -> i32 = "eng_gltf_skin_count";
+extern fn eng_gltf_anim_count(doc: u64) -> i32 = "eng_gltf_anim_count";
+extern fn eng_gltf_image_count(doc: u64) -> i32 = "eng_gltf_image_count";
+
+extern fn eng_gltf_mesh_name(doc: u64, mesh: i32, out: u8[:]) -> i64 = "eng_gltf_mesh_name";
+extern fn eng_gltf_material_name(doc: u64, mat: i32, out: u8[:]) -> i64 = "eng_gltf_material_name";
+extern fn eng_gltf_node_name(doc: u64, node: i32, out: u8[:]) -> i64 = "eng_gltf_node_name";
+extern fn eng_gltf_skin_name(doc: u64, skin: i32, out: u8[:]) -> i64 = "eng_gltf_skin_name";
+extern fn eng_gltf_anim_name(doc: u64, anim: i32, out: u8[:]) -> i64 = "eng_gltf_anim_name";
+extern fn eng_gltf_image_uri(doc: u64, image: i32, out: u8[:]) -> i64 = "eng_gltf_image_uri";
+
+extern fn eng_gltf_prim_vert_count(doc: u64, mesh: i32, prim: i32) -> i64 = "eng_gltf_prim_vert_count";
+extern fn eng_gltf_prim_index_count(doc: u64, mesh: i32, prim: i32) -> i64 = "eng_gltf_prim_index_count";
+extern fn eng_gltf_prim_material(doc: u64, mesh: i32, prim: i32) -> i32 = "eng_gltf_prim_material";
+extern fn eng_gltf_prim_indices(doc: u64, mesh: i32, prim: i32, out: u32[:]) -> i64 = "eng_gltf_prim_indices";
+extern fn eng_gltf_prim_attr_count(doc: u64, mesh: i32, prim: i32) -> i32 = "eng_gltf_prim_attr_count";
+extern fn eng_gltf_prim_attr_semantic(doc: u64, mesh: i32, prim: i32, attr: i32) -> i32 = "eng_gltf_prim_attr_semantic";
+extern fn eng_gltf_prim_attr_components(doc: u64, mesh: i32, prim: i32, attr: i32) -> i32 = "eng_gltf_prim_attr_components";
+extern fn eng_gltf_prim_attr_floats(doc: u64, mesh: i32, prim: i32, attr: i32) -> i64 = "eng_gltf_prim_attr_floats";
+extern fn eng_gltf_prim_attr_data(doc: u64, mesh: i32, prim: i32, attr: i32, out: f32[:]) -> i64 = "eng_gltf_prim_attr_data";
+
+extern fn eng_gltf_material_pbr(doc: u64, mat: i32, out: f32[:]) -> i64 = "eng_gltf_material_pbr";
+extern fn eng_gltf_material_tex_count(doc: u64, mat: i32) -> i32 = "eng_gltf_material_tex_count";
+extern fn eng_gltf_material_tex(doc: u64, mat: i32, i: i32) -> i64 = "eng_gltf_material_tex";
+
+extern fn eng_gltf_node_parent(doc: u64, node: i32) -> i32 = "eng_gltf_node_parent";
+extern fn eng_gltf_node_child_count(doc: u64, node: i32) -> i32 = "eng_gltf_node_child_count";
+extern fn eng_gltf_node_child(doc: u64, node: i32, i: i32) -> i32 = "eng_gltf_node_child";
+extern fn eng_gltf_node_mesh(doc: u64, node: i32) -> i32 = "eng_gltf_node_mesh";
+extern fn eng_gltf_node_skin(doc: u64, node: i32) -> i32 = "eng_gltf_node_skin";
+extern fn eng_gltf_node_transform(doc: u64, node: i32, out: f32[:]) -> i64 = "eng_gltf_node_transform";
+extern fn eng_gltf_scene_root_count(doc: u64, scene: i32) -> i32 = "eng_gltf_scene_root_count";
+extern fn eng_gltf_scene_root(doc: u64, scene: i32, i: i32) -> i32 = "eng_gltf_scene_root";
+
+extern fn eng_gltf_skin_joint_count(doc: u64, skin: i32) -> i32 = "eng_gltf_skin_joint_count";
+extern fn eng_gltf_skin_joint(doc: u64, skin: i32, i: i32) -> i32 = "eng_gltf_skin_joint";
+extern fn eng_gltf_skin_ibm(doc: u64, skin: i32, joint: i32, out: f32[:]) -> i64 = "eng_gltf_skin_ibm";
+
+extern fn eng_gltf_anim_chan_count(doc: u64, anim: i32) -> i32 = "eng_gltf_anim_chan_count";
+extern fn eng_gltf_anim_chan_node(doc: u64, anim: i32, chan: i32) -> i32 = "eng_gltf_anim_chan_node";
+extern fn eng_gltf_anim_chan_path(doc: u64, anim: i32, chan: i32) -> i32 = "eng_gltf_anim_chan_path";
+extern fn eng_gltf_anim_chan_interp(doc: u64, anim: i32, chan: i32) -> i32 = "eng_gltf_anim_chan_interp";
+extern fn eng_gltf_anim_keys(doc: u64, anim: i32, chan: i32) -> i64 = "eng_gltf_anim_keys";
+extern fn eng_gltf_anim_values_count(doc: u64, anim: i32, chan: i32) -> i64 = "eng_gltf_anim_values_count";
+extern fn eng_gltf_anim_times(doc: u64, anim: i32, chan: i32, out: f32[:]) -> i64 = "eng_gltf_anim_times";
+extern fn eng_gltf_anim_values(doc: u64, anim: i32, chan: i32, out: f32[:]) -> i64 = "eng_gltf_anim_values";
+
+/// Attribute semantic codes (eng_gltf.h). TEXCOORD_i = 3 + i,
+/// COLOR_i = 100 + i, JOINTS_i = 150 + i, WEIGHTS_i = 200 + i
+/// (i < 48); -1 = semantic the shim could not map.
+const ATTR_POSITION: i32 = 0;
+const ATTR_NORMAL: i32 = 1;
+const ATTR_TANGENT: i32 = 2;
+
+/// Animation channel target paths.
+const PATH_TRANSLATION: i32 = 0;
+const PATH_ROTATION: i32 = 1;
+const PATH_SCALE: i32 = 2;
+const PATH_WEIGHTS: i32 = 3;
+
+/// Animation interpolation modes.
+const INTERP_LINEAR: i32 = 0;
+const INTERP_STEP: i32 = 1;
+const INTERP_CUBICSPLINE: i32 = 2;
+
+/// Material texture slots. gltf_material_tex packs one slot entry into
+/// an i64: (slot << 32) | image index (-1 = the slot has no image).
+const TEX_BASE_COLOR: i32 = 0;
+const TEX_METALLIC_ROUGH: i32 = 1;
+const TEX_NORMAL: i32 = 2;
+const TEX_OCCLUSION: i32 = 3;
+const TEX_EMISSIVE: i32 = 4;
+
+/// A loaded glTF document (handle 0 = load failed; last_error() has
+/// the reason). Destroy with gltf_destroy — double-destroy is a no-op.
+struct GltfDoc {
+    handle: u64,
+}
+
+fn gltf_load(path: const u8[:]) -> GltfDoc {
+    return GltfDoc { eng_gltf_load(path) };
+}
+
+/// Self-contained files only (.glb, or .gltf whose buffers are data:
+/// URIs) — a .gltf referencing sibling files has no directory to
+/// resolve against, so it fails cleanly here (use gltf_load).
+fn gltf_load_mem(data: const u8[:]) -> GltfDoc {
+    return GltfDoc { eng_gltf_load_mem(data) };
+}
+
+fn gltf_destroy(doc: GltfDoc) {
+    if doc.handle != 0 { eng_gltf_destroy(doc.handle); }
+}
+
+fn gltf_mesh_count(doc: GltfDoc) -> i32 { return eng_gltf_mesh_count(doc.handle); }
+fn gltf_prim_count(doc: GltfDoc, mesh: i32) -> i32 { return eng_gltf_prim_count(doc.handle, mesh); }
+fn gltf_material_count(doc: GltfDoc) -> i32 { return eng_gltf_material_count(doc.handle); }
+fn gltf_node_count(doc: GltfDoc) -> i32 { return eng_gltf_node_count(doc.handle); }
+fn gltf_scene_count(doc: GltfDoc) -> i32 { return eng_gltf_scene_count(doc.handle); }
+fn gltf_skin_count(doc: GltfDoc) -> i32 { return eng_gltf_skin_count(doc.handle); }
+fn gltf_anim_count(doc: GltfDoc) -> i32 { return eng_gltf_anim_count(doc.handle); }
+fn gltf_image_count(doc: GltfDoc) -> i32 { return eng_gltf_image_count(doc.handle); }
+
+// Names/URIs: up to 255 bytes (longer names truncate); empty when the
+// element is unnamed or the image is embedded (bufferView, no URI).
+fn gltf_mesh_name(doc: GltfDoc, mesh: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if doc.handle == 0 { return out; }
+    out.resize(256, 0);
+    let n = eng_gltf_mesh_name(doc.handle, mesh, out);
+    if n < 0 { out.resize(0, 0); return out; }
+    out.resize(n, 0);
+    return out;
+}
+
+fn gltf_material_name(doc: GltfDoc, mat: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if doc.handle == 0 { return out; }
+    out.resize(256, 0);
+    let n = eng_gltf_material_name(doc.handle, mat, out);
+    if n < 0 { out.resize(0, 0); return out; }
+    out.resize(n, 0);
+    return out;
+}
+
+fn gltf_node_name(doc: GltfDoc, node: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if doc.handle == 0 { return out; }
+    out.resize(256, 0);
+    let n = eng_gltf_node_name(doc.handle, node, out);
+    if n < 0 { out.resize(0, 0); return out; }
+    out.resize(n, 0);
+    return out;
+}
+
+fn gltf_skin_name(doc: GltfDoc, skin: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if doc.handle == 0 { return out; }
+    out.resize(256, 0);
+    let n = eng_gltf_skin_name(doc.handle, skin, out);
+    if n < 0 { out.resize(0, 0); return out; }
+    out.resize(n, 0);
+    return out;
+}
+
+fn gltf_anim_name(doc: GltfDoc, anim: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if doc.handle == 0 { return out; }
+    out.resize(256, 0);
+    let n = eng_gltf_anim_name(doc.handle, anim, out);
+    if n < 0 { out.resize(0, 0); return out; }
+    out.resize(n, 0);
+    return out;
+}
+
+fn gltf_image_uri(doc: GltfDoc, image: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if doc.handle == 0 { return out; }
+    out.resize(256, 0);
+    let n = eng_gltf_image_uri(doc.handle, image, out);
+    if n < 0 { out.resize(0, 0); return out; }
+    out.resize(n, 0);
+    return out;
+}
+
+/// Primitive geometry: POSITION accessor count (0 = no POSITION) and
+/// index count (0 = non-indexed).
+fn gltf_prim_vert_count(doc: GltfDoc, mesh: i32, prim: i32) -> i64 {
+    return eng_gltf_prim_vert_count(doc.handle, mesh, prim);
+}
+fn gltf_prim_index_count(doc: GltfDoc, mesh: i32, prim: i32) -> i64 {
+    return eng_gltf_prim_index_count(doc.handle, mesh, prim);
+}
+/// Material index of a primitive (-1 = none).
+fn gltf_prim_material(doc: GltfDoc, mesh: i32, prim: i32) -> i32 {
+    return eng_gltf_prim_material(doc.handle, mesh, prim);
+}
+
+/// The primitive's indices as u32 (empty on a non-indexed primitive or
+/// a failed copy).
+fn gltf_prim_indices(doc: GltfDoc, mesh: i32, prim: i32) -> u32[>..] {
+    var out: u32[>..] = [];
+    if doc.handle == 0 { return out; }
+    let n = eng_gltf_prim_index_count(doc.handle, mesh, prim);
+    if n <= 0 { return out; }
+    out.resize(n, 0);
+    let got = eng_gltf_prim_indices(doc.handle, mesh, prim, out);
+    if got != n { out.resize(0, 0); }
+    return out;
+}
+
+fn gltf_prim_attr_count(doc: GltfDoc, mesh: i32, prim: i32) -> i32 {
+    return eng_gltf_prim_attr_count(doc.handle, mesh, prim);
+}
+fn gltf_prim_attr_semantic(doc: GltfDoc, mesh: i32, prim: i32, attr: i32) -> i32 {
+    return eng_gltf_prim_attr_semantic(doc.handle, mesh, prim, attr);
+}
+fn gltf_prim_attr_components(doc: GltfDoc, mesh: i32, prim: i32, attr: i32) -> i32 {
+    return eng_gltf_prim_attr_components(doc.handle, mesh, prim, attr);
+}
+
+/// One attribute's dense float data (components * count floats; empty
+/// on a failed copy).
+fn gltf_prim_attr_data(doc: GltfDoc, mesh: i32, prim: i32, attr: i32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if doc.handle == 0 { return out; }
+    let n = eng_gltf_prim_attr_floats(doc.handle, mesh, prim, attr);
+    if n <= 0 { return out; }
+    out.resize(n, 0.0);
+    let got = eng_gltf_prim_attr_data(doc.handle, mesh, prim, attr, out);
+    if got != n { out.resize(0, 0.0); }
+    return out;
+}
+
+/// PBR metallic-roughness factors: 9 floats — baseColor[0..3],
+/// metallic[4], roughness[5], emissive[6..8] (glTF defaults when the
+/// file omits them). Empty on a failed copy.
+fn gltf_material_pbr(doc: GltfDoc, mat: i32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if doc.handle == 0 { return out; }
+    out.resize(9, 0.0);
+    let got = eng_gltf_material_pbr(doc.handle, mat, out);
+    if got != 9 { out.resize(0, 0.0); }
+    return out;
+}
+
+fn gltf_material_tex_count(doc: GltfDoc, mat: i32) -> i32 {
+    return eng_gltf_material_tex_count(doc.handle, mat);
+}
+/// One packed texture slot: (slot << 32) | image index (-1 = no image).
+fn gltf_material_tex(doc: GltfDoc, mat: i32, i: i32) -> i64 {
+    return eng_gltf_material_tex(doc.handle, mat, i);
+}
+
+// Node tree: parent/child indices, mesh/skin refs, local TRS transform.
+fn gltf_node_parent(doc: GltfDoc, node: i32) -> i32 {
+    return eng_gltf_node_parent(doc.handle, node);
+}
+fn gltf_node_child_count(doc: GltfDoc, node: i32) -> i32 {
+    return eng_gltf_node_child_count(doc.handle, node);
+}
+fn gltf_node_child(doc: GltfDoc, node: i32, i: i32) -> i32 {
+    return eng_gltf_node_child(doc.handle, node, i);
+}
+fn gltf_node_mesh(doc: GltfDoc, node: i32) -> i32 {
+    return eng_gltf_node_mesh(doc.handle, node);
+}
+fn gltf_node_skin(doc: GltfDoc, node: i32) -> i32 {
+    return eng_gltf_node_skin(doc.handle, node);
+}
+/// Local transform: 16 floats, column-major (stdlib mat layout).
+fn gltf_node_transform(doc: GltfDoc, node: i32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if doc.handle == 0 { return out; }
+    out.resize(16, 0.0);
+    let got = eng_gltf_node_transform(doc.handle, node, out);
+    if got != 16 { out.resize(0, 0.0); }
+    return out;
+}
+
+fn gltf_scene_root_count(doc: GltfDoc, scene: i32) -> i32 {
+    return eng_gltf_scene_root_count(doc.handle, scene);
+}
+fn gltf_scene_root(doc: GltfDoc, scene: i32, i: i32) -> i32 {
+    return eng_gltf_scene_root(doc.handle, scene, i);
+}
+
+// Skins: joint node indices + inverse bind matrices (16 floats,
+// column-major; identities when the file omits inverseBindMatrices).
+fn gltf_skin_joint_count(doc: GltfDoc, skin: i32) -> i32 {
+    return eng_gltf_skin_joint_count(doc.handle, skin);
+}
+fn gltf_skin_joint(doc: GltfDoc, skin: i32, i: i32) -> i32 {
+    return eng_gltf_skin_joint(doc.handle, skin, i);
+}
+fn gltf_skin_ibm(doc: GltfDoc, skin: i32, joint: i32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if doc.handle == 0 { return out; }
+    out.resize(16, 0.0);
+    let got = eng_gltf_skin_ibm(doc.handle, skin, joint, out);
+    if got != 16 { out.resize(0, 0.0); }
+    return out;
+}
+
+// Animations: channels target (node, path) with interpolation +
+// keyframe times/values. values is the raw output accessor's floats
+// (LINEAR translation/scale 3, rotation 4 per key; CUBICSPLINE 3x).
+fn gltf_anim_chan_count(doc: GltfDoc, anim: i32) -> i32 {
+    return eng_gltf_anim_chan_count(doc.handle, anim);
+}
+fn gltf_anim_chan_node(doc: GltfDoc, anim: i32, chan: i32) -> i32 {
+    return eng_gltf_anim_chan_node(doc.handle, anim, chan);
+}
+fn gltf_anim_chan_path(doc: GltfDoc, anim: i32, chan: i32) -> i32 {
+    return eng_gltf_anim_chan_path(doc.handle, anim, chan);
+}
+fn gltf_anim_chan_interp(doc: GltfDoc, anim: i32, chan: i32) -> i32 {
+    return eng_gltf_anim_chan_interp(doc.handle, anim, chan);
+}
+fn gltf_anim_keys(doc: GltfDoc, anim: i32, chan: i32) -> i64 {
+    return eng_gltf_anim_keys(doc.handle, anim, chan);
+}
+fn gltf_anim_times(doc: GltfDoc, anim: i32, chan: i32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if doc.handle == 0 { return out; }
+    let n = eng_gltf_anim_keys(doc.handle, anim, chan);
+    if n <= 0 { return out; }
+    out.resize(n, 0.0);
+    let got = eng_gltf_anim_times(doc.handle, anim, chan, out);
+    if got != n { out.resize(0, 0.0); }
+    return out;
+}
+fn gltf_anim_values(doc: GltfDoc, anim: i32, chan: i32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if doc.handle == 0 { return out; }
+    let n = eng_gltf_anim_values_count(doc.handle, anim, chan);
+    if n <= 0 { return out; }
+    out.resize(n, 0.0);
+    let got = eng_gltf_anim_values(doc.handle, anim, chan, out);
+    if got != n { out.resize(0, 0.0); }
+    return out;
 }

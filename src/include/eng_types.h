@@ -23,4 +23,11 @@ typedef struct { uint8_t* data; int64_t len; } EngU8Slice;
 // marshaling; eng_render_bind_uniform's uniform data).
 typedef struct { const float* data; int64_t len; } EngF32Slice;
 
+// Writable element slices (M1-T3): Goose `u32[:]` / `f32[:]` marshal
+// like EngU8Slice — a { data, len } pair whose data the shim fills.
+// Shims copy at most `len` elements and return the full count; the
+// Goose wrapper resizes to what fit.
+typedef struct { uint32_t* data; int64_t len; } EngU32Slice;
+typedef struct { float* data; int64_t len; } EngF32SliceMut;
+
 #endif // ENG_TYPES_H
