@@ -942,9 +942,15 @@ static VkResult eng_vk_build_swapchain(VkDevice dev, VkPhysicalDevice pd,
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                   | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     uint32_t fam = (uint32_t)gfx_family;
-    // CONCURRENT with one family: safe everywhere; M1 may switch to
-    // EXCLUSIVE when the present family splits from graphics.
-    ci.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+    // EXCLUSIVE + the one graphics family: the standard single-family
+    // pattern. CONCURRENT is not an option — the spec requires
+    // queueFamilyIndexCount > 1 for concurrent swapchains
+    // (VUID-VkSwapchainCreateInfoKHR-imageSharingMode-01278, found by
+    // test_swapchain's validation gate on a single-family Intel GPU
+    // during M0-T11 sign-off). If M1 splits the present family from
+    // graphics, EXCLUSIVE barriers carry the ownership transfer via
+    // their queue-family indices.
+    ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.queueFamilyIndexCount = 1;
     ci.pQueueFamilyIndices = &fam;
     ci.preTransform = cap.currentTransform;
@@ -1304,47 +1310,128 @@ int32_t eng_vk_swapchain_present(uint64_t swapchain, int64_t image_index) {
         return ENG_ERR_BAD_ARG;
     }
 
-    // Empty submit: consume the acquire semaphore's signal, produce the
-    // present semaphore's signal (commandBufferCount = 0 is legal). M0-T8
-    // puts the real render-pass command buffers in this slot.
+    // The raw acquire->present path has no command-recording window (render
+    // work rides begin_frame/end_frame), so the presented image is unrendered
+    // by contract: a fresh acquire leaves it in UNDEFINED layout, while
+    // present requires PRESENT_SRC (VUID-VkPresentInfoKHR-pImageIndices-
+    // 01296 — found by test_swapchain's validation gate on a real driver).
+    // Ride a one-shot layout-transition barrier in the submit that consumes
+    // the acquire semaphore; the present semaphore then orders it before the
+    // present. The barrier submit carries a fence so the temporary command
+    // buffer is provably done before it goes back to the pool.
+    VkFence fence = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkResult r = VK_SUCCESS;
+    {
+        VkFenceCreateInfo fi;
+        memset(&fi, 0, sizeof(fi));
+        fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        r = vkCreateFence(vsc->dev, &fi, NULL, &fence);
+    }
+    if (r == VK_SUCCESS) {
+        VkCommandBufferAllocateInfo ai;
+        memset(&ai, 0, sizeof(ai));
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = vsc->cmd_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        r = vkAllocateCommandBuffers(vsc->dev, &ai, &cb);
+    }
+    if (r == VK_SUCCESS) {
+        VkCommandBufferBeginInfo bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        r = vkBeginCommandBuffer(cb, &bi);
+    }
+    if (r == VK_SUCCESS) {
+        VkImageMemoryBarrier b;
+        memset(&b, 0, sizeof(b));
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        // EXCLUSIVE image: src and dst must be equal unless both name
+        // valid families for a transfer (VUID-VkImageMemoryBarrier-image-
+        // 04069). Single graphics family — acquire leaves the image owned
+        // by it, so fam -> fam is a no-op ownership-wise.
+        b.srcQueueFamilyIndex = (uint32_t)vsc->graphics_family;
+        b.dstQueueFamilyIndex = (uint32_t)vsc->graphics_family;
+        b.image = vsc->images[image_index];
+        b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.subresourceRange.levelCount = 1;
+        b.subresourceRange.layerCount = 1;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                             0, NULL, 0, NULL, 1, &b);
+        r = vkEndCommandBuffer(cb);
+    }
+    if (r != VK_SUCCESS) {
+        if (cb != VK_NULL_HANDLE) {
+            vkFreeCommandBuffers(vsc->dev, vsc->cmd_pool, 1, &cb);
+        }
+        if (fence != VK_NULL_HANDLE) vkDestroyFence(vsc->dev, fence, NULL);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "present barrier: %s", eng_vk_result_str(r));
+        eng__set_last_error(msg);
+        return ENG_ERR_VK_CALL;
+    }
+
+    // Submit: consume the acquire semaphore (wait stage TOP_OF_PIPE — valid
+    // for any payload, required whenever waitSemaphoreCount != 0,
+    // VUID-VkSubmitInfo-pWaitDstStageMask-parameter), carry the barrier,
+    // produce the present semaphore's signal.
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     VkSubmitInfo si;
     memset(&si, 0, sizeof(si));
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.waitSemaphoreCount = 1;
     si.pWaitSemaphores = &vsc->acquire_sem;
+    si.pWaitDstStageMask = &wait_stage;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &vsc->present_sem;
-    VkResult r = vkQueueSubmit(vsc->queue, 1, &si, VK_NULL_HANDLE);
-    if (r != VK_SUCCESS) {
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    VkResult sr = vkQueueSubmit(vsc->queue, 1, &si, fence);
+
+    int32_t out = ENG_OK;
+    if (sr == VK_SUCCESS) {
+        VkPresentInfoKHR pi;
+        memset(&pi, 0, sizeof(pi));
+        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &vsc->present_sem;
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &vsc->sc;
+        uint32_t idx = (uint32_t)image_index;
+        pi.pImageIndices = &idx;
+        VkResult r2 = vkQueuePresentKHR(vsc->queue, &pi);
+        if (r2 == VK_SUBOPTIMAL_KHR) {
+            vsc->suboptimal = 1;
+            vsc->info.suboptimal = 1;
+        } else if (r2 == VK_ERROR_OUT_OF_DATE_KHR) {
+            out = ENG_ERR_OUT_OF_DATE;
+        } else if (r2 != VK_SUCCESS) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "vkQueuePresentKHR: %s",
+                     eng_vk_result_str(r2));
+            eng__set_last_error(msg);
+            out = ENG_ERR_VK_CALL;
+        }
+    } else {
         char msg[128];
-        snprintf(msg, sizeof(msg), "vkQueueSubmit: %s", eng_vk_result_str(r));
+        snprintf(msg, sizeof(msg), "vkQueueSubmit: %s", eng_vk_result_str(sr));
         eng__set_last_error(msg);
-        return ENG_ERR_VK_CALL;
+        out = ENG_ERR_VK_CALL;
     }
 
-    VkPresentInfoKHR pi;
-    memset(&pi, 0, sizeof(pi));
-    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &vsc->present_sem;
-    pi.swapchainCount = 1;
-    pi.pSwapchains = &vsc->sc;
-    uint32_t idx = (uint32_t)image_index;
-    pi.pImageIndices = &idx;
-    r = vkQueuePresentKHR(vsc->queue, &pi);
-    if (r == VK_SUBOPTIMAL_KHR) {
-        vsc->suboptimal = 1;
-        vsc->info.suboptimal = 1;
-        return ENG_OK;
+    // Retire the temporary command buffer. Only wait the fence when the
+    // submit actually queued work — an unsignaled fence would hang.
+    if (sr == VK_SUCCESS) {
+        vkWaitForFences(vsc->dev, 1, &fence, VK_TRUE, UINT64_MAX);
     }
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) return ENG_ERR_OUT_OF_DATE;
-    if (r != VK_SUCCESS) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "vkQueuePresentKHR: %s", eng_vk_result_str(r));
-        eng__set_last_error(msg);
-        return ENG_ERR_VK_CALL;
-    }
-    return ENG_OK;
+    vkDestroyFence(vsc->dev, fence, NULL);
+    vkFreeCommandBuffers(vsc->dev, vsc->cmd_pool, 1, &cb);
+    return out;
 #endif
 }
 
@@ -1490,12 +1577,18 @@ int32_t eng_vk_swapchain_end_frame(uint64_t swapchain, int64_t image_index) {
     VkSubmitInfo si;
     memset(&si, 0, sizeof(si));
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     if (!vsc->headless) {
         // Headless workaround (see begin_frame): no acquire semaphore was
         // used, and lavapipe segfaults in vkQueueSubmit when it waits on
         // one. Signal-only submits + present-wait are proven to work.
         si.waitSemaphoreCount = 1;
         si.pWaitSemaphores = &vsc->frame_acquire_sem[slot];
+        // Required whenever waitSemaphoreCount != 0
+        // (VUID-VkSubmitInfo-pWaitDstStageMask-parameter). TOP_OF_PIPE:
+        // the frame CB's content is unknown here (render pass, transfers,
+        // or nothing), and the earliest stage is safe for all of them.
+        si.pWaitDstStageMask = &wait_stage;
     }
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &vsc->frame_present_sem[slot];

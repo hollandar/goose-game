@@ -112,6 +112,13 @@ def is_dark_blue(c):
 
 
 def main():
+    # Windows consoles may default to a legacy code page (cp1252) that
+    # cannot encode the ≈/· in the check lines — force UTF-8 so the tool
+    # never dies mid-report on a sign-off machine (M0-T11 checklist runs
+    # this on stock Windows).
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("ppm", nargs="?", default="golden.ppm",
                     help="PPM to verify (default: golden.ppm)")

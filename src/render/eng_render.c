@@ -900,6 +900,20 @@ int32_t eng_render_end_pass(uint64_t swapchain) {
 
 // --- readback / golden screenshot (M0-T11) ------------------------------------
 
+// MSVC flags the plain strerror as deprecated (C4996) and the shims build
+// /W4 /WX; strerror_s is MSVC-only (Annex K is optional elsewhere), so
+// wrap per platform. The engine is main-thread only (file header), so the
+// static buffer is safe.
+static const char* eng__strerror_local(int err) {
+#ifdef _MSC_VER
+    static char buf[64];
+    if (strerror_s(buf, sizeof(buf), err) != 0) return "unknown error";
+    return buf;
+#else
+    return strerror(err);
+#endif
+}
+
 uint64_t eng_render_readback_create(uint64_t device, uint64_t swapchain,
                                     int32_t width, int32_t height) {
     VkDevice dev = eng_vk_raw_device(device);
@@ -1000,9 +1014,9 @@ int32_t eng_render_readback_record(uint64_t readback, uint64_t swapchain,
         return ENG_ERR_BAD_ARG;
     }
 
-    // CONCURRENT-sharing swapchain images: the family indices are stamped
-    // with the graphics family (valid under both exclusive/concurrent
-    // rules) — the pattern test/native/test_render.c proves on lavapipe.
+    // EXCLUSIVE-sharing swapchain image (single graphics family — see
+    // eng_vk.c's swapchain create): oldLayout != UNDEFINED, so the barrier
+    // names the owning family for src and dst (no ownership transfer).
     // PRESENT_SRC is the render pass's finalLayout, so the first barrier
     // is present-ready -> transfer-src; the copy goes to the staging
     // buffer, then the image goes back for end_frame's present.
@@ -1073,7 +1087,7 @@ int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path) {
     if (!f) {
         char msg[832]; // path (<= 511) + strerror + prose
         snprintf(msg, sizeof(msg), "cannot open '%s' for writing: %s",
-                 path_buf, strerror(errno));
+                 path_buf, eng__strerror_local(errno));
         eng__set_last_error(msg);
         return ENG_ERR_CREATE;
     }

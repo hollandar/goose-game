@@ -120,15 +120,90 @@ issue/PR):
 
 | Field | Value |
 |---|---|
-| Date | |
-| OS build | |
-| GPU / driver version | |
-| Goose version | |
-| MSVC (`cl.exe`) / CMake version | |
-| Steps 3–5 result | |
-| Step 6 result | |
-| Notes | |
+| Date | 2026-12-11 |
+| OS build | Windows 11 Pro (build 26100) |
+| GPU / driver version | Intel UHD Graphics 620 — driver 31.0.101.2135 |
+| Goose version | v2026.6 (runtime 7dae532b125a) |
+| MSVC (`cl.exe`) / CMake version | cl.exe 19.51.36263 (VS 18 BuildTools, MSVC toolset 14.51.36231) / CMake 4.4.4 |
+| Steps 3–5 result | PASS — `goose run` built with `cl.exe` and ran windowed (no headless-surface line): 120 frames, clean `bye`; step 4 visual check confirmed (red upright triangle, apex top-center, dark-blue background, ~50% coverage, no artifacts); `verify_golden.py golden.ppm` printed `ok` on every line — re-run after the validation fixes below with identical results |
+| Step 6 result | 5/5 PASS — `core`, `vk`, `vk_no_icd` genuinely pass; `swapchain` passes with **0 validation errors** (lifecycle delta 0; windowed 640x480 x2 fmt=37 FIFO, resize to 800x600 ok; headless variant skipped — the Intel driver does not expose `VK_EXT_headless_surface`); `render` skips gracefully (same reason); `window` not registered (no xvfb/DISPLAY detection on this host) |
+| Notes | See "Sign-off notes" below — three real engine bugs found by the Khronos validation layer and fixed (touching M0-T7/T8/T9 code; CI should re-run), plus MSVC build fixes and Windows shader-tooling portability fixes |
 | Signed off by | |
+
+## Sign-off notes (2026-12-11)
+
+The MSVC + real-GPU half of this sign-off found issues CI (gcc + lavapipe,
+no validation layer installed) cannot see. All fixed; everything below was
+re-verified on this machine afterwards (ctest 5/5, demo + golden re-run).
+
+**MSVC build fixes** (the native layer had never been through `cl.exe`):
+
+- `src/render/eng_render.c`: `strerror` is deprecated on MSVC (C4996) and
+  the shims build `/W4 /WX` → added `eng__strerror_local` (`strerror_s` on
+  MSVC, `strerror` elsewhere).
+- `src/window/eng_window_stub.c`: same class, latent (`strcpy` →
+  `snprintf`); the stub is not compiled on Windows (GLFW is always on
+  there) but would break an MSVC stub build.
+- `tools/verify_golden.py`: died with `UnicodeEncodeError` right before the
+  last `ok` lines — the `≈` character cannot be encoded on a default cp1252
+  Windows console. stdout is now forced to UTF-8.
+- `CMakeLists.txt`: `engine_native` is built from `$<TARGET_OBJECTS:...>`,
+  which drops the shims' PUBLIC includes too — `test_render` could not find
+  `vulkan/vulkan.h` on Windows (CI's system `libvulkan-dev` masked it).
+  `engine_native` now re-propagates `Vulkan::Headers`.
+- `test/native/test_swapchain.c`: `nanosleep` is POSIX-only → `Sleep` on
+  Win32.
+
+**Validation-layer findings** (SDK-installed `VK_LAYER_KHRONOS_validation`;
+CI's lavapipe image has no layer, so its zero-error gate passed trivially
+there). Three real engine bugs, each fixed:
+
+1. `VUID-VkSubmitInfo-pWaitDstStageMask-parameter` — both submitting paths
+   in `eng_vk.c` (`eng_vk_swapchain_present`'s submit and
+   `eng_vk_swapchain_end_frame` windowed) set `waitSemaphoreCount = 1`
+   with `pWaitDstStageMask = NULL`. Now `TOP_OF_PIPE` (safe for any frame
+   CB content). This also affected the M0-T11 demo path — invisible there
+   only because the demo does not enable the validation layer.
+2. `VUID-VkPresentInfoKHR-pImageIndices-01296` — presenting an acquired
+   but unrendered image leaves it in `UNDEFINED` layout; present requires
+   `PRESENT_SRC`. The raw `acquire→present` path has no recording window
+   (render work rides `begin_frame`/`end_frame`), so
+   `eng_vk_swapchain_present` now rides a fenced one-shot
+   `UNDEFINED→PRESENT_SRC` barrier command buffer in its submit;
+   `test_swapchain`'s empty-frame paths record their own transition via
+   `eng_vk_raw_frame_cb` (the render-pass path gets it from the pass's
+   `finalLayout`).
+3. `VUID-VkSwapchainCreateInfoKHR-imageSharingMode-01278` — the swapchain
+   was created `VK_SHARING_MODE_CONCURRENT` with one family; concurrent
+   swapchains require `queueFamilyIndexCount > 1`, which single-family
+   GPUs cannot satisfy. Now `VK_SHARING_MODE_EXCLUSIVE` + the one graphics
+   family (the standard pattern), with barriers aligned to EXCLUSIVE
+   ownership rules (`VUID-VkImageMemoryBarrier-image-04069`: src == dst
+   absent a family transfer). The readback barriers' family stamping was
+   already correct for EXCLUSIVE.
+
+**Shader-tooling portability** (found during sign-off: the first Windows
+`goose run` silently rewrote the committed `render_bindings.goose` into a
+corrupted state — cp1252 bytes where UTF-8 em dashes/§ belonged,
+backslashed paths in comments, CRLF endings; binding values unchanged):
+
+- `tools/build_shaders.py` put an `os.path.join`-built path into the
+  reflection doc's `source` field → backslashes on Windows. Now a
+  forward-slash literal.
+- Both tools used locale-default encoding/newlines for all file I/O →
+  cp1252 + CRLF on Windows. Now explicit `encoding="utf-8"` everywhere and
+  `newline="\n"` for the generated module; the generator also normalizes
+  backslashes in source paths defensively.
+- Verified: regenerating on Windows now produces a byte-identical file
+  (sha256 match against HEAD) and `build_shaders.py --check` passes.
+- Added `.gitattributes` pinning `render_bindings.goose` to LF in repo
+  *and* worktree, so regeneration under `core.autocrlf=true` leaves no
+  phantom "modified" entry.
+
+Items 1–3 touch M0-T7/T8/T9 engine code rather than M0-T11 itself — CI
+(lavapipe) should re-run to confirm no regression there. Local state after
+the fixes: ctest 5/5 (swapchain validation delta 0), demo runs windowed,
+`verify_golden.py` all `ok`.
 
 **On failure:** attach `golden.ppm` + the full console output. M0-T11
 stays open until the failure is resolved and this checklist passes.

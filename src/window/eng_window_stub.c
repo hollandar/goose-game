@@ -79,7 +79,7 @@ uint64_t eng_window_create(int32_t width, int32_t height, EngStr title) {
         memcpy(w->title, title.data, (size_t)n);
         w->title[n] = '\0';
     } else {
-        strcpy(w->title, "engine");
+        snprintf(w->title, sizeof(w->title), "engine");
     }
 
     return (uint64_t)(slot + 1); // 1-based: 0 stays invalid

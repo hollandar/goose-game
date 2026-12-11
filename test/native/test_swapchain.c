@@ -20,10 +20,14 @@
 #define _POSIX_C_SOURCE 199309L // nanosleep under strict -std=c11
 #include "check.h"
 #include "eng_vk.h"
+#include "eng_vk_raw.h" // frame CB + image accessors for the transition barrier
 
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h> // Sleep for sleep_ms (nanosleep is POSIX-only)
+#endif
 
 // Build an EngStr (the { data, len } slice Goose's `const u8[:]` arrives
 // as) from a C string literal — same helper shape as test_vk.c.
@@ -35,10 +39,14 @@ static EngStr engstr(const char* s) {
 }
 
 static void sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
     struct timespec ts;
     ts.tv_sec = ms / 1000;
     ts.tv_nsec = (long)(ms % 1000) * 1000 * 1000;
     nanosleep(&ts, NULL);
+#endif
 }
 
 // Acquire + present one frame. Returns 1 when the frame was presented,
@@ -55,14 +63,46 @@ static int present_one_frame(uint64_t sc, EngVkSwapchainInfo* si) {
     return 1;
 }
 
+// Empty-frame transition: nothing rendered the acquired image, so it is
+// still in UNDEFINED layout — present requires PRESENT_SRC
+// (VUID-VkPresentInfoKHR-pImageIndices-01296; the validation layer, which
+// CI's lavapipe image lacks, enforces it). The raw acquire/present path
+// gets this transition from eng_vk_swapchain_present itself; the
+// begin/end path's contract is that the caller records into the frame CB
+// (the render-pass path gets it from the pass's finalLayout instead), so
+// record it here via the raw frame-CB accessor.
+static void record_transition_to_present(uint64_t sc, int64_t idx,
+                                         int32_t fam) {
+    VkCommandBuffer cb = eng_vk_raw_frame_cb(sc);
+    VkImageMemoryBarrier b;
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    // EXCLUSIVE image: src and dst must be equal unless both name valid
+    // families for a transfer (VUID-VkImageMemoryBarrier-image-04069).
+    // Single graphics family: fam -> fam, no ownership change.
+    b.srcQueueFamilyIndex = (uint32_t)fam;
+    b.dstQueueFamilyIndex = (uint32_t)fam;
+    b.image = eng_vk_raw_image(sc, (int32_t)idx);
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, NULL, 0, NULL, 1, &b);
+}
+
 // M0-T8 frames-in-flight variant of present_one_frame: begin_frame
-// (fence-gated slot pick + acquire) then end_frame (empty submit +
-// present). Same return contract: 1 presented, 0 out-of-date.
-static int present_one_frame_fif(uint64_t sc, EngVkSwapchainInfo* si) {
+// (fence-gated slot pick + acquire) then end_frame (submit + present).
+// Same return contract: 1 presented, 0 out-of-date.
+static int present_one_frame_fif(uint64_t sc, EngVkSwapchainInfo* si,
+                                 int32_t fam) {
     int64_t idx = eng_vk_swapchain_begin_frame(sc, 1000000000 /* 1s */);
     if (idx == ENG_ERR_OUT_OF_DATE) return 0;
     CHECK(idx >= 0);
     CHECK((uint64_t)idx < si->image_count);
+    record_transition_to_present(sc, idx, fam);
     int32_t pr = eng_vk_swapchain_end_frame(sc, idx);
     if (pr == ENG_ERR_OUT_OF_DATE) return 0;
     CHECK(pr == ENG_OK);
@@ -110,6 +150,7 @@ int main(void) {
         eng_vk_instance_destroy(inst);
         return 0;
     }
+    int32_t fam = eng_vk_raw_graphics_family(dev); // EXCLUSIVE barrier dst
 
     // Bad handles: now that a loader exists, these must be clean errors.
     CHECK(eng_vk_swapchain_info(0, &si) == ENG_ERR_BAD_ARG);
@@ -234,7 +275,7 @@ int main(void) {
             CHECK(eng_vk_swapchain_info(sc2, &fi) == ENG_OK);
             presented = 0;
             for (int attempt = 0; attempt < 1000 && presented < 100; attempt++) {
-                if (!present_one_frame_fif(sc2, &fi)) {
+                if (!present_one_frame_fif(sc2, &fi, fam)) {
                     CHECK(eng_vk_swapchain_recreate(sc2, fw, fh) == ENG_OK);
                     CHECK(eng_vk_swapchain_info(sc2, &fi) == ENG_OK);
                     continue;
@@ -251,6 +292,7 @@ int main(void) {
             if (gidx >= 0) {
                 CHECK(eng_vk_swapchain_begin_frame(sc2, -1) == ENG_ERR_BAD_ARG);
                 CHECK(eng_vk_swapchain_end_frame(sc2, -1) == ENG_ERR_BAD_ARG);
+                record_transition_to_present(sc2, gidx, fam); // it still presents
                 CHECK(eng_vk_swapchain_end_frame(sc2, gidx) == ENG_OK);
             }
 

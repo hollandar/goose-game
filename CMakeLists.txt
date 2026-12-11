@@ -240,6 +240,16 @@ endif()
 if(TARGET glfw)
   target_link_libraries(engine_native PUBLIC glfw)
 endif()
+# Same $<TARGET_OBJECTS> trap for includes: the shims' Vulkan-header
+# includes do not propagate through the archive, so anything that links
+# engine_native and includes eng_vk_raw.h (test_render) needs them
+# re-propagated here. On CI the system libvulkan-dev headers mask this;
+# on Windows the fetched headers are the only copy.
+if(TARGET Vulkan::Headers)
+  target_link_libraries(engine_native PUBLIC Vulkan::Headers)
+elseif(TARGET Vulkan::Vulkan)
+  target_link_libraries(engine_native PUBLIC Vulkan::Vulkan)
+endif()
 
 # --- Tests (M0-T3, DESIGN.md §17) ---------------------------------------------
 # Native shim units run under ctest in every preset; the Goose-side suite
