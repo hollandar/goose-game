@@ -166,9 +166,15 @@ def main():
         out.append("")
         for variant, vdef in passdef.get("variants", {}).items():
             stages = vdef.get("stages", {})
-            stage_list = ", ".join(f"{s}={e}" for s, e in stages.items())
             prefix = f"{prefix_pass}_{ident(variant)}"
-            out.append(f"// variant {variant!r}: stages {stage_list}.")
+            if stages:
+                stage_list = ", ".join(f"{s}={e}" for s, e in stages.items())
+                out.append(f"// variant {variant!r}: stages {stage_list}.")
+            else:
+                # Reflection-only pass (M1-T6 material block): no entry
+                # points, no SPIR-V — the parameter layout is the product.
+                out.append(f"// variant {variant!r}: reflection-only "
+                           "(no stages, no SPIR-V).")
             for stage, entry in stages.items():
                 out.append(f"const {prefix}_{stage.upper()}_ENTRY: u8[:] "
                            f"= \"{entry}\";")

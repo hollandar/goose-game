@@ -101,6 +101,19 @@ PASSES = [
             "default": {"vertex": "vertMain", "fragment": "fragMain"},
         },
     },
+    {
+        "name": "material",
+        "source": "shaders/passes/material.slang",
+        # M1-T6: reflection-only pass — the declaration-only material
+        # block has no entry point and produces no SPIR-V (slangc
+        # errors E57004 on an empty module otherwise). The reflected
+        # std140 layout is the single source of truth for the .mat
+        # schema and assets.goose's flat block mirror (R-ASSET-7).
+        "reflect_only": True,
+        "variants": {
+            "default": {},
+        },
+    },
 ]
 
 
@@ -293,6 +306,27 @@ def compile_pass(slangc, passdef, spv_dir, refl_dir):
     variants = {}
     for variant, stages in sorted(passdef["variants"].items()):
         spv_files = {}
+        if passdef.get("reflect_only"):
+            # Declaration-only source (M1-T6 material block): -no-codegen
+            # reflects the global parameters without compiling a module —
+            # no entry point, no SPIR-V (slangc errors E57004 on an empty
+            # module otherwise; the reflection JSON is the whole product).
+            refl_path = os.path.join(refl_dir, f"{name}.{variant}.json")
+            r = subprocess.run(
+                [slangc, "-target", "spirv", "-no-codegen",
+                 "-reflection-json", refl_path, src],
+                capture_output=True, text=True)
+            if r.returncode != 0:
+                fail(f"{name}/{variant} reflection:\n{r.stdout}{r.stderr}")
+            if r.stderr.strip():
+                # slangc warns on stderr even on success; surface it.
+                print(f"build_shaders: [{name}/{variant}] "
+                      f"{r.stderr.strip()}", file=sys.stderr)
+            with open(refl_path, encoding="utf-8") as f:
+                refl = json.load(f)
+            os.unlink(refl_path)
+            variants[variant] = {"stages": {}, "spv": {}, "reflection": refl}
+            continue
         for stage, entry in sorted(stages.items()):
             dest = os.path.join(spv_dir, f"{name}__{variant}.{stage}.spv")
             # -fvk-use-entrypoint-name: keep the source entry point's name

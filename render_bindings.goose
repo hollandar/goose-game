@@ -12,6 +12,35 @@
 // Generated from slangc v2026.23.1 (pinned).
 namespace render_bindings;
 
+// === pass: material (shaders/passes/material.slang) ====================
+
+// variant 'default': reflection-only (no stages, no SPIR-V).
+
+// Uniform block 'material' — descriptor set 0, binding 0, 64 bytes (std140-padded).
+const MATERIAL_DEFAULT_UNIFORMS_SET: i32 = 0;
+const MATERIAL_DEFAULT_UNIFORMS_BINDING: i32 = 0;
+const MATERIAL_DEFAULT_UNIFORMS_SIZE: i64 = 64;
+
+// Field 'base_color': offset 0, size 16, f32 x4.
+const MATERIAL_DEFAULT_MATERIAL_BASE_COLOR_OFFSET: i64 = 0;
+const MATERIAL_DEFAULT_MATERIAL_BASE_COLOR_SIZE: i64 = 16;
+
+// Field 'metal_rough': offset 16, size 8, f32 x2.
+const MATERIAL_DEFAULT_MATERIAL_METAL_ROUGH_OFFSET: i64 = 16;
+const MATERIAL_DEFAULT_MATERIAL_METAL_ROUGH_SIZE: i64 = 8;
+
+// Field 'emissive': offset 32, size 12, f32 x3.
+const MATERIAL_DEFAULT_MATERIAL_EMISSIVE_OFFSET: i64 = 32;
+const MATERIAL_DEFAULT_MATERIAL_EMISSIVE_SIZE: i64 = 12;
+
+// Field 'tiling': offset 48, size 8, f32 x2.
+const MATERIAL_DEFAULT_MATERIAL_TILING_OFFSET: i64 = 48;
+const MATERIAL_DEFAULT_MATERIAL_TILING_SIZE: i64 = 8;
+
+// Field 'offset': offset 56, size 8, f32 x2.
+const MATERIAL_DEFAULT_MATERIAL_OFFSET_OFFSET: i64 = 56;
+const MATERIAL_DEFAULT_MATERIAL_OFFSET_SIZE: i64 = 8;
+
 // === pass: triangle (shaders/passes/triangle.slang) ====================
 
 // variant 'default': stages fragment=fragMain, vertex=vertMain.
