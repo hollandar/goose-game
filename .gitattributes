@@ -1,0 +1,6 @@
+# Generated, committed Goose module: canonical LF in the repo AND the
+# worktree on every platform. Without this, core.autocrlf=true checkouts
+# expect CRLF, and regenerating the file on Windows (tools/build_shaders.py
+# writes LF) leaves a phantom "modified" entry even though the content is
+# byte-identical after normalization.
+render_bindings.goose text eol=lf

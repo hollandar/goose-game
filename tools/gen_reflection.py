@@ -133,7 +133,7 @@ def main():
     args = ap.parse_args()
 
     try:
-        with open(args.reflection) as f:
+        with open(args.reflection, encoding="utf-8") as f:
             doc = json.load(f)
     except (OSError, ValueError) as e:
         fail(f"cannot read {args.reflection}: {e}")
@@ -159,8 +159,10 @@ def main():
         fail("reflection document has no passes")
     for pass_name, passdef in passes.items():
         prefix_pass = ident(pass_name)
-        out.append(f"// === pass: {pass_name} ({passdef.get('source', '?')}) "
-                   + "=" * 20)
+        # Normalize path separators so output is identical on every
+        # platform even if an older reflection.json carried backslashes.
+        src = str(passdef.get("source", "?")).replace("\\", "/")
+        out.append(f"// === pass: {pass_name} ({src}) " + "=" * 20)
         out.append("")
         for variant, vdef in passdef.get("variants", {}).items():
             stages = vdef.get("stages", {})
@@ -182,7 +184,10 @@ def main():
 
     text = "\n".join(out).rstrip("\n") + "\n"
     tmp = args.out + ".tmp"
-    with open(tmp, "w") as f:
+    # Explicit UTF-8 + LF: the template contains non-ASCII characters
+    # (em dashes, section sign) and the committed file is LF — the
+    # locale default (cp1252 + CRLF on Windows) would corrupt both.
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     os.replace(tmp, args.out)
     print(f"gen_reflection: wrote {args.out} "

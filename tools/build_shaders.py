@@ -93,7 +93,10 @@ def _platform_key():
 PASSES = [
     {
         "name": "triangle",
-        "source": os.path.join("shaders", "passes", "triangle.slang"),
+        # Forward slashes: this string lands verbatim in reflection.json
+        # and in generated comments, so it must be identical on every
+        # platform (os.path.join would emit backslashes on Windows).
+        "source": "shaders/passes/triangle.slang",
         "variants": {
             "default": {"vertex": "vertMain", "fragment": "fragMain"},
         },
@@ -326,7 +329,7 @@ def compile_pass(slangc, passdef, spv_dir, refl_dir):
             capture_output=True, text=True)
         if r.returncode != 0:
             fail(f"{name}/{variant} reflection:\n{r.stdout}{r.stderr}")
-        with open(refl_path) as f:
+        with open(refl_path, encoding="utf-8") as f:
             refl = json.load(f)
         os.unlink(refl_path)
 
@@ -377,15 +380,18 @@ def main():
             doc = build(os.path.join(tmp, "spv"), slangc,
                         slang_version_label(slangc, pinned))
             refl_path = os.path.join(tmp, "reflection.json")
-            with open(refl_path, "w") as f:
+            with open(refl_path, "w", encoding="utf-8") as f:
                 json.dump(doc, f, indent=2, sort_keys=True)
             fresh_path = os.path.join(tmp, "render_bindings.goose")
             gen_bindings(refl_path, fresh_path)
             if not os.path.exists(BINDINGS_GOOSE):
                 fail(f"{BINDINGS_GOOSE} missing — run build_shaders.py first")
-            with open(fresh_path) as f:
+            # Explicit UTF-8: the committed file contains non-ASCII
+            # characters (em dashes, section sign); the locale default
+            # (cp1252 on Windows) would misdecode it and fail the gate.
+            with open(fresh_path, encoding="utf-8") as f:
                 fresh = f.read()
-            with open(BINDINGS_GOOSE) as f:
+            with open(BINDINGS_GOOSE, encoding="utf-8") as f:
                 committed = f.read()
             if fresh != committed:
                 diff = "".join(difflib.unified_diff(
@@ -406,7 +412,7 @@ def main():
     # module (committed; --check diffs it against this).
     slangc, pinned = resolve_slangc(args.slang)
     doc = build(SPV_DIR, slangc, slang_version_label(slangc, pinned))
-    with open(REFLECTION_JSON, "w") as f:
+    with open(REFLECTION_JSON, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=2, sort_keys=True)
     gen_bindings(REFLECTION_JSON, BINDINGS_GOOSE)
     n_spv = sum(len(v["spv"]) for p in doc["passes"].values()
