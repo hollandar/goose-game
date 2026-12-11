@@ -128,7 +128,7 @@ issue/PR):
 | Steps 3–5 result | PASS — `goose run` built with `cl.exe` and ran windowed (no headless-surface line): 120 frames, clean `bye`; step 4 visual check confirmed (red upright triangle, apex top-center, dark-blue background, ~50% coverage, no artifacts); `verify_golden.py golden.ppm` printed `ok` on every line — re-run after the validation fixes below with identical results |
 | Step 6 result | 5/5 PASS — `core`, `vk`, `vk_no_icd` genuinely pass; `swapchain` passes with **0 validation errors** (lifecycle delta 0; windowed 640x480 x2 fmt=37 FIFO, resize to 800x600 ok; headless variant skipped — the Intel driver does not expose `VK_EXT_headless_surface`); `render` skips gracefully (same reason); `window` not registered (no xvfb/DISPLAY detection on this host) |
 | Notes | See "Sign-off notes" below — three real engine bugs found by the Khronos validation layer and fixed (touching M0-T7/T8/T9 code; CI should re-run), plus MSVC build fixes and Windows shader-tooling portability fixes |
-| Signed off by | |
+| Signed off by | Adrian |
 
 ## Sign-off notes (2026-12-11)
 
