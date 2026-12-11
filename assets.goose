@@ -6,14 +6,18 @@
 // upload through eng_render's staging ring + fence (R-ASSET-3), sampler
 // creation. M1-T3: glTF import (eng_gltf: vendored cgltf → flat
 // descriptors, R-ASSET-1). M1-T4: the registry (path → refcounted
-// handles, load-once + unload, R-ASSET-4). Materials (.mat) come with
-// M1-T6; the node → draw strategy lands with M1-T5 (ADR-04).
+// handles, load-once + unload, R-ASSET-4). M1-T5: mesh GPU import —
+// glTF primitives → interleaved vertex/index buffers through the
+// staging ring (R-ASSET-3/5) + per-node scene draws (ADR-04).
+// Materials (.mat) come with M1-T6.
 namespace assets;
 
 import std;
 import dictionary; // registry key/value table (DESIGN §11)
 import os;         // read_file: content hashes (R-ASSET-4/6)
 import engine;     // log facade: registry errors are logged (M1-T4)
+import geometry;   // AABB: mesh-local bounds (M1-T5)
+import mat;        // float4x4 world matrices (ADR-01, M1-T5)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "assets" }
@@ -337,9 +341,10 @@ extern fn eng_gltf_anim_values(doc: u64, anim: i32, chan: i32, out: f32[:]) -> i
 /// Attribute semantic codes (eng_gltf.h). TEXCOORD_i = 3 + i,
 /// COLOR_i = 100 + i, JOINTS_i = 150 + i, WEIGHTS_i = 200 + i
 /// (i < 48); -1 = semantic the shim could not map.
-const ATTR_POSITION: i32 = 0;
-const ATTR_NORMAL:   i32 = 1;
-const ATTR_TANGENT:  i32 = 2;
+const ATTR_POSITION:  i32 = 0;
+const ATTR_NORMAL:    i32 = 1;
+const ATTR_TANGENT:   i32 = 2;
+const ATTR_TEXCOORD0: i32 = 3; // TEXCOORD_i = 3 + i (set 0 only for now)
 
 /// Animation channel target paths.
 const PATH_TRANSLATION: i32 = 0;
@@ -607,6 +612,328 @@ fn gltf_anim_values(doc: GltfDoc, anim: i32, chan: i32) -> f32[>..] {
     out.resize(n, 0.0);
     let got = eng_gltf_anim_values(doc.handle, anim, chan, out);
     if got != n { out.resize(0, 0.0); }
+    return out;
+}
+
+// === GPU mesh import (M1-T5, ADR-04) ===========================================
+//
+// glTF primitive -> interleaved vertex buffer + u32 index buffer on the
+// GPU through eng_render's staging ring (R-ASSET-3/5). The vertex
+// format is fixed — MESH_VERTEX_FLOATS floats {pos:3, nrm:3, tan:3,
+// uv:2}, 44 bytes (eng_render.h) — and attributes the file lacks are
+// zeros (TANGENT.w is dropped; M1-T7 revisits for handedness). Meshes
+// are transform-agnostic and shared: ADR-04 keeps transforms CPU-side
+// and draws per node, so one upload serves every node referencing the
+// mesh, and gltf_scene_draws walks the scene graph into one draw per
+// primitive instance carrying its world matrix.
+//
+// Uploads are async (staging ring + fence, like textures): wait with
+// mesh_wait() before first use. The draw path that binds these buffers
+// (vertex input + vkCmdDrawIndexed) arrives with M1-T7.
+
+extern fn eng_render_mesh_create(device: u64, verts: f32[:], vert_count: i64, indices: u32[:], index_count: i64) -> u64 = "eng_render_mesh_create";
+extern fn eng_render_mesh_wait(mesh: u64) -> i32 = "eng_render_mesh_wait";
+extern fn eng_render_mesh_fence_done(mesh: u64) -> i32 = "eng_render_mesh_fence_done";
+extern fn eng_render_mesh_readback(mesh: u64, verts: f32[:], indices: u32[:]) -> i32 = "eng_render_mesh_readback";
+extern fn eng_render_mesh_destroy(mesh: u64) = "eng_render_mesh_destroy";
+extern fn eng_render_mesh_live_count() -> i32 = "eng_render_mesh_live_count";
+
+/// Interleaved floats per vertex (mirror ENG_RENDER_MESH_VERTEX_FLOATS:
+/// {pos:3, nrm:3, tan:3, uv:2} = 44 bytes).
+const MESH_VERTEX_FLOATS: i64 = 11;
+
+/// One attribute's component-k float of vertex v, zero-filled when the
+/// attribute is missing, short, or narrower than k (comp = its component
+/// count, 0 = absent).
+fn attr_at(data: f32[:], v: i64, comp: i64, k: i64) -> f32 {
+    if comp <= k || data.len < (v + 1) * comp { return 0.0; }
+    return data[v * comp + k];
+}
+
+/// Attribute index by semantic within a primitive (-1 = not present).
+fn gltf_prim_attr_find(doc: GltfDoc, mesh: i32, prim: i32, semantic: i32) -> i32 {
+    let n = gltf_prim_attr_count(doc, mesh, prim);
+    var i: i32 = 0;
+    while i < n {
+        if gltf_prim_attr_semantic(doc, mesh, prim, i) == semantic { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Convert one glTF primitive to the engine's interleaved vertex data:
+/// MESH_VERTEX_FLOATS floats per vertex {pos:3, nrm:3, tan:3, uv:2}.
+/// Missing attributes are zeros; TEXCOORD_0 contributes its first 2
+/// components (a 3-component set drops the third); TANGENT contributes
+/// xyz (w dropped). Empty when the primitive has no POSITION or a copy
+/// failed. Indices need no conversion — gltf_prim_indices already
+/// widens u8/u16/u32 sources to u32.
+fn gltf_prim_verts(doc: GltfDoc, mesh: i32, prim: i32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if doc.handle == 0 { return out; }
+    let vc = gltf_prim_vert_count(doc, mesh, prim);
+    if vc <= 0 { return out; }
+    let pa = gltf_prim_attr_find(doc, mesh, prim, ATTR_POSITION);
+    if pa < 0 { return out; }
+    let pc = gltf_prim_attr_components(doc, mesh, prim, pa) as i64;
+    if pc < 3 { return out; } // glTF POSITION is vec3
+    let pos = gltf_prim_attr_data(doc, mesh, prim, pa);
+    if pos.len < vc * 3 { return out; }
+    let na = gltf_prim_attr_find(doc, mesh, prim, ATTR_NORMAL);
+    let nc = gltf_prim_attr_components(doc, mesh, prim, na) as i64;
+    let nrm = gltf_prim_attr_data(doc, mesh, prim, na);
+    let ta = gltf_prim_attr_find(doc, mesh, prim, ATTR_TANGENT);
+    let tc = gltf_prim_attr_components(doc, mesh, prim, ta) as i64;
+    let tan = gltf_prim_attr_data(doc, mesh, prim, ta);
+    let ua = gltf_prim_attr_find(doc, mesh, prim, ATTR_TEXCOORD0);
+    let uc = gltf_prim_attr_components(doc, mesh, prim, ua) as i64;
+    let uv = gltf_prim_attr_data(doc, mesh, prim, ua);
+    out.resize(vc * MESH_VERTEX_FLOATS, 0.0);
+    var v: i64 = 0;
+    while v < vc {
+        let o = v * MESH_VERTEX_FLOATS;
+        out[o] = attr_at(pos, v, pc, 0);
+        out[o + 1] = attr_at(pos, v, pc, 1);
+        out[o + 2] = attr_at(pos, v, pc, 2);
+        out[o + 3] = attr_at(nrm, v, nc, 0);
+        out[o + 4] = attr_at(nrm, v, nc, 1);
+        out[o + 5] = attr_at(nrm, v, nc, 2);
+        out[o + 6] = attr_at(tan, v, tc, 0);
+        out[o + 7] = attr_at(tan, v, tc, 1);
+        out[o + 8] = attr_at(tan, v, tc, 2);
+        out[o + 9] = attr_at(uv, v, uc, 0);
+        out[o + 10] = attr_at(uv, v, uc, 1);
+        v += 1;
+    }
+    return out;
+}
+
+/// Mesh-local AABB over interleaved vertex data (the pos slots only;
+/// f64 like geometry's AABB). Empty input -> degenerate box at origin.
+fn mesh_bounds_of(verts: f32[:]) -> geometry::AABB {
+    var lo = vec3<f64> { 0.0, 0.0, 0.0 };
+    var hi = vec3<f64> { 0.0, 0.0, 0.0 };
+    let n = verts.len / MESH_VERTEX_FLOATS;
+    if n > 0 {
+        lo = vec3<f64> { verts[0], verts[1], verts[2] };
+        hi = lo;
+        var v: i64 = 1;
+        while v < n {
+            let o = v * MESH_VERTEX_FLOATS;
+            let x = verts[o] as f64;
+            let y = verts[o + 1] as f64;
+            let z = verts[o + 2] as f64;
+            if x < lo.x { lo.x = x; }
+            if y < lo.y { lo.y = y; }
+            if z < lo.z { lo.z = z; }
+            if x > hi.x { hi.x = x; }
+            if y > hi.y { hi.y = y; }
+            if z > hi.z { hi.z = z; }
+            v += 1;
+        }
+    }
+    return geometry::aabb_new(lo, hi);
+}
+
+/// An uploaded GPU mesh (handle 0 = conversion or upload failed;
+/// last_error() has the reason). bounds is mesh-local (ADR-04: world
+/// transforms stay CPU-side). Wait with mesh_wait() before first use.
+struct GpuMesh {
+    handle:      u64,
+    vert_count:  i64,
+    index_count: i64,
+    bounds:      geometry::AABB,
+    error:       bool, // handle 0: conversion or upload failed
+}
+
+fn gpu_mesh_failed(vc: i64, ic: i64, bounds: geometry::AABB) -> GpuMesh {
+    return GpuMesh { 0, vc, ic, bounds, true };
+}
+
+/// Convert + upload one glTF primitive (async staging-ring upload,
+/// R-ASSET-3/5; always uploads — gltf_scene_draws does the dedup).
+/// Indexed primitives only: a non-indexed primitive fails cleanly
+/// (handle 0) rather than expanding here.
+fn gltf_prim_to_gpu(doc: GltfDoc, mesh: i32, prim: i32, device: u64) -> GpuMesh {
+    let verts = gltf_prim_verts(doc, mesh, prim);
+    let idx = gltf_prim_indices(doc, mesh, prim);
+    let vc = verts.len / MESH_VERTEX_FLOATS;
+    let bounds = mesh_bounds_of(verts);
+    if verts.len == 0 || vc * MESH_VERTEX_FLOATS != verts.len {
+        return gpu_mesh_failed(vc, idx.len, bounds);
+    }
+    if idx.len == 0 { return gpu_mesh_failed(vc, 0, bounds); }
+    let h = eng_render_mesh_create(device, verts, vc, idx, idx.len);
+    if h == 0 { return gpu_mesh_failed(vc, idx.len, bounds); }
+    return GpuMesh { h, vc, idx.len, bounds, false };
+}
+
+/// Block until the upload fence signals (idempotent). true = done.
+fn mesh_wait(m: GpuMesh) -> bool {
+    if m.handle == 0 { return false; }
+    return eng_render_mesh_wait(m.handle) == 0;
+}
+
+/// Non-blocking: true once the upload has been waited (invalid handles
+/// report false).
+fn mesh_fence_done(m: GpuMesh) -> bool {
+    if m.handle == 0 { return false; }
+    return eng_render_mesh_fence_done(m.handle) == 1;
+}
+
+/// Copy the vertex buffer back to the host (blocking one-shot staging —
+/// test/debug path, not per-frame). Empty on failure. The C readback
+/// validates both output slices, so the index side rides along as a
+/// correctly-sized dummy.
+fn mesh_readback_verts(m: GpuMesh) -> f32[>..] {
+    var out: f32[>..] = [];
+    if m.handle == 0 || m.vert_count <= 0 { return out; }
+    out.resize(m.vert_count * MESH_VERTEX_FLOATS, 0.0);
+    var dummy: u32[>..] = [];
+    dummy.resize(m.index_count, 0);
+    if eng_render_mesh_readback(m.handle, out, dummy) != 0 { out.resize(0, 0); }
+    return out;
+}
+
+/// Copy the index buffer back (blocking; see mesh_readback_verts).
+fn mesh_readback_indices(m: GpuMesh) -> u32[>..] {
+    var out: u32[>..] = [];
+    if m.handle == 0 || m.index_count <= 0 { return out; }
+    out.resize(m.index_count, 0);
+    var dummy: f32[>..] = [];
+    dummy.resize(m.vert_count * MESH_VERTEX_FLOATS, 0.0);
+    if eng_render_mesh_readback(m.handle, dummy, out) != 0 { out.resize(0, 0); }
+    return out;
+}
+
+/// Destroy the mesh (waits a pending upload first); safe on handle 0.
+fn mesh_destroy(m: GpuMesh) {
+    if m.handle != 0 { eng_render_mesh_destroy(m.handle); }
+}
+
+// --- scene graph -> draws (ADR-04) --------------------------------------------
+
+/// Identity float4x4 (mat's own identity let isn't cross-module
+/// visible; same value — columns, ADR-01).
+fn mat4_identity() -> vec4<f32>[4] {
+    return [vec4<f32> { 1.0, 0.0, 0.0, 0.0 }, vec4<f32> { 0.0, 1.0, 0.0, 0.0 },
+            vec4<f32> { 0.0, 0.0, 1.0, 0.0 }, vec4<f32> { 0.0, 0.0, 0.0, 1.0 }];
+}
+
+/// Flat column-major 16 floats (gltf_node_transform / eng_gltf layout)
+/// -> stdlib mat's float4x4 (array of columns, ADR-01). Short input:
+/// identity (a failed transform copy must not poison the walk).
+fn mat4_of(f: f32[:]) -> vec4<f32>[4] {
+    if f.len < 16 { return mat4_identity(); }
+    return [vec4<f32> { f[0], f[1], f[2], f[3] },
+            vec4<f32> { f[4], f[5], f[6], f[7] },
+            vec4<f32> { f[8], f[9], f[10], f[11] },
+            vec4<f32> { f[12], f[13], f[14], f[15] }];
+}
+
+/// stdlib mat's float4x4 -> flat column-major 16 floats.
+fn mat4_flat(m: vec4<f32>[4]) -> f32[16] {
+    return [m[0].x, m[0].y, m[0].z, m[0].w,
+            m[1].x, m[1].y, m[1].z, m[1].w,
+            m[2].x, m[2].y, m[2].z, m[2].w,
+            m[3].x, m[3].y, m[3].z, m[3].w];
+}
+
+/// One scene draw (ADR-04): a primitive instance under a node. mesh is
+/// the GPU handle (0 = upload failed — the draw still counts, so the
+/// list length == the scene's primitive-instance count); transform is
+/// the node's world matrix, column-major (std mat layout — M1-T7's
+/// vertex stage consumes it as-is).
+struct SceneDraw {
+    mesh:      u64,
+    material:  i32,    // glTF material index (-1 = none)
+    node:      i32,    // scene node the instance hangs under
+    skin:      i32,    // the node's skin (-1 = none; M2 skinning)
+    transform: f32[16],
+}
+
+/// Stack entry for the iterative walk (ADR-04: no recursion — deep node
+/// graphs must not blow the Goose stack).
+struct WalkEntry {
+    node:  i32,
+    world: vec4<f32>[4],
+}
+
+/// Cap on one gltf_scene_draws call: a malformed file with a cycle in
+/// the node graph terminates instead of growing forever.
+const MAX_SCENE_DRAWS: i64 = 4096;
+
+/// Walk a scene into its draw list (ADR-04): one entry per primitive
+/// instance, pre-order, children in glTF order; world transforms
+/// accumulate parent*local (mat::mul, column vectors). Each distinct
+/// (mesh, prim) uploads once per call; a failed upload logs and yields
+/// handle 0, but the draw still appears (count invariant). Empty for an
+/// invalid scene. Uploads are async — mesh_wait each handle before use.
+fn gltf_scene_draws(doc: GltfDoc, scene: i32, device: u64) -> SceneDraw[>..] {
+    var out: SceneDraw[>..] = [];
+    if doc.handle == 0 { return out; }
+    if scene < 0 || scene >= gltf_scene_count(doc) { return out; }
+    var up_m:  i32[>..]        = []; // dedup: uploaded (mesh, prim) pairs
+    var up_p:  i32[>..]        = [];
+    var up_h:  u64[>..]        = [];
+    var stack: WalkEntry[>..<] = [];
+    var r = gltf_scene_root_count(doc, scene) - 1;
+    while r >= 0 {
+        let root = gltf_scene_root(doc, scene, r);
+        // world(node) = world(parent) * local(node); roots have no
+        // parent, so their world starts at their own local transform.
+        stack.push(WalkEntry { node: root,
+                               world: mat4_of(gltf_node_transform(doc, root)) });
+        r -= 1;
+    }
+    while stack.len > 0 && out.len < MAX_SCENE_DRAWS {
+        let e = stack.pop();
+        let nm = gltf_node_mesh(doc, e.node);
+        if nm >= 0 {
+            var p: i32 = 0;
+            while p < gltf_prim_count(doc, nm) {
+                var d = 0;
+                var h: u64 = 0;
+                while d < up_m.len {
+                    if up_m[d] == nm && up_p[d] == p { h = up_h[d]; break; }
+                    d += 1;
+                }
+                if d == up_m.len {
+                    // not uploaded yet: convert + upload once per pair
+                    let gm = gltf_prim_to_gpu(doc, nm, p, device);
+                    h = gm.handle;
+                    if h == 0 {
+                        var msg: u8[>..] = [];
+                        format(msg, "mesh upload failed (mesh ", nm,
+                               ", prim ", p, "): ", last_error());
+                        registry_log(engine::LOG_ERROR, msg);
+                    }
+                    up_m.push(nm); up_p.push(p); up_h.push(h);
+                }
+                out.push(SceneDraw {
+                    mesh:      h,
+                    material:  gltf_prim_material(doc, nm, p),
+                    node:      e.node,
+                    skin:      gltf_node_skin(doc, e.node),
+                    transform: mat4_flat(e.world),
+                });
+                p += 1;
+            }
+        }
+        // children, reversed: the LIFO stack yields pre-order DFS in
+        // glTF child order
+        var c = gltf_node_child_count(doc, e.node) - 1;
+        while c >= 0 {
+            let child = gltf_node_child(doc, e.node, c);
+            // mul(parent, local): column-vector product — local applies
+            // first (mat's names come into scope via `import mat`).
+            stack.push(WalkEntry {
+                node:  child,
+                world: mul(e.world, mat4_of(gltf_node_transform(doc, child))),
+            });
+            c -= 1;
+        }
+    }
     return out;
 }
 
@@ -887,3 +1214,5 @@ fn gltf_live_count() -> i32 { return eng_gltf_live_count(); }
 fn image_live_count() -> i32 { return eng_assets_live_count(); }
 /// Live GPU texture slots in use (eng_render's table).
 fn texture_live_count() -> i32 { return eng_render_texture_live_count(); }
+/// Live GPU mesh slots in use (eng_render's table).
+fn mesh_live_count() -> i32 { return eng_render_mesh_live_count(); }

@@ -39,6 +39,8 @@
 #define ENG_RENDER_MAX_RB     4
 #define ENG_RENDER_MAX_TEX    16
 #define ENG_RENDER_MAX_SAMPLERS 16
+// M1-T5: per-primitive GPU meshes (vertex + index buffer pairs).
+#define ENG_RENDER_MAX_MESHES 64
 // M1-T2: staging ring for texture uploads (R-ASSET-3). Each slot owns a
 // host-visible buffer + command buffer + fence; uploads rotate through
 // the slots, so K textures can be in flight before any fence is waited.
@@ -100,11 +102,13 @@ typedef struct EngRenderReadback {
 // M1-T2: GPU texture + the staging ring slot its upload runs on. The
 // slot persists (buffer/mem/cb/fence created on first use, kept for the
 // process); `pending` tracks the in-flight upload, `tex` the 1-based
-// texture handle that owns it (wait/destroy look it up).
+// texture handle that owns it (wait/destroy look it up). M1-T5: meshes
+// upload through the same ring (`mesh` owner field).
 typedef struct EngRenderStaging {
     int32_t used;          // slot allocated (buffer exists)
     int32_t pending;       // upload submitted, fence not yet waited
     int64_t tex;           // owning texture handle (1-based), 0 = free
+    int64_t mesh;          // owning mesh handle (1-based), 0 = free (M1-T5)
 #ifdef ENGINE_HAS_VULKAN
     VkBuffer buf;
     VkDeviceMemory mem;
@@ -140,6 +144,23 @@ typedef struct EngRenderSampler {
 #endif
 } EngRenderSampler;
 
+// M1-T5: mesh record — one glTF primitive's vertex + index buffer pair.
+// `slot` is the staging ring slot the upload ran on (create always
+// uploads, so a fresh mesh always has one).
+typedef struct EngRenderMesh {
+    int32_t used;
+    int32_t pending;       // upload fence not yet waited
+    int32_t slot;          // staging ring index
+    int64_t vert_count;
+    int64_t index_count;
+#ifdef ENGINE_HAS_VULKAN
+    uint64_t device;       // eng_vk handle (memory-type + queue queries)
+    VkDevice dev;
+    VkBuffer vbo, ibo;
+    VkDeviceMemory vbo_mem, ibo_mem;
+#endif
+} EngRenderMesh;
+
 static EngRenderPass        g_rp[ENG_RENDER_MAX_RPS];
 static EngRenderFramebuffer g_fb[ENG_RENDER_MAX_FBS];
 static EngRenderPipeline    g_pipe[ENG_RENDER_MAX_PIPES];
@@ -147,6 +168,7 @@ static EngRenderReadback    g_rb[ENG_RENDER_MAX_RB];
 static EngRenderStaging     g_stage[ENG_RENDER_STAGING_SLOTS];
 static EngRenderTexture     g_tex[ENG_RENDER_MAX_TEX];
 static EngRenderSampler     g_samp[ENG_RENDER_MAX_SAMPLERS];
+static EngRenderMesh        g_mesh[ENG_RENDER_MAX_MESHES];
 // M1-T2: staging-ring round-robin cursor (next slot to hand out).
 static int32_t g_stage_cursor = 0;
 
@@ -256,6 +278,35 @@ int32_t eng_render_texture_live_count(void) {
     return n;
 }
 
+uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
+                                int64_t vert_count, EngU32Slice indices,
+                                int64_t index_count) {
+    (void)device; (void)verts; (void)vert_count; (void)indices;
+    (void)index_count;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+int32_t eng_render_mesh_wait(uint64_t mesh) {
+    (void)mesh;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
+int32_t eng_render_mesh_fence_done(uint64_t mesh) {
+    (void)mesh;
+    return 0;
+}
+int32_t eng_render_mesh_readback(uint64_t mesh, EngF32SliceMut verts,
+                                 EngU32Slice indices) {
+    (void)mesh; (void)verts; (void)indices;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
+void eng_render_mesh_destroy(uint64_t mesh) { (void)mesh; }
+int32_t eng_render_mesh_live_count(void) {
+    int32_t n = 0;
+    for (int i = 0; i < ENG_RENDER_MAX_MESHES; i++) {
+        if (g_mesh[i].used) n++;
+    }
+    return n;
+}
+
 uint64_t eng_render_sampler_create(uint64_t device, int32_t min_filter,
                                    int32_t mag_filter, int32_t wrap_u,
                                    int32_t wrap_v, int32_t aniso) {
@@ -334,6 +385,12 @@ static EngRenderTexture* eng_render_find_tex(uint64_t handle) {
     if (handle == 0 || handle > ENG_RENDER_MAX_TEX) return NULL;
     EngRenderTexture* t = &g_tex[handle - 1];
     return t->used ? t : NULL;
+}
+
+static EngRenderMesh* eng_render_find_mesh(uint64_t handle) {
+    if (handle == 0 || handle > ENG_RENDER_MAX_MESHES) return NULL;
+    EngRenderMesh* m = &g_mesh[handle - 1];
+    return m->used ? m : NULL;
 }
 
 static EngRenderSampler* eng_render_find_samp(uint64_t handle) {
@@ -595,6 +652,57 @@ static VkResult eng_render_alloc_uniform_mem(uint64_t device, VkDevice dev,
     }
     *out_mem = mem;
     *out_mapped = mapped;
+    return VK_SUCCESS;
+}
+
+// M1-T5: device-local-preferred buffer memory (any host-visible type as
+// fallback — software devices report unified heaps anyway), bound but
+// NOT mapped. Same selection the texture image uses inline; the mesh
+// buffers are GPU-side (the staging ring carries the upload), unlike
+// the host-visible allocations above.
+static VkResult eng_render_alloc_dev_mem(uint64_t device, VkDevice dev,
+                                         VkBuffer buf,
+                                         VkDeviceMemory* out_mem) {
+    VkPhysicalDevice pd = eng_vk_raw_physical(device);
+    if (pd == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(dev, buf, &req);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    uint32_t chosen = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+        if (mp.memoryTypes[i].propertyFlags
+                & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+            chosen = i;
+            break;
+        }
+    }
+    if (chosen == UINT32_MAX) {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+            if (mp.memoryTypes[i].propertyFlags
+                    & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                chosen = i;
+                break;
+            }
+        }
+    }
+    if (chosen == UINT32_MAX) return VK_ERROR_MEMORY_MAP_FAILED;
+    VkMemoryAllocateInfo ai;
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = chosen;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkResult r = vkAllocateMemory(dev, &ai, NULL, &mem);
+    if (r != VK_SUCCESS) return r;
+    r = vkBindBufferMemory(dev, buf, mem, 0);
+    if (r != VK_SUCCESS) {
+        vkFreeMemory(dev, mem, NULL);
+        return r;
+    }
+    *out_mem = mem;
     return VK_SUCCESS;
 }
 
@@ -1392,6 +1500,11 @@ static EngRenderStaging* eng_render_stage_acquire(uint64_t device,
                 if (ot) ot->pending = 0;
                 s->tex = 0;
             }
+            if (s->mesh != 0) {
+                EngRenderMesh* om = eng_render_find_mesh((uint64_t)s->mesh);
+                if (om) om->pending = 0;
+                s->mesh = 0;
+            }
         }
         VkResult r = eng_render_stage_ensure(slot, device, dev, need);
         if (r != VK_SUCCESS) { *err = r; return NULL; }
@@ -1649,7 +1762,12 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
     memset(t, 0, sizeof(*t));
     t->used = 1;
     t->pending = 1;
-    t->slot = slot;
+    // The STAGING-ring slot (st), not the texture-table index: wait /
+    // destroy / readback look the fence up through g_stage[t->slot].
+    // Recording the table index here waits the wrong fence whenever a
+    // table slot is reused after a destroy (mesh_create had the same bug
+    // until M1-T5's test caught it).
+    t->slot = (int32_t)(st - g_stage);
     t->device = device;
     t->dev = dev;
     t->img = img;
@@ -1907,6 +2025,402 @@ int32_t eng_render_texture_live_count(void) {
     int32_t n = 0;
     for (int i = 0; i < ENG_RENDER_MAX_TEX; i++) {
         if (g_tex[i].used) n++;
+    }
+    return n;
+}
+
+// --- Meshes (M1-T5, R-ASSET-3/5, ADR-04) -----------------------------------------
+//
+// Per-primitive vertex + index buffers, uploaded through the texture
+// staging ring (same slots, same fence pattern — async: wait before
+// use). The copies need no barriers: two independent buffer-to-buffer
+// copies in one submit, the staging mapping written coherently by the
+// host (the texture path's assumption).
+
+uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
+                                int64_t vert_count, EngU32Slice indices,
+                                int64_t index_count) {
+    VkDevice dev = eng_vk_raw_device(device);
+    if (!dev) {
+        eng__set_last_error("invalid device handle");
+        return 0;
+    }
+    if (!verts.data || !indices.data) {
+        eng__set_last_error("null vertex/index data");
+        return 0;
+    }
+    if (vert_count <= 0) {
+        eng__set_last_error("vert_count must be positive");
+        return 0;
+    }
+    if (verts.len != vert_count * ENG_RENDER_MESH_VERTEX_FLOATS) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "vertex data %lld floats != %lld (vert_count %lld x %d "
+                 "interleaved floats {pos3,nrm3,tan3,uv2})",
+                 (long long)verts.len,
+                 (long long)(vert_count * ENG_RENDER_MESH_VERTEX_FLOATS),
+                 (long long)vert_count, ENG_RENDER_MESH_VERTEX_FLOATS);
+        eng__set_last_error(msg);
+        return 0;
+    }
+    if (index_count <= 0) {
+        eng__set_last_error("index_count must be positive");
+        return 0;
+    }
+    if (indices.len != index_count) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "index data %lld != index_count %lld",
+                 (long long)indices.len, (long long)index_count);
+        eng__set_last_error(msg);
+        return 0;
+    }
+    for (int64_t i = 0; i < index_count; i++) {
+        if (indices.data[i] >= (uint32_t)vert_count) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "index %lld (%u) out of range (vert_count %lld)",
+                     (long long)i, indices.data[i], (long long)vert_count);
+            eng__set_last_error(msg);
+            return 0;
+        }
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_MESHES; i++) {
+        if (!g_mesh[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("mesh table full (ENG_RENDER_MAX_MESHES)");
+        return 0;
+    }
+
+    int64_t vbytes = verts.len * 4;   // f32
+    int64_t ibytes = indices.len * 4; // u32
+    int64_t need = vbytes + ibytes;
+
+    // Staging slot (round-robin, same ring as textures): verts first,
+    // then indices, into the slot's persistent host-visible mapping.
+    VkResult sr = VK_SUCCESS;
+    EngRenderStaging* st = eng_render_stage_acquire(device, dev, need, &sr);
+    if (!st) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "staging slot: %s",
+                 eng_render_result_str(sr));
+        eng__set_last_error(msg);
+        return 0;
+    }
+    memcpy(st->mapped, verts.data, (size_t)vbytes);
+    memcpy((uint8_t*)st->mapped + vbytes, indices.data, (size_t)ibytes);
+
+    VkBuffer vbo = VK_NULL_HANDLE, ibo = VK_NULL_HANDLE;
+    VkDeviceMemory vmem = VK_NULL_HANDLE, imem = VK_NULL_HANDLE;
+    VkBufferCreateInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    bi.size = (VkDeviceSize)vbytes;
+    bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+             | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+             | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkResult r = vkCreateBuffer(dev, &bi, NULL, &vbo);
+    if (r == VK_SUCCESS) {
+        bi.size = (VkDeviceSize)ibytes;
+        bi.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+                 | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                 | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        r = vkCreateBuffer(dev, &bi, NULL, &ibo);
+    }
+    if (r == VK_SUCCESS) r = eng_render_alloc_dev_mem(device, dev, vbo, &vmem);
+    if (r == VK_SUCCESS) r = eng_render_alloc_dev_mem(device, dev, ibo, &imem);
+
+    if (r == VK_SUCCESS) {
+        vkResetCommandBuffer(st->cb, 0);
+        VkCommandBufferBeginInfo binfo;
+        memset(&binfo, 0, sizeof(binfo));
+        binfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        binfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        r = vkBeginCommandBuffer(st->cb, &binfo);
+    }
+    if (r == VK_SUCCESS) {
+        VkBufferCopy c;
+        memset(&c, 0, sizeof(c));
+        c.size = (VkDeviceSize)vbytes;
+        vkCmdCopyBuffer(st->cb, st->buf, vbo, 1, &c);
+        memset(&c, 0, sizeof(c));
+        c.srcOffset = (VkDeviceSize)vbytes; // indices sit after the verts
+        c.size = (VkDeviceSize)ibytes;
+        vkCmdCopyBuffer(st->cb, st->buf, ibo, 1, &c);
+        r = vkEndCommandBuffer(st->cb);
+    }
+
+    // Submit on the graphics queue with the slot's fence — async: the
+    // caller waits via eng_render_mesh_wait before drawing or destroying
+    // (R-ASSET-3, same contract as textures).
+    if (r == VK_SUCCESS) {
+        vkResetFences(dev, 1, &st->fence);
+        VkSubmitInfo si;
+        memset(&si, 0, sizeof(si));
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &st->cb;
+        r = vkQueueSubmit(eng_vk_raw_queue(device), 1, &si, st->fence);
+    }
+
+    if (r != VK_SUCCESS) {
+        if (ibo != VK_NULL_HANDLE) vkDestroyBuffer(dev, ibo, NULL);
+        if (vbo != VK_NULL_HANDLE) vkDestroyBuffer(dev, vbo, NULL);
+        if (imem != VK_NULL_HANDLE) vkFreeMemory(dev, imem, NULL);
+        if (vmem != VK_NULL_HANDLE) vkFreeMemory(dev, vmem, NULL);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "mesh upload: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
+    st->pending = 1;
+    st->mesh = (uint64_t)(slot + 1);
+    EngRenderMesh* m = &g_mesh[slot];
+    memset(m, 0, sizeof(*m));
+    m->used = 1;
+    m->pending = 1;
+    // The STAGING-ring slot (st), not the mesh-table index — see the
+    // matching comment in eng_render_texture_create.
+    m->slot = (int32_t)(st - g_stage);
+    m->vert_count = vert_count;
+    m->index_count = index_count;
+    m->device = device;
+    m->dev = dev;
+    m->vbo = vbo;
+    m->ibo = ibo;
+    m->vbo_mem = vmem;
+    m->ibo_mem = imem;
+    return (uint64_t)(slot + 1);
+}
+
+int32_t eng_render_mesh_wait(uint64_t mesh) {
+    EngRenderMesh* m = eng_render_find_mesh(mesh);
+    if (!m) {
+        eng__set_last_error("invalid mesh handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (!m->pending) return ENG_OK; // already waited (idempotent)
+    EngRenderStaging* s = &g_stage[m->slot];
+    int32_t r = eng_render_wait_fence(m->dev, s->fence);
+    if (r != ENG_OK) return r;
+    m->pending = 0;
+    s->pending = 0;
+    s->mesh = 0;
+    return ENG_OK;
+}
+
+int32_t eng_render_mesh_fence_done(uint64_t mesh) {
+    EngRenderMesh* m = eng_render_find_mesh(mesh);
+    return (m && !m->pending) ? 1 : 0;
+}
+
+int32_t eng_render_mesh_readback(uint64_t mesh, EngF32SliceMut verts,
+                                 EngU32Slice indices) {
+    EngRenderMesh* m = eng_render_find_mesh(mesh);
+    if (!m) {
+        eng__set_last_error("invalid mesh handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (!verts.data || !indices.data) {
+        eng__set_last_error("null output buffers");
+        return ENG_ERR_BAD_ARG;
+    }
+    int64_t vneed = m->vert_count * ENG_RENDER_MESH_VERTEX_FLOATS;
+    if (verts.len != vneed) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "vertex output %lld floats != %lld (vert_count %lld x %d)",
+                 (long long)verts.len, (long long)vneed,
+                 (long long)m->vert_count, ENG_RENDER_MESH_VERTEX_FLOATS);
+        eng__set_last_error(msg);
+        return ENG_ERR_BAD_ARG;
+    }
+    if (indices.len != m->index_count) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "index output %lld != %lld",
+                 (long long)indices.len, (long long)m->index_count);
+        eng__set_last_error(msg);
+        return ENG_ERR_BAD_ARG;
+    }
+    int64_t vbytes = vneed * 4;
+    int64_t ibytes = m->index_count * 4;
+    int64_t need = vbytes + ibytes;
+
+    // A pending upload must complete first (the buffers are not readable
+    // until its fence signals).
+    if (m->pending) {
+        EngRenderStaging* s = &g_stage[m->slot];
+        int32_t wr = eng_render_wait_fence(m->dev, s->fence);
+        if (wr != ENG_OK) return wr;
+        m->pending = 0;
+        s->pending = 0;
+        s->mesh = 0;
+    }
+
+    // One-shot host-visible staging buffer + pool + cb + fence: submit,
+    // wait, copy out, tear down. (Blocking by design — readback is a
+    // test/debug path, not a per-frame one.) Same skeleton as the
+    // texture readback; no barriers — buffer-to-buffer copies in one
+    // submit, independent of each other.
+    VkDevice dev = m->dev;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = NULL;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    int32_t ret = ENG_ERR_VK_CALL;
+    char msg[160] = "";
+
+    {
+        VkBufferCreateInfo bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = (VkDeviceSize)need;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkResult r = vkCreateBuffer(dev, &bi, NULL, &buf);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback buffer", r);
+            goto done;
+        }
+        r = eng_render_alloc_uniform_mem(m->device, dev, buf, need,
+                                         &mem, &mapped);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback staging", r);
+            goto done;
+        }
+
+        int32_t fam_i = eng_vk_raw_graphics_family(m->device);
+        if (fam_i < 0) {
+            eng__set_last_error("device has no graphics queue family");
+            goto done;
+        }
+        uint32_t fam = (uint32_t)fam_i;
+        {
+            VkCommandPoolCreateInfo ci;
+            memset(&ci, 0, sizeof(ci));
+            ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            ci.queueFamilyIndex = fam;
+            VkResult r2 = vkCreateCommandPool(dev, &ci, NULL, &pool);
+            if (r2 != VK_SUCCESS) {
+                eng_render_vk_err(msg, sizeof(msg), "readback pool", r2);
+                goto done;
+            }
+        }
+        {
+            VkCommandBufferAllocateInfo ai;
+            memset(&ai, 0, sizeof(ai));
+            ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            ai.commandPool = pool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = 1;
+            VkResult r2 = vkAllocateCommandBuffers(dev, &ai, &cb);
+            if (r2 != VK_SUCCESS) {
+                eng_render_vk_err(msg, sizeof(msg), "readback cb", r2);
+                goto done;
+            }
+        }
+        {
+            VkFenceCreateInfo fi;
+            memset(&fi, 0, sizeof(fi));
+            fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            VkResult r2 = vkCreateFence(dev, &fi, NULL, &fence);
+            if (r2 != VK_SUCCESS) {
+                eng_render_vk_err(msg, sizeof(msg), "readback fence", r2);
+                goto done;
+            }
+        }
+
+        VkCommandBufferBeginInfo bi2;
+        memset(&bi2, 0, sizeof(bi2));
+        bi2.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        r = vkBeginCommandBuffer(cb, &bi2);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback begin", r);
+            goto done;
+        }
+
+        VkBufferCopy c;
+        memset(&c, 0, sizeof(c));
+        c.size = (VkDeviceSize)vbytes;
+        vkCmdCopyBuffer(cb, m->vbo, buf, 1, &c);
+        memset(&c, 0, sizeof(c));
+        c.dstOffset = (VkDeviceSize)vbytes;
+        c.size = (VkDeviceSize)ibytes;
+        vkCmdCopyBuffer(cb, m->ibo, buf, 1, &c);
+
+        r = vkEndCommandBuffer(cb);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback end", r);
+            goto done;
+        }
+
+        VkSubmitInfo si;
+        memset(&si, 0, sizeof(si));
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        r = vkQueueSubmit(eng_vk_raw_queue(m->device), 1, &si, fence);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback submit", r);
+            goto done;
+        }
+
+        r = vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (r != VK_SUCCESS) {
+            eng_render_vk_err(msg, sizeof(msg), "readback wait", r);
+            goto done;
+        }
+
+        memcpy(verts.data, mapped, (size_t)vbytes);
+        memcpy(indices.data, (uint8_t*)mapped + vbytes, (size_t)ibytes);
+        ret = ENG_OK;
+    }
+
+done:
+    if (ret != ENG_OK && msg[0] == '\0') {
+        // A goto'd error without its own message: name the failing call
+        // generically (the per-step messages above cover the rest).
+        eng__set_last_error("mesh readback failed");
+    }
+    if (fence != VK_NULL_HANDLE) vkDestroyFence(dev, fence, NULL);
+    if (cb != VK_NULL_HANDLE) vkFreeCommandBuffers(dev, pool, 1, &cb);
+    if (pool != VK_NULL_HANDLE) vkDestroyCommandPool(dev, pool, NULL);
+    if (mapped) vkUnmapMemory(dev, mem);
+    if (mem != VK_NULL_HANDLE) vkFreeMemory(dev, mem, NULL);
+    if (buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, buf, NULL);
+    return ret;
+}
+
+void eng_render_mesh_destroy(uint64_t mesh) {
+    EngRenderMesh* m = eng_render_find_mesh(mesh);
+    if (!m) return; // invalid/double-destroy: safe no-op
+    if (m->pending) {
+        // Best-effort wait: destroying buffers with a pending upload
+        // would be a use-after-free on the GPU side.
+        EngRenderStaging* s = &g_stage[m->slot];
+        vkWaitForFences(m->dev, 1, &s->fence, VK_TRUE, UINT64_MAX);
+        s->pending = 0;
+        s->mesh = 0;
+    }
+    vkDestroyBuffer(m->dev, m->vbo, NULL);
+    vkDestroyBuffer(m->dev, m->ibo, NULL);
+    vkFreeMemory(m->dev, m->vbo_mem, NULL);
+    vkFreeMemory(m->dev, m->ibo_mem, NULL);
+    memset(m, 0, sizeof(*m));
+}
+
+int32_t eng_render_mesh_live_count(void) {
+    int32_t n = 0;
+    for (int i = 0; i < ENG_RENDER_MAX_MESHES; i++) {
+        if (g_mesh[i].used) n++;
     }
     return n;
 }

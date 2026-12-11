@@ -382,4 +382,12 @@ if(ENGINE_BUILD_TESTS)
   target_compile_definitions(test_gltf PRIVATE
     ENG_GLTF_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/gltf")
   add_test(NAME gltf COMMAND test_gltf)
+
+  # Mesh GPU import test (M1-T5): staging-ring upload round-trip
+  # (create -> wait -> readback == source bytes), live-count diagnostic,
+  # error paths. Needs a device (lavapipe/llvmpipe); skips gracefully
+  # without one — never fails just for lacking a runtime.
+  add_executable(test_mesh test/native/test_mesh.c)
+  target_link_libraries(test_mesh PRIVATE engine_native)
+  add_test(NAME mesh COMMAND test_mesh)
 endif()

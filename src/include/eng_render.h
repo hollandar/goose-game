@@ -148,6 +148,54 @@ void eng_render_texture_destroy(uint64_t texture);
 // unload tests — M1-T4).
 int32_t eng_render_texture_live_count(void);
 
+// --- Meshes (M1-T5, R-ASSET-3/5, ADR-04) ---------------------------------------
+//
+// GPU mesh import: per-primitive vertex + index buffers uploaded through
+// the same staging ring + fence as textures (async — call
+// eng_render_mesh_wait before drawing, reading back or destroying).
+// Vertex format is the engine's fixed interleaved layout (DESIGN.md
+// §11): ENG_RENDER_MESH_VERTEX_FLOATS floats = 44 bytes per vertex,
+// {pos:3, nrm:3, tan:3, uv:2}; indices are u32 (u8/u16 sources widen
+// at conversion, assets.goose). Meshes are transform-agnostic and
+// shared (ADR-04: per-node draws, transforms CPU-side). The draw path
+// that binds them (vertex input state + vkCmdDrawIndexed) arrives with
+// the M1-T7 PBR pass; M1-T5 ships the buffers + import path.
+
+#define ENG_RENDER_MESH_VERTEX_FLOATS 11 // interleaved floats per vertex
+
+// Create a mesh: `verts` = vert_count * ENG_RENDER_MESH_VERTEX_FLOATS
+// interleaved floats, `indices` = index_count u32s (every index must be
+// < vert_count — validated here). Async upload on the staging ring;
+// returns a 1-based handle (0 = failure + eng_last_error). Device
+// lifetime: bound to the creating device (single-device engine, like
+// every eng_render object).
+uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
+                                int64_t vert_count, EngU32Slice indices,
+                                int64_t index_count);
+
+// Block until the mesh's upload fence signals (idempotent; the ring
+// slot is reusable afterwards). ENG_OK / ENG_ERR_BAD_ARG.
+int32_t eng_render_mesh_wait(uint64_t mesh);
+
+// Non-blocking: 1 when the upload has been waited (or never submitted —
+// invalid handles report 0), 0 while the fence may still be pending.
+int32_t eng_render_mesh_fence_done(uint64_t mesh);
+
+// Copy the mesh's buffers back to the host — blocking one-shot staging
+// (test/debug path, not per-frame): `verts` must hold exactly
+// vert_count * ENG_RENDER_MESH_VERTEX_FLOATS floats, `indices` exactly
+// index_count u32s (the create-time counts). ENG_OK / ENG_ERR_BAD_ARG /
+// ENG_ERR_VK_CALL.
+int32_t eng_render_mesh_readback(uint64_t mesh, EngF32SliceMut verts,
+                                 EngU32Slice indices);
+
+// Destroy the mesh (waits a pending upload first); double-destroy is a
+// safe no-op.
+void eng_render_mesh_destroy(uint64_t mesh);
+
+// Live mesh slots in use (diagnostic — M1-T5).
+int32_t eng_render_mesh_live_count(void);
+
 // Create a sampler: min/mag filter + wrap mode from the constants above;
 // aniso 1 = off, > 1 = anisotropic filtering up to that factor (needs
 // the device's samplerAnisotropy feature — eng_vk enables it when the
