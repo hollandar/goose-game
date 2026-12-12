@@ -392,6 +392,26 @@ Milestone overview:
 - **Test:** Deterministic sim unit: key sequence + mouse deltas →
   exact position/orientation deltas; pitch clamp ±89°; capture toggle
   verified via shim flag; manual feel-check checklist.
+- **State (2026-12-13 — done, lavapipe host):** `camera.goose` grew the
+  Camera component (R-CAM-1: perspective/ortho projection, view/projection
+  via stdlib `look_at`/`perspective`/`ortho`, main/scene/editor render
+  tags) and the FP controller (R-CAM-2 fly mode: yaw-relative WASD with
+  diagonal clamping, sprint ×2 / crouch ×0.4 multipliers, fly up/down,
+  mouse-look with sensitivity/invert-Y and ±89° pitch clamp; capture
+  toggle R-INP-5 mirrors to the window shim's cursor-mode flag —
+  captured = hidden+locked (2), free = normal (0)). `FrameInput` is
+  plain per-frame data — the shape M5-T4's action layer will fill; the
+  controller stays pure (window 0 = no shim path) for deterministic
+  tests. Tests: `test/unit/98_fp_camera` (golden orientation/projection
+  columns, look deltas, clamp, capture gating, movement multipliers,
+  dt guards) + `test/integration/30_fp_capture` (toggle → shim flag
+  readback, GLFW-under-Xvfb and stub parity); manual half in
+  `docs/checklists/m1-t8-fp-camera.md` (12-point feel checklist with a
+  throwaway windowed harness — sign-off pending a display machine,
+  same status as the M0-T11 real-GPU checklist). Suite 17/17 green.
+  Notes: view() guards look_at's degenerate pole independently of the
+  controller clamp; movement is intentionally not capture-gated (the
+  action layer's contexts decide, R-INP-4).
 
 #### M1-T9 · Skybox pass
 - **Deps:** M1-T7, M1-T2 · **Covers:** R-SKY-1/2/4 (distance fog min)
