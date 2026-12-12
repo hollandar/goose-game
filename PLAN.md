@@ -226,7 +226,7 @@ Milestone overview:
   diff < threshold); sanity: white-albedo sphere under white
   directional light ≈ albedo within tolerance at roughness 1.
 
-#### M1-T7-R · Issue #1: PBR review remediation  *(in progress)*
+#### M1-T7-R · Issue #1: PBR review remediation
 - **Deps:** M1-T7 · **Covers:** R-REN-3, GitHub issue #1
   ("PBR renderer review: Vulkan sphere differs from CPU reference")
 - **Work:** M1-T7's WIP (`8c997c7`) failed review; fix every finding
@@ -298,44 +298,73 @@ Milestone overview:
     (pass-with-note, no expected.txt compare); expected.txt keeps the
     real-run line. Temporary diagnostic prints (ppm dump, bbox scan,
     probe pixels, maxd/mean/worst) removed so stdout == expected.txt.
+     *(Done 2026-12-13: reference rewritten per spec — rays unprojected
+     through `inverse(mul(proj, view))` of the f32-rounded matrices the
+     GPU got (NDC y = 2(py+.5)/H − 1, z ∈ {0,1}, `transform_point`);
+     world-space Möller–Trumbore over the SAME f32
+     `sphere_mesh_verts/indices` with a conservative bounding-sphere
+     prefilter (`geometry::ray_hit_sphere`, radius = max world-vertex
+     distance + 1e-3); normals via `transpose(inverse(W3))`, per-vertex
+     normalized, interpolated with the hit's 3D barycentrics and
+     renormalized; `shade_ggx` specular `ks = f·d·vis`; interior-only
+     compare (hit + all 8 neighbors hit; max ≤ 6 / mean ≤ 1.5);
+     encoding-aware via `sc.format` (UNORM + sRGB, RGBA + BGRA); pass
+     created with D32_SFLOAT (126) so Step 1's depth path runs; setup
+     failures print `SKIP <reason>` (exit 0) and the runner reports a
+     leading SKIP as skip; all temporary diagnostics removed — stdout
+     == expected.txt.)*
   - **Step 4 — verification:** rebuild SPIR-V + reflection tables;
     ctest + `tools/run_tests.py` green; zero validation errors;
     golden sphere matches the CPU reference on the interior.
+    *(Done 2026-12-13 on the Linux GPU machine — llvmpipe/lavapipe,
+    Vulkan 1.4.354: SPIR-V rebuild byte-identical (2026.24 pin,
+    reflection unchanged); ctest 9/9 with `pbr_mesh` on its GPU
+    branch (`pbr mesh: 128x128 x4 fmt=37`, gold px (214,92,80), white
+    px (247,247,247)); run_tests.py 15/15 with 97 at 1.2s (no timeout
+    risk — the prefilter skips the triangle loop for ~10k background
+    pixels and Goose compiles); SKIP path exercised via
+    `VK_ICD_FILENAMES` → no device → `SKIP no Vulkan device`, exit 0,
+    runner counts it as skip; `goose format`/`check` clean; suites
+    00–96 green.)*
 - **Test:** `97_pbr_sphere` passes on lavapipe (CI) and the real-GPU
   sign-off machine; no Vulkan validation errors; SKIP path exercised
   (no-device machine); `goose format`/`goose check` clean; existing
   suites (00–96) stay green.
-- **State (2026-12-12 — handoff; resuming on a real Vulkan GPU):**
-  - **Landed, uncommitted** (HEAD `8c997c7`): Step 1 + Step 2. MSVC
-    build warning-clean; `goose format`/`check` clean; ctest 9/9 +
-    run_tests.py 15/15. **Caveat:** every Vulkan-dependent test
-    *skipped* on this host (no device), so the Step 1/2 GPU paths
-    (depth, frame-in-flight slots, mesh pipeline, 2026.24 SPIR-V) are
-    compile-verified only — **not runtime-verified**. These changes
-    must be committed/pushed before switching machines or they won't
-    carry over, and must be re-run on the GPU machine before M1-T7-R
-    counts done.
-  - **Why this host has no usable Vulkan:** Intel UHD 620 + driver
-    31.0.101.2135, but **no ICD is registered** (Khronos
-    `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` empty; the driver's own
-    `igvk64.json` sits unregistered under `…\DriverStore\FileRepository\
-    iigd_dch.inf_amd64_*\`). `C:\VulkanSDK\1.3.250.0` ships loader +
-    layers + headers only — no device. Pointing `VK_DRIVER_FILES` at
-    the driver's `igvk64.json` makes a real device enumerate (UHD 620,
-    ICD 1.3.215, loader 1.3.301), **but the Intel driver does not
-    expose `VK_EXT_headless_surface`**, so the headless swapchain path
-    (test 97, ctest `pbr_mesh`) still skips — see
-    `docs/checklists/m0-t11-real-gpu.md`. The GPU comparison can't run
-    here; it needs a proper GPU (or CI lavapipe).
-  - **First action on the GPU machine:** confirm the device is real —
-    `ctest --test-dir build\msvc -C Release -R pbr_mesh
-    --output-on-failure` must print `pbr mesh: 128x128 …` (not
-    `skip: no Vulkan …`), and `python tools/run_tests.py --filter 97
-    -v` must run the GPU branch (stdout beyond the skip line). Then
-    Step 3, then Step 4.
-  - If the new machine's ICD is also unregistered: `VK_DRIVER_FILES` →
-    the vendor ICD manifest under `DriverStore\FileRepository` (the
-    `.dll` exporting `vk_icdGetInstanceProcAddr`; here `igvk64.dll`).
+- **State (2026-12-13 — done; all four steps landed and verified on
+  the Linux GPU machine):**
+  - **Issue #1 root cause (found + fixed):** the mesh pass had **no
+    depth attachment**, so unlit backface fragments (NoL = 0 → black)
+    overwrote lit frontface fragments in a draw-order/winding-dependent
+    band. Proven by fragment surgery: the interpolated normal at disk
+    center was the *backface* normal; with depth on
+    (`render_pass_create(d, fmt, 126)`, D32_SFLOAT) black pixels went
+    3488 → 6 and rev/grid/no_normal renders became identical/correct.
+    The 6 remaining black pixels are silhouette-edge pixels with
+    N_z ≈ 0 — physically correct; the interior-only compare excludes
+    them. Ruled out on the way: SPIR-V interpolation decorations
+    (clean) and slangc versions (2026.23.1 vs 2026.24 SPIR-V
+    byte-identical).
+  - Test 97's CPU reference now ray-traces the same f32 mesh the GPU
+    rasterizes (Step 3 spec above); the golden compare passed first
+    run (interior max ≤ 6, mean ≤ 1.5) and the white-sphere sanity
+    check passes (brightest interior pixel ≥ 235, encoding-agnostic).
+    Runtime 1.2s — bounding-sphere prefilter + compiled Goose, no
+    timeout risk against run_tests.py's 300s.
+  - `tools/run_tests.py` gained the SKIP contract: a leading
+    `SKIP <reason>` stdout line (exit 0) is reported as skip
+    (pass-with-note, no expected.txt compare) and counted in the
+    summary. Exercised on this host via `VK_ICD_FILENAMES` →
+    `SKIP no Vulkan device`.
+  - Verified here (llvmpipe/lavapipe, Vulkan 1.4.354, headless
+    surface): ctest 9/9 (`pbr_mesh` GPU branch: fmt=37, gold
+    (214,92,80), white (247,247,247)); run_tests.py 15/15;
+    `goose format`/`check` clean; suites 00–96 green.
+  - Remaining (sign-off, not blocking M1): the real-GPU machine per
+    `docs/checklists/m0-t11-real-gpu.md`. The Intel UHD 620 Windows
+    host still cannot run the headless path (its driver does not
+    expose VK_EXT_headless_surface); lavapipe/CI coverage is the M1
+    gate, so this only adds real-driver confirmation when such a
+    machine is available.
 
 #### M1-T8 · First-person camera (fly fallback)
 - **Deps:** M1-T5, M0-T5 · **Covers:** R-CAM-1/2 (fly mode), R-INP-5

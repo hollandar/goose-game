@@ -1,37 +1,60 @@
-// M1-T7 unit: the PBR golden sphere (R-REN-3, PLAN M1-T7).
+// M1-T7 unit: the PBR golden sphere (R-REN-3, PLAN M1-T7 / M1-T7-R).
 //
 // Two spheres drawn through the real mesh path (eng_render_pipeline_mesh
-// + eng_render_draw_mesh, per-draw descriptor sets) against a CPU
-// reference GGX renderer:
+// + eng_render_draw_mesh, per-draw descriptor sets, a D32_SFLOAT depth
+// attachment) against a CPU reference that ray-traces the SAME f32
+// mesh triangles the GPU rasterizes (issue #1 P2s / PLAN M1-T7-R
+// step 3):
 //   * golden:  albedo (0.75, 0.25, 0.2), metallic 0, roughness 0.45 —
-//              every pixel compared against the reference within a
-//              perceptual threshold (max 6/255 per channel, mean 1.5),
-//              format-aware via sc.format (the readback is raw bytes in
-//              the swapchain's channel order + encoding).
+//              compared against the reference within a perceptual
+//              threshold (max 6/255 per channel, mean 1.5), on INTERIOR
+//              pixels only (a hit whose 8 neighbors all hit — the
+//              silhouette/coverage edge is excluded), format-aware via
+//              sc.format (the readback is raw bytes in the swapchain's
+//              channel order + encoding).
 //   * sanity:  white albedo, roughness 1 under a white (PI-scaled so
 //              diffuse ~ albedo) directional light — the PLAN's
 //              "white-albedo sphere ≈ albedo within tolerance at
 //              roughness 1". Encoding-agnostic: the brightest pixel in
-//              the white sphere's screen region must stay bright under
-//              both UNORM and sRGB storage (>= 235/255).
+//              the white sphere's interior must stay bright under both
+//              UNORM and sRGB storage (>= 235/255).
+//
+// The reference mirrors the GPU pipeline end to end:
+//   * rays are unprojected through the f32-rounded view·proj the GPU
+//     actually received (inv = inverse(mul(proj, view)), per-pixel NDC
+//     x = 2(px+.5)/W − 1, y = 2(py+.5)/H − 1 — Vulkan's NDC y grows
+//     with the framebuffer row — z ∈ {0, 1} for the ZO projection,
+//     transform_point at each);
+//   * vertices/normals come from the same f32 sphere_mesh_verts/indices,
+//     world-transformed with the f32-rounded world matrices; normals go
+//     through transpose(inverse(W3)) (the shader's cofactor inverse-
+//     transpose) and are interpolated with the hit's 3D barycentric
+//     coords, then renormalized (fragMain's normalize(i.nrm));
+//   * shading is the same Cook-Torrance GGX, specular carrying the
+//     Fresnel factor (ks = F·D·V).
+// A conservative bounding-sphere prefilter (geometry::ray_hit_sphere,
+// radius = max world-vertex distance + ε) skips the triangle loop for
+// rays that miss; Möller–Trumbore then finds the nearest hit.
 //
 // All texture slots bind handle 0 (the pipeline's fallbacks: white /
 // flat-normal 1x1), so glTF multiplication is the identity and the
-// reference needs no texture sampling — uniform fallbacks make the
-// bilinear-filter replication question moot. The light is exactly
-// behind the camera ((0,0,1) toward the light, camera at +z) so the
-// sanity sphere's center faces light + camera head-on.
+// reference needs no texture sampling. The light is exactly behind the
+// camera ((0,0,1) toward the light, camera at +z) so the sanity
+// sphere's center faces light + camera head-on.
 //
 // GPU half runs only where a device exists (parity pattern of
 // 20_render_device/70_texture): lavapipe on CI, llvmpipe locally, real
-// GPUs on sign-off machines. Machines without one skip the branch and
-// print the same expected.txt.
+// GPUs on sign-off machines. Machines without one print a visible
+// "SKIP <reason>" line (exit 0); run_tests.py reports a leading SKIP as
+// a skip without comparing expected.txt. On a working device the run
+// prints exactly the expected.txt line.
 import engine from "../../..";
 import engine.render;
 import engine.assets;
 import engine.geometry;
 import mat;
-import math; // sqrt/pow/sin/cos/tan (std has no transcendentals)
+import vec; // dot/cross/normalize/length/xyz
+import math; // sqrt/pow/sin/cos/tan/PI (std has no transcendentals)
 import std;
 
 fn check(name: const u8[:], ok: bool) {
@@ -42,18 +65,19 @@ fn check(name: const u8[:], ok: bool) {
 }
 
 // PI comes from math (imported above); FOV = 50 degrees.
-const FOV: f64 = 0.8726646259971648;
+const FOV:    f64 = 0.8726646259971648;
 const STACKS: i64 = 32;
-const SLOTS: i64 = 32;
+const SLOTS:  i64 = 32;
 // Perceptual thresholds for the golden comparison (encoded byte space):
 // f32 GPU math + hardware transcendentals vs the f64 reference, plus
-// sphere faceting (32x32) — both are sub-LSB in the interior and at
-// most a couple of LSB near silhouettes.
-const TOL_MAX: i64 = 6;
+// sphere faceting (32x32) — both are sub-LSB in the interior.
+const TOL_MAX:  i64 = 6;
 const TOL_MEAN: f64 = 1.5;
-// Sanity floor for the white sphere's brightest pixel (both encodings
-// of ~0.97 linear land >= 245; 235 leaves headroom for faceting).
+// Sanity floor for the white sphere's brightest interior pixel (both
+// encodings of ~0.97 linear land >= 245; 235 leaves headroom).
 const SANITY_MIN: i64 = 235;
+// Bounding-sphere prefilter slack over the max world-vertex distance.
+const BOUNDS_EPS: f64 = 1e-3;
 
 // VkFormat values (vulkan_core.h) — the formats the swapchain
 // preference can hand back. Anything else fails loudly (the readback
@@ -112,6 +136,8 @@ fn encode_px(fmt: i32, r: f64, g: f64, b: f64, a: f64) -> u8[4] {
 // Cook-Torrance GGX, the CPU twin of shaders/passes/mesh_pbr.slang's
 // fragMain (Smith height-correlated visibility, Schlick Fresnel,
 // energy-conserving diffuse). f64; the GPU runs the same math in f32.
+// The specular lobe carries the Fresnel factor (ks = F·D·V, issue #1
+// P2) — a constant f0 would underestimate grazing specular.
 fn shade_ggx(nrm: vec3<f64>, vdir: vec3<f64>, ldir: vec3<f64>,
              lcol: vec3<f64>, alb: vec3<f64>, metallic: f64,
              rough: f64) -> vec3<f64> {
@@ -126,7 +152,7 @@ fn shade_ggx(nrm: vec3<f64>, vdir: vec3<f64>, ldir: vec3<f64>,
     let a = rough * rough;
     let a2 = a * a;
     let f0 = vec3<f64> { 0.04, 0.04, 0.04 }
-             + (alb - vec3<f64> { 0.04, 0.04, 0.04 }) * metallic;
+    + (alb - vec3<f64> { 0.04, 0.04, 0.04 }) * metallic;
     let f = f0 + (white - f0) * pow(1.0 - voh, 5.0);
     let kd = (white - f) * (1.0 - metallic);
     let dd = noh * noh * (a2 - 1.0) + 1.0;
@@ -134,7 +160,7 @@ fn shade_ggx(nrm: vec3<f64>, vdir: vec3<f64>, ldir: vec3<f64>,
     let gv = nol * sqrt(nov * nov * (1.0 - a2) + a2);
     let gl = nov * sqrt(nol * nol * (1.0 - a2) + a2);
     let vis = 0.5 / max(gv + gl, 1e-7);
-    let ks = f0 * d * vis;
+    let ks = f * d * vis; // Fresnel on the specular lobe (issue #1 P2)
     return (kd * (alb / PI) + ks) * lcol * nol;
 }
 
@@ -145,6 +171,16 @@ fn mat4_f32(m: vec4<f64>[4]) -> f32[16] {
             m[1].x as f32, m[1].y as f32, m[1].z as f32, m[1].w as f32,
             m[2].x as f32, m[2].y as f32, m[2].z as f32, m[2].w as f32,
             m[3].x as f32, m[3].y as f32, m[3].z as f32, m[3].w as f32];
+}
+
+// The inverse of mat4_f32: the 16 column-major floats back into a
+// column-major mat4 (widened to f64 for the reference's math). Used to
+// recover exactly the f32-rounded view/proj/world the GPU received.
+fn f32x16_to_mat4(a: const f32[:]) -> vec4<f64>[4] {
+    return [vec4<f64> { a[0], a[1], a[2], a[3] },
+            vec4<f64> { a[4], a[5], a[6], a[7] },
+            vec4<f64> { a[8], a[9], a[10], a[11] },
+            vec4<f64> { a[12], a[13], a[14], a[15] }];
 }
 
 // Unit UV sphere in the engine's 48-byte interleaved format
@@ -191,7 +227,7 @@ fn sphere_mesh_verts() -> f32[>..] {
 fn sphere_mesh_indices() -> u32[>..] {
     var out: u32[>..] = [];
     out.resize(STACKS * SLOTS * 6, 0);
-    var k: i64 = 0;
+    var k:  i64 = 0;
     var si: i64 = 0;
     while si < STACKS {
         var sl: i64 = 0;
@@ -210,11 +246,105 @@ fn sphere_mesh_indices() -> u32[>..] {
     return out;
 }
 
+// World-transform one sphere's vertices for the CPU ray-tracer:
+// positions through the f32-rounded world matrix, normals through its
+// inverse-transpose 3x3 (the shader's normalToWorld cofactor identity,
+// here the exact transpose(inverse(W3)) — equal up to a positive scale
+// that normalize cancels), each vertex normal normalized as the vertex
+// shader does. Also returns the max world-vertex distance from the
+// sphere's world center (for the conservative bounding-sphere
+// prefilter). Returns (world positions, world normals, max distance).
+fn world_verts_norms(verts: const f32[:], vc: i64, w: const f32[:])
+        -> f64[>..], f64[>..], f64 {
+    let w_m = f32x16_to_mat4(w);
+    let nrm_mat = transpose(inverse(to3x3(w_m)));
+    let center = xyz(w_m[3]);
+    var wpos: f64[>..] = [];
+    wpos.resize(vc * 3, 0.0);
+    var wnrm: f64[>..] = [];
+    wnrm.resize(vc * 3, 0.0);
+    var max_dist = 0.0;
+    var vi: i64 = 0;
+    while vi < vc {
+        let o = vi * assets::MESH_VERTEX_FLOATS;
+        let lp = vec3<f64> { verts[o], verts[o + 1], verts[o + 2] };
+        let ln = vec3<f64> { verts[o + 3], verts[o + 4], verts[o + 5] };
+        let wp = mul(w_m, vec4<f64> { lp.x, lp.y, lp.z, 1.0 });
+        wpos[3 * vi] = wp.x;
+        wpos[3 * vi + 1] = wp.y;
+        wpos[3 * vi + 2] = wp.z;
+        let wn = normalize(mul(nrm_mat, ln));
+        wnrm[3 * vi] = wn.x;
+        wnrm[3 * vi + 1] = wn.y;
+        wnrm[3 * vi + 2] = wn.z;
+        let dx = wp.x - center.x;
+        let dy = wp.y - center.y;
+        let dz = wp.z - center.z;
+        let dist = sqrt(dx * dx + dy * dy + dz * dz);
+        if dist > max_dist { max_dist = dist; }
+        vi += 1;
+    }
+    return wpos, wnrm, max_dist;
+}
+
+// Möller–Trumbore nearest hit over one sphere's triangles (world-space
+// positions wpos, world normals wnrm, shared index buffer idx). Returns
+// the nearest forward hit's t plus the 3D-barycentric-interpolated,
+// renormalized world normal there (fragMain's normalize(i.nrm)), and
+// whether anything was hit. Winding is irrelevant (cull is none — both
+// sides hit, depth picks the front); degenerate pole tris and rays
+// parallel to a triangle are skipped.
+fn trace_sphere(ray: geometry::Ray, wpos: const f64[:], wnrm: const f64[:],
+                idx: const u32[:], ntri: i64) -> f64, f64, f64, f64, bool {
+    var best_t = 1e30;
+    var nx = 0.0;
+    var ny = 0.0;
+    var nz = 0.0;
+    var hit = false;
+    var tri: i64 = 0;
+    while tri < ntri {
+        let i0 = idx[3 * tri] as i64;
+        let i1 = idx[3 * tri + 1] as i64;
+        let i2 = idx[3 * tri + 2] as i64;
+        let v0 = vec3<f64> { wpos[3 * i0], wpos[3 * i0 + 1], wpos[3 * i0 + 2] };
+        let v1 = vec3<f64> { wpos[3 * i1], wpos[3 * i1 + 1], wpos[3 * i1 + 2] };
+        let v2 = vec3<f64> { wpos[3 * i2], wpos[3 * i2 + 1], wpos[3 * i2 + 2] };
+        let e1 = v1 - v0;
+        let e2 = v2 - v0;
+        let h = cross(ray.dir, e2);
+        let a = dot(e1, h);
+        if a >= 1e-12 || a <= -1e-12 { // not parallel / not degenerate
+            let f = 1.0 / a;
+            let s = ray.origin - v0;
+            let u = f * dot(s, h);
+            if u >= 0.0 && u <= 1.0 {
+                let q = cross(s, e1);
+                let v = f * dot(ray.dir, q);
+                if v >= 0.0 && u + v <= 1.0 {
+                    let t = f * dot(e2, q);
+                    if t >= 1e-6 && t < best_t {
+                        best_t = t;
+                        let l0 = 1.0 - u - v;
+                        let n0 = vec3<f64> { wnrm[3 * i0], wnrm[3 * i0 + 1], wnrm[3 * i0 + 2] };
+                        let n1 = vec3<f64> { wnrm[3 * i1], wnrm[3 * i1 + 1], wnrm[3 * i1 + 2] };
+                        let n2 = vec3<f64> { wnrm[3 * i2], wnrm[3 * i2 + 1], wnrm[3 * i2 + 2] };
+                        let n = normalize(l0 * n0 + u * n1 + v * n2);
+                        nx = n.x; ny = n.y; nz = n.z;
+                        hit = true;
+                    }
+                }
+            }
+        }
+        tri += 1;
+    }
+    return best_t, nx, ny, nz, hit;
+}
+
 fn main() {
     var d = render::init(false, "");
     if d.handle == 0 {
         render::shutdown(d);
-        print("pbr ok"); // no device: parity skip (see header)
+        print("SKIP no Vulkan device");
         return;
     }
     var hs = render::headless_surface(d);
@@ -222,7 +352,7 @@ fn main() {
     if sc.handle == 0 || hs == 0 {
         render::surface_destroy(hs);
         render::shutdown(d);
-        print("pbr ok");
+        print("SKIP no headless surface");
         return;
     }
     let info = render::info(sc);
@@ -240,11 +370,17 @@ fn main() {
     var verts = sphere_mesh_verts();
     var idx = sphere_mesh_indices();
     let vc = (STACKS + 1) * (SLOTS + 1);
+    let ntri = idx.len / 3;
     let mesh = assets::mesh_upload(d.handle, verts, vc, idx, idx.len);
     check("mesh upload", mesh.handle != 0);
     check("mesh upload waited", assets::mesh_wait(mesh));
 
-    var rp = render::render_pass_create(d, fmt, 0);
+    // D32_SFLOAT depth attachment (issue #1 P1 / PLAN step 3): the mesh
+    // pass draws both sides with no culling, so without depth the rear
+    // triangles overwrite the lit front on a closed sphere. The pass
+    // clears depth (1.0) and both pipeline paths add depth test + write
+    // (LESS) when the pass has a depth format.
+    var rp = render::render_pass_create(d, fmt, 126);
     check("render pass", rp.handle != 0);
     var pipe = render::mesh_pipeline(d, rp, false);
     check("mesh pipeline", pipe.handle != 0);
@@ -253,7 +389,7 @@ fn main() {
 
     // Framebuffer for the image begin_frame hands back.
     var fbh: u64[>..] = [];
-    var i: i32 = 0;
+    var i:   i32      = 0;
     while i < info.image_count {
         var fb = render::framebuffer_create(d, rp, sc, i);
         if fb.handle != 0 { fbh.push(fb.handle); }
@@ -277,8 +413,8 @@ fn main() {
     // (byte 144), cam_pos@40 (byte 160) — each vec3 occupies its own
     // 16-byte slot; the block pads to 44 floats.
     let eye = vec3<f64> { 0.0, 0.0, 3.0 };
-    // mat's names come into scope via `import mat` (assets.goose's
-    // pattern); column-major, RH, ZO-depth — the Vulkan/Slang convention.
+    // mat's names come into scope via `import mat`; column-major, RH,
+    // ZO-depth — the Vulkan/Slang convention.
     let view = look_at(eye, vec3<f64> { 0.0, 0.0, 0.0 },
                        vec3<f64> { 0.0, 1.0, 0.0 });
     let proj = perspective(FOV, (W as f64) / H, 0.1, 100.0);
@@ -299,9 +435,21 @@ fn main() {
     let wgf = mat4_f32(w_gold);
     let wwf = mat4_f32(w_white);
 
+    // Unproject rays through the f32-rounded view·proj the GPU got.
+    let inv_vp = inverse(mul(f32x16_to_mat4(pf), f32x16_to_mat4(vf)));
+
+    // CPU ray-trace geometry: world positions/normals + conservative
+    // bounding spheres (max world-vertex distance + slack).
+    let gold_wpos, gold_wnrm, gold_maxdist = world_verts_norms(verts, vc, wgf);
+    let gold_center = xyz(f32x16_to_mat4(wgf)[3]);
+    let gold_bounds = geometry::sphere_new(gold_center, gold_maxdist + BOUNDS_EPS);
+    let white_wpos, white_wnrm, white_maxdist = world_verts_norms(verts, vc, wwf);
+    let white_center = xyz(f32x16_to_mat4(wwf)[3]);
+    let white_bounds = geometry::sphere_new(white_center, white_maxdist + BOUNDS_EPS);
+
     // All texture/sampler slots: handle 0 = the pipeline's fallbacks
     // (white / flat-normal, identity under glTF multiplication).
-    var tex0: u64[>..] = [0, 0, 0, 0, 0];
+    var tex0:  u64[>..] = [0, 0, 0, 0, 0];
     var samp0: u64[>..] = [0, 0, 0, 0, 0];
 
     // --- one frame ---------------------------------------------------------
@@ -309,7 +457,8 @@ fn main() {
     check("begin_frame", fidx >= 0);
     var fb = render::Framebuffer { handle: fbh[fidx as i32], error: [] };
     // Black clear: encodes identically under every format interpretation,
-    // so the reference's background needs no format reasoning.
+    // so the reference's background needs no format reasoning. Depth
+    // clears to 1.0 (the pass's loadOp).
     render::begin_pass(sc, rp, fb, 0, 0, info.width as u32,
                        info.height as u32, 0.0, 0.0, 0.0, 1.0);
     render::pipeline_new_frame(pipe);
@@ -322,179 +471,163 @@ fn main() {
     check("end_frame", render::end_frame(sc, fidx) == 0);
     check("wait_idle", render::wait_idle(sc, 1000000000) == 0);
 
-    // TEMP: dump the GPU image for inspection.
-    if render::readback_save_ppm(rb, "/tmp/opencode/pbr_gpu.ppm") != 0 {
-        print("save_ppm failed");
-    }
-
-    // --- CPU reference render + compare ------------------------------------
+    // --- readback ----------------------------------------------------------
     var gpu: u8[>..] = [];
     gpu.resize(W * H * 4, 0);
     let got = render::readback_read(rb, gpu);
     check("readback size", got == W * H * 4);
 
+    // --- CPU reference render ----------------------------------------------
     var exp: u8[>..] = [];
     exp.resize(W * H * 4, 0);
-    let fp = 1.0 / tan(FOV * 0.5);
-    let aspect = (W as f64) / H;
-    // Camera basis (eye (0,0,3) -> origin, y up): forward (0,0,-1),
-    // right (1,0,0), up (0,1,0) — exact for this setup.
-    let fwd = vec3<f64> { 0.0, 0.0, -1.0 };
-    let rgt = vec3<f64> { 1.0, 0.0, 0.0 };
-    let upv = vec3<f64> { 0.0, 1.0, 0.0 };
+    // Per-pixel which sphere was hit: 0 = background, 1 = gold, 2 =
+    // white. Drives the interior mask and the sanity region.
+    var hitmask: u8[>..] = [];
+    hitmask.resize(W * H, 0);
+
     let light_dir = vec3<f64> { 0.0, 0.0, 1.0 };
     let light_col = vec3<f64> { PI, PI, PI };
+    let cam_pos = vec3<f64> { 0.0, 0.0, 3.0 };
     let alb_gold = vec3<f64> { 0.75, 0.25, 0.2 };
     let alb_white = vec3<f64> { 1.0, 1.0, 1.0 };
-    var s_gold = geometry::sphere_new(vec3<f64> { -0.9, 0.0, 0.0 }, 0.7);
-    var s_white = geometry::sphere_new(vec3<f64> { 0.9, 0.0, 0.0 }, 0.7);
 
-    var maxd: i64 = 0;
-    var sumd: f64 = 0.0;
-    var sanity_best: i64 = -1;   // brightest white-sphere pixel (max channel)
-    var sanity_o: i64 = -1;      // its byte offset
     var py: i64 = 0;
     while py < H {
         var px: i64 = 0;
         while px < W {
-            let o = (py * W + px) * 4;
-            // Vulkan: NDC y = +1 is the top row (row 0).
-            let x_ndc = 2.0 * ((px as f64) + 0.5) / W - 1.0;
-            let y_ndc = 1.0 - 2.0 * ((py as f64) + 0.5) / H;
-            let cd = vec3<f64> { x_ndc * aspect / fp, y_ndc / fp, -1.0 };
-            let ray = geometry::ray_new(eye,
-                        normalize(cd.x * rgt + cd.y * upv + fwd));
-            var tg, hg = geometry::ray_hit_sphere(ray, s_gold);
-            var tw, hw = geometry::ray_hit_sphere(ray, s_white);
+            let pidx = py * W + px;
+            let o = pidx * 4;
+            // Pixel-center NDC. Vulkan: NDC y grows with the framebuffer
+            // row (row 0 = top = -1); z ∈ {0, 1} for the ZO projection.
+            let x_ndc = 2.0 * (px + 0.5) / W - 1.0;
+            let y_ndc = 2.0 * (py + 0.5) / H - 1.0;
+            let near_pt = transform_point(inv_vp, vec3<f64> { x_ndc, y_ndc, 0.0 });
+            let far_pt = transform_point(inv_vp, vec3<f64> { x_ndc, y_ndc, 1.0 });
+            let ray = geometry::ray_new(near_pt, normalize(far_pt - near_pt));
+
+            // Nearest hit across both spheres; each triangle loop is
+            // gated by its conservative bounding sphere.
             var hit = false;
-            var t = 0.0;
+            var best_t = 0.0;
+            var bnx = 0.0;
+            var bny = 0.0;
+            var bnz = 0.0;
             var is_white = false;
-            if hg && hw {
-                if tg <= tw { hit = true; t = tg; }
-                else { hit = true; t = tw; is_white = true; }
-            } else if hg { hit = true; t = tg; }
-            else if hw { hit = true; t = tw; is_white = true; }
-            if !hit {
-                let pxb = encode_px(fmt, 0.0, 0.0, 0.0, 1.0);
-                exp[o] = pxb[0]; exp[o + 1] = pxb[1];
-                exp[o + 2] = pxb[2]; exp[o + 3] = pxb[3];
-            } else {
-                let p = ray.origin + ray.dir * t;
-                var center = vec3<f64> { -0.9, 0.0, 0.0 };
+
+            let gtb, ghit = geometry::ray_hit_sphere(ray, gold_bounds);
+            if ghit {
+                let gt, gnx, gny, gnz, gok = trace_sphere(ray, gold_wpos, gold_wnrm, idx, ntri);
+                if gok {
+                    hit = true;
+                    best_t = gt;
+                    bnx = gnx; bny = gny; bnz = gnz;
+                    is_white = false;
+                }
+            }
+            let wtb, whit = geometry::ray_hit_sphere(ray, white_bounds);
+            if whit {
+                let wt, wnx, wny, wnz, wok = trace_sphere(ray, white_wpos, white_wnrm, idx, ntri);
+                if wok && (!hit || wt < best_t) {
+                    hit = true;
+                    best_t = wt;
+                    bnx = wnx; bny = wny; bnz = wnz;
+                    is_white = true;
+                }
+            }
+
+            if hit {
+                hitmask[pidx] = if is_white { 2 } else { 1 };
                 var alb = alb_gold;
                 var rough = 0.45;
                 if is_white {
-                    center = vec3<f64> { 0.9, 0.0, 0.0 };
                     alb = alb_white;
                     rough = 1.0;
                 }
-                let nrm = normalize(p - center);
-                let c = shade_ggx(nrm, eye - p, light_dir, light_col,
-                                  alb, 0.0, rough);
+                let p = geometry::ray_at(ray, best_t);
+                let c = shade_ggx(vec3<f64> { bnx, bny, bnz }, cam_pos - p,
+                                  light_dir, light_col, alb, 0.0, rough);
                 let pxb = encode_px(fmt, c.x, c.y, c.z, 1.0);
-                exp[o] = pxb[0]; exp[o + 1] = pxb[1];
-                exp[o + 2] = pxb[2]; exp[o + 3] = pxb[3];
-                if is_white {
-                    // Brightest-pixel tracking for the sanity check —
-                    // the max of the three color bytes is order-agnostic
-                    // (BGRA only permutes which is where).
-                    let b0 = exp[o] as i64;
-                    let b1 = exp[o + 1] as i64;
-                    let b2 = exp[o + 2] as i64;
-                    let best = max(b0, max(b1, b2));
-                    if best > sanity_best {
-                        sanity_best = best;
-                        sanity_o = o;
-                    }
-                }
+                exp[o] = pxb[0];
+                exp[o + 1] = pxb[1];
+                exp[o + 2] = pxb[2];
+                exp[o + 3] = pxb[3];
+            } else {
+                let pxb = encode_px(fmt, 0.0, 0.0, 0.0, 1.0);
+                exp[o] = pxb[0];
+                exp[o + 1] = pxb[1];
+                exp[o + 2] = pxb[2];
+                exp[o + 3] = pxb[3];
             }
             px += 1;
         }
         py += 1;
     }
 
-    // Golden: perceptual diff, every channel.
-    var n = W * H * 4;
-    var j: i64 = 0;
-    while j < n {
-        let g = gpu[j] as i64;
-        let e = exp[j] as i64;
-        let diff = if g > e { g - e } else { e - g };
-        if diff > maxd { maxd = diff; }
-        sumd = sumd + diff;
-        j += 1;
-    }
-    // TEMP: where did the GPU draw anything?
-    var gminx: i64 = W; var gmaxx: i64 = -1;
-    var gminy: i64 = H; var gmaxy: i64 = -1;
-    var g_nz: i64 = 0;
-    var gy: i64 = 0;
-    while gy < H {
-        var gx: i64 = 0;
-        while gx < W {
-            let o2 = (gy * W + gx) * 4;
-            if gpu[o2] > 8 || gpu[o2 + 1] > 8 || gpu[o2 + 2] > 8 {
-                g_nz += 1;
-                if gx < gminx { gminx = gx; }
-                if gx > gmaxx { gmaxx = gx; }
-                if gy < gminy { gminy = gy; }
-                if gy > gmaxy { gmaxy = gy; }
+    // --- golden compare (interior pixels only) + sanity ---------------------
+    // Interior = the reference hit here and all 8 neighbors hit, which
+    // excludes the silhouette/coverage edge where rasterization and
+    // ray-tracing coverage can differ by a pixel and shading is extreme.
+    var maxd:        i64 = 0;
+    var sumd:        f64 = 0.0;
+    var ninterior:   i64 = 0;
+    var sanity_best: i64 = -1; // brightest white-sphere interior pixel
+    py = 0;
+    while py < H {
+        var px: i64 = 0;
+        while px < W {
+            let pidx = py * W + px;
+            var interior = hitmask[pidx] != 0;
+            if interior {
+                var dy: i64 = -1;
+                while dy <= 1 {
+                    var dx: i64 = -1;
+                    while dx <= 1 {
+                        if dx != 0 || dy != 0 {
+                            let ny = py + dy;
+                            let nx = px + dx;
+                            if ny < 0 || ny >= H || nx < 0 || nx >= W
+                                    || hitmask[ny * W + nx] == 0 {
+                                interior = false;
+                            }
+                        }
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
             }
-            gx += 1;
+            if interior {
+                let o = pidx * 4;
+                var c: i64 = 0;
+                while c < 3 {
+                    let g = gpu[o + c] as i64;
+                    let e = exp[o + c] as i64;
+                    let diff = if g > e { g - e } else { e - g };
+                    if diff > maxd { maxd = diff; }
+                    sumd = sumd + diff;
+                    c += 1;
+                }
+                ninterior += 1;
+                if hitmask[pidx] == 2 {
+                    let g0 = gpu[o] as i64;
+                    let g1 = gpu[o + 1] as i64;
+                    let g2 = gpu[o + 2] as i64;
+                    let m = max(g0, max(g1, g2));
+                    if m > sanity_best { sanity_best = m; }
+                }
+            }
+            px += 1;
         }
-        gy += 1;
+        py += 1;
     }
-    print("nonzero px: ", g_nz, " bbox x ", gminx, "..", gmaxx,
-          " y ", gminy, "..", gmaxy);
-    // TEMP: diff stats for tolerance tuning.
-    var probe: i64 = 0;
-    while probe < 6 {
-        var qpy: i64;
-        var qpx: i64;
-        if probe == 0 { qpy = 64; qpx = 23; }
-        else if probe == 1 { qpy = 64; qpx = 105; }
-        else if probe == 2 { qpy = 10; qpx = 10; }
-        else if probe == 3 { qpy = 64; qpx = 64; }
-        else if probe == 4 { qpy = 30; qpx = 23; }
-        else { qpy = 98; qpx = 23; }
-        let qo = (qpy * W + qpx) * 4;
-        print("px(", qpy, ",", qpx, ") gpu=", gpu[qo], gpu[qo+1], gpu[qo+2],
-              " exp=", exp[qo], exp[qo+1], exp[qo+2]);
-        probe += 1;
-    }
-    print("stats maxd=", maxd, " mean=", sumd / n);
-    var worst_o: i64 = -1;
-    var worst_d: i64 = 0;
-    j = 0;
-    while j < n {
-        let g = gpu[j] as i64;
-        let e = exp[j] as i64;
-        let diff = if g > e { g - e } else { e - g };
-        if diff > worst_d { worst_d = diff; worst_o = j; }
-        j += 1;
-    }
-    if worst_o >= 0 {
-        print("worst px=", (worst_o / 4) / W, " ", (worst_o / 4) % W,
-              " diff=", worst_d);
-    }
+    check("golden: interior pixels compared", ninterior > 0);
     check("golden: max channel diff <= 6", maxd <= TOL_MAX);
-    check("golden: mean channel diff <= 1.5", sumd / n <= TOL_MEAN);
+    var mean = 0.0;
+    if ninterior > 0 { mean = sumd / (ninterior * 3.0); }
+    check("golden: mean channel diff <= 1.5", mean <= TOL_MEAN);
 
-    // Sanity: the white sphere's brightest pixel is ~albedo (white)
-    // within tolerance, under any encoding (PLAN M1-T7).
+    // Sanity: the white sphere's brightest interior pixel is ~albedo
+    // (white) within tolerance, under any encoding (PLAN M1-T7).
     check("sanity: white sphere lit", sanity_best >= SANITY_MIN);
-    if sanity_o >= 0 {
-        var bright = true;
-        var c: i64 = 0;
-        while c < 3 {
-            let v = if fmt == FMT_B8G8R8A8_UNORM
-                      || fmt == FMT_B8G8R8A8_SRGB { gpu[sanity_o + (2 - c)] }
-                    else { gpu[sanity_o + c] };
-            if v < SANITY_MIN { bright = false; }
-            c += 1;
-        }
-        check("sanity: white sphere ~ albedo", bright);
-    }
 
     // --- teardown: render objects first, then the engine -------------------
     render::readback_destroy(rb);

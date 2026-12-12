@@ -6,6 +6,10 @@ runs each with `goose run`, checks the exit status, compares stdout against
 the test's expected.txt when present, and archives stdout/stderr logs plus
 any PNG screenshots under build/test-results/<name>/.
 
+A device-dependent test whose first stdout line starts with "SKIP"
+(no Vulkan device / no headless surface on this machine) exits 0 and is
+reported as a skip: pass-with-note, no expected.txt compare (M1-T7-R).
+
 A test directory holds:
     game.goose     — the program (root file; may import the engine package)
     expected.txt   — optional; exact stdout to compare against
@@ -38,7 +42,8 @@ def discover(filter_substr: str | None) -> list[Path]:
     return tests
 
 
-def run_one(test_dir: Path) -> tuple[bool, str]:
+def run_one(test_dir: Path) -> tuple[str, str]:
+    """Runs one test; status is "pass", "skip" or "fail" plus a detail."""
     name = test_dir.relative_to(ROOT / "test").as_posix().replace("/", "__")
     out_dir = RESULTS / name
     if out_dir.exists():
@@ -52,7 +57,7 @@ def run_one(test_dir: Path) -> tuple[bool, str]:
             cwd=ROOT, capture_output=True, text=True, timeout=TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:
-        return False, f"TIMEOUT after {TIMEOUT_S}s"
+        return "fail", f"TIMEOUT after {TIMEOUT_S}s"
     dt = time.monotonic() - t0
 
     (out_dir / "stdout.txt").write_text(proc.stdout)
@@ -61,8 +66,15 @@ def run_one(test_dir: Path) -> tuple[bool, str]:
         shutil.copy2(png, out_dir / png.name)
 
     if proc.returncode != 0:
-        return False, f"exit {proc.returncode} ({dt:.1f}s)\n" + \
+        return "fail", f"exit {proc.returncode} ({dt:.1f}s)\n" + \
             "\n".join("  | " + l for l in proc.stderr.splitlines()[-15:])
+
+    # SKIP contract (M1-T7-R): the test's device-dependent half could not
+    # run here and said so on the first stdout line (exit 0). Report as a
+    # skip — pass-with-note, expected.txt is not compared.
+    lines = proc.stdout.strip().splitlines()
+    if lines and lines[0].startswith("SKIP"):
+        return "skip", f"{lines[0]} ({dt:.1f}s)"
 
     expected = test_dir / "expected.txt"
     if expected.exists():
@@ -75,10 +87,10 @@ def run_one(test_dir: Path) -> tuple[bool, str]:
             if w != g:
                 diff.append(f"  line {i + 1}: want {w!r}, got {g!r}")
         if diff:
-            return False, "stdout differs from expected.txt\n" + \
+            return "fail", "stdout differs from expected.txt\n" + \
                 "\n".join(diff[:10])
 
-    return True, f"ok ({dt:.1f}s)"
+    return "pass", f"ok ({dt:.1f}s)"
 
 
 def build_shaders() -> bool:
@@ -126,22 +138,26 @@ def main() -> int:
     if not build_shaders():
         return 1
 
-    passed = failed = 0
+    passed = failed = skipped = 0
     for t in tests:
-        ok, detail = run_one(t)
+        status, detail = run_one(t)
         label = t.relative_to(ROOT)
         name = t.relative_to(ROOT / "test").as_posix().replace("/", "__")
-        if ok:
+        if status == "pass":
             passed += 1
             print(f"PASS {label} — {detail}")
             if args.verbose:
                 for line in (RESULTS / name / "stdout.txt").read_text().splitlines():
                     print(f"  | {line}")
+        elif status == "skip":
+            skipped += 1
+            print(f"SKIP {label} — {detail}")
         else:
             failed += 1
             print(f"FAIL {label} — {detail}")
 
-    print(f"\n{passed} passed, {failed} failed, {passed + failed} total"
+    print(f"\n{passed} passed, {failed} failed, {skipped} skipped, "
+          f"{passed + failed + skipped} total"
           f" · artifacts in {RESULTS.relative_to(ROOT)}/")
     return 1 if failed else 0
 
