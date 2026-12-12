@@ -359,12 +359,29 @@ Milestone overview:
     surface): ctest 9/9 (`pbr_mesh` GPU branch: fmt=37, gold
     (214,92,80), white (247,247,247)); run_tests.py 15/15;
     `goose format`/`check` clean; suites 00–96 green.
+  - Windows host re-ran the suites (2026-12-13; the host is now an
+    AMD RX 7800 XT + Radeon iGPU, driver 26.11.2, Vulkan SDK
+    1.3.296 — no longer the Intel UHD 620). Its driver also lacks
+    VK_EXT_headless_surface, so 97 + ctest pbr_mesh take the SKIP
+    path there. The first real-GPU runs with the validation layer on
+    exposed four engine bugs lavapipe had tolerated — fixed in
+    7a60955: (1) `VkImageCreateInfo.samples` left 0 in all three
+    `vkCreateImage` sites (`VK_ERROR_UNKNOWN` on AMD → 70_texture/
+    90_registry GPU branches failed); (2) staging command pool missing
+    `RESET_COMMAND_BUFFER_BIT` while the upload path resets its
+    command buffer (UB); (3) the staging ring outlived the device
+    (new `eng_render_staging_destroy`, called from `render::shutdown`);
+    (4) `eng_vk_swapchain_destroy` freed the present semaphores while
+    an async present could still reference them (`vkDeviceWaitIdle`
+    first; ctest swapchain's validation gate). After the fixes:
+    ctest 9/9 + run_tests.py green, validation layer clean on the
+    upload → destroy cycle.
   - Remaining (sign-off, not blocking M1): the real-GPU machine per
-    `docs/checklists/m0-t11-real-gpu.md`. The Intel UHD 620 Windows
-    host still cannot run the headless path (its driver does not
-    expose VK_EXT_headless_surface); lavapipe/CI coverage is the M1
-    gate, so this only adds real-driver confirmation when such a
-    machine is available.
+    `docs/checklists/m0-t11-real-gpu.md`. The Windows host still
+    cannot run the headless path (AMD driver, like Intel's before,
+    does not expose VK_EXT_headless_surface); lavapipe/CI coverage is
+    the M1 gate, so this only adds real-driver confirmation when such
+    a machine is available.
 
 #### M1-T8 · First-person camera (fly fallback)
 - **Deps:** M1-T5, M0-T5 · **Covers:** R-CAM-1/2 (fly mode), R-INP-5
