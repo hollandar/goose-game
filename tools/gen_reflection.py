@@ -66,45 +66,91 @@ def type_desc(t):
     return kind or "?"
 
 
-def emit_parameter(out, prefix, param):
-    """Emit constants for one reflected parameter (M0-T9: uniform buffers)."""
-    name = param["name"]
-    binding = param.get("binding", {})
-    kind = binding.get("kind")
-    if kind == "pushConstant":
-        fail(f"push-constant parameter {name!r}: generator does not emit "
-             "push-constant tables yet (extend gen_reflection.py)")
-    if kind != "descriptorTableSlot":
-        fail(f"parameter {name!r}: unsupported binding kind {kind!r} "
-             "(extend gen_reflection.py)")
-    ptype = param.get("type", {})
-    tkind = ptype.get("kind")
-    if tkind != "constantBuffer":
-        fail(f"parameter {name!r}: unsupported type kind {tkind!r} "
-             "(extend gen_reflection.py for storage buffers/textures)")
-
+def cb_uniform_size(ptype, name):
+    """Uniform-block payload size (bytes) from a constantBuffer type's
+    struct elementType (the parameter's own sizes count descriptor
+    slots, not bytes)."""
     elem = ptype.get("elementType", {})
     if elem.get("kind") != "struct":
         fail(f"parameter {name!r}: constant buffer of non-struct type "
              f"{elem.get('kind')!r} (extend gen_reflection.py)")
-    fields = elem.get("fields", [])
-
-    # Total block size: slangc reports it on the struct's uniform sizes
-    # (the constantBuffer's own sizes count descriptor slots, not bytes).
     sizes = elem.get("sizes", [])
     size = next((s.get("value") for s in sizes if s.get("kind") == "uniform"),
                 None)
     if size is None:
         fail(f"parameter {name!r}: no uniform size in reflection")
+    return elem, size
 
-    # slangc binding: space = descriptor set, index = binding within it.
+
+def emit_parameter(out, prefix, param):
+    """Emit constants for one reflected parameter.
+
+    Constant buffers get the full std140 field tables (M0-T9); push
+    constants, sampled textures and samplers (M1-T7 mesh_pbr) get their
+    binding index + payload size — the C-side pipeline takes the same
+    layout from render.goose, so the tables are the whole interface."""
+    name = param["name"]
+    binding = param.get("binding", {})
+    kind = binding.get("kind")
+    ptype = param.get("type", {})
+    tkind = ptype.get("kind")
+
+    if kind == "pushConstantBuffer":
+        # No descriptor slots: the payload size comes from the CB struct
+        # (like constant buffers); the binding index is slang's push index.
+        _, size = cb_uniform_size(ptype, name)
+        pidx = binding.get("index", 0)
+        out.append(f"// Push constant {name!r} — {size} bytes, all stages "
+                   f"(push index {pidx}).")
+        out.append(f"const {prefix}_{ident(name)}_PUSH_BINDING: i32 = {pidx};")
+        out.append(f"const {prefix}_{ident(name)}_PUSH_SIZE: i64 = {size};")
+        out.append("")
+        return
+
+    if kind != "descriptorTableSlot":
+        fail(f"parameter {name!r}: unsupported binding kind {kind!r} "
+             "(extend gen_reflection.py)")
+
     slot = binding.get("space", 0)
     bnum = binding.get("index", 0)
+
+    if tkind == "resource":
+        # Sampled texture (M1-T7): the binding index is the whole Goose-
+        # side interface — the C pipeline creates the descriptor layout,
+        # draws pass texture handles.
+        shape = ptype.get("baseShape", "?")
+        out.append(f"// Texture {name!r} ({shape}) — descriptor set {slot}, "
+                   f"binding {bnum}.")
+        out.append(f"const {prefix}_{ident(name)}_SET: i32 = {slot};")
+        out.append(f"const {prefix}_{ident(name)}_BINDING: i32 = {bnum};")
+        out.append("")
+        return
+
+    if tkind == "samplerState":
+        out.append(f"// Sampler {name!r} — descriptor set {slot}, "
+                   f"binding {bnum}.")
+        out.append(f"const {prefix}_{ident(name)}_SET: i32 = {slot};")
+        out.append(f"const {prefix}_{ident(name)}_BINDING: i32 = {bnum};")
+        out.append("")
+        return
+
+    if tkind != "constantBuffer":
+        fail(f"parameter {name!r}: unsupported type kind {tkind!r} "
+             "(extend gen_reflection.py for storage buffers)")
+
+    elem, size = cb_uniform_size(ptype, name)
+    fields = elem.get("fields", [])
+
+    # slangc binding: space = descriptor set, index = binding within it.
+    # Block-level constants carry the parameter name (PASS_VARIANT_PARAM_
+    # UNIFORMS_*, ADR-05's naming scheme): a pass may have several
+    # constant buffers (mesh_pbr: material + frame) and the bare
+    # UNIFORMS_* name would collide.
     out.append(f"// Uniform block {name!r} — descriptor set {slot}, "
                f"binding {bnum}, {size} bytes (std140-padded).")
-    out.append(f"const {prefix}_UNIFORMS_SET: i32 = {slot};")
-    out.append(f"const {prefix}_UNIFORMS_BINDING: i32 = {bnum};")
-    out.append(f"const {prefix}_UNIFORMS_SIZE: i64 = {size};")
+    out.append(f"const {prefix}_{ident(name)}_UNIFORMS_SET: i32 = {slot};")
+    out.append(f"const {prefix}_{ident(name)}_UNIFORMS_BINDING: i32 = {bnum};")
+    out.append(f"const {prefix}_{ident(name)}_UNIFORMS_SIZE: i64 = {size};")
     out.append("")
 
     for field in fields:

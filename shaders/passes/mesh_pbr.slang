@@ -1,0 +1,190 @@
+// mesh_pbr.slang — the mesh PBR pass (M1-T7, R-REN-3).
+//
+// First real draw path: indexed vertex input through the engine's mesh
+// format (48-byte interleaved {pos3, nrm3, tan4, uv2}), the material
+// block (PbrUniforms — the SAME reflected layout assets.goose mirrors
+// and render_bindings reflects from material.slang), a frame block
+// (view/proj + one directional light + camera position), and a
+// push-constant world matrix (per-node draws, ADR-04: transforms live
+// CPU-side, so the world matrix is not a uniform-buffer field).
+//
+// Shading (R-REN-3): Cook-Torrance GGX specular (Smith height-
+// correlated visibility, Schlick Fresnel) + energy-conserving diffuse
+// (Lambert x (1 - metalness)), metallic-roughness workflow with glTF
+// texture semantics — every texture multiplies its factors, so the
+// engine's fallback bindings (white / flat-normal 1x1, ADR-06) make an
+// empty slot an identity:
+//   albedo    = base_color    x albedo_tex
+//   metallic  = metallicFactor x metal_rough_tex.b
+//   roughness = roughnessFactor x metal_rough_tex.g
+//   normal    = tangent-space normal_tex (vertex TBN; meshes without
+//               TANGENT keep the vertex normal — glTF requires
+//               TANGENT for normal maps)
+//   occlusion = occlusion_tex, applied to the lit color (pre-IBL
+//               approximation — ambient occlusion proper arrives with
+//               M1-T9's IBL; the fallback is 1.0 = no-op)
+//   emissive  = emissive      x emissive_tex
+// One directional light (M2 extends to punctual / shadowed).
+//
+// Conventions:
+//   * All shading math is LINEAR. The swapchain format decides whether
+//     sRGB encoding happens on store (sRGB-correct output, R-REN-3);
+//     the shader writes linear radiance either way. Sampled textures
+//     decode through the sampler (albedo uploads as sRGB -> linear).
+//   * Vertex inputs arrive at locations 0..3 in declaration order
+//     (pos 0, nrm 1, tan 2, uv 3) — the C pipeline creation pins the
+//     same locations (eng_render_pipeline_mesh's vertex input state).
+//   * Descriptor set 0 bindings (render_bindings reflects them):
+//       0 material CB (fragment)      1 frame CB (vertex + fragment)
+//       2/3   albedo  tex/sampler     4/5  metal-rough tex/sampler
+//       6/7   normal  tex/sampler     8/9  occlusion tex/sampler
+//       10/11 emissive tex/sampler
+//     Push constant: world matrix (64 B, both stages).
+//
+// Variants (build_shaders.py):
+//   default            normals on (full TBN path)
+//   pbr_no_normal      normals off — flat +Z, no tangent frame
+//                      (PLAN M1-T7's "specialization: normals on/off")
+
+struct PbrUniforms {
+    float4 base_color;  // linear albedo tint (glTF baseColorFactor)
+    float2 metal_rough; // metallicFactor, roughnessFactor
+    float3 emissive;    // linear emissive (glTF emissiveFactor)
+    float2 tiling;
+    float2 offset;
+};
+
+struct FrameUniforms {
+    float4x4 view;      // world -> view
+    float4x4 proj;      // view -> clip
+    float3   light_dir; // TOWARD the light, world space, normalized
+    float3   light_color;
+    float3   cam_pos;   // world space (specular view vector)
+};
+
+[[vk::binding(0, 0)]] ConstantBuffer<PbrUniforms> material;
+[[vk::binding(1, 0)]] ConstantBuffer<FrameUniforms> frame;
+[[vk::binding(2, 0)]] Texture2D albedo_tex;
+[[vk::binding(3, 0)]] SamplerState albedo_samp;
+[[vk::binding(4, 0)]] Texture2D metal_rough_tex;
+[[vk::binding(5, 0)]] SamplerState metal_rough_samp;
+[[vk::binding(6, 0)]] Texture2D normal_tex;
+[[vk::binding(7, 0)]] SamplerState normal_samp;
+[[vk::binding(8, 0)]] Texture2D occlusion_tex;
+[[vk::binding(9, 0)]] SamplerState occlusion_samp;
+[[vk::binding(10, 0)]] Texture2D emissive_tex;
+[[vk::binding(11, 0)]] SamplerState emissive_samp;
+
+struct WorldPush {
+    float4x4 world; // node transform (ADR-04: per-draw, CPU-side)
+};
+[[vk::push_constant]] ConstantBuffer<WorldPush> world;
+
+struct V2F {
+    float4 pos  : SV_Position;
+    float3 nrm  : NORMAL;   // world-space normal (raw tangent follows)
+    float4 tan  : TANGENT;  // world-space tangent.xyz + handedness.w
+    float2 uv   : TEXCOORD;
+    float3 vdir : TEXCOORD1; // world-space view direction (frag-normalize)
+};
+
+// --- Cook-Torrance GGX (R-REN-3) ---------------------------------------------
+static const float PI = 3.14159265358979323846;
+
+// GGX / Trowbridge-Reitz normal distribution.
+float D_GGX(float NoH, float a) {
+    float a2 = a * a;
+    float d  = NoH * NoH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-7);
+}
+
+// Smith height-correlated visibility (height-correlated = the "height-
+// correlated" variant; k = a/2 remapped per the UE4 PBR in notes).
+float V_Smith(float NoV, float NoL, float a) {
+    float a2   = a * a;
+    float gv   = NoL * sqrt(NoV * NoV * (1.0 - a2) + a2);
+    float gl   = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-7);
+}
+
+// Schlick Fresnel with the workflow's F0 (dielectric 0.04 <-> metal albedo).
+float3 F_Schlick(float VoH, float3 f0) {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - VoH, 0.0, 1.0), 5.0);
+}
+
+V2F vertMain(
+    float3 position, // vertex-buffer location 0 (SV_Position output below)
+    float3 nrm,      // 1
+    float4 tan,      // 2
+    float2 uv) {     // 3
+    V2F o;
+    float4 wp = mul(world.world, float4(position, 1.0));
+    o.pos = mul(frame.proj, mul(frame.view, wp));
+    // The glTF import stores object-space attributes (M1-T5); the world
+    // matrix (rotation + uniform scale per node) brings them to world.
+    // Tangents stay RAW (no normalize): a mesh without TANGENT carries
+    // zeros, and normalizing there would bake NaN into the interpolator
+    // — the fragment stage checks degeneracy instead.
+    float3x3 w3 = (float3x3)world.world;
+    o.nrm = normalize(mul(w3, nrm));
+    o.tan = float4(mul(w3, tan.xyz), tan.w);
+    o.uv  = uv;
+    o.vdir = frame.cam_pos - wp.xyz;
+    return o;
+}
+
+float4 fragMain(V2F i) : SV_Target {
+    // --- material + geometry ------------------------------------------------
+    float2 uv = i.uv * material.tiling + material.offset;
+    float3 albedo = material.base_color.rgb
+                   * albedo_tex.Sample(albedo_samp, uv).rgb;
+    // glTF semantics: the metal-rough texture carries roughness in G,
+    // metallic in B, both multiplied by the factors.
+    float4 mr = metal_rough_tex.Sample(metal_rough_samp, uv);
+    float metallic  = material.metal_rough.x * mr.b;
+    float roughness = clamp(material.metal_rough.y * mr.g, 0.045, 1.0);
+    float3 emissive = material.emissive
+                    * emissive_tex.Sample(emissive_samp, uv).rgb;
+    float occlusion = occlusion_tex.Sample(occlusion_samp, uv).r;
+
+    // Normal: vertex normal (world) or flat +Z under the no-normal
+    // specialization; tangent-space normal map through the vertex TBN
+    // when the mesh carries a usable tangent.
+    float3 N;
+#ifdef PBR_NO_NORMAL
+    N = float3(0.0, 0.0, 1.0);
+#else
+    N = normalize(i.nrm);
+    float4 nt = normal_tex.Sample(normal_samp, uv) * 2.0 - 1.0;
+    float tt = dot(i.tan.xyz, i.tan.xyz);
+    if (tt > 1e-6) {
+        // Gram-Schmidt re-orthonormalization; w carries glTF's
+        // handedness sign (mirrored UVs flip the bitangent).
+        float3 T = normalize(i.tan.xyz - N * dot(N, i.tan.xyz));
+        float3 B = cross(N, T) * i.tan.w;
+        N = normalize(T * nt.x + B * nt.y + N * nt.z);
+    }
+    // Degenerate tangent (mesh without TANGENT): keep the vertex normal
+    // — the flat-normal fallback maps to it anyway, and glTF requires
+    // TANGENT whenever a normal map is used.
+#endif
+
+    float3 V = normalize(i.vdir);
+    float3 L = normalize(frame.light_dir);
+    float3 H = normalize(V + L);
+    float NoL = clamp(dot(N, L), 0.0, 1.0);
+    float NoV = clamp(abs(dot(N, V)), 1e-4, 1.0);
+    float NoH = clamp(dot(N, H), 0.0, 1.0);
+    float VoH = clamp(dot(V, H), 0.0, 1.0);
+
+    // --- direct lighting (one directional light; M2 extends) ---------------
+    float  a  = roughness * roughness;
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    // Energy conservation: diffuse keeps what Fresnel does not reflect.
+    float3 kd = (float3(1.0) - F_Schlick(VoH, f0)) * (1.0 - metallic);
+    float3 ks = f0 * D_GGX(NoH, a) * V_Smith(NoV, NoL, a);
+    float3 color = (kd * (albedo / PI) + ks) * frame.light_color * NoL;
+    color = color * occlusion + emissive;
+
+    return float4(color, material.base_color.a);
+}

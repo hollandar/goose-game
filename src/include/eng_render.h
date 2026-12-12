@@ -47,6 +47,83 @@ uint64_t eng_render_pipeline_create(uint64_t device, uint64_t render_pass,
                                     int64_t uniform_size);
 void eng_render_pipeline_destroy(uint64_t pipeline);
 
+// --- Mesh pipelines + indexed draws (M1-T7, R-REN-3) ------------------------------
+//
+// The draw path eng_render_pipeline_create's "no vertex input" comment
+// promised: descriptor-set layouts from an explicit binding spec (the
+// Goose side builds it from the render_bindings reflection tables), the
+// engine's fixed mesh vertex input, push constants, per-draw descriptor
+// sets, and vkCmdDrawIndexed. Everything records into the swapchain's
+// frame command buffer (eng_render_frame_cb) — invalid outside the
+// begin_frame/end_frame window like the rest of the frame recording.
+//
+// Descriptor-set convention (draw_mesh): the layout must declare
+// exactly two uniform buffers — the first (ascending binding order) is
+// the per-draw material block, the second the per-frame frame block —
+// plus any number of sampled-texture/sampler binding pairs. Every
+// binding is declared for vertex+fragment stages (the safe direction:
+// a shader-referenced binding missing from the layout fails pipeline
+// creation; an extra stage flag is harmless).
+
+// Binding kinds for the mesh pipeline's binding spec (set 0).
+#define ENG_RENDER_BIND_UNIFORM 0 // uniform buffer; size = payload bytes
+#define ENG_RENDER_BIND_TEXTURE 1 // sampled image (shader Texture2D etc.)
+#define ENG_RENDER_BIND_SAMPLER 2 // sampler
+
+#define ENG_RENDER_MAX_BINDINGS 16
+// Per-frame draw sets per mesh pipeline: each draw gets its own set +
+// uniform-buffer slice (draws of different materials in one frame do
+// not clobber each other); eng_render_pipeline_new_frame resets the
+// cursor. A frame exceeding the budget fails the draw with a clear
+// error rather than wrapping onto in-flight sets.
+#define ENG_RENDER_MAX_DRAW_SETS 32
+
+// Create a mesh pipeline. The binding spec is a flat (binding, kind,
+// size) i64 triple array — Goose marshals slices as { data, len }
+// structs, so the spec rides as one EngI64Slice (triple count =
+// len / 3). `size` is the uniform buffer's payload bytes (std140-
+// padded, from render_bindings' *_UNIFORMS_SIZE) and 0 for
+// texture/sampler bindings.
+//
+// Fallbacks are created with it: a 1x1 white (sRGB) texture for empty
+// texture slots and a 1x1 flat-normal (0.5, 0.5, 1) texture for
+// `normal_binding` — glTF-multiplication semantics make both
+// identities (ADR-06) — plus one default linear clamp sampler for
+// empty sampler slots. Returns a 1-based handle (0 = failure +
+// eng_last_error); destroy with eng_render_pipeline_destroy.
+uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
+                                  EngStr vert_spv, EngStr frag_spv,
+                                  EngStr vert_entry, EngStr frag_entry,
+                                  EngI64Slice bindings,
+                                  int64_t push_size, int32_t vertex_input,
+                                  int32_t normal_binding);
+
+// Reset the per-frame draw-set cursor (call once per frame, before that
+// frame's draws on this pipeline).
+void eng_render_pipeline_new_frame(uint64_t pipeline);
+
+// One indexed draw. Records into the frame command buffer: writes the
+// draw's descriptor set (material + frame uniform buffers, texture
+// views, samplers), binds pipeline + mesh buffers, pushes `world`,
+// vkCmdDrawIndexed.
+//   mesh:      mesh handle; the upload must have been waited
+//              (eng_render_mesh_wait — checked here, non-blocking).
+//   material:  material-block floats; exactly the first uniform
+//              binding's size/4 (render_bindings' *_UNIFORMS_SIZE).
+//   frame:     frame-block floats; exactly the second uniform
+//              binding's size/4.
+//   textures:  one handle per texture binding (binding order); 0 =
+//              the pipeline fallback. Nonzero handles must be waited.
+//   samplers:  one handle per sampler binding; 0 = default sampler.
+//   world:     push-constant floats (column-major mat4,
+//              ENG_RENDER_..._PUSH_SIZE/4); empty when push_size == 0.
+// ENG_OK / ENG_ERR_BAD_ARG (bad handles, wrong sizes, outside the
+// frame window, draw-set budget exceeded, upload not waited).
+int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
+                             uint64_t mesh, EngF32Slice material,
+                             EngF32Slice frame, EngU64Slice textures,
+                             EngU64Slice samplers, EngF32Slice world);
+
 // Framebuffer: render pass + a swapchain image (by index) + extent.
 uint64_t eng_render_framebuffer_create(uint64_t device,
                                        uint64_t render_pass,
@@ -86,6 +163,12 @@ int32_t eng_render_readback_record(uint64_t readback, uint64_t swapchain,
 // pixel, alpha dropped) to `path`. ENG_OK / ENG_ERR_BAD_ARG (bad
 // handle/path) / ENG_ERR_CREATE (file open/write failed).
 int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path);
+
+// Copy the staging buffer into `out` (at most out.len bytes; returns
+// the count copied) — pixel access for in-Goose golden comparisons
+// (M1-T7), same RGBA8-byte-order assumption as save_ppm. Call after
+// end_frame + wait_idle, like save_ppm.
+int32_t eng_render_readback_read(uint64_t readback, EngU8Slice out);
 
 // Destroy the readback target (unmap + free); double-destroy is safe.
 void eng_render_readback_destroy(uint64_t readback);
@@ -154,14 +237,16 @@ int32_t eng_render_texture_live_count(void);
 // the same staging ring + fence as textures (async — call
 // eng_render_mesh_wait before drawing, reading back or destroying).
 // Vertex format is the engine's fixed interleaved layout (DESIGN.md
-// §11): ENG_RENDER_MESH_VERTEX_FLOATS floats = 44 bytes per vertex,
-// {pos:3, nrm:3, tan:3, uv:2}; indices are u32 (u8/u16 sources widen
-// at conversion, assets.goose). Meshes are transform-agnostic and
+// §11): ENG_RENDER_MESH_VERTEX_FLOATS floats = 48 bytes per vertex,
+// {pos:3, nrm:3, tan:4, uv:2} — tan keeps glTF's handedness.w (M1-T7;
+// the 44-byte M1-T5 layout dropped it and the PBR pass's tangent-space
+// normals need it); indices are u32 (u8/u16 sources widen at
+// conversion, assets.goose). Meshes are transform-agnostic and
 // shared (ADR-04: per-node draws, transforms CPU-side). The draw path
-// that binds them (vertex input state + vkCmdDrawIndexed) arrives with
-// the M1-T7 PBR pass; M1-T5 ships the buffers + import path.
+// that binds them (eng_render_pipeline_mesh + eng_render_draw_mesh)
+// ships with M1-T7; M1-T5 shipped the buffers + import path.
 
-#define ENG_RENDER_MESH_VERTEX_FLOATS 11 // interleaved floats per vertex
+#define ENG_RENDER_MESH_VERTEX_FLOATS 12 // interleaved floats per vertex
 
 // Create a mesh: `verts` = vert_count * ENG_RENDER_MESH_VERTEX_FLOATS
 // interleaved floats, `indices` = index_count u32s (every index must be

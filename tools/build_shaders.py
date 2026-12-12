@@ -89,7 +89,8 @@ def _platform_key():
     return (sys.platform, arch)
 
 # Pass manifest (M0-T9). Each pass lists its variants; each variant maps
-# stage -> entry point. New passes (M1: mesh_pbr, ...) extend this list.
+# "stages" (stage -> entry point) and optionally "defines" (-D flags for
+# every slangc invocation of the variant). New passes extend this list.
 PASSES = [
     {
         "name": "triangle",
@@ -98,7 +99,8 @@ PASSES = [
         # platform (os.path.join would emit backslashes on Windows).
         "source": "shaders/passes/triangle.slang",
         "variants": {
-            "default": {"vertex": "vertMain", "fragment": "fragMain"},
+            "default": {"stages": {"vertex": "vertMain",
+                                   "fragment": "fragMain"}},
         },
     },
     {
@@ -111,7 +113,22 @@ PASSES = [
         # schema and assets.goose's flat block mirror (R-ASSET-7).
         "reflect_only": True,
         "variants": {
-            "default": {},
+            "default": {"stages": {}},
+        },
+    },
+    {
+        "name": "mesh_pbr",
+        # M1-T7: the mesh PBR pass (R-REN-3). Both variants share the
+        # binding layout; pbr_no_normal is the PLAN's "normals on/off"
+        # specialization (flat +Z, no tangent frame).
+        "source": "shaders/passes/mesh_pbr.slang",
+        "variants": {
+            "default": {"stages": {"vertex": "vertMain",
+                                   "fragment": "fragMain"}},
+            "pbr_no_normal": {
+                "stages": {"vertex": "vertMain", "fragment": "fragMain"},
+                "defines": ["PBR_NO_NORMAL"],
+            },
         },
     },
 ]
@@ -304,7 +321,10 @@ def compile_pass(slangc, passdef, spv_dir, refl_dir):
     if not os.path.exists(src):
         fail(f"pass source missing: {src}")
     variants = {}
-    for variant, stages in sorted(passdef["variants"].items()):
+    for variant, vdef in sorted(passdef["variants"].items()):
+        stages = vdef.get("stages", {})
+        defines = vdef.get("defines", [])
+        dargs = [f"-D{d}" for d in defines]
         spv_files = {}
         if passdef.get("reflect_only"):
             # Declaration-only source (M1-T6 material block): -no-codegen
@@ -313,7 +333,7 @@ def compile_pass(slangc, passdef, spv_dir, refl_dir):
             # module otherwise; the reflection JSON is the whole product).
             refl_path = os.path.join(refl_dir, f"{name}.{variant}.json")
             r = subprocess.run(
-                [slangc, "-target", "spirv", "-no-codegen",
+                [slangc, "-target", "spirv", "-no-codegen", *dargs,
                  "-reflection-json", refl_path, src],
                 capture_output=True, text=True)
             if r.returncode != 0:
@@ -335,7 +355,7 @@ def compile_pass(slangc, passdef, spv_dir, refl_dir):
             # carries these names.
             r = subprocess.run(
                 [slangc, "-target", "spirv", "-stage", stage,
-                 "-entry", entry, "-fvk-use-entrypoint-name",
+                 "-entry", entry, "-fvk-use-entrypoint-name", *dargs,
                  "-o", dest, src],
                 capture_output=True, text=True)
             if r.returncode != 0:
@@ -358,7 +378,7 @@ def compile_pass(slangc, passdef, spv_dir, refl_dir):
         throwaway_spv = os.path.join(refl_dir, f"{name}.{variant}.spv")
         r = subprocess.run(
             [slangc, "-target", "spirv", "-stage", stage, "-entry", entry,
-             "-fvk-use-entrypoint-name",
+             "-fvk-use-entrypoint-name", *dargs,
              "-reflection-json", refl_path, "-o", throwaway_spv, src],
             capture_output=True, text=True)
         if r.returncode != 0:

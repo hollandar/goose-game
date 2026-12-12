@@ -23,7 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VFLOATS ENG_RENDER_MESH_VERTEX_FLOATS // 11
+#define VFLOATS ENG_RENDER_MESH_VERTEX_FLOATS // 12
 
 static EngStr engstr(const char* s) {
     EngStr r;

@@ -623,11 +623,13 @@ fn gltf_anim_values(doc: GltfDoc, anim: i32, chan: i32) -> f32[>..] {
 //
 // glTF primitive -> interleaved vertex buffer + u32 index buffer on the
 // GPU through eng_render's staging ring (R-ASSET-3/5). The vertex
-// format is fixed — MESH_VERTEX_FLOATS floats {pos:3, nrm:3, tan:3,
-// uv:2}, 44 bytes (eng_render.h) — and attributes the file lacks are
-// zeros (TANGENT.w is dropped; M1-T7 revisits for handedness). Meshes
-// are transform-agnostic and shared: ADR-04 keeps transforms CPU-side
-// and draws per node, so one upload serves every node referencing the
+// format is fixed — MESH_VERTEX_FLOATS floats {pos:3, nrm:3, tan:4,
+// uv:2}, 48 bytes (eng_render.h) — and attributes the file lacks are
+// zeros; TANGENT keeps glTF's handedness.w (M1-T7: the PBR pass's
+// tangent-space normals need it — a missing TANGENT stays zero-length,
+// which the shader reads as "no usable tangent"). Meshes are
+// transform-agnostic and shared: ADR-04 keeps transforms CPU-side and
+// draws per node, so one upload serves every node referencing the
 // mesh, and gltf_scene_draws walks the scene graph into one draw per
 // primitive instance carrying its world matrix.
 //
@@ -643,8 +645,8 @@ extern fn eng_render_mesh_destroy(mesh: u64) = "eng_render_mesh_destroy";
 extern fn eng_render_mesh_live_count() -> i32 = "eng_render_mesh_live_count";
 
 /// Interleaved floats per vertex (mirror ENG_RENDER_MESH_VERTEX_FLOATS:
-/// {pos:3, nrm:3, tan:3, uv:2} = 44 bytes).
-const MESH_VERTEX_FLOATS: i64 = 11;
+/// {pos:3, nrm:3, tan:4, uv:2} = 48 bytes).
+const MESH_VERTEX_FLOATS: i64 = 12;
 
 /// One attribute's component-k float of vertex v, zero-filled when the
 /// attribute is missing, short, or narrower than k (comp = its component
@@ -666,12 +668,14 @@ fn gltf_prim_attr_find(doc: GltfDoc, mesh: i32, prim: i32, semantic: i32) -> i32
 }
 
 /// Convert one glTF primitive to the engine's interleaved vertex data:
-/// MESH_VERTEX_FLOATS floats per vertex {pos:3, nrm:3, tan:3, uv:2}.
+/// MESH_VERTEX_FLOATS floats per vertex {pos:3, nrm:3, tan:4, uv:2}.
 /// Missing attributes are zeros; TEXCOORD_0 contributes its first 2
 /// components (a 3-component set drops the third); TANGENT contributes
-/// xyz (w dropped). Empty when the primitive has no POSITION or a copy
-/// failed. Indices need no conversion — gltf_prim_indices already
-/// widens u8/u16/u32 sources to u32.
+/// xyz + handedness.w (a 4-component set keeps the file's w, a
+/// 3-component set gets +1, no TANGENT stays zero). Empty when the
+/// primitive has no POSITION or a copy failed. Indices need no
+/// conversion — gltf_prim_indices already widens u8/u16/u32 sources to
+/// u32.
 fn gltf_prim_verts(doc: GltfDoc, mesh: i32, prim: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if doc.handle == 0 { return out; }
@@ -705,8 +709,19 @@ fn gltf_prim_verts(doc: GltfDoc, mesh: i32, prim: i32) -> f32[>..] {
         out[o + 6] = attr_at(tan, v, tc, 0);
         out[o + 7] = attr_at(tan, v, tc, 1);
         out[o + 8] = attr_at(tan, v, tc, 2);
-        out[o + 9] = attr_at(uv, v, uc, 0);
-        out[o + 10] = attr_at(uv, v, uc, 1);
+        // TANGENT.w (glTF handedness): the file's value when the
+        // attribute carries 4 components, +1 when TANGENT exists but is
+        // a vec3; absent TANGENT stays zero (the resize default) and
+        // the PBR pass reads a zero-length tangent as degenerate.
+        if ta >= 0 {
+            if tc >= 4 {
+                out[o + 9] = attr_at(tan, v, tc, 3);
+            } else {
+                out[o + 9] = 1.0;
+            }
+        }
+        out[o + 10] = attr_at(uv, v, uc, 0);
+        out[o + 11] = attr_at(uv, v, uc, 1);
         v += 1;
     }
     return out;
@@ -770,6 +785,28 @@ fn gltf_prim_to_gpu(doc: GltfDoc, mesh: i32, prim: i32, device: u64) -> GpuMesh 
     let h = eng_render_mesh_create(device, verts, vc, idx, idx.len);
     if h == 0 { return gpu_mesh_failed(vc, idx.len, bounds); }
     return GpuMesh { h, vc, idx.len, bounds, false };
+}
+
+/// Upload caller-provided interleaved vertex + index data (M1-T7: the
+/// procedural test spheres; the glTF path above is the asset-side
+/// caller). verts = vert_count * MESH_VERTEX_FLOATS floats
+/// {pos:3, nrm:3, tan:4, uv:2}; indices u32. Async staging-ring upload
+/// (R-ASSET-3): wait with mesh_wait() before first use. handle 0 on
+/// failure (reason in last_error via the engine's error channel).
+fn mesh_upload(device: u64, verts: f32[:], vert_count: i64,
+               idx: u32[:], index_count: i64) -> GpuMesh {
+    let bounds = mesh_bounds_of(verts);
+    let vc = verts.len / MESH_VERTEX_FLOATS;
+    if verts.len == 0 || vc != vert_count
+        || vc * MESH_VERTEX_FLOATS != verts.len {
+        return gpu_mesh_failed(vert_count, index_count, bounds);
+    }
+    if idx.len != index_count {
+        return gpu_mesh_failed(vert_count, index_count, bounds);
+    }
+    let h = eng_render_mesh_create(device, verts, vert_count, idx, index_count);
+    if h == 0 { return gpu_mesh_failed(vert_count, index_count, bounds); }
+    return GpuMesh { h, vert_count, index_count, bounds, false };
 }
 
 /// Block until the upload fence signals (idempotent). true = done.
@@ -967,7 +1004,7 @@ struct MaterialTex {
 }
 
 /// One engine material (R-ASSET-7 data side). `params` is the flat
-/// std140 block (MATERIAL_DEFAULT_UNIFORMS_SIZE bytes = 16 floats),
+/// std140 block (MATERIAL_DEFAULT_MATERIAL_UNIFORMS_SIZE bytes = 16 floats),
 /// written/read at the MAT_F_* float indices; M1-T7 uploads it as the
 /// PBR uniform block. `variant` is the shader permutation id.
 struct Material {
@@ -983,14 +1020,14 @@ const MAT_F_METAL_ROUGH: i64 = render_bindings::MATERIAL_DEFAULT_MATERIAL_METAL_
 const MAT_F_EMISSIVE:    i64 = render_bindings::MATERIAL_DEFAULT_MATERIAL_EMISSIVE_OFFSET / 4;
 const MAT_F_TILING:      i64 = render_bindings::MATERIAL_DEFAULT_MATERIAL_TILING_OFFSET / 4;
 const MAT_F_OFFSET:      i64 = render_bindings::MATERIAL_DEFAULT_MATERIAL_OFFSET_OFFSET / 4;
-const MAT_BLOCK_FLOATS:  i64 = render_bindings::MATERIAL_DEFAULT_UNIFORMS_SIZE / 4;
+const MAT_BLOCK_FLOATS:  i64 = render_bindings::MATERIAL_DEFAULT_MATERIAL_UNIFORMS_SIZE / 4;
 
 /// Compile-time layout gate (PLAN M1-T6's "compile-time assert"): the
 /// flat mirror and the .mat schema assume exactly this std140 layout.
 /// If material.slang changes and the tables are regenerated, these
 /// reject the build. Called from every entry point that touches params.
 fn mat_check_layout() {
-    const assert render_bindings::MATERIAL_DEFAULT_UNIFORMS_SIZE == 64,
+    const assert render_bindings::MATERIAL_DEFAULT_MATERIAL_UNIFORMS_SIZE == 64,
         "material block is not 64 bytes — update Material.params + the .mat schema";
     const assert render_bindings::MATERIAL_DEFAULT_MATERIAL_BASE_COLOR_OFFSET == 0,
         "base_color moved — update the flat block mirror";

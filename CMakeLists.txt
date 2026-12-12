@@ -390,4 +390,15 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_mesh test/native/test_mesh.c)
   target_link_libraries(test_mesh PRIVATE engine_native)
   add_test(NAME mesh COMMAND test_mesh)
+
+  # Mesh pipeline test (M1-T7): the indexed-draw path — mesh upload,
+  # pipeline_mesh (fallbacks + push constants + vertex input), per-draw
+  # descriptor sets (two materials, one mesh), readback pixel asserts.
+  # Needs a device (lavapipe/llvmpipe) + the mesh_pbr SPIR-V; skips
+  # gracefully without a runtime.
+  add_executable(test_pbr_mesh test/native/test_pbr_mesh.c)
+  target_link_libraries(test_pbr_mesh PRIVATE engine_native)
+  target_compile_definitions(test_pbr_mesh PRIVATE
+    ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv")
+  add_test(NAME pbr_mesh COMMAND test_pbr_mesh)
 endif()

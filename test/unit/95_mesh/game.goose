@@ -76,20 +76,20 @@ fn main() {
     // --- CPU conversion: TriMesh (mesh 0, prim 0) ----------------------------
     // Ground truth (tools/gen_gltf_fixtures.py): POSITION (0,0,0)(1,0,0)
     // (0,1,0), NORMAL (0,0,1)x3, TEXCOORD_0 (0,0)(1,0)(0,1), u16 idx
-    // [0,1,2], no TANGENT -> tan slots zero.
+    // [0,1,2], no TANGENT -> tan slots + handedness w zero.
     var tv = assets::gltf_prim_verts(doc, 0, 0);
-    check("cpu: tri vert count", tv.len == 33);
-    var tok = tv.len == 33
+    check("cpu: tri vert count", tv.len == 36);
+    var tok = tv.len == 36
         && tv[0] == 0.0 && tv[1] == 0.0 && tv[2] == 0.0     // v0 pos
         && tv[3] == 0.0 && tv[4] == 0.0 && tv[5] == 1.0     // v0 nrm
         && tv[6] == 0.0 && tv[7] == 0.0 && tv[8] == 0.0     // v0 tan absent
-        && tv[9] == 0.0 && tv[10] == 0.0                    // v0 uv
-        && tv[11] == 1.0 && tv[12] == 0.0 && tv[13] == 0.0  // v1 pos
-        && tv[14] == 0.0 && tv[15] == 0.0 && tv[16] == 1.0  // v1 nrm
-        && tv[20] == 1.0 && tv[21] == 0.0                   // v1 uv
-        && tv[22] == 0.0 && tv[23] == 1.0 && tv[24] == 0.0  // v2 pos
-        && tv[25] == 0.0 && tv[26] == 0.0 && tv[27] == 1.0  // v2 nrm
-        && tv[31] == 0.0 && tv[32] == 1.0;                  // v2 uv
+        && tv[9] == 0.0 && tv[10] == 0.0 && tv[11] == 0.0   // v0 w + uv
+        && tv[12] == 1.0 && tv[13] == 0.0 && tv[14] == 0.0  // v1 pos
+        && tv[15] == 0.0 && tv[16] == 0.0 && tv[17] == 1.0  // v1 nrm
+        && tv[22] == 1.0 && tv[23] == 0.0                   // v1 uv
+        && tv[24] == 0.0 && tv[25] == 1.0 && tv[26] == 0.0  // v2 pos
+        && tv[27] == 0.0 && tv[28] == 0.0 && tv[29] == 1.0  // v2 nrm
+        && tv[34] == 0.0 && tv[35] == 1.0;                  // v2 uv
     check("cpu: tri interleaved golden", tok);
     var ti = assets::gltf_prim_indices(doc, 0, 0);
     check("cpu: tri indices", ti.len == 3
@@ -101,7 +101,7 @@ fn main() {
         && tb.max.x == 1.0 && tb.max.y == 1.0 && tb.max.z == 0.0;
     var v = 0;
     while v < 3 {
-        let p = vec3<f64> { tv[v * 11], tv[v * 11 + 1], tv[v * 11 + 2] };
+        let p = vec3<f64> { tv[v * 12], tv[v * 12 + 1], tv[v * 12 + 2] };
         bok = bok && geometry::aabb_contains_point(tb, p);
         v += 1;
     }
@@ -111,18 +111,18 @@ fn main() {
     // POSITION unit square z=0, TEXCOORD_0 (0,0)(2,0)(2,2)(0,2), no
     // NORMAL (-> zeros), no TANGENT, u16 idx [0,1,2,2,3,0].
     var qv = assets::gltf_prim_verts(doc, 1, 0);
-    check("cpu: quad vert count", qv.len == 44);
-    var qok = qv.len == 44
+    check("cpu: quad vert count", qv.len == 48);
+    var qok = qv.len == 48
         && qv[0] == 0.0 && qv[1] == 0.0 && qv[2] == 0.0     // v0 pos
         && qv[3] == 0.0 && qv[4] == 0.0 && qv[5] == 0.0     // v0 nrm absent
         && qv[6] == 0.0 && qv[7] == 0.0 && qv[8] == 0.0     // v0 tan absent
-        && qv[9] == 0.0 && qv[10] == 0.0                    // v0 uv
-        && qv[11] == 1.0 && qv[12] == 0.0 && qv[13] == 0.0  // v1 pos
-        && qv[20] == 2.0 && qv[21] == 0.0                   // v1 uv
-        && qv[22] == 1.0 && qv[23] == 1.0                   // v2 pos xy
-        && qv[31] == 2.0 && qv[32] == 2.0                   // v2 uv
-        && qv[33] == 0.0 && qv[34] == 1.0                   // v3 pos y
-        && qv[42] == 0.0 && qv[43] == 2.0;                  // v3 uv
+        && qv[9] == 0.0 && qv[10] == 0.0 && qv[11] == 0.0   // v0 w + uv
+        && qv[12] == 1.0 && qv[13] == 0.0 && qv[14] == 0.0  // v1 pos
+        && qv[22] == 2.0 && qv[23] == 0.0                   // v1 uv
+        && qv[24] == 1.0 && qv[25] == 1.0                   // v2 pos xy
+        && qv[34] == 2.0 && qv[35] == 2.0                   // v2 uv
+        && qv[36] == 0.0 && qv[37] == 1.0                   // v3 pos y
+        && qv[46] == 0.0 && qv[47] == 2.0;                  // v3 uv
     check("cpu: quad interleaved golden", qok);
     var qi = assets::gltf_prim_indices(doc, 1, 0);
     check("cpu: quad indices", qi.len == 6
@@ -134,7 +134,7 @@ fn main() {
         && qb.min.z == 0.0 && qb.max.z == 0.0;
     var q = 0;
     while q < 4 {
-        let p = vec3<f64> { qv[q * 11], qv[q * 11 + 1], qv[q * 11 + 2] };
+        let p = vec3<f64> { qv[q * 12], qv[q * 12 + 1], qv[q * 12 + 2] };
         qbok = qbok && geometry::aabb_contains_point(qb, p);
         q += 1;
     }

@@ -19,6 +19,7 @@
 //
 // Main-thread only (engine.build sidecar), like every shim here.
 #include "eng_render.h"
+
 #include "eng_vk.h" // error codes (ENG_ERR_NO_VULKAN/... — the no-loader stubs below use them)
 #include "eng_vk_raw.h"
 
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
 
 #ifdef ENGINE_HAS_VULKAN
 #include <vulkan/vulkan.h>
@@ -79,6 +81,33 @@ typedef struct EngRenderPipeline {
     void* uniform_mapped;  // persistent CPU mapping (uniform writes)
     int64_t uniform_size;
     VkDevice dev;          // owning device (destroy order)
+
+    // M1-T7 mesh pass (eng_render_pipeline_mesh): per-draw descriptor
+    // sets over two uniform-buffer pools (material + frame slices at
+    // the set cursor's offset), fallback textures + sampler, push-
+    // constant range, engine mesh vertex input.
+    int32_t is_mesh;
+    int32_t mat_binding;      // first uniform binding (per-draw material)
+    int32_t frame_binding;    // second uniform binding (per-frame frame)
+    int64_t mat_size, frame_size;
+    int32_t tex_bind[ENG_RENDER_MAX_BINDINGS]; // texture bindings, order
+    int32_t samp_bind[ENG_RENDER_MAX_BINDINGS]; // sampler bindings, order
+    int32_t n_tex, n_samp;
+    int32_t normal_binding;   // flat-normal fallback's texture binding
+    int64_t push_size;
+    int32_t has_vertex_input;
+    VkDescriptorSet dset[ENG_RENDER_MAX_DRAW_SETS];
+    VkBuffer mat_pool;        // MAX_DRAW_SETS x mat_size, one mapping
+    VkDeviceMemory mat_pool_mem;
+    void* mat_pool_map;
+    VkBuffer frame_pool;      // MAX_DRAW_SETS x frame_size, one mapping
+    VkDeviceMemory frame_pool_mem;
+    void* frame_pool_map;
+    int32_t set_cursor;       // per-frame draw cursor (new_frame resets)
+    VkImage fb_white, fb_flat;          // 1x1 fallback textures
+    VkDeviceMemory fb_white_mem, fb_flat_mem;
+    VkImageView fb_white_view, fb_flat_view;
+    VkSampler fb_sampler;                // default linear clamp sampler
 #endif
 } EngRenderPipeline;
 
@@ -130,6 +159,7 @@ typedef struct EngRenderTexture {
     uint64_t device;       // eng_vk handle (memory-type + queue queries)
     VkDevice dev;
     VkImage img;
+    VkImageView view;      // sampled-image view (M1-T7 descriptor writes)
     VkDeviceMemory mem;
     VkFormat format;
     int32_t width, height, mip_levels, srgb;
@@ -229,6 +259,26 @@ int32_t eng_render_draw(uint64_t swapchain, int32_t vertex_count) {
     (void)swapchain; (void)vertex_count;
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
 }
+uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
+                                  EngStr vert_spv, EngStr frag_spv,
+                                  EngStr vert_entry, EngStr frag_entry,
+                                  EngI64Slice bindings,
+                                  int64_t push_size, int32_t vertex_input,
+                                  int32_t normal_binding) {
+    (void)device; (void)render_pass; (void)vert_spv; (void)frag_spv;
+    (void)vert_entry; (void)frag_entry; (void)bindings;
+    (void)push_size; (void)vertex_input; (void)normal_binding;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+void eng_render_pipeline_new_frame(uint64_t pipeline) { (void)pipeline; }
+int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
+                             uint64_t mesh, EngF32Slice material,
+                             EngF32Slice frame, EngU64Slice textures,
+                             EngU64Slice samplers, EngF32Slice world) {
+    (void)swapchain; (void)pipeline; (void)mesh; (void)material; (void)frame;
+    (void)textures; (void)samplers; (void)world;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
 int32_t eng_render_end_pass(uint64_t swapchain) {
     (void)swapchain;
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
@@ -245,6 +295,10 @@ int32_t eng_render_readback_record(uint64_t readback, uint64_t swapchain,
 }
 int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path) {
     (void)readback; (void)path;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
+int32_t eng_render_readback_read(uint64_t readback, EngU8Slice out) {
+    (void)readback; (void)out;
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
 }
 void eng_render_readback_destroy(uint64_t readback) { (void)readback; }
@@ -974,6 +1028,23 @@ void eng_render_pipeline_destroy(uint64_t pipeline) {
     EngRenderPipeline* p = eng_render_find_pipe(pipeline);
     if (!p) return;
     VkDevice dev = p->dev;
+    if (p->is_mesh) {
+        // M1-T7 mesh pass: pools + fallbacks (descriptor sets belong to
+        // the pool — destroying it frees them).
+        if (p->mat_pool_map) vkUnmapMemory(dev, p->mat_pool_mem);
+        if (p->mat_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->mat_pool_mem, NULL);
+        if (p->mat_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->mat_pool, NULL);
+        if (p->frame_pool_map) vkUnmapMemory(dev, p->frame_pool_mem);
+        if (p->frame_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->frame_pool_mem, NULL);
+        if (p->frame_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->frame_pool, NULL);
+        if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
+        if (p->fb_flat_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_flat_view, NULL);
+        if (p->fb_white != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_white, NULL);
+        if (p->fb_flat != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_flat, NULL);
+        if (p->fb_white_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_white_mem, NULL);
+        if (p->fb_flat_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_flat_mem, NULL);
+        if (p->fb_sampler != VK_NULL_HANDLE) vkDestroySampler(dev, p->fb_sampler, NULL);
+    }
     if (p->uniform_mapped) vkUnmapMemory(dev, p->uniform_mem);
     if (p->uniform_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->uniform_mem, NULL);
     if (p->uniform_buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->uniform_buf, NULL);
@@ -984,6 +1055,887 @@ void eng_render_pipeline_destroy(uint64_t pipeline) {
     }
     vkDestroyPipeline(dev, p->pipe, NULL);
     memset(p, 0, sizeof(*p));
+}
+
+// --- M1-T7 mesh pipeline + indexed draws ---------------------------------------
+
+// One 1x1 fallback texture (ADR-06): synchronous one-time upload with a
+// private command pool + fence (creation-time only — the staging ring
+// stays for the async asset path). The image stays SHADER_READ_ONLY;
+// the caller owns img/mem/view until it destroys them.
+static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
+                                         VkFormat format,
+                                         const uint8_t rgba[4],
+                                         VkImage* out_img,
+                                         VkDeviceMemory* out_mem,
+                                         VkImageView* out_view) {
+    VkResult r;
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory bmem = VK_NULL_HANDLE;
+    void* bmap = NULL;
+    VkCommandPool cpool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    int32_t fam = eng_vk_raw_graphics_family(device);
+    if (fam < 0) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkImageCreateInfo ii;
+    memset(&ii, 0, sizeof(ii));
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.extent = (VkExtent3D){ 1, 1, 1 };
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.format = format;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    r = vkCreateImage(dev, &ii, NULL, &img);
+    if (r != VK_SUCCESS) goto fail;
+
+    VkPhysicalDevice pd = eng_vk_raw_physical(device);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(dev, img, &req);
+    uint32_t chosen = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+        if (mp.memoryTypes[i].propertyFlags
+                & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) { chosen = i; break; }
+    }
+    if (chosen == UINT32_MAX) {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+            if (mp.memoryTypes[i].propertyFlags
+                    & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) { chosen = i; break; }
+        }
+    }
+    if (chosen == UINT32_MAX) { r = VK_ERROR_MEMORY_MAP_FAILED; goto fail; }
+    VkMemoryAllocateInfo ai;
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = chosen;
+    r = vkAllocateMemory(dev, &ai, NULL, &mem);
+    if (r != VK_SUCCESS) goto fail;
+    r = vkBindImageMemory(dev, img, mem, 0);
+    if (r != VK_SUCCESS) goto fail;
+
+    VkBufferCreateInfo bci;
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = 4;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    r = vkCreateBuffer(dev, &bci, NULL, &buf);
+    if (r != VK_SUCCESS) goto fail;
+    r = eng_render_alloc_uniform_mem(device, dev, buf, 4, &bmem, &bmap);
+    if (r != VK_SUCCESS) goto fail;
+    memcpy(bmap, rgba, 4);
+
+    VkCommandPoolCreateInfo cpi;
+    memset(&cpi, 0, sizeof(cpi));
+    cpi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpi.queueFamilyIndex = (uint32_t)fam;
+    r = vkCreateCommandPool(dev, &cpi, NULL, &cpool);
+    if (r != VK_SUCCESS) goto fail;
+    VkCommandBufferAllocateInfo cai;
+    memset(&cai, 0, sizeof(cai));
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = cpool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    r = vkAllocateCommandBuffers(dev, &cai, &cb);
+    if (r != VK_SUCCESS) goto fail;
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    r = vkBeginCommandBuffer(cb, &bi);
+    if (r != VK_SUCCESS) goto fail;
+
+    uint32_t ufam = (uint32_t)fam;
+    VkImageMemoryBarrier b;
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.image = img;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    b.srcQueueFamilyIndex = ufam;
+    b.dstQueueFamilyIndex = ufam;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, NULL, 0, NULL, 1, &b);
+    VkBufferImageCopy region;
+    memset(&region, 0, sizeof(region));
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent = (VkExtent3D){ 1, 1, 1 };
+    vkCmdCopyBufferToImage(cb, buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &region);
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.image = img;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    b.srcQueueFamilyIndex = ufam;
+    b.dstQueueFamilyIndex = ufam;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                         0, NULL, 0, NULL, 1, &b);
+    r = vkEndCommandBuffer(cb);
+    if (r != VK_SUCCESS) goto fail;
+
+    VkFenceCreateInfo fci;
+    memset(&fci, 0, sizeof(fci));
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    r = vkCreateFence(dev, &fci, NULL, &fence);
+    if (r != VK_SUCCESS) goto fail;
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    r = vkQueueSubmit(eng_vk_raw_queue(device), 1, &si, fence);
+    if (r != VK_SUCCESS) goto fail;
+    VkResult w = vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    if (w != VK_SUCCESS) { r = w; goto fail; }
+
+    VkImageViewCreateInfo vi;
+    memset(&vi, 0, sizeof(vi));
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vi.subresourceRange.levelCount = 1;
+    vi.subresourceRange.layerCount = 1;
+    r = vkCreateImageView(dev, &vi, NULL, &view);
+    if (r != VK_SUCCESS) goto fail;
+
+    if (bmap) vkUnmapMemory(dev, bmem);
+    if (bmem != VK_NULL_HANDLE) vkFreeMemory(dev, bmem, NULL);
+    if (buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, buf, NULL);
+    if (fence != VK_NULL_HANDLE) vkDestroyFence(dev, fence, NULL);
+    if (cpool != VK_NULL_HANDLE) vkDestroyCommandPool(dev, cpool, NULL);
+    *out_img = img;
+    *out_mem = mem;
+    *out_view = view;
+    return VK_SUCCESS;
+
+fail:
+    if (view != VK_NULL_HANDLE) vkDestroyImageView(dev, view, NULL);
+    if (img != VK_NULL_HANDLE) vkDestroyImage(dev, img, NULL);
+    if (mem != VK_NULL_HANDLE) vkFreeMemory(dev, mem, NULL);
+    if (bmap) vkUnmapMemory(dev, bmem);
+    if (bmem != VK_NULL_HANDLE) vkFreeMemory(dev, bmem, NULL);
+    if (buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, buf, NULL);
+    if (fence != VK_NULL_HANDLE) vkDestroyFence(dev, fence, NULL);
+    if (cpool != VK_NULL_HANDLE) vkDestroyCommandPool(dev, cpool, NULL);
+    return r;
+}
+
+uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
+                                  EngStr vert_spv, EngStr frag_spv,
+                                  EngStr vert_entry, EngStr frag_entry,
+                                  EngI64Slice bindings,
+                                  int64_t push_size, int32_t vertex_input,
+                                  int32_t normal_binding) {
+    VkDevice dev = eng_vk_raw_device(device);
+    EngRenderPass* rp = eng_render_find_rp(render_pass);
+    if (!dev || !rp) {
+        eng__set_last_error("invalid device or render pass");
+        return 0;
+    }
+    if (!vert_spv.data || vert_spv.len <= 0 ||
+        !frag_spv.data || frag_spv.len <= 0) {
+        eng__set_last_error("empty SPIR-V stage");
+        return 0;
+    }
+    if (!vert_entry.data || vert_entry.len <= 0 ||
+        !frag_entry.data || frag_entry.len <= 0) {
+        eng__set_last_error("empty entry-point name");
+        return 0;
+    }
+    // The spec is a flat (binding, kind, size) i64 triple array riding
+    // as one slice (Goose marshals slices as { data, len } structs).
+    int64_t binding_count = bindings.len / 3;
+    if (bindings.len % 3 != 0) {
+        eng__set_last_error("binding spec length is not a multiple of 3");
+        return 0;
+    }
+    if (binding_count < 0 || binding_count > ENG_RENDER_MAX_BINDINGS) {
+        eng__set_last_error("binding_count out of range");
+        return 0;
+    }
+    if (binding_count > 0 && !bindings.data) {
+        eng__set_last_error("bindings null with nonzero binding_count");
+        return 0;
+    }
+    if (push_size < 0 || vertex_input < 0 || vertex_input > 1) {
+        eng__set_last_error("push_size/vertex_input out of range");
+        return 0;
+    }
+
+    // Binding validation: kinds sane, uniform sizes positive multiples
+    // of 4, exactly two uniform buffers (material = lower binding index,
+    // frame = higher — the draw_mesh convention), and normal_binding
+    // (when set) naming one of the texture bindings.
+    int n_ub = 0, n_tex = 0, n_samp = 0;
+    int32_t ub_bindings[2] = { -1, -1 };
+    int32_t b_binding[ENG_RENDER_MAX_BINDINGS];
+    int32_t b_kind[ENG_RENDER_MAX_BINDINGS];
+    int64_t b_size[ENG_RENDER_MAX_BINDINGS];
+    for (int32_t i = 0; i < binding_count; i++) {
+        b_binding[i] = (int32_t)bindings.data[3 * i];
+        b_kind[i] = (int32_t)bindings.data[3 * i + 1];
+        b_size[i] = bindings.data[3 * i + 2];
+        if (b_binding[i] < 0 || b_binding[i] >= ENG_RENDER_MAX_BINDINGS) {
+            eng__set_last_error("binding index out of range");
+            return 0;
+        }
+        if (b_kind[i] == ENG_RENDER_BIND_UNIFORM) {
+            if (b_size[i] <= 0 || (b_size[i] % 4) != 0) {
+                eng__set_last_error("uniform binding size must be a positive multiple of 4");
+                return 0;
+            }
+            if (n_ub < 2) ub_bindings[n_ub] = b_binding[i];
+            n_ub++;
+        } else if (b_kind[i] == ENG_RENDER_BIND_TEXTURE) {
+            n_tex++;
+        } else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER) {
+            n_samp++;
+        } else {
+            eng__set_last_error("unknown binding kind");
+            return 0;
+        }
+    }
+    if (n_ub != 2) {
+        eng__set_last_error("mesh pipeline needs exactly two uniform buffers "
+                            "(material + frame; ADR-06)");
+        return 0;
+    }
+    int32_t mat_binding = ub_bindings[0] < ub_bindings[1]
+                             ? ub_bindings[0] : ub_bindings[1];
+    int32_t frame_binding = mat_binding == ub_bindings[0]
+                                ? ub_bindings[1] : ub_bindings[0];
+    int64_t mat_size = 0, frame_size = 0;
+    for (int32_t i = 0; i < binding_count; i++) {
+        if (b_binding[i] == mat_binding) mat_size = b_size[i];
+        if (b_binding[i] == frame_binding) frame_size = b_size[i];
+    }
+    if (normal_binding >= 0) {
+        int found = 0;
+        for (int32_t i = 0; i < binding_count; i++) {
+            if (b_binding[i] == normal_binding &&
+                b_kind[i] == ENG_RENDER_BIND_TEXTURE) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            eng__set_last_error("normal_binding is not a texture binding");
+            return 0;
+        }
+    }
+
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_PIPES; i++) {
+        if (!g_pipe[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("pipeline table full (ENG_RENDER_MAX_PIPES)");
+        return 0;
+    }
+    EngRenderPipeline* p = &g_pipe[slot];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    p->dev = dev;
+    p->is_mesh = 1;
+    p->mat_binding = mat_binding;
+    p->frame_binding = frame_binding;
+    p->mat_size = mat_size;
+    p->frame_size = frame_size;
+    p->normal_binding = normal_binding;
+    p->push_size = push_size;
+    p->has_vertex_input = vertex_input;
+    {
+        int ti = 0, si = 0;
+        for (int32_t i = 0; i < binding_count; i++) {
+            if (b_kind[i] == ENG_RENDER_BIND_TEXTURE)
+                p->tex_bind[ti++] = b_binding[i];
+            else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER)
+                p->samp_bind[si++] = b_binding[i];
+        }
+        p->n_tex = ti;
+        p->n_samp = si;
+    }
+    if (p->n_tex != p->n_samp) {
+        // Not fatal by itself (a pass could share samplers), but the
+        // draw_mesh API pairs them per binding order — keep them equal.
+        eng__set_last_error("texture and sampler binding counts differ");
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+
+    VkResult r = VK_SUCCESS;
+    VkShaderModule vert_mod = VK_NULL_HANDLE, frag_mod = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkBuffer mat_pool = VK_NULL_HANDLE, frame_pool = VK_NULL_HANDLE;
+    VkDeviceMemory mat_pool_mem = VK_NULL_HANDLE, frame_pool_mem = VK_NULL_HANDLE;
+    void* mat_pool_map = NULL;
+    void* frame_pool_map = NULL;
+
+    // Shader modules + entry points (names from the desc: the
+    // render_bindings *_ENTRY tables).
+    {
+        VkShaderModuleCreateInfo ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.codeSize = (size_t)vert_spv.len;
+        ci.pCode = (const uint32_t*)vert_spv.data;
+        r = vkCreateShaderModule(dev, &ci, NULL, &vert_mod);
+    }
+    if (r == VK_SUCCESS) {
+        VkShaderModuleCreateInfo ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.codeSize = (size_t)frag_spv.len;
+        ci.pCode = (const uint32_t*)frag_spv.data;
+        r = vkCreateShaderModule(dev, &ci, NULL, &frag_mod);
+    }
+    if (r != VK_SUCCESS) {
+        if (vert_mod != VK_NULL_HANDLE) vkDestroyShaderModule(dev, vert_mod, NULL);
+        if (frag_mod != VK_NULL_HANDLE) vkDestroyShaderModule(dev, frag_mod, NULL);
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "vkCreateShaderModule: %s (SPIR-V corrupt or wrong stage?)",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+    char vert_name[64], frag_name[64];
+    if (vert_entry.len >= (int64_t)sizeof(vert_name) ||
+        frag_entry.len >= (int64_t)sizeof(frag_name)) {
+        vkDestroyShaderModule(dev, vert_mod, NULL);
+        vkDestroyShaderModule(dev, frag_mod, NULL);
+        eng__set_last_error("entry-point name too long");
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+    memcpy(vert_name, vert_entry.data, (size_t)vert_entry.len);
+    vert_name[vert_entry.len] = '\0';
+    memcpy(frag_name, frag_entry.data, (size_t)frag_entry.len);
+    frag_name[frag_entry.len] = '\0';
+
+    VkPipelineShaderStageCreateInfo stages[2] = {{0}, {0}};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vert_mod;
+    stages[0].pName = vert_name;
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = frag_mod;
+    stages[1].pName = frag_name;
+
+    // Descriptor set layout: one binding per desc entry, declared for
+    // both stages (the safe direction — see the section comment).
+    {
+        VkDescriptorSetLayoutBinding slbs[ENG_RENDER_MAX_BINDINGS];
+        memset(slbs, 0, sizeof(slbs));
+        for (int32_t i = 0; i < binding_count; i++) {
+            slbs[i].binding = (uint32_t)b_binding[i];
+            slbs[i].descriptorType =
+                b_kind[i] == ENG_RENDER_BIND_UNIFORM
+                    ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                : b_kind[i] == ENG_RENDER_BIND_TEXTURE
+                    ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                    : VK_DESCRIPTOR_TYPE_SAMPLER;
+            slbs[i].descriptorCount = 1;
+            slbs[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT
+                               | VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo slci;
+        memset(&slci, 0, sizeof(slci));
+        slci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        slci.bindingCount = (uint32_t)binding_count;
+        slci.pBindings = slbs;
+        r = vkCreateDescriptorSetLayout(dev, &slci, NULL, &set_layout);
+    }
+
+    // Pipeline layout: set 0 + the push-constant range (both stages).
+    if (r == VK_SUCCESS) {
+        VkPipelineLayoutCreateInfo plci;
+        memset(&plci, 0, sizeof(plci));
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &set_layout;
+        if (push_size > 0) {
+            VkPushConstantRange pcr;
+            memset(&pcr, 0, sizeof(pcr));
+            pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT
+                           | VK_SHADER_STAGE_FRAGMENT_BIT;
+            pcr.offset = 0;
+            pcr.size = (uint32_t)push_size;
+            plci.pPushConstantRanges = &pcr;
+            plci.pushConstantRangeCount = 1;
+        }
+        r = vkCreatePipelineLayout(dev, &plci, NULL, &layout);
+    }
+
+    // Descriptor pool + the per-frame draw sets.
+    if (r == VK_SUCCESS) {
+        VkDescriptorPoolSize dps[3];
+        int nd = 0;
+        dps[nd].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        dps[nd].descriptorCount = (uint32_t)(2 * ENG_RENDER_MAX_DRAW_SETS);
+        nd++;
+        if (n_tex > 0) {
+            dps[nd].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            dps[nd].descriptorCount =
+                (uint32_t)(n_tex * ENG_RENDER_MAX_DRAW_SETS);
+            nd++;
+        }
+        if (n_samp > 0) {
+            dps[nd].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+            dps[nd].descriptorCount =
+                (uint32_t)(n_samp * ENG_RENDER_MAX_DRAW_SETS);
+            nd++;
+        }
+        VkDescriptorPoolCreateInfo dpci;
+        memset(&dpci, 0, sizeof(dpci));
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = ENG_RENDER_MAX_DRAW_SETS;
+        dpci.poolSizeCount = (uint32_t)nd;
+        dpci.pPoolSizes = dps;
+        r = vkCreateDescriptorPool(dev, &dpci, NULL, &pool);
+    }
+    if (r == VK_SUCCESS) {
+        // pSetLayouts is an array of descriptorSetCount handles (the
+        // same layout repeated), not one handle's address.
+        VkDescriptorSetLayout layouts[ENG_RENDER_MAX_DRAW_SETS];
+        for (int32_t i = 0; i < ENG_RENDER_MAX_DRAW_SETS; i++) {
+            layouts[i] = set_layout;
+        }
+        VkDescriptorSetAllocateInfo dsai;
+        memset(&dsai, 0, sizeof(dsai));
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = pool;
+        dsai.descriptorSetCount = ENG_RENDER_MAX_DRAW_SETS;
+        dsai.pSetLayouts = layouts;
+        r = vkAllocateDescriptorSets(dev, &dsai, p->dset);
+    }
+
+    // Uniform-buffer pools: one host-visible buffer each, sliced per
+    // draw set (material at cursor*mat_size, frame at cursor*frame_size).
+    if (r == VK_SUCCESS) {
+        VkBufferCreateInfo bci;
+        memset(&bci, 0, sizeof(bci));
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = (VkDeviceSize)(ENG_RENDER_MAX_DRAW_SETS * mat_size);
+        bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        r = vkCreateBuffer(dev, &bci, NULL, &mat_pool);
+    }
+    if (r == VK_SUCCESS) {
+        r = eng_render_alloc_uniform_mem(device, dev, mat_pool,
+                                         ENG_RENDER_MAX_DRAW_SETS * mat_size,
+                                         &mat_pool_mem, &mat_pool_map);
+    }
+    if (r == VK_SUCCESS) {
+        VkBufferCreateInfo bci;
+        memset(&bci, 0, sizeof(bci));
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = (VkDeviceSize)(ENG_RENDER_MAX_DRAW_SETS * frame_size);
+        bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        r = vkCreateBuffer(dev, &bci, NULL, &frame_pool);
+    }
+    if (r == VK_SUCCESS) {
+        r = eng_render_alloc_uniform_mem(device, dev, frame_pool,
+                                         ENG_RENDER_MAX_DRAW_SETS * frame_size,
+                                         &frame_pool_mem, &frame_pool_map);
+    }
+
+    // Fallbacks (ADR-06): white sRGB 1x1 (identity for albedo/metal-
+    // rough/occlusion/emissive under glTF multiplication) + flat-normal
+    // UNORM 1x1 (128,128,255 ~ (0.5,0.5,1): tangent-space (0,0,1),
+    // identity for the normal slot) + one default linear clamp sampler.
+    if (r == VK_SUCCESS) {
+        static const uint8_t white[4] = { 255, 255, 255, 255 };
+        r = eng_render_make_fallback(device, dev, VK_FORMAT_R8G8B8A8_SRGB,
+                                     white, &p->fb_white, &p->fb_white_mem,
+                                     &p->fb_white_view);
+    }
+    if (r == VK_SUCCESS) {
+        static const uint8_t flatn[4] = { 128, 128, 255, 255 };
+        r = eng_render_make_fallback(device, dev, VK_FORMAT_R8G8B8A8_UNORM,
+                                     flatn, &p->fb_flat, &p->fb_flat_mem,
+                                     &p->fb_flat_view);
+    }
+    if (r == VK_SUCCESS) {
+        VkSamplerCreateInfo sci;
+        memset(&sci, 0, sizeof(sci));
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+        sci.minLod = 0.0f;
+        sci.maxLod = 1.0f;
+        r = vkCreateSampler(dev, &sci, NULL, &p->fb_sampler);
+    }
+
+    if (r != VK_SUCCESS) {
+        if (mat_pool_map) vkUnmapMemory(dev, mat_pool_mem);
+        if (mat_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, mat_pool_mem, NULL);
+        if (mat_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, mat_pool, NULL);
+        if (frame_pool_map) vkUnmapMemory(dev, frame_pool_mem);
+        if (frame_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, frame_pool_mem, NULL);
+        if (frame_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, frame_pool, NULL);
+        if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
+        if (p->fb_flat_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_flat_view, NULL);
+        if (p->fb_white != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_white, NULL);
+        if (p->fb_flat != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_flat, NULL);
+        if (p->fb_white_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_white_mem, NULL);
+        if (p->fb_flat_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_flat_mem, NULL);
+        if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, pool, NULL);
+        if (layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, layout, NULL);
+        if (set_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(dev, set_layout, NULL);
+        }
+        vkDestroyShaderModule(dev, vert_mod, NULL);
+        vkDestroyShaderModule(dev, frag_mod, NULL);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "mesh pipeline create: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+
+    // Pipeline state: the triangle pass's fixed state (fill, no cull,
+    // dynamic viewport/scissor, no depth/blend) + the engine mesh vertex
+    // input {pos3@0, nrm3@1, tan4@2, uv2@3} when requested.
+    VkPipelineVertexInputStateCreateInfo vi = {0};
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkVertexInputBindingDescription vbd;
+    memset(&vbd, 0, sizeof(vbd));
+    VkVertexInputAttributeDescription vad[4];
+    memset(vad, 0, sizeof(vad));
+    if (vertex_input) {
+        vbd.binding = 0;
+        vbd.stride = (uint32_t)(ENG_RENDER_MESH_VERTEX_FLOATS * 4);
+        vbd.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        vad[0].location = 0; vad[0].binding = 0;
+        vad[0].format = VK_FORMAT_R32G32B32_SFLOAT; vad[0].offset = 0;
+        vad[1].location = 1; vad[1].binding = 0;
+        vad[1].format = VK_FORMAT_R32G32B32_SFLOAT; vad[1].offset = 12;
+        vad[2].location = 2; vad[2].binding = 0;
+        vad[2].format = VK_FORMAT_R32G32B32A32_SFLOAT; vad[2].offset = 24;
+        vad[3].location = 3; vad[3].binding = 0;
+        vad[3].format = VK_FORMAT_R32G32_SFLOAT; vad[3].offset = 40;
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &vbd;
+        vi.vertexAttributeDescriptionCount = 4;
+        vi.pVertexAttributeDescriptions = vad;
+    }
+    VkPipelineInputAssemblyStateCreateInfo ia = {0};
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp = {0};
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs = {0};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE; // winding-agnostic (M0-T9 convention)
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms = {0};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState blend_att = {0};
+    blend_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+                             | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbstate = {0};
+    cbstate.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbstate.attachmentCount = 1;
+    cbstate.pAttachments = &blend_att;
+    VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT,
+                                    VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn = {0};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dyn_states;
+
+    VkGraphicsPipelineCreateInfo pci;
+    memset(&pci, 0, sizeof(pci));
+    pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pci.stageCount = 2;
+    pci.pStages = stages;
+    pci.pVertexInputState = &vi;
+    pci.pInputAssemblyState = &ia;
+    pci.pViewportState = &vp;
+    pci.pRasterizationState = &rs;
+    pci.pMultisampleState = &ms;
+    pci.pColorBlendState = &cbstate;
+    pci.pDynamicState = &dyn;
+    pci.layout = layout;
+    pci.renderPass = rp->rp;
+    pci.subpass = 0;
+    r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pci, NULL, &p->pipe);
+    vkDestroyShaderModule(dev, vert_mod, NULL);
+    vkDestroyShaderModule(dev, frag_mod, NULL);
+    if (r != VK_SUCCESS) {
+        if (mat_pool_map) vkUnmapMemory(dev, mat_pool_mem);
+        if (mat_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, mat_pool_mem, NULL);
+        if (mat_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, mat_pool, NULL);
+        if (frame_pool_map) vkUnmapMemory(dev, frame_pool_mem);
+        if (frame_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, frame_pool_mem, NULL);
+        if (frame_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, frame_pool, NULL);
+        if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
+        if (p->fb_flat_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_flat_view, NULL);
+        if (p->fb_white != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_white, NULL);
+        if (p->fb_flat != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_flat, NULL);
+        if (p->fb_white_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_white_mem, NULL);
+        if (p->fb_flat_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_flat_mem, NULL);
+        if (p->fb_sampler != VK_NULL_HANDLE) vkDestroySampler(dev, p->fb_sampler, NULL);
+        if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, pool, NULL);
+        if (layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, layout, NULL);
+        if (set_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(dev, set_layout, NULL);
+        }
+        char msg[160];
+        snprintf(msg, sizeof(msg), "vkCreateGraphicsPipelines: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+
+    p->layout = layout;
+    p->set_layout = set_layout;
+    p->pool = pool;
+    p->mat_pool = mat_pool;
+    p->mat_pool_mem = mat_pool_mem;
+    p->mat_pool_map = mat_pool_map;
+    p->frame_pool = frame_pool;
+    p->frame_pool_mem = frame_pool_mem;
+    p->frame_pool_map = frame_pool_map;
+    return (uint64_t)(slot + 1);
+}
+
+void eng_render_pipeline_new_frame(uint64_t pipeline) {
+    EngRenderPipeline* p = eng_render_find_pipe(pipeline);
+    if (!p) return; // invalid handle: no-op (draw_mesh reports it)
+    p->set_cursor = 0;
+}
+
+int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
+                             uint64_t mesh, EngF32Slice material,
+                             EngF32Slice frame, EngU64Slice textures,
+                             EngU64Slice samplers, EngF32Slice world) {
+    const char* why = NULL;
+    VkCommandBuffer cb = eng_render_frame_cb(swapchain, &why);
+    EngRenderPipeline* p = eng_render_find_pipe(pipeline);
+    if (!cb || !p) {
+        eng__set_last_error(!cb ? why : "invalid pipeline handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (!p->is_mesh) {
+        eng__set_last_error("pipeline is not a mesh pipeline "
+                            "(eng_render_pipeline_mesh)");
+        return ENG_ERR_BAD_ARG;
+    }
+    EngRenderMesh* m = eng_render_find_mesh(mesh);
+    if (!m) {
+        eng__set_last_error("invalid mesh handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (m->pending) {
+        eng__set_last_error("mesh upload not waited (eng_render_mesh_wait)");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (m->index_count <= 0) {
+        eng__set_last_error("mesh has no indices");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (!material.data || material.len * 4 != p->mat_size) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "material floats %lld != block size %lld bytes",
+                 (long long)(material.data ? material.len : 0),
+                 (long long)p->mat_size);
+        eng__set_last_error(msg);
+        return ENG_ERR_BAD_ARG;
+    }
+    if (!frame.data || frame.len * 4 != p->frame_size) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "frame floats %lld != block size %lld bytes",
+                 (long long)(frame.data ? frame.len : 0),
+                 (long long)p->frame_size);
+        eng__set_last_error(msg);
+        return ENG_ERR_BAD_ARG;
+    }
+    if (textures.len != p->n_tex || samplers.len != p->n_samp) {
+        eng__set_last_error("texture/sampler handle list size != binding count");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (p->push_size > 0) {
+        if (!world.data || world.len * 4 != p->push_size) {
+            eng__set_last_error("world floats != push-constant size");
+            return ENG_ERR_BAD_ARG;
+        }
+    } else if (world.data) {
+        eng__set_last_error("pipeline has no push constants; world must be empty");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (p->set_cursor >= ENG_RENDER_MAX_DRAW_SETS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "draw-set budget exceeded (%d per frame; "
+                 "eng_render_pipeline_new_frame per frame)",
+                 ENG_RENDER_MAX_DRAW_SETS);
+        eng__set_last_error(msg);
+        return ENG_ERR_BAD_ARG;
+    }
+    int32_t cursor = p->set_cursor;
+
+    // Resolve texture views + samplers (0 = the pipeline fallbacks).
+    VkDescriptorImageInfo tinfo[ENG_RENDER_MAX_BINDINGS];
+    VkDescriptorImageInfo sinfo[ENG_RENDER_MAX_BINDINGS];
+    memset(tinfo, 0, sizeof(tinfo));
+    memset(sinfo, 0, sizeof(sinfo));
+    for (int32_t i = 0; i < p->n_tex; i++) {
+        uint64_t h = textures.data[i];
+        if (h == 0) {
+            tinfo[i].imageView = (p->normal_binding == p->tex_bind[i])
+                                     ? p->fb_flat_view : p->fb_white_view;
+        } else {
+            EngRenderTexture* t = eng_render_find_tex(h);
+            if (!t) {
+                eng__set_last_error("invalid texture handle in draw list");
+                return ENG_ERR_BAD_ARG;
+            }
+            if (t->pending) {
+                eng__set_last_error("texture upload not waited "
+                                    "(eng_render_texture_wait)");
+                return ENG_ERR_BAD_ARG;
+            }
+            tinfo[i].imageView = t->view;
+        }
+        tinfo[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    for (int32_t i = 0; i < p->n_samp; i++) {
+        uint64_t h = samplers.data[i];
+        if (h == 0) {
+            sinfo[i].sampler = p->fb_sampler;
+        } else {
+            EngRenderSampler* s = eng_render_find_samp(h);
+            if (!s) {
+                eng__set_last_error("invalid sampler handle in draw list");
+                return ENG_ERR_BAD_ARG;
+            }
+            sinfo[i].sampler = s->s;
+        }
+    }
+
+    // Write the draw's descriptor set: material + frame uniform buffers
+    // (slices of the two pools at the cursor), texture views, samplers —
+    // one vkUpdateDescriptorSets. The buffer writes are host-side before
+    // end_frame's submit (the same convention as the triangle pass's
+    // uniform buffer; the within-frame cross-slot race is accepted and
+    // documented in ADR-06).
+    VkWriteDescriptorSet writes[2 + 2 * ENG_RENDER_MAX_BINDINGS];
+    // Zero-init: every field we don't set below (dstArrayElement in
+    // particular) must be 0 — stack garbage there makes the driver index
+    // descriptors at a wild offset (segfault inside vkUpdateDescriptorSets).
+    memset(writes, 0, sizeof(writes));
+    int nw = 0;
+    VkDescriptorBufferInfo mbi, fbi;
+    memset(&mbi, 0, sizeof(mbi));
+    mbi.buffer = p->mat_pool;
+    mbi.offset = (VkDeviceSize)cursor * (VkDeviceSize)p->mat_size;
+    mbi.range = (VkDeviceSize)p->mat_size;
+    memset(&fbi, 0, sizeof(fbi));
+    fbi.buffer = p->frame_pool;
+    fbi.offset = (VkDeviceSize)cursor * (VkDeviceSize)p->frame_size;
+    fbi.range = (VkDeviceSize)p->frame_size;
+    memcpy(p->mat_pool_map + (size_t)cursor * (size_t)p->mat_size,
+           material.data, (size_t)p->mat_size);
+    memcpy(p->frame_pool_map + (size_t)cursor * (size_t)p->frame_size,
+           frame.data, (size_t)p->frame_size);
+
+    writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[nw].dstSet = p->dset[cursor];
+    writes[nw].dstBinding = (uint32_t)p->mat_binding;
+    writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[nw].descriptorCount = 1;
+    writes[nw].pBufferInfo = &mbi;
+    nw++;
+    writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[nw].dstSet = p->dset[cursor];
+    writes[nw].dstBinding = (uint32_t)p->frame_binding;
+    writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[nw].descriptorCount = 1;
+    writes[nw].pBufferInfo = &fbi;
+    nw++;
+    for (int32_t i = 0; i < (getenv("ENG_DBG_NOTEX") ? 0 : p->n_tex); i++) {
+        writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[nw].dstSet = p->dset[cursor];
+        writes[nw].dstBinding = (uint32_t)p->tex_bind[i];
+        writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[nw].descriptorCount = 1;
+        writes[nw].pImageInfo = &tinfo[i];
+        nw++;
+    }
+    for (int32_t i = 0; i < (getenv("ENG_DBG_NOSAMP") ? 0 : p->n_samp); i++) {
+        writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[nw].dstSet = p->dset[cursor];
+        writes[nw].dstBinding = (uint32_t)p->samp_bind[i];
+        writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        writes[nw].descriptorCount = 1;
+        writes[nw].pImageInfo = &sinfo[i];
+        nw++;
+    }
+    vkUpdateDescriptorSets(p->dev, (uint32_t)nw, &writes[0], 0, NULL);
+
+    // Record the draw.
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
+    if (p->has_vertex_input) {
+        VkBuffer vb = m->vbo;
+        VkDeviceSize voff = 0;
+        vkCmdBindVertexBuffers(cb, 0, 1, &vb, &voff);
+        vkCmdBindIndexBuffer(cb, m->ibo, 0, VK_INDEX_TYPE_UINT32);
+    }
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout,
+                            0, 1, &p->dset[cursor], 0, NULL);
+    if (p->push_size > 0) {
+        vkCmdPushConstants(cb, p->layout,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, (uint32_t)p->push_size, world.data);
+    }
+    vkCmdDrawIndexed(cb, (uint32_t)m->index_count, 1, 0, 0, 0);
+    p->set_cursor = cursor + 1;
+    return ENG_OK;
 }
 
 // --- frame recording --------------------------------------------------------------
@@ -1341,6 +2293,25 @@ int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path) {
         return ENG_ERR_CREATE;
     }
     return ENG_OK;
+}
+
+// Copy the staging buffer into `out` (M1-T7: pixel access for in-Goose
+// golden comparisons). Same contract as save_ppm: call after end_frame +
+// eng_vk_swapchain_wait_idle; the mapping has been live since create.
+int32_t eng_render_readback_read(uint64_t readback, EngU8Slice out) {
+    EngRenderReadback* p = eng_render_find_rb(readback);
+    if (!p) {
+        eng__set_last_error("invalid readback handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (!out.data || out.len <= 0) {
+        eng__set_last_error("output slice must be non-empty");
+        return ENG_ERR_BAD_ARG;
+    }
+    size_t n = (size_t)out.len < (size_t)p->size
+                   ? (size_t)out.len : (size_t)p->size;
+    memcpy(out.data, p->mapped, n);
+    return (int32_t)n;
 }
 
 void eng_render_readback_destroy(uint64_t readback) {
@@ -1758,6 +2729,36 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
 
     st->pending = 1;
     st->tex = (uint64_t)(slot + 1);
+
+    // Sampled-image view (M1-T7 descriptor writes): created after the
+    // submit so a failure can wait the fence instead of tearing down an
+    // in-flight image (the texture_destroy pending pattern).
+    VkImageView view = VK_NULL_HANDLE;
+    {
+        VkImageViewCreateInfo vi;
+        memset(&vi, 0, sizeof(vi));
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = img;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = format;
+        vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        vi.subresourceRange.levelCount = (uint32_t)mip_levels;
+        vi.subresourceRange.layerCount = 1;
+        r = vkCreateImageView(dev, &vi, NULL, &view);
+    }
+    if (r != VK_SUCCESS) {
+        vkWaitForFences(dev, 1, &st->fence, VK_TRUE, UINT64_MAX);
+        st->pending = 0;
+        st->tex = 0;
+        vkDestroyImage(dev, img, NULL);
+        vkFreeMemory(dev, mem, NULL);
+        char msg[160];
+        snprintf(msg, sizeof(msg), "vkCreateImageView: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
     EngRenderTexture* t = &g_tex[slot];
     memset(t, 0, sizeof(*t));
     t->used = 1;
@@ -1771,6 +2772,7 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
     t->device = device;
     t->dev = dev;
     t->img = img;
+    t->view = view;
     t->mem = mem;
     t->format = format;
     t->width = width;
@@ -2016,6 +3018,7 @@ void eng_render_texture_destroy(uint64_t texture) {
         s->pending = 0;
         s->tex = 0;
     }
+    vkDestroyImageView(t->dev, t->view, NULL);
     vkDestroyImage(t->dev, t->img, NULL);
     vkFreeMemory(t->dev, t->mem, NULL);
     memset(t, 0, sizeof(*t));

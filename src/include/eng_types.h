@@ -30,4 +30,12 @@ typedef struct { const float* data; int64_t len; } EngF32Slice;
 typedef struct { uint32_t* data; int64_t len; } EngU32Slice;
 typedef struct { float* data; int64_t len; } EngF32SliceMut;
 
+// A Goose `const u64[:]` (read-only handle slice — M1-T7's per-draw
+// texture/sampler handle lists; same { data, len } marshaling).
+typedef struct { const uint64_t* data; int64_t len; } EngU64Slice;
+
+// A Goose `const i64[:]` (read-only int slice — M1-T7's mesh-pipeline
+// binding spec triples; same { data, len } marshaling).
+typedef struct { const int64_t* data; int64_t len; } EngI64Slice;
+
 #endif // ENG_TYPES_H
