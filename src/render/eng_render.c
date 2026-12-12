@@ -2109,6 +2109,14 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
         eng__set_last_error("texture/sampler handle list size != binding count");
         return ENG_ERR_BAD_ARG;
     }
+    // Issue #2 (same class as draw_sky's): a sized list with a null
+    // data pointer must fail here, not crash in the resolve loops
+    // below (a zero-length list is fine — nothing to index).
+    if ((textures.len != 0 && !textures.data) ||
+        (samplers.len != 0 && !samplers.data)) {
+        eng__set_last_error("texture/sampler handle list pointer is null");
+        return ENG_ERR_BAD_ARG;
+    }
     if (p->push_size > 0) {
         if (!world.data || world.len * 4 != p->push_size) {
             eng__set_last_error("world floats != push-constant size");
@@ -2722,6 +2730,14 @@ int32_t eng_render_draw_sky(uint64_t swapchain, uint64_t pipeline,
     }
     if (textures.len != p->n_tex || samplers.len != p->n_samp) {
         eng__set_last_error("texture/sampler handle list size != binding count");
+        return ENG_ERR_BAD_ARG;
+    }
+    // Issue #2: a sized list with a null data pointer must fail here,
+    // not crash in the resolve loops below (a zero-length list is fine —
+    // nothing to index).
+    if ((textures.len != 0 && !textures.data) ||
+        (samplers.len != 0 && !samplers.data)) {
+        eng__set_last_error("texture/sampler handle list pointer is null");
         return ENG_ERR_BAD_ARG;
     }
     // The frame slot this draw's set + uniform slice live on (issue

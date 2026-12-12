@@ -197,6 +197,15 @@ int main(void) {
     EngU64Slice tx = { tex0, 5 }, sp = { samp0, 5 };
     CHECK(eng_render_draw_mesh(sc, pipe, mesh, mg, fr, tx, sp, wg) == ENG_OK);
     CHECK(eng_render_draw_mesh(sc, pipe, mesh, mw, fr, tx, sp, ww) == ENG_OK);
+    // Issue #2: a sized handle list with a null data pointer must fail
+    // with ENG_ERR_BAD_ARG (validated up front), not crash in the
+    // resolve loops.
+    CHECK(eng_render_draw_mesh(sc, pipe, mesh, mg, fr,
+                               (EngU64Slice) { NULL, 5 }, sp, wg)
+          == ENG_ERR_BAD_ARG);
+    CHECK(eng_render_draw_mesh(sc, pipe, mesh, mg, fr, tx,
+                               (EngU64Slice) { NULL, 5 }, wg)
+          == ENG_ERR_BAD_ARG);
     CHECK(eng_render_end_pass(sc) == ENG_OK);
     CHECK(eng_render_readback_record(rb, sc, (int32_t)fidx) == ENG_OK);
     CHECK(eng_vk_swapchain_end_frame(sc, fidx) == ENG_OK);

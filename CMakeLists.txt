@@ -401,4 +401,16 @@ if(ENGINE_BUILD_TESTS)
   target_compile_definitions(test_pbr_mesh PRIVATE
     ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv")
   add_test(NAME pbr_mesh COMMAND test_pbr_mesh)
+
+  # Sky pipeline test (M1-T9 + issue #2): pipeline_sky create + draw_sky
+  # recording, and the handle-list validation contract — sized lists
+  # with null data pointers must fail ENG_ERR_BAD_ARG up front, not
+  # crash in the resolve loops (draw_mesh's null checks are covered in
+  # test_pbr_mesh). Needs a device (lavapipe/llvmpipe) + the skybox
+  # SPIR-V; skips gracefully without a runtime.
+  add_executable(test_sky test/native/test_sky.c)
+  target_link_libraries(test_sky PRIVATE engine_native)
+  target_compile_definitions(test_sky PRIVATE
+    ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv")
+  add_test(NAME sky COMMAND test_sky)
 endif()

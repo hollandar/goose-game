@@ -130,8 +130,9 @@ void eng_render_pipeline_new_frame(uint64_t pipeline);
 //   samplers:  one handle per sampler binding; 0 = default sampler.
 //   world:     push-constant floats (column-major mat4,
 //              ENG_RENDER_..._PUSH_SIZE/4); empty when push_size == 0.
-// ENG_OK / ENG_ERR_BAD_ARG (bad handles, wrong sizes, outside the
-// frame window, draw-set budget exceeded, upload not waited).
+// ENG_OK / ENG_ERR_BAD_ARG (bad handles, wrong sizes, null handle-list
+// pointer, outside the frame window, draw-set budget exceeded, upload
+// not waited).
 int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                              uint64_t mesh, EngF32Slice material,
                              EngF32Slice frame, EngU64Slice textures,
@@ -183,8 +184,8 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
 //   textures: one handle per texture binding (binding order); 0 = the
 //             pipeline fallback. Nonzero handles must be waited.
 //   samplers: one handle per sampler binding; 0 = the default sampler.
-// ENG_OK / ENG_ERR_BAD_ARG (bad handles, wrong sizes, outside the frame
-// window, upload not waited).
+// ENG_OK / ENG_ERR_BAD_ARG (bad handles, wrong sizes, null handle-list
+// pointer, outside the frame window, upload not waited).
 int32_t eng_render_draw_sky(uint64_t swapchain, uint64_t pipeline,
                             EngF32Slice frame, EngU64Slice textures,
                             EngU64Slice samplers);
