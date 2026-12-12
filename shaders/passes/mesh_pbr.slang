@@ -4,9 +4,10 @@
 // format (48-byte interleaved {pos3, nrm3, tan4, uv2}), the material
 // block (PbrUniforms — the SAME reflected layout assets.goose mirrors
 // and render_bindings reflects from material.slang), a frame block
-// (view/proj + one directional light + camera position), and a
-// push-constant world matrix (per-node draws, ADR-04: transforms live
-// CPU-side, so the world matrix is not a uniform-buffer field).
+// (view/proj + one directional light + camera position + distance-fog
+// parameters, R-SKY-4), and a push-constant world matrix (per-node
+// draws, ADR-04: transforms live CPU-side, so the world matrix is not a
+// uniform-buffer field).
 //
 // Shading (R-REN-3): Cook-Torrance GGX specular (Smith height-
 // correlated visibility, Schlick Fresnel) + energy-conserving diffuse
@@ -22,7 +23,7 @@
 //               TANGENT for normal maps)
 //   occlusion = occlusion_tex, applied to the lit color (pre-IBL
 //               approximation — ambient occlusion proper arrives with
-//               M1-T9's IBL; the fallback is 1.0 = no-op)
+//               M1-T10's IBL; the fallback is 1.0 = no-op)
 //   emissive  = emissive      x emissive_tex
 // One directional light (M2 extends to punctual / shadowed).
 //
@@ -60,6 +61,8 @@ struct FrameUniforms {
     float3   light_dir; // TOWARD the light, world space, normalized
     float3   light_color;
     float3   cam_pos;   // world space (specular view vector)
+    float4   fog;       // rgb = fog color (linear), w = density (1/m);
+                        // density 0 = fog off (R-SKY-4 distance fog, v1)
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<PbrUniforms> material;
@@ -209,6 +212,14 @@ float4 fragMain(V2F i) : SV_Target {
     float3 ks = F * D_GGX(NoH, a) * V_Smith(NoV, NoL, a);
     float3 color = (kd * (albedo / PI) + ks) * frame.light_color * NoL;
     color = color * occlusion + emissive;
+
+    // Distance fog (R-SKY-4 v1): exponential, exp(-density * dist); the
+    // fragment's distance from the camera is |vdir| (cam_pos - world pos).
+    // density 0 -> transmittance 1 -> exact no-op (the pre-fog goldens).
+    // Emissive fogs with the rest (it is part of the pixel's radiance);
+    // height fog / sky-tied color are the R-SKY-4 stretch.
+    float fog_t = exp(-frame.fog.w * length(i.vdir));
+    color = lerp(frame.fog.rgb, color, fog_t);
 
     return float4(color, material.base_color.a);
 }

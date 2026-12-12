@@ -137,6 +137,58 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                              EngF32Slice frame, EngU64Slice textures,
                              EngU64Slice samplers, EngF32Slice world);
 
+// --- Skybox background pass (M1-T9, R-SKY-1/2) ----------------------------------
+//
+// The same reflection-driven shape as the mesh pipeline (a flat
+// (binding, kind, size) triple spec from the render_bindings tables),
+// specialized for the skybox pass: exactly one uniform buffer (the sky
+// block), any number of texture/sampler pairs, NO vertex input and NO
+// push constants (the pass expands SV_VulkanVertexID into a
+// screen-covering triangle), and depth test + write pinned OFF — the
+// sky is the background, drawn first; geometry drawn after it covers
+// whatever it painted, and the depth buffer stays at its clear value
+// (the 99_skybox golden pins both).
+//
+// Descriptor sets are per frames-in-flight slot (one set per slot, like
+// the triangle pass — the sky is one draw per frame, no per-draw
+// cursor): draw_sky writes the slot's uniform slice, resolves the
+// texture/sampler handles into the slot's set, binds and draws. A slot
+// is reused only after eng_vk's begin_frame waited its fence (issue
+// #1 P1).
+//
+// Fallbacks (ADR-06): a 1x1 white sRGB texture for empty texture slots
+// and one default linear clamp sampler for empty sampler slots.
+//
+// eng_render_bind_pipeline / eng_render_bind_uniform / eng_render_draw
+// reject a sky pipeline ("use eng_render_draw_sky"), and draw_mesh
+// rejects it as a non-mesh pipeline.
+
+// Create a sky pipeline. Binding spec: flat (binding, kind, size) i64
+// triples (triple count = len / 3) — exactly one ENG_RENDER_BIND_UNIFORM
+// entry (size = the sky block's payload bytes, render_bindings'
+// *_UNIFORMS_SIZE), plus ENG_RENDER_BIND_TEXTURE/ENG_RENDER_BIND_SAMPLER
+// pairs (size 0; the texture and sampler counts must match — draw_sky
+// pairs the handle lists with them in binding order). Returns a 1-based
+// handle (0 = failure + eng_last_error); destroy with
+// eng_render_pipeline_destroy.
+uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
+                                 EngStr vert_spv, EngStr frag_spv,
+                                 EngStr vert_entry, EngStr frag_entry,
+                                 EngI64Slice bindings);
+
+// One full-screen sky draw. Records into the frame command buffer:
+// writes the frame slot's uniform slice, updates the slot's descriptor
+// set (texture views + samplers), binds pipeline + set, vkCmdDraw(3).
+//   frame:    sky-block floats; exactly the uniform binding's size/4.
+//   textures: one handle per texture binding (binding order); 0 = the
+//             pipeline fallback. Nonzero handles must be waited.
+//   samplers: one handle per sampler binding; 0 = the default sampler.
+// ENG_OK / ENG_ERR_BAD_ARG (bad handles, wrong sizes, outside the frame
+// window, upload not waited).
+int32_t eng_render_draw_sky(uint64_t swapchain, uint64_t pipeline,
+                            EngF32Slice frame, EngU64Slice textures,
+                            EngU64Slice samplers);
+
 // Framebuffer: render pass + a swapchain image (by index) + extent.
 // When the render pass has a depth_format, the framebuffer also owns a
 // depth attachment (image + view) for it, sized to the extent and

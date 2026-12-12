@@ -463,6 +463,13 @@ let MESH_PBR_NO_NORMAL_VERTEX_SPV: const u8[:] =
 let MESH_PBR_NO_NORMAL_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_no_normal.fragment.spv");
 
+// Skybox pass SPIR-V (shaders/passes/skybox.slang, M1-T9): the
+// background pass — full-screen triangle, depth test + write off.
+let SKYBOX_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/skybox__default.vertex.spv");
+let SKYBOX_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/skybox__default.fragment.spv");
+
 // Binding kinds for the mesh pipeline spec — mirror eng_render.h's
 // ENG_RENDER_BIND_* (C macros do not cross into Goose; these are the
 // same values).
@@ -478,6 +485,8 @@ extern fn eng_render_pipeline_destroy(pipeline: u64) = "eng_render_pipeline_dest
 extern fn eng_render_pipeline_mesh(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:], push_size: i64, vertex_input: i32, normal_binding: i32) -> u64 = "eng_render_pipeline_mesh";
 extern fn eng_render_pipeline_new_frame(pipeline: u64) = "eng_render_pipeline_new_frame";
 extern fn eng_render_draw_mesh(swapchain: u64, pipeline: u64, mesh: u64, material: const f32[:], frame: const f32[:], textures: const u64[:], samplers: const u64[:], world: const f32[:]) -> i32 = "eng_render_draw_mesh";
+extern fn eng_render_pipeline_sky(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:]) -> u64 = "eng_render_pipeline_sky";
+extern fn eng_render_draw_sky(swapchain: u64, pipeline: u64, frame: const f32[:], textures: const u64[:], samplers: const u64[:]) -> i32 = "eng_render_draw_sky";
 extern fn eng_render_framebuffer_create(device: u64, render_pass: u64, swapchain: u64, image_index: i32, width: i32, height: i32) -> u64 = "eng_render_framebuffer_create";
 extern fn eng_render_framebuffer_destroy(framebuffer: u64) = "eng_render_framebuffer_destroy";
 extern fn eng_render_begin_pass(swapchain: u64, render_pass: u64, framebuffer: u64, x: i32, y: i32, width: u32, height: u32, clear_r: f32, clear_g: f32, clear_b: f32, clear_a: f32) -> i32 = "eng_render_begin_pass";
@@ -708,6 +717,86 @@ fn draw_mesh(sc: Swapchain&, p: Pipeline&, mesh: u64,
     if sc.handle == 0 || p.handle == 0 { return ERR_BAD_ARG; }
     return eng_render_draw_mesh(sc.handle, p.handle, mesh,
                                 material, frame, textures, samplers, world);
+}
+
+// === Skybox background pass (M1-T9, R-SKY-1/2) ====================================
+//
+// The same reflection-driven shape as the mesh path above, specialized
+// for skybox.slang: one uniform buffer (the sky block — sky.goose packs
+// it) + texture/sampler pairs, no vertex input, no push constants, and
+// depth test + write pinned OFF in the C pipeline (the sky is the
+// background, drawn first; the depth buffer survives it). The sky
+// Environment itself (texture, rotation, intensity) lives in sky.goose;
+// this module only knows the GPU side.
+
+/// The skybox binding spec, built from the reflected tables: the sky
+/// uniform buffer, then the texture/sampler pairs in binding order
+/// (draw_sky pairs the handle lists with these in order — equirect
+/// first, cubemap second). Flat (binding, kind, size) i64 triples —
+/// the C API takes the flat form because Goose structs are packed, not
+/// C structs.
+fn skybox_bindings() -> i64[>..] {
+    var b: i64[>..] = [];
+    b.push(render_bindings::SKYBOX_DEFAULT_SKY_UNIFORMS_BINDING);
+    b.push(BIND_UNIFORM);
+    b.push(render_bindings::SKYBOX_DEFAULT_SKY_UNIFORMS_SIZE);
+    b.push(render_bindings::SKYBOX_DEFAULT_ENV_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::SKYBOX_DEFAULT_ENV_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::SKYBOX_DEFAULT_ENV_CUBE_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::SKYBOX_DEFAULT_ENV_CUBE_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    return b;
+}
+
+/// Create the skybox pipeline (skybox pass, variant 'default'): the
+/// embedded SPIR-V above + the reflected binding tables. The pipeline
+/// owns its fallbacks (white 1x1 + default linear clamp sampler,
+/// ADR-06): draw_sky's handle 0 in a texture/sampler slot binds them.
+/// handle == 0 on failure: error set + logged.
+/// Example:
+///     var p = render::sky_pipeline(d, rp);
+fn sky_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var b = skybox_bindings();
+    p.handle = eng_render_pipeline_sky(
+        d.handle, rp.handle, SKYBOX_VERTEX_SPV, SKYBOX_FRAGMENT_SPV,
+        render_bindings::SKYBOX_DEFAULT_VERTEX_ENTRY,
+        render_bindings::SKYBOX_DEFAULT_FRAGMENT_ENTRY,
+        b); // (binding, kind, size) i64 triples; C reads len / 3
+    if p.handle == 0 {
+        p.error = last_error();
+        log("sky pipeline creation failed", p.error);
+    }
+    return p;
+}
+
+/// One full-screen sky draw through `p` (a sky_pipeline). Records into
+/// the frame command buffer: writes the frame slot's sky block, updates
+/// the slot's descriptor set, binds pipeline + set, vkCmdDraw(3). Draw
+/// the sky FIRST in the frame (background: depth test + write are off,
+/// so geometry drawn after it covers whatever it painted).
+///   frame:    exactly SKYBOX_DEFAULT_SKY_UNIFORMS_SIZE/4 floats
+///             (sky.goose's sky_frame() fills these).
+///   textures: one handle per texture binding, in skybox_bindings()'
+///             order (equirect, cubemap); 0 = the pipeline fallback.
+///             Nonzero handles must be waited (texture_wait).
+///   samplers: one handle per sampler binding; 0 = the default sampler.
+/// ENG_OK / ERR_BAD_ARG (bad handles, wrong sizes, outside the frame
+/// window, upload not waited; reason in last_error).
+/// Example:
+///     render::draw_sky(sc, sky_p, sky_frame_floats, tex_handles,
+///                      samp_handles);
+fn draw_sky(sc: Swapchain&, p: Pipeline&, frame: const f32[:],
+            textures: const u64[:], samplers: const u64[:]) -> i32 {
+    if sc.handle == 0 || p.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_draw_sky(sc.handle, p.handle, frame, textures, samplers);
 }
 
 /// Framebuffer over swapchain image `image_index` at the swapchain's current

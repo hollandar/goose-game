@@ -144,6 +144,18 @@ typedef struct EngRenderPipeline {
     VkDeviceMemory fb_white_mem, fb_flat_mem;
     VkImageView fb_white_view, fb_flat_view;
     VkSampler fb_sampler;                // default linear clamp sampler
+
+    // M1-T9 sky pass (eng_render_pipeline_sky): one uniform buffer
+    // (per-slot slices) + the per-slot descriptor sets in sets[] (one
+    // sky draw per frame — no per-draw cursor). tex_bind/samp_bind and
+    // the fb_white/fb_sampler fallbacks are shared with the mesh path.
+    int32_t is_sky;
+    int32_t sky_binding;                 // the uniform binding
+    int64_t sky_size;                    // payload bytes
+    int64_t sky_slice;                   // per-slot stride, alignment-padded
+    VkBuffer sky_pool;                   // SLOTS x sky_slice, mapped
+    VkDeviceMemory sky_pool_mem;
+    void* sky_pool_map;
 #endif
 } EngRenderPipeline;
 
@@ -313,6 +325,21 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                              EngU64Slice samplers, EngF32Slice world) {
     (void)swapchain; (void)pipeline; (void)mesh; (void)material; (void)frame;
     (void)textures; (void)samplers; (void)world;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
+uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
+                                 EngStr vert_spv, EngStr frag_spv,
+                                 EngStr vert_entry, EngStr frag_entry,
+                                 EngI64Slice bindings) {
+    (void)device; (void)render_pass; (void)vert_spv; (void)frag_spv;
+    (void)vert_entry; (void)frag_entry; (void)bindings;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+int32_t eng_render_draw_sky(uint64_t swapchain, uint64_t pipeline,
+                            EngF32Slice frame, EngU64Slice textures,
+                            EngU64Slice samplers) {
+    (void)swapchain; (void)pipeline; (void)frame;
+    (void)textures; (void)samplers;
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
 }
 int32_t eng_render_end_pass(uint64_t swapchain) {
@@ -1273,6 +1300,18 @@ void eng_render_pipeline_destroy(uint64_t pipeline) {
         if (p->fb_flat_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_flat_mem, NULL);
         if (p->fb_sampler != VK_NULL_HANDLE) vkDestroySampler(dev, p->fb_sampler, NULL);
     }
+    if (p->is_sky) {
+        // M1-T9 sky pass: the uniform pool + the white/sampler
+        // fallbacks (descriptor sets belong to the pool — destroying it
+        // frees them; fb_flat is unused by this path).
+        if (p->sky_pool_map) vkUnmapMemory(dev, p->sky_pool_mem);
+        if (p->sky_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->sky_pool_mem, NULL);
+        if (p->sky_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->sky_pool, NULL);
+        if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
+        if (p->fb_white != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_white, NULL);
+        if (p->fb_white_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_white_mem, NULL);
+        if (p->fb_sampler != VK_NULL_HANDLE) vkDestroySampler(dev, p->fb_sampler, NULL);
+    }
     if (p->uniform_mapped) vkUnmapMemory(dev, p->uniform_mem);
     if (p->uniform_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->uniform_mem, NULL);
     if (p->uniform_buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->uniform_buf, NULL);
@@ -2223,6 +2262,568 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     return ENG_OK;
 }
 
+// --- M1-T9 sky pipeline + full-screen draws ---------------------------------------
+
+uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
+                                 EngStr vert_spv, EngStr frag_spv,
+                                 EngStr vert_entry, EngStr frag_entry,
+                                 EngI64Slice bindings) {
+    VkDevice dev = eng_vk_raw_device(device);
+    EngRenderPass* rp = eng_render_find_rp(render_pass);
+    if (!dev || !rp) {
+        eng__set_last_error("invalid device or render pass");
+        return 0;
+    }
+    if (!vert_spv.data || vert_spv.len <= 0 ||
+        !frag_spv.data || frag_spv.len <= 0) {
+        eng__set_last_error("empty SPIR-V stage");
+        return 0;
+    }
+    if (!vert_entry.data || vert_entry.len <= 0 ||
+        !frag_entry.data || frag_entry.len <= 0) {
+        eng__set_last_error("empty entry-point name");
+        return 0;
+    }
+    // Same flat (binding, kind, size) i64 triple spec as the mesh path.
+    int64_t binding_count = bindings.len / 3;
+    if (bindings.len % 3 != 0) {
+        eng__set_last_error("binding spec length is not a multiple of 3");
+        return 0;
+    }
+    if (binding_count < 1 || binding_count > ENG_RENDER_MAX_BINDINGS) {
+        eng__set_last_error("binding_count out of range");
+        return 0;
+    }
+    if (!bindings.data) {
+        eng__set_last_error("bindings null with nonzero binding_count");
+        return 0;
+    }
+
+    // Validation: exactly one uniform buffer (the sky block) + matching
+    // texture/sampler counts (draw_sky pairs the handle lists with them
+    // in binding order, like draw_mesh).
+    int n_ub = 0, n_tex = 0, n_samp = 0;
+    int32_t ub_binding = -1;
+    int64_t ub_size = 0;
+    int32_t b_binding[ENG_RENDER_MAX_BINDINGS];
+    int32_t b_kind[ENG_RENDER_MAX_BINDINGS];
+    int64_t b_size[ENG_RENDER_MAX_BINDINGS];
+    for (int32_t i = 0; i < binding_count; i++) {
+        b_binding[i] = (int32_t)bindings.data[3 * i];
+        b_kind[i] = (int32_t)bindings.data[3 * i + 1];
+        b_size[i] = bindings.data[3 * i + 2];
+        if (b_binding[i] < 0 || b_binding[i] >= ENG_RENDER_MAX_BINDINGS) {
+            eng__set_last_error("binding index out of range");
+            return 0;
+        }
+        if (b_kind[i] == ENG_RENDER_BIND_UNIFORM) {
+            if (b_size[i] <= 0 || (b_size[i] % 4) != 0) {
+                eng__set_last_error("uniform binding size must be a positive multiple of 4");
+                return 0;
+            }
+            if (n_ub >= 1) {
+                eng__set_last_error("sky pipeline takes exactly one uniform "
+                                    "buffer (the sky block)");
+                return 0;
+            }
+            ub_binding = b_binding[i];
+            ub_size = b_size[i];
+            n_ub++;
+        } else if (b_kind[i] == ENG_RENDER_BIND_TEXTURE) {
+            n_tex++;
+        } else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER) {
+            n_samp++;
+        } else {
+            eng__set_last_error("unknown binding kind");
+            return 0;
+        }
+    }
+    if (n_ub != 1) {
+        eng__set_last_error("sky pipeline needs exactly one uniform buffer");
+        return 0;
+    }
+    if (n_tex != n_samp) {
+        eng__set_last_error("texture and sampler binding counts differ");
+        return 0;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_PIPES; i++) {
+        if (!g_pipe[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("pipeline table full (ENG_RENDER_MAX_PIPES)");
+        return 0;
+    }
+    EngRenderPipeline* p = &g_pipe[slot];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    p->dev = dev;
+    p->is_sky = 1;
+    p->sky_binding = ub_binding;
+    p->sky_size = ub_size;
+    {
+        int ti = 0, si = 0;
+        for (int32_t i = 0; i < binding_count; i++) {
+            if (b_kind[i] == ENG_RENDER_BIND_TEXTURE)
+                p->tex_bind[ti++] = b_binding[i];
+            else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER)
+                p->samp_bind[si++] = b_binding[i];
+        }
+        p->n_tex = ti;
+        p->n_samp = si;
+    }
+
+    VkResult r = VK_SUCCESS;
+    VkShaderModule vert_mod = VK_NULL_HANDLE, frag_mod = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkBuffer sky_pool = VK_NULL_HANDLE;
+    VkDeviceMemory sky_pool_mem = VK_NULL_HANDLE;
+    void* sky_pool_map = NULL;
+
+    // Shader modules + entry points (the render_bindings *_ENTRY names).
+    {
+        VkShaderModuleCreateInfo ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ci.codeSize = (size_t)vert_spv.len;
+        ci.pCode = (const uint32_t*)vert_spv.data;
+        r = vkCreateShaderModule(dev, &ci, NULL, &vert_mod);
+    }
+    if (r == VK_SUCCESS) {
+        VkShaderModuleCreateInfo ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ci.codeSize = (size_t)frag_spv.len;
+        ci.pCode = (const uint32_t*)frag_spv.data;
+        r = vkCreateShaderModule(dev, &ci, NULL, &frag_mod);
+    }
+    if (r != VK_SUCCESS) {
+        if (vert_mod != VK_NULL_HANDLE) vkDestroyShaderModule(dev, vert_mod, NULL);
+        if (frag_mod != VK_NULL_HANDLE) vkDestroyShaderModule(dev, frag_mod, NULL);
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "vkCreateShaderModule: %s (SPIR-V corrupt or wrong stage?)",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+    char vert_name[64], frag_name[64];
+    if (vert_entry.len >= (int64_t)sizeof(vert_name) ||
+        frag_entry.len >= (int64_t)sizeof(frag_name)) {
+        vkDestroyShaderModule(dev, vert_mod, NULL);
+        vkDestroyShaderModule(dev, frag_mod, NULL);
+        eng__set_last_error("entry-point name too long");
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+    memcpy(vert_name, vert_entry.data, (size_t)vert_entry.len);
+    vert_name[vert_entry.len] = '\0';
+    memcpy(frag_name, frag_entry.data, (size_t)frag_entry.len);
+    frag_name[frag_entry.len] = '\0';
+
+    VkPipelineShaderStageCreateInfo stages[2] = {{0}, {0}};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vert_mod;
+    stages[0].pName = vert_name;
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = frag_mod;
+    stages[1].pName = frag_name;
+
+    // Descriptor set layout: one binding per spec entry, declared for
+    // both stages (the mesh path's safe-direction convention).
+    {
+        VkDescriptorSetLayoutBinding slbs[ENG_RENDER_MAX_BINDINGS];
+        memset(slbs, 0, sizeof(slbs));
+        for (int32_t i = 0; i < binding_count; i++) {
+            slbs[i].binding = (uint32_t)b_binding[i];
+            slbs[i].descriptorType =
+                b_kind[i] == ENG_RENDER_BIND_UNIFORM
+                    ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                : b_kind[i] == ENG_RENDER_BIND_TEXTURE
+                    ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                    : VK_DESCRIPTOR_TYPE_SAMPLER;
+            slbs[i].descriptorCount = 1;
+            slbs[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT
+                               | VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo slci;
+        memset(&slci, 0, sizeof(slci));
+        slci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        slci.bindingCount = (uint32_t)binding_count;
+        slci.pBindings = slbs;
+        r = vkCreateDescriptorSetLayout(dev, &slci, NULL, &set_layout);
+    }
+
+    // Pipeline layout: set 0 only (the sky pass has no push constants).
+    if (r == VK_SUCCESS) {
+        VkPipelineLayoutCreateInfo plci;
+        memset(&plci, 0, sizeof(plci));
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &set_layout;
+        r = vkCreatePipelineLayout(dev, &plci, NULL, &layout);
+    }
+
+    // Descriptor pool: one set per frames-in-flight slot (the sky is one
+    // draw per frame — no per-draw cursor; sets[] holds them).
+    const int32_t total_sets = ENG_VK_FRAMES_IN_FLIGHT;
+    if (r == VK_SUCCESS) {
+        VkDescriptorPoolSize dps[3];
+        int nd = 0;
+        dps[nd].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        dps[nd].descriptorCount = (uint32_t)total_sets;
+        nd++;
+        if (n_tex > 0) {
+            dps[nd].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            dps[nd].descriptorCount = (uint32_t)(n_tex * total_sets);
+            nd++;
+        }
+        if (n_samp > 0) {
+            dps[nd].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+            dps[nd].descriptorCount = (uint32_t)(n_samp * total_sets);
+            nd++;
+        }
+        VkDescriptorPoolCreateInfo dpci;
+        memset(&dpci, 0, sizeof(dpci));
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = (uint32_t)total_sets;
+        dpci.poolSizeCount = (uint32_t)nd;
+        dpci.pPoolSizes = dps;
+        r = vkCreateDescriptorPool(dev, &dpci, NULL, &pool);
+    }
+    if (r == VK_SUCCESS) {
+        VkDescriptorSetLayout layouts[ENG_VK_FRAMES_IN_FLIGHT];
+        for (int32_t i = 0; i < total_sets; i++) {
+            layouts[i] = set_layout;
+        }
+        VkDescriptorSetAllocateInfo dsai;
+        memset(&dsai, 0, sizeof(dsai));
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = pool;
+        dsai.descriptorSetCount = (uint32_t)total_sets;
+        dsai.pSetLayouts = layouts;
+        r = vkAllocateDescriptorSets(dev, &dsai, p->sets);
+    }
+
+    // Uniform-buffer pool: SLOTS x sky_slice host-visible slices (the
+    // stride is padded to minUniformBufferOffsetAlignment like the mesh
+    // pools, so every slot offset is aligned).
+    int64_t ubo_align = eng_render_ubo_align(device);
+    int64_t sky_slice = eng_render_align_up(ub_size, ubo_align);
+    int64_t sky_pool_size = (int64_t)ENG_VK_FRAMES_IN_FLIGHT * sky_slice;
+    if (r == VK_SUCCESS) {
+        VkBufferCreateInfo bci;
+        memset(&bci, 0, sizeof(bci));
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = (VkDeviceSize)sky_pool_size;
+        bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        r = vkCreateBuffer(dev, &bci, NULL, &sky_pool);
+    }
+    if (r == VK_SUCCESS) {
+        r = eng_render_alloc_uniform_mem(device, dev, sky_pool,
+                                         sky_pool_size,
+                                         &sky_pool_mem, &sky_pool_map);
+    }
+
+    // Fallbacks (ADR-06): white sRGB 1x1 for empty texture slots + the
+    // default linear clamp sampler for empty sampler slots.
+    if (r == VK_SUCCESS) {
+        static const uint8_t white[4] = { 255, 255, 255, 255 };
+        r = eng_render_make_fallback(device, dev, VK_FORMAT_R8G8B8A8_SRGB,
+                                     white, &p->fb_white, &p->fb_white_mem,
+                                     &p->fb_white_view);
+    }
+    if (r == VK_SUCCESS) {
+        VkSamplerCreateInfo sci;
+        memset(&sci, 0, sizeof(sci));
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+        sci.minLod = 0.0f;
+        sci.maxLod = 1.0f;
+        r = vkCreateSampler(dev, &sci, NULL, &p->fb_sampler);
+    }
+
+    // Initial per-slot descriptor writes: UBO -> the slot's slice,
+    // textures -> the white fallback, samplers -> the default sampler.
+    // draw_sky rewrites the image/sampler entries per draw (the UBO
+    // entry is static — the slice contents are what change).
+    if (r == VK_SUCCESS) {
+        VkWriteDescriptorSet writes[1 + 2 * ENG_RENDER_MAX_BINDINGS];
+        memset(writes, 0, sizeof(writes));
+        VkDescriptorBufferInfo bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.buffer = sky_pool;
+        bi.range = (VkDeviceSize)ub_size;
+        VkDescriptorImageInfo ti;
+        memset(&ti, 0, sizeof(ti));
+        ti.imageView = p->fb_white_view;
+        ti.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkDescriptorImageInfo si;
+        memset(&si, 0, sizeof(si));
+        si.sampler = p->fb_sampler;
+        for (int32_t s = 0; s < total_sets; s++) {
+            int nw = 0;
+            bi.offset = (VkDeviceSize)s * (VkDeviceSize)sky_slice;
+            writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[nw].dstSet = p->sets[s];
+            writes[nw].dstBinding = (uint32_t)ub_binding;
+            writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            writes[nw].descriptorCount = 1;
+            writes[nw].pBufferInfo = &bi;
+            nw++;
+            for (int32_t i = 0; i < p->n_tex; i++) {
+                writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[nw].dstSet = p->sets[s];
+                writes[nw].dstBinding = (uint32_t)p->tex_bind[i];
+                writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                writes[nw].descriptorCount = 1;
+                writes[nw].pImageInfo = &ti;
+                nw++;
+            }
+            for (int32_t i = 0; i < p->n_samp; i++) {
+                writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[nw].dstSet = p->sets[s];
+                writes[nw].dstBinding = (uint32_t)p->samp_bind[i];
+                writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+                writes[nw].descriptorCount = 1;
+                writes[nw].pImageInfo = &si;
+                nw++;
+            }
+            vkUpdateDescriptorSets(dev, (uint32_t)nw, &writes[0], 0, NULL);
+        }
+    }
+
+    // Pipeline state: the triangle pass's fixed state (fill, no cull,
+    // dynamic viewport/scissor, no blend, no vertex input) with depth
+    // test + write pinned OFF regardless of the render pass's depth
+    // attachment — the sky is the background (R-SKY-1: depth-write off;
+    // the 99_skybox golden pins that the depth buffer survives it).
+    VkPipelineVertexInputStateCreateInfo vi = {0};
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo ia = {0};
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp = {0};
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs = {0};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE; // winding-agnostic (M0-T9 convention)
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms = {0};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState blend_att = {0};
+    blend_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+                             | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbstate = {0};
+    cbstate.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbstate.attachmentCount = 1;
+    cbstate.pAttachments = &blend_att;
+    VkPipelineDepthStencilStateCreateInfo ds = {0};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_FALSE;  // background: always drawn
+    ds.depthWriteEnable = VK_FALSE; // R-SKY-1: the depth buffer survives
+    VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT,
+                                    VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn = {0};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dyn_states;
+
+    VkGraphicsPipelineCreateInfo pci;
+    memset(&pci, 0, sizeof(pci));
+    pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pci.stageCount = 2;
+    pci.pStages = stages;
+    pci.pVertexInputState = &vi;
+    pci.pInputAssemblyState = &ia;
+    pci.pViewportState = &vp;
+    pci.pRasterizationState = &rs;
+    pci.pMultisampleState = &ms;
+    pci.pColorBlendState = &cbstate;
+    pci.pDepthStencilState = &ds;
+    pci.pDynamicState = &dyn;
+    pci.layout = layout;
+    pci.renderPass = rp->rp;
+    pci.subpass = 0;
+    r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pci, NULL, &p->pipe);
+    vkDestroyShaderModule(dev, vert_mod, NULL);
+    vkDestroyShaderModule(dev, frag_mod, NULL);
+    if (r != VK_SUCCESS) {
+        if (sky_pool_map) vkUnmapMemory(dev, sky_pool_mem);
+        if (sky_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, sky_pool_mem, NULL);
+        if (sky_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, sky_pool, NULL);
+        if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
+        if (p->fb_white != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_white, NULL);
+        if (p->fb_white_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_white_mem, NULL);
+        if (p->fb_sampler != VK_NULL_HANDLE) vkDestroySampler(dev, p->fb_sampler, NULL);
+        if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, pool, NULL);
+        if (layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, layout, NULL);
+        if (set_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(dev, set_layout, NULL);
+        }
+        char msg[160];
+        snprintf(msg, sizeof(msg), "sky pipeline create: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+
+    p->layout = layout;
+    p->set_layout = set_layout;
+    p->pool = pool;
+    p->sky_pool = sky_pool;
+    p->sky_pool_mem = sky_pool_mem;
+    p->sky_pool_map = sky_pool_map;
+    p->sky_slice = sky_slice;
+    return (uint64_t)(slot + 1);
+}
+
+int32_t eng_render_draw_sky(uint64_t swapchain, uint64_t pipeline,
+                            EngF32Slice frame, EngU64Slice textures,
+                            EngU64Slice samplers) {
+    const char* why = NULL;
+    VkCommandBuffer cb = eng_render_frame_cb(swapchain, &why);
+    EngRenderPipeline* p = eng_render_find_pipe(pipeline);
+    if (!cb || !p) {
+        eng__set_last_error(!cb ? why : "invalid pipeline handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (!p->is_sky) {
+        eng__set_last_error("pipeline is not a sky pipeline "
+                            "(eng_render_pipeline_sky)");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (!frame.data || frame.len * 4 != p->sky_size) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "sky floats %lld != block size %lld bytes",
+                 (long long)(frame.data ? frame.len : 0),
+                 (long long)p->sky_size);
+        eng__set_last_error(msg);
+        return ENG_ERR_BAD_ARG;
+    }
+    if (textures.len != p->n_tex || samplers.len != p->n_samp) {
+        eng__set_last_error("texture/sampler handle list size != binding count");
+        return ENG_ERR_BAD_ARG;
+    }
+    // The frame slot this draw's set + uniform slice live on (issue
+    // #1 P1): the frame window is open (cb checked above), but query it
+    // explicitly — the slot indexes every per-frame resource below.
+    int32_t slot = eng_vk_raw_frame_slot(swapchain);
+    if (slot < 0 || slot >= ENG_VK_FRAMES_IN_FLIGHT) {
+        eng__set_last_error("draw_sky outside the frame window");
+        return ENG_ERR_BAD_ARG;
+    }
+
+    // Resolve texture views + samplers (0 = the pipeline fallbacks),
+    // exactly like draw_mesh.
+    VkDescriptorImageInfo tinfo[ENG_RENDER_MAX_BINDINGS];
+    VkDescriptorImageInfo sinfo[ENG_RENDER_MAX_BINDINGS];
+    memset(tinfo, 0, sizeof(tinfo));
+    memset(sinfo, 0, sizeof(sinfo));
+    for (int32_t i = 0; i < p->n_tex; i++) {
+        uint64_t h = textures.data[i];
+        if (h == 0) {
+            tinfo[i].imageView = p->fb_white_view;
+        } else {
+            EngRenderTexture* t = eng_render_find_tex(h);
+            if (!t) {
+                eng__set_last_error("invalid texture handle in draw list");
+                return ENG_ERR_BAD_ARG;
+            }
+            if (t->pending) {
+                eng__set_last_error("texture upload not waited "
+                                    "(eng_render_texture_wait)");
+                return ENG_ERR_BAD_ARG;
+            }
+            tinfo[i].imageView = t->view;
+        }
+        tinfo[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    for (int32_t i = 0; i < p->n_samp; i++) {
+        uint64_t h = samplers.data[i];
+        if (h == 0) {
+            sinfo[i].sampler = p->fb_sampler;
+        } else {
+            EngRenderSampler* s = eng_render_find_samp(h);
+            if (!s) {
+                eng__set_last_error("invalid sampler handle in draw list");
+                return ENG_ERR_BAD_ARG;
+            }
+            sinfo[i].sampler = s->s;
+        }
+    }
+
+    // Write this slot's uniform slice + descriptor set (the UBO entry
+    // is rewritten too — idempotent, and it keeps the write list one
+    // block). Host-side before end_frame's submit, into the frame
+    // slot's own state (issue #1 P1): an in-flight frame's slot is
+    // never touched, and this slot comes back around only after
+    // eng_vk's begin_frame waited its fence.
+    memcpy((char*)p->sky_pool_map + (size_t)slot * (size_t)p->sky_slice,
+           frame.data, (size_t)p->sky_size);
+    VkWriteDescriptorSet writes[1 + 2 * ENG_RENDER_MAX_BINDINGS];
+    memset(writes, 0, sizeof(writes));
+    int nw = 0;
+    VkDescriptorBufferInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.buffer = p->sky_pool;
+    bi.offset = (VkDeviceSize)slot * (VkDeviceSize)p->sky_slice;
+    bi.range = (VkDeviceSize)p->sky_size;
+    writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[nw].dstSet = p->sets[slot];
+    writes[nw].dstBinding = (uint32_t)p->sky_binding;
+    writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[nw].descriptorCount = 1;
+    writes[nw].pBufferInfo = &bi;
+    nw++;
+    for (int32_t i = 0; i < p->n_tex; i++) {
+        writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[nw].dstSet = p->sets[slot];
+        writes[nw].dstBinding = (uint32_t)p->tex_bind[i];
+        writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[nw].descriptorCount = 1;
+        writes[nw].pImageInfo = &tinfo[i];
+        nw++;
+    }
+    for (int32_t i = 0; i < p->n_samp; i++) {
+        writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[nw].dstSet = p->sets[slot];
+        writes[nw].dstBinding = (uint32_t)p->samp_bind[i];
+        writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        writes[nw].descriptorCount = 1;
+        writes[nw].pImageInfo = &sinfo[i];
+        nw++;
+    }
+    vkUpdateDescriptorSets(p->dev, (uint32_t)nw, &writes[0], 0, NULL);
+
+    // Record the draw: bind pipeline + the slot's set, full-screen
+    // triangle (the pass expands SV_VulkanVertexID — no vertex buffers).
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout,
+                            0, 1, &p->sets[slot], 0, NULL);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    return ENG_OK;
+}
+
 // --- frame recording --------------------------------------------------------------
 
 int32_t eng_render_begin_pass(uint64_t swapchain, uint64_t render_pass,
@@ -2296,6 +2897,11 @@ int32_t eng_render_bind_pipeline(uint64_t swapchain, uint64_t pipeline) {
         eng__set_last_error(!cb ? why : "invalid pipeline handle");
         return ENG_ERR_BAD_ARG;
     }
+    if (p->is_sky) {
+        eng__set_last_error("sky pipeline: use eng_render_draw_sky "
+                            "(it binds + draws in one call)");
+        return ENG_ERR_BAD_ARG;
+    }
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
     if (p->sets[0] != VK_NULL_HANDLE) {
         // Per-frames-in-flight set (issue #1 P1): the frame window is
@@ -2318,6 +2924,11 @@ int64_t eng_render_bind_uniform(uint64_t swapchain, uint64_t pipeline,
     EngRenderPipeline* p = eng_render_find_pipe(pipeline);
     if (!p) {
         eng__set_last_error("invalid pipeline handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (p->is_sky) {
+        eng__set_last_error("sky pipeline: use eng_render_draw_sky "
+                            "(it writes the block + draws in one call)");
         return ENG_ERR_BAD_ARG;
     }
     if (slot < 0) {

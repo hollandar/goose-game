@@ -408,17 +408,19 @@ fn main() {
                               0.0, 1.0,
                               0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                               1.0, 1.0, 0.0, 0.0];
-    // Frame (render_bindings' reflected 176-byte std140 layout):
+    // Frame (render_bindings' reflected 192-byte std140 layout):
     // view@0..15, proj@16..31, light_dir@32 (byte 128), light_color@36
-    // (byte 144), cam_pos@40 (byte 160) — each vec3 occupies its own
-    // 16-byte slot; the block pads to 44 floats.
+    // (byte 144), cam_pos@40 (byte 160), fog@44 (byte 176 — M1-T9's
+    // float4) — each vec3 occupies its own 16-byte slot; the block pads
+    // to 48 floats. Fog stays zero here (density 0 = the exact no-op,
+    // so the goldens are the pre-fog ones).
     let eye = vec3<f64> { 0.0, 0.0, 3.0 };
     // mat's names come into scope via `import mat`; column-major, RH,
     // ZO-depth — the Vulkan/Slang convention.
     let view = look_at(eye, vec3<f64> { 0.0, 0.0, 0.0 },
                        vec3<f64> { 0.0, 1.0, 0.0 });
     let proj = perspective(FOV, (W as f64) / H, 0.1, 100.0);
-    var frame: f32[44] = [0.0; 44];
+    var frame: f32[48] = [0.0; 48];
     let vf = mat4_f32(view);
     let pf = mat4_f32(proj);
     var k: i64 = 0;

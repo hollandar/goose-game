@@ -131,6 +131,18 @@ PASSES = [
             },
         },
     },
+    {
+        "name": "skybox",
+        # M1-T9: the skybox background pass (R-SKY-1/2). Full-screen
+        # triangle, depth test + write off (eng_render_pipeline_sky),
+        # equirect + cubemap sample paths (the cubemap texture import
+        # itself arrives with M1-T10).
+        "source": "shaders/passes/skybox.slang",
+        "variants": {
+            "default": {"stages": {"vertex": "vertMain",
+                                   "fragment": "fragMain"}},
+        },
+    },
 ]
 
 

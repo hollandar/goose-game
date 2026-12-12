@@ -421,6 +421,35 @@ Milestone overview:
 - **Test:** Readback: zenith/nadir pixels match expected gradient of
   fixture HDR within tolerance; depth buffer unchanged by sky (unit on
   depth attachment); fog darkens distant geometry (golden pair).
+- **State (2026-12-13 — done, lavapipe host):** `skybox.slang` renders a
+  screen-covering triangle (SV_VulkanVertexID; clip z = near so an
+  accidental depth write stays observable) and reconstructs the view
+  ray by unprojecting the FAR plane through the reflected inv(proj·view)
+  minus cam_pos (a w = 0 trick would be degenerate for perspective —
+  documented in the shader header). Equirect convention pinned
+  (u = atan2(z,x)/2π + ½, v = acos(y)/π, row 0 = zenith; REPEAT u /
+  CLAMP v); the cubemap path is declared + reflected but samples the
+  (unbound, handle-0) cubemap slot until M1-T10's import. C side:
+  `eng_render_pipeline_sky` + `eng_render_draw_sky` (depth test/write
+  pinned off, one UBO + per-frame descriptor sets, white/clamp
+  fallbacks at handle 0, bind guards reject sky pipelines). `sky.goose`
+  holds the Environment/Fog singletons + the block packers reading the
+  reflected tables. Fog: `float4` in mesh_pbr's frame block
+  (rgb linear color, w density; density 0 = exact identity),
+  `exp(-density·t)` transmittance lerp at fragMain's end (emissive
+  fogs — documented). Test `test/unit/99_skybox` (lavapipe): three
+  frames — sky-only vs the CPU bilinear twin of the
+  `test/fixtures/sky_equirect.png` fixture (every pixel; orientation
+  anchors pin the v convention through the engine's row-0↔ndc.−1 NDC
+  layout), sky + two screen-disjoint quads vs closed-form plane-hit +
+  GGX reference (proves the sky never occludes geometry — the
+  depth-write-off regression), and the fog golden pair (far quad moves
+  toward the fog color > 2× the near quad's, directionally).
+  97_pbr_sphere's frame block grew 176 → 192 B (fog field; goldens
+  unchanged at density 0). Suite 18/18 green. Notes: fixture is RGBA8
+  (HDR/sRGB sky path arrives with M1-T10); the engine accepts the
+  [0,1] half-depth range mat.goose's perspective produces (near → 0,
+  far → 1) — irrelevant for the sky, consistent for mesh depth.
 
 #### M1-T10 · IBL (shipped prefiltered env)
 - **Deps:** M1-T9 · **Covers:** R-REN-4, R-SKY-1 (matching)
