@@ -131,12 +131,17 @@ fn init(validation: bool, device_pref: const u8[:]) -> VkDevice {
     return d;
 }
 
-/// Release a VkDevice (device first, then instance). Safe on a failed
-/// device (handle == 0): no-op. Call once after the frame loop ends.
+/// Release a VkDevice (staging ring, then device, then instance). Safe on
+/// a failed device (handle == 0): no-op. Call once after the frame loop
+/// ends. The staging ring goes first: its slots are process-wide static
+/// state with no per-slot destroy API, so they must die with the device
+/// (validation sees live children at vkDestroyDevice otherwise, and a
+/// later device recreate would reuse stale handles).
 /// Example:
 ///     render::shutdown(d);
 fn shutdown(d: VkDevice&) {
     if d.handle != 0 {
+        eng_render_staging_destroy(d.handle);
         eng_vk_device_destroy(d.handle);
         d.handle = 0;
     }
@@ -466,6 +471,7 @@ const BIND_TEXTURE: i64 = 1;
 const BIND_SAMPLER: i64 = 2;
 
 extern fn eng_render_render_pass_create(device: u64, color_format: i32, depth_format: i32) -> u64 = "eng_render_render_pass_create";
+extern fn eng_render_staging_destroy(device: u64) = "eng_render_staging_destroy";
 extern fn eng_render_render_pass_destroy(render_pass: u64) = "eng_render_render_pass_destroy";
 extern fn eng_render_pipeline_create(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], uniform_size: i64) -> u64 = "eng_render_pipeline_create";
 extern fn eng_render_pipeline_destroy(pipeline: u64) = "eng_render_pipeline_destroy";

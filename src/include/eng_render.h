@@ -247,6 +247,15 @@ void eng_render_texture_destroy(uint64_t texture);
 // unload tests — M1-T4).
 int32_t eng_render_texture_live_count(void);
 
+// Tear down the staging ring for `device` — render::shutdown's last
+// step, before eng_vk_device_destroy. Waits pending upload fences,
+// then destroys each used slot's buffer/memory/pool/fence and resets
+// the ring. The ring is process-wide static state with no per-slot
+// destroy API; without this its objects outlive the device (validation
+// sees live children at vkDestroyDevice, and a later device recreate
+// would reuse stale handles). Invalid device handle: no-op.
+void eng_render_staging_destroy(uint64_t device);
+
 // --- Meshes (M1-T5, R-ASSET-3/5, ADR-04) ---------------------------------------
 //
 // GPU mesh import: per-primitive vertex + index buffers uploaded through

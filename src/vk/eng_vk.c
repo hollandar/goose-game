@@ -1199,6 +1199,13 @@ void eng_vk_swapchain_destroy(uint64_t swapchain) {
 #ifdef ENGINE_HAS_VULKAN
     EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
     if (!vsc) return; // invalid/double-destroy: safe no-op
+    // Everything in flight first: the frame fences below only cover the
+    // command submits, but end_frame's PRESENT is a separate queue
+    // submission that waits on present_sem — an async present can still
+    // reference the semaphores (and the swapchain's images) after its
+    // fence signals (VUID-vkDestroySemaphore-semaphore-05149). WaitIdle
+    // covers all queues including the presents; recreate() does the same.
+    vkDeviceWaitIdle(vsc->dev);
     if (vsc->sc != VK_NULL_HANDLE) {
         vkDestroySwapchainKHR(vsc->dev, vsc->sc, NULL);
     }

@@ -409,6 +409,7 @@ int32_t eng_render_sampler_aniso_max(uint64_t device) {
     return 0;
 }
 void eng_render_sampler_destroy(uint64_t sampler) { (void)sampler; }
+void eng_render_staging_destroy(uint64_t device) { (void)device; }
 
 #else // ENGINE_HAS_VULKAN
 
@@ -680,6 +681,7 @@ uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
         ii.format = (VkFormat)rp->depth_format;
         ii.tiling = VK_IMAGE_TILING_OPTIMAL;
         ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
         ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkResult r = vkCreateImage(dev, &ii, NULL, &depth_img);
@@ -1318,6 +1320,7 @@ static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
     ii.format = format;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     r = vkCreateImage(dev, &ii, NULL, &img);
@@ -2723,6 +2726,10 @@ static VkResult eng_render_stage_ensure(int32_t slot, uint64_t device,
         memset(&ci, 0, sizeof(ci));
         ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         ci.queueFamilyIndex = (uint32_t)fam;
+        // RESET_COMMAND_BUFFER_BIT: the upload path resets the slot's
+        // buffer before re-recording (vkResetCommandBuffer is invalid —
+        // UB — without it; same pattern as eng_vk's frame pool).
+        ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         r = vkCreateCommandPool(dev, &ci, NULL, &s->pool);
         if (r != VK_SUCCESS) {
             vkUnmapMemory(dev, mem);
@@ -2807,6 +2814,42 @@ static EngRenderStaging* eng_render_stage_acquire(uint64_t device,
 #pragma warning(pop)
 #endif
 
+// Tear down the staging ring for `device` — render::shutdown's last step
+// before eng_vk_device_destroy. The ring is process-wide static state
+// with no per-slot destroy API (the slots' pool/cb/fence/buffer/memory
+// would otherwise outlive the device: vkDestroyDevice sees live children
+// — validation OBJ ERROR — and a later device recreate would reuse stale
+// handles). Pending uploads are waited first so their fences are safe to
+// destroy. Invalid device handle: no-op (nothing of ours can exist).
+void eng_render_staging_destroy(uint64_t device) {
+    VkDevice dev = eng_vk_raw_device(device);
+    if (!dev) return;
+    for (int32_t i = 0; i < ENG_RENDER_STAGING_SLOTS; i++) {
+        EngRenderStaging* s = &g_stage[i];
+        if (!s->used) continue;
+        if (s->pending && s->fence != VK_NULL_HANDLE) {
+            vkWaitForFences(dev, 1, &s->fence, VK_TRUE, UINT64_MAX);
+        }
+        if (s->fence != VK_NULL_HANDLE) vkDestroyFence(dev, s->fence, NULL);
+        if (s->pool != VK_NULL_HANDLE) vkDestroyCommandPool(dev, s->pool, NULL);
+        if (s->mapped != NULL) vkUnmapMemory(dev, s->mem);
+        if (s->buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, s->buf, NULL);
+        if (s->mem != VK_NULL_HANDLE) vkFreeMemory(dev, s->mem, NULL);
+        s->used = 0;
+        s->pending = 0;
+        s->tex = 0;
+        s->mesh = 0;
+        s->buf = VK_NULL_HANDLE;
+        s->mem = VK_NULL_HANDLE;
+        s->mapped = NULL;
+        s->cap = 0;
+        s->pool = VK_NULL_HANDLE;
+        s->cb = VK_NULL_HANDLE;
+        s->fence = VK_NULL_HANDLE;
+    }
+    g_stage_cursor = 0;
+}
+
 uint64_t eng_render_texture_create(uint64_t device, int32_t width,
                                    int32_t height, int32_t srgb,
                                    int32_t mip_levels, EngU8Slice chain) {
@@ -2879,6 +2922,7 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
         ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                  | VK_IMAGE_USAGE_TRANSFER_DST_BIT
                  | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
         ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkResult r = vkCreateImage(dev, &ii, NULL, &img);
