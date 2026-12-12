@@ -40,8 +40,15 @@ void eng_render_render_pass_destroy(uint64_t render_pass);
 // are whole SPIR-V modules (word-aligned, as slangc emits them);
 // uniform_size is the reflected size of the set-0/binding-0 uniform
 // buffer (render_bindings.goose), 0 = no uniform buffer. Dynamic
-// viewport + scissor (set per pass by eng_render_begin_pass); no depth
-// state when depth_format is 0; no vertex input (SV_VertexID passes).
+// viewport + scissor (set per pass by eng_render_begin_pass); depth test
+// + write (LESS) when the render pass has a depth_format, none when it
+// is 0 (issue #1 P1); no vertex input (SV_VertexID passes).
+//
+// The pipeline's uniform buffer + descriptor set are per-frames-in-flight
+// (issue #1 P1): each eng_vk frame slot gets its own alignment-padded
+// slice + descriptor set, selected by eng_render_bind_pipeline /
+// eng_render_bind_uniform via the swapchain's current frame slot, so a
+// frame's CPU-side writes never touch an in-flight frame's state.
 uint64_t eng_render_pipeline_create(uint64_t device, uint64_t render_pass,
                                     EngStr vert_spv, EngStr frag_spv,
                                     int64_t uniform_size);
@@ -74,8 +81,11 @@ void eng_render_pipeline_destroy(uint64_t pipeline);
 // Per-frame draw sets per mesh pipeline: each draw gets its own set +
 // uniform-buffer slice (draws of different materials in one frame do
 // not clobber each other); eng_render_pipeline_new_frame resets the
-// cursor. A frame exceeding the budget fails the draw with a clear
-// error rather than wrapping onto in-flight sets.
+// cursor. Per frames-in-flight slot (issue #1 P1): the budget is
+// ENG_RENDER_MAX_DRAW_SETS per slot, and a slot's state is only reused
+// after eng_vk's begin_frame waited its fence. A frame exceeding the
+// budget fails the draw with a clear error rather than wrapping onto
+// in-flight sets.
 #define ENG_RENDER_MAX_DRAW_SETS 32
 
 // Create a mesh pipeline. The binding spec is a flat (binding, kind,
@@ -98,8 +108,11 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
                                   int64_t push_size, int32_t vertex_input,
                                   int32_t normal_binding);
 
-// Reset the per-frame draw-set cursor (call once per frame, before that
-// frame's draws on this pipeline).
+// Reset the per-frame draw-set cursors — one per frames-in-flight slot,
+// all of them (call once per frame, before that frame's draws on this
+// pipeline). The slot being recorded had its cursor consumed by the
+// previous use of that slot, whose frame eng_vk's begin_frame has since
+// waited for (issue #1 P1).
 void eng_render_pipeline_new_frame(uint64_t pipeline);
 
 // One indexed draw. Records into the frame command buffer: writes the
@@ -125,6 +138,9 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                              EngU64Slice samplers, EngF32Slice world);
 
 // Framebuffer: render pass + a swapchain image (by index) + extent.
+// When the render pass has a depth_format, the framebuffer also owns a
+// depth attachment (image + view) for it, sized to the extent and
+// destroyed with it (issue #1 P1).
 uint64_t eng_render_framebuffer_create(uint64_t device,
                                        uint64_t render_pass,
                                        uint64_t swapchain, int32_t image_index,
@@ -305,8 +321,9 @@ void eng_render_sampler_destroy(uint64_t sampler);
 // ENG_ERR_VK_CALL + eng_last_error (Vulkan result strings).
 
 // Begin a render pass on the framebuffer, clearing the color attachment
-// to (clear_r, clear_g, clear_b, clear_a), and set the dynamic viewport +
-// scissor to (x, y, width, height).
+// to (clear_r, clear_g, clear_b, clear_a) — and depth to 1.0 when the
+// render pass has a depth attachment (issue #1 P1) — and set the dynamic
+// viewport + scissor to (x, y, width, height).
 int32_t eng_render_begin_pass(uint64_t swapchain, uint64_t render_pass,
                               uint64_t framebuffer, int32_t x, int32_t y,
                               uint32_t width, uint32_t height,
@@ -317,9 +334,13 @@ int32_t eng_render_begin_pass(uint64_t swapchain, uint64_t render_pass,
 int32_t eng_render_bind_pipeline(uint64_t swapchain, uint64_t pipeline);
 
 // Copy uniform data (layout per the reflection tables) into the
-// pipeline's uniform buffer; `data.len` is in floats. Call before the
-// draws that use it. Returns the number of floats copied (a short copy
-// sets eng_last_error).
+// pipeline's uniform buffer slice for the current frames-in-flight slot
+// (issue #1 P1: matches the descriptor set bind_pipeline binds); `data.len`
+// is in floats. Must be called inside the frame window — outside it
+// there is no slot to write, and ENG_ERR_BAD_ARG is returned (a stale
+// guess could clobber an in-flight frame). Call before the draws that
+// use it. Returns the number of floats copied (a short copy sets
+// eng_last_error).
 int64_t eng_render_bind_uniform(uint64_t swapchain, uint64_t pipeline,
                                 EngF32Slice data);
 

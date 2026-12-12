@@ -15,9 +15,29 @@
 //   * Render passes are present-ready (finalLayout PRESENT_SRC_KHR);
 //     readback copies need their own barrier (test_render.c shows it).
 //   * No vertex input state beyond an empty one (SV_VertexID passes);
-//     dynamic viewport/scissor; no depth state when depth_format == 0.
+//     dynamic viewport/scissor; depth state (test + write, LESS) when
+//     the render pass has a depth_format (issue #1 P1), none otherwise.
+//
+// Issue #1 (PBR review) remediation, M1-T7-R:
+//   * Uniform buffers + descriptor sets are per-frames-in-flight (the
+//     swapchain's frame slot via eng_vk_raw_frame_slot): a frame's CPU-
+//     side uniform writes and descriptor updates never touch the sets
+//     another in-flight frame is still using; eng_vk's begin_frame waits
+//     the slot's fence before reselecting it, which is the reuse gate.
+//   * Uniform slices are padded to minUniformBufferOffsetAlignment
+//     (raw size strides are invalid on devices requiring more).
+//   * Framebuffers own their depth attachment when the render pass has
+//     one; begin_pass clears depth to 1.0 alongside the color clear.
 //
 // Main-thread only (engine.build sidecar), like every shim here.
+
+// MSVC: the ENG_DBG_* getenv gates below trip C4996 (getenv ->
+// _dupenv_s) under /W4 /WX; this TU opts out of the CRT deprecation
+// warnings (the gates are debug-only and stay).
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include "eng_render.h"
 
 #include "eng_vk.h" // error codes (ENG_ERR_NO_VULKAN/... — the no-loader stubs below use them)
@@ -65,6 +85,12 @@ typedef struct EngRenderFramebuffer {
     VkImageView view; // attachment view: must outlive the framebuffer
     VkDevice dev;     // owning device (destroy ordering)
     VkRenderPass rp;
+    // Depth attachment (issue #1 P1): owned by the framebuffer when the
+    // render pass has a depth_format — image + memory + view, all torn
+    // down with it. VK_NULL_HANDLE for color-only passes.
+    VkImage depth_img;
+    VkDeviceMemory depth_mem;
+    VkImageView depth_view;
 #endif
 } EngRenderFramebuffer;
 
@@ -75,35 +101,45 @@ typedef struct EngRenderPipeline {
     VkPipelineLayout layout;
     VkDescriptorSetLayout set_layout; // VK_NULL_HANDLE when uniform_size == 0
     VkDescriptorPool pool;
-    VkDescriptorSet set;
-    VkBuffer uniform_buf;
+    // Per-frames-in-flight descriptor sets + uniform slices (issue #1
+    // P1): the triangle pass uses one set per slot (bind_pipeline /
+    // bind_uniform pick it via eng_vk_raw_frame_slot), the mesh pass one
+    // set per (slot, draw). A slot's state is reused only after
+    // eng_vk's begin_frame waited its fence.
+    VkDescriptorSet sets[ENG_VK_FRAMES_IN_FLIGHT];
+    VkBuffer uniform_buf;     // ENG_VK_FRAMES_IN_FLIGHT x uniform_slice
     VkDeviceMemory uniform_mem;
-    void* uniform_mapped;  // persistent CPU mapping (uniform writes)
-    int64_t uniform_size;
-    VkDevice dev;          // owning device (destroy order)
+    void* uniform_mapped;     // persistent CPU mapping (uniform writes)
+    int64_t uniform_size;     // payload bytes (shader block size)
+    int64_t uniform_slice;    // per-slot stride, alignment-padded
+    VkDevice dev;             // owning device (destroy order)
 
     // M1-T7 mesh pass (eng_render_pipeline_mesh): per-draw descriptor
     // sets over two uniform-buffer pools (material + frame slices at
-    // the set cursor's offset), fallback textures + sampler, push-
+    // the (slot, cursor) offset), fallback textures + sampler, push-
     // constant range, engine mesh vertex input.
     int32_t is_mesh;
     int32_t mat_binding;      // first uniform binding (per-draw material)
     int32_t frame_binding;    // second uniform binding (per-frame frame)
-    int64_t mat_size, frame_size;
+    int64_t mat_size, frame_size;   // payload bytes
+    int64_t mat_slice, frame_slice; // per-draw strides, alignment-padded
     int32_t tex_bind[ENG_RENDER_MAX_BINDINGS]; // texture bindings, order
     int32_t samp_bind[ENG_RENDER_MAX_BINDINGS]; // sampler bindings, order
     int32_t n_tex, n_samp;
     int32_t normal_binding;   // flat-normal fallback's texture binding
     int64_t push_size;
+    VkPushConstantRange push_range; // kept alive through layout create
     int32_t has_vertex_input;
-    VkDescriptorSet dset[ENG_RENDER_MAX_DRAW_SETS];
-    VkBuffer mat_pool;        // MAX_DRAW_SETS x mat_size, one mapping
+    // [frame slot][draw cursor]: ENG_VK_FRAMES_IN_FLIGHT x
+    // ENG_RENDER_MAX_DRAW_SETS sets, one flat allocation.
+    VkDescriptorSet dset[ENG_VK_FRAMES_IN_FLIGHT][ENG_RENDER_MAX_DRAW_SETS];
+    VkBuffer mat_pool;        // SLOTS x MAX_DRAW_SETS x mat_slice, mapped
     VkDeviceMemory mat_pool_mem;
     void* mat_pool_map;
-    VkBuffer frame_pool;      // MAX_DRAW_SETS x frame_size, one mapping
+    VkBuffer frame_pool;      // SLOTS x MAX_DRAW_SETS x frame_slice, mapped
     VkDeviceMemory frame_pool_mem;
     void* frame_pool_map;
-    int32_t set_cursor;       // per-frame draw cursor (new_frame resets)
+    int32_t cursor[ENG_VK_FRAMES_IN_FLIGHT]; // per-slot draw cursors
     VkImage fb_white, fb_flat;          // 1x1 fallback textures
     VkDeviceMemory fb_white_mem, fb_flat_mem;
     VkImageView fb_white_view, fb_flat_view;
@@ -559,6 +595,20 @@ void eng_render_render_pass_destroy(uint64_t render_pass) {
 
 // --- framebuffer ----------------------------------------------------------------
 
+// Aspect mask a framebuffer depth view needs for `format`: the depth-
+// stencil combos carry both aspects, pure-depth formats depth only (a
+// mismatched mask is a validation error). The engine picks its depth
+// formats, so the handful that exist is enough.
+static VkImageAspectFlags eng_render_depth_aspects(int32_t format) {
+    switch (format) {
+        case 129: // VK_FORMAT_D24_UNORM_S8_UINT
+        case 130: // VK_FORMAT_D32_SFLOAT_S8_UINT
+            return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        default:
+            return VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+}
+
 uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
                                        uint64_t swapchain, int32_t image_index,
                                        int32_t width, int32_t height) {
@@ -609,19 +659,140 @@ uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
         }
     }
 
+    // Depth attachment (issue #1 P1): when the render pass declares one,
+    // the framebuffer owns a depth image + view for it. Per-framebuffer
+    // (one per swapchain image), device-local-preferred memory, torn
+    // down with the framebuffer. Color-only passes skip all of it.
+    VkImage depth_img = VK_NULL_HANDLE;
+    VkDeviceMemory depth_mem = VK_NULL_HANDLE;
+    VkImageView depth_view = VK_NULL_HANDLE;
+    VkImageView fb_views[2];
+    fb_views[0] = view;
+    uint32_t fb_att_count = 1;
+    if (rp->depth_format != 0) {
+        VkImageCreateInfo ii;
+        memset(&ii, 0, sizeof(ii));
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.extent = (VkExtent3D){ (uint32_t)width, (uint32_t)height, 1 };
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.format = (VkFormat)rp->depth_format;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkResult r = vkCreateImage(dev, &ii, NULL, &depth_img);
+        if (r != VK_SUCCESS) {
+            vkDestroyImageView(dev, view, NULL);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "vkCreateImage (depth): %s",
+                      eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+        VkPhysicalDevice pd = eng_vk_raw_physical(device);
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(dev, depth_img, &req);
+        uint32_t chosen = UINT32_MAX;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+            if (mp.memoryTypes[i].propertyFlags
+                    & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                chosen = i;
+                break;
+            }
+        }
+        if (chosen == UINT32_MAX) {
+            for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+                if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+                if (mp.memoryTypes[i].propertyFlags
+                        & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                    chosen = i;
+                    break;
+                }
+            }
+        }
+        if (chosen == UINT32_MAX) {
+            vkDestroyImage(dev, depth_img, NULL);
+            vkDestroyImageView(dev, view, NULL);
+            eng__set_last_error("no memory type for the depth attachment");
+            return 0;
+        }
+        VkMemoryAllocateInfo ai;
+        memset(&ai, 0, sizeof(ai));
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = chosen;
+        r = vkAllocateMemory(dev, &ai, NULL, &depth_mem);
+        if (r != VK_SUCCESS) {
+            vkDestroyImage(dev, depth_img, NULL);
+            vkDestroyImageView(dev, view, NULL);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "vkAllocateMemory (depth): %s",
+                      eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+        r = vkBindImageMemory(dev, depth_img, depth_mem, 0);
+        if (r != VK_SUCCESS) {
+            vkFreeMemory(dev, depth_mem, NULL);
+            vkDestroyImage(dev, depth_img, NULL);
+            vkDestroyImageView(dev, view, NULL);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "vkBindImageMemory (depth): %s",
+                      eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+        VkImageViewCreateInfo vi;
+        memset(&vi, 0, sizeof(vi));
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = depth_img;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = (VkFormat)rp->depth_format;
+        vi.subresourceRange.aspectMask =
+            eng_render_depth_aspects(rp->depth_format);
+        vi.subresourceRange.baseMipLevel = 0;
+        vi.subresourceRange.levelCount = 1;
+        vi.subresourceRange.baseArrayLayer = 0;
+        vi.subresourceRange.layerCount = 1;
+        r = vkCreateImageView(dev, &vi, NULL, &depth_view);
+        if (r != VK_SUCCESS) {
+            vkFreeMemory(dev, depth_mem, NULL);
+            vkDestroyImage(dev, depth_img, NULL);
+            vkDestroyImageView(dev, view, NULL);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "vkCreateImageView (depth): %s",
+                      eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+        // Attachment order matches the render pass: color 0, depth 1.
+        fb_views[1] = depth_view;
+        fb_att_count = 2;
+    }
+
     VkFramebuffer fb = VK_NULL_HANDLE;
     {
         VkFramebufferCreateInfo fi;
         memset(&fi, 0, sizeof(fi));
         fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
         fi.renderPass = rp->rp;
-        fi.attachmentCount = 1;
-        fi.pAttachments = &view;
+        fi.attachmentCount = fb_att_count;
+        fi.pAttachments = fb_views;
         fi.width = (uint32_t)width;
         fi.height = (uint32_t)height;
         fi.layers = 1;
         VkResult r = vkCreateFramebuffer(dev, &fi, NULL, &fb);
         if (r != VK_SUCCESS) {
+            if (depth_view != VK_NULL_HANDLE) {
+                vkDestroyImageView(dev, depth_view, NULL);
+            }
+            if (depth_mem != VK_NULL_HANDLE) vkFreeMemory(dev, depth_mem, NULL);
+            if (depth_img != VK_NULL_HANDLE) vkDestroyImage(dev, depth_img, NULL);
             vkDestroyImageView(dev, view, NULL);
             char msg[128];
             snprintf(msg, sizeof(msg), "vkCreateFramebuffer: %s",
@@ -631,10 +802,10 @@ uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
         }
     }
 
-    // The view outlives nothing by itself: a framebuffer stores the raw
-    // attachment handles, so the view must stay alive until the framebuffer
-    // is destroyed (Vulkan does no reference counting). It is stored in the
-    // slot and destroyed by eng_render_framebuffer_destroy.
+    // The views outlive nothing by themselves: a framebuffer stores the
+    // raw attachment handles, so they must stay alive until the
+    // framebuffer is destroyed (Vulkan does no reference counting). They
+    // are stored in the slot and destroyed by eng_render_framebuffer_destroy.
     EngRenderFramebuffer* p = &g_fb[slot];
     memset(p, 0, sizeof(*p));
     p->used = 1;
@@ -642,6 +813,9 @@ uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
     p->view = view;
     p->dev = dev;
     p->rp = rp->rp;
+    p->depth_img = depth_img;
+    p->depth_mem = depth_mem;
+    p->depth_view = depth_view;
     return (uint64_t)(slot + 1);
 }
 
@@ -650,7 +824,33 @@ void eng_render_framebuffer_destroy(uint64_t framebuffer) {
     if (!p) return; // invalid/double-destroy: safe no-op
     vkDestroyFramebuffer(p->dev, p->fb, NULL);
     vkDestroyImageView(p->dev, p->view, NULL); // view dies with its framebuffer
+    // Depth attachment (issue #1 P1): owned by the framebuffer.
+    if (p->depth_view != VK_NULL_HANDLE) {
+        vkDestroyImageView(p->dev, p->depth_view, NULL);
+    }
+    if (p->depth_mem != VK_NULL_HANDLE) vkFreeMemory(p->dev, p->depth_mem, NULL);
+    if (p->depth_img != VK_NULL_HANDLE) vkDestroyImage(p->dev, p->depth_img, NULL);
     memset(p, 0, sizeof(*p));
+}
+
+// Round `v` up to a multiple of `a` (a > 0).
+static int64_t eng_render_align_up(int64_t v, int64_t a) {
+    return (v + a - 1) / a * a;
+}
+
+// minUniformBufferOffsetAlignment of the device (issue #1 P1: uniform
+// buffer slices are offset into their pool, and every offset must honor
+// it — raw block-size strides are invalid where the limit is larger).
+// Falls back to 16 (the smallest value the limit can take per spec) when
+// the physical device is unreachable.
+static int64_t eng_render_ubo_align(uint64_t device) {
+    VkPhysicalDevice pd = eng_vk_raw_physical(device);
+    if (pd == VK_NULL_HANDLE) return 16;
+    VkPhysicalDeviceProperties props;
+    memset(&props, 0, sizeof(props));
+    vkGetPhysicalDeviceProperties(pd, &props);
+    int64_t a = (int64_t)props.limits.minUniformBufferOffsetAlignment;
+    return a > 0 ? a : 16;
 }
 
 // Allocate + bind + persistently map a host-visible buffer: host-visible
@@ -841,13 +1041,20 @@ uint64_t eng_render_pipeline_create(uint64_t device, uint64_t render_pass,
 
     // Descriptor set: one uniform buffer at set 0 / binding 0 (M0-T9
     // hardcoded shape; M1+ generalizes from the reflection tables).
+    // Issue #1 P1: one descriptor set + one uniform slice per
+    // frames-in-flight slot — bind_pipeline/bind_uniform index them by
+    // eng_vk_raw_frame_slot, so an in-flight frame's buffer is never
+    // rewritten by the next frame's CPU-side updates.
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSet sets[ENG_VK_FRAMES_IN_FLIGHT];
+    memset(sets, 0, sizeof(sets));
     VkBuffer uniform_buf = VK_NULL_HANDLE;
     VkDeviceMemory uniform_mem = VK_NULL_HANDLE;
     void* uniform_mapped = NULL;
+    int64_t uniform_slice = eng_render_align_up(uniform_size,
+                                                eng_render_ubo_align(device));
     if (uniform_size > 0) {
         VkDescriptorSetLayoutBinding sldb = {0};
         sldb.binding = 0;
@@ -872,50 +1079,60 @@ uint64_t eng_render_pipeline_create(uint64_t device, uint64_t render_pass,
         if (r == VK_SUCCESS) {
             VkDescriptorPoolSize dps = {0};
             dps.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            dps.descriptorCount = 1;
+            dps.descriptorCount = ENG_VK_FRAMES_IN_FLIGHT;
             VkDescriptorPoolCreateInfo dpci;
             memset(&dpci, 0, sizeof(dpci));
             dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            dpci.maxSets = 1;
+            dpci.maxSets = ENG_VK_FRAMES_IN_FLIGHT;
             dpci.poolSizeCount = 1;
             dpci.pPoolSizes = &dps;
             r = vkCreateDescriptorPool(dev, &dpci, NULL, &pool);
         }
         if (r == VK_SUCCESS) {
+            VkDescriptorSetLayout layouts[ENG_VK_FRAMES_IN_FLIGHT];
+            for (int32_t s = 0; s < ENG_VK_FRAMES_IN_FLIGHT; s++) {
+                layouts[s] = set_layout;
+            }
             VkDescriptorSetAllocateInfo dsai;
             memset(&dsai, 0, sizeof(dsai));
             dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
             dsai.descriptorPool = pool;
-            dsai.descriptorSetCount = 1;
-            dsai.pSetLayouts = &set_layout;
-            r = vkAllocateDescriptorSets(dev, &dsai, &set);
+            dsai.descriptorSetCount = ENG_VK_FRAMES_IN_FLIGHT;
+            dsai.pSetLayouts = layouts;
+            r = vkAllocateDescriptorSets(dev, &dsai, sets);
         }
         if (r == VK_SUCCESS) {
             VkBufferCreateInfo bci;
             memset(&bci, 0, sizeof(bci));
             bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-            bci.size = (VkDeviceSize)uniform_size;
+            // One alignment-padded slice per frames-in-flight slot.
+            bci.size = (VkDeviceSize)(ENG_VK_FRAMES_IN_FLIGHT * uniform_slice);
             bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
                       | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             r = vkCreateBuffer(dev, &bci, NULL, &uniform_buf);
         }
         if (r == VK_SUCCESS) {
             r = eng_render_alloc_uniform_mem(device, dev, uniform_buf,
-                                             uniform_size, &uniform_mem,
-                                             &uniform_mapped);
+                                             ENG_VK_FRAMES_IN_FLIGHT
+                                                 * uniform_slice,
+                                             &uniform_mem, &uniform_mapped);
         }
         if (r == VK_SUCCESS) {
-            VkWriteDescriptorSet wd = {0};
-            wd.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            wd.dstSet = set;
-            wd.dstBinding = 0;
-            wd.descriptorCount = 1;
-            wd.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            // One descriptor per slot, pointing at its slice.
             VkDescriptorBufferInfo bi = {0};
             bi.buffer = uniform_buf;
-            bi.range = VK_WHOLE_SIZE;
-            wd.pBufferInfo = &bi;
-            vkUpdateDescriptorSets(dev, 1, &wd, 0, NULL);
+            bi.range = (VkDeviceSize)uniform_size;
+            for (int32_t s = 0; s < ENG_VK_FRAMES_IN_FLIGHT; s++) {
+                VkWriteDescriptorSet wd = {0};
+                wd.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                wd.dstSet = sets[s];
+                wd.dstBinding = 0;
+                wd.descriptorCount = 1;
+                wd.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                bi.offset = (VkDeviceSize)s * (VkDeviceSize)uniform_slice;
+                wd.pBufferInfo = &bi;
+                vkUpdateDescriptorSets(dev, 1, &wd, 0, NULL);
+            }
         }
     } else {
         // No uniforms: empty pipeline layout.
@@ -970,6 +1187,13 @@ uint64_t eng_render_pipeline_create(uint64_t device, uint64_t render_pass,
     cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     cb.attachmentCount = 1;
     cb.pAttachments = &blend_att;
+    // Depth (issue #1 P1): test + write, LESS, when the render pass has a
+    // depth attachment — none for color-only passes (the triangle pass).
+    VkPipelineDepthStencilStateCreateInfo ds = {0};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS;
     VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT,
                                     VK_DYNAMIC_STATE_SCISSOR };
     VkPipelineDynamicStateCreateInfo dyn = {0};
@@ -988,6 +1212,7 @@ uint64_t eng_render_pipeline_create(uint64_t device, uint64_t render_pass,
     pci.pRasterizationState = &rs;
     pci.pMultisampleState = &ms;
     pci.pColorBlendState = &cb;
+    pci.pDepthStencilState = (rp->depth_format != 0) ? &ds : NULL;
     pci.pDynamicState = &dyn;
     pci.layout = layout;
     pci.renderPass = rp->rp;
@@ -1017,10 +1242,11 @@ uint64_t eng_render_pipeline_create(uint64_t device, uint64_t render_pass,
     p->layout = layout;
     p->set_layout = set_layout;
     p->pool = pool;
-    p->set = set;
+    memcpy(p->sets, sets, sizeof(sets));
     p->uniform_buf = uniform_buf;
     p->uniform_mem = uniform_mem;
     p->uniform_mapped = uniform_mapped;
+    p->uniform_slice = uniform_slice;
     return (uint64_t)(slot + 1);
 }
 
@@ -1402,10 +1628,12 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     void* frame_pool_map = NULL;
 
     // Shader modules + entry points (names from the desc: the
-    // render_bindings *_ENTRY tables).
+    // render_bindings *_ENTRY tables). sType is mandatory (issue #1 P1:
+    // the WIP left it zero — invalid create info).
     {
         VkShaderModuleCreateInfo ci;
         memset(&ci, 0, sizeof(ci));
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         ci.codeSize = (size_t)vert_spv.len;
         ci.pCode = (const uint32_t*)vert_spv.data;
         r = vkCreateShaderModule(dev, &ci, NULL, &vert_mod);
@@ -1413,6 +1641,7 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     if (r == VK_SUCCESS) {
         VkShaderModuleCreateInfo ci;
         memset(&ci, 0, sizeof(ci));
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         ci.codeSize = (size_t)frag_spv.len;
         ci.pCode = (const uint32_t*)frag_spv.data;
         r = vkCreateShaderModule(dev, &ci, NULL, &frag_mod);
@@ -1478,6 +1707,9 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     }
 
     // Pipeline layout: set 0 + the push-constant range (both stages).
+    // The range lives in the pipeline struct (issue #1 P1 flagged the
+    // stack-local pointer's lifetime): vkCreatePipelineLayout copies
+    // it, but a member removes the dangling-pointer class entirely.
     if (r == VK_SUCCESS) {
         VkPipelineLayoutCreateInfo plci;
         memset(&plci, 0, sizeof(plci));
@@ -1485,41 +1717,43 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
         plci.setLayoutCount = 1;
         plci.pSetLayouts = &set_layout;
         if (push_size > 0) {
-            VkPushConstantRange pcr;
-            memset(&pcr, 0, sizeof(pcr));
-            pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT
-                           | VK_SHADER_STAGE_FRAGMENT_BIT;
-            pcr.offset = 0;
-            pcr.size = (uint32_t)push_size;
-            plci.pPushConstantRanges = &pcr;
+            memset(&p->push_range, 0, sizeof(p->push_range));
+            p->push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT
+                                     | VK_SHADER_STAGE_FRAGMENT_BIT;
+            p->push_range.offset = 0;
+            p->push_range.size = (uint32_t)push_size;
+            plci.pPushConstantRanges = &p->push_range;
             plci.pushConstantRangeCount = 1;
         }
         r = vkCreatePipelineLayout(dev, &plci, NULL, &layout);
     }
 
-    // Descriptor pool + the per-frame draw sets.
+    // Descriptor pool + the draw sets: one set per (frame slot, draw) —
+    // issue #1 P1: a frame's sets are never reused by another in-flight
+    // frame; eng_vk's begin_frame waits the slot's fence before that
+    // slot comes back around.
+    const int32_t total_sets =
+        ENG_VK_FRAMES_IN_FLIGHT * ENG_RENDER_MAX_DRAW_SETS;
     if (r == VK_SUCCESS) {
         VkDescriptorPoolSize dps[3];
         int nd = 0;
         dps[nd].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        dps[nd].descriptorCount = (uint32_t)(2 * ENG_RENDER_MAX_DRAW_SETS);
+        dps[nd].descriptorCount = (uint32_t)(2 * total_sets);
         nd++;
         if (n_tex > 0) {
             dps[nd].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            dps[nd].descriptorCount =
-                (uint32_t)(n_tex * ENG_RENDER_MAX_DRAW_SETS);
+            dps[nd].descriptorCount = (uint32_t)(n_tex * total_sets);
             nd++;
         }
         if (n_samp > 0) {
             dps[nd].type = VK_DESCRIPTOR_TYPE_SAMPLER;
-            dps[nd].descriptorCount =
-                (uint32_t)(n_samp * ENG_RENDER_MAX_DRAW_SETS);
+            dps[nd].descriptorCount = (uint32_t)(n_samp * total_sets);
             nd++;
         }
         VkDescriptorPoolCreateInfo dpci;
         memset(&dpci, 0, sizeof(dpci));
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpci.maxSets = ENG_RENDER_MAX_DRAW_SETS;
+        dpci.maxSets = (uint32_t)total_sets;
         dpci.poolSizeCount = (uint32_t)nd;
         dpci.pPoolSizes = dps;
         r = vkCreateDescriptorPool(dev, &dpci, NULL, &pool);
@@ -1527,45 +1761,59 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     if (r == VK_SUCCESS) {
         // pSetLayouts is an array of descriptorSetCount handles (the
         // same layout repeated), not one handle's address.
-        VkDescriptorSetLayout layouts[ENG_RENDER_MAX_DRAW_SETS];
-        for (int32_t i = 0; i < ENG_RENDER_MAX_DRAW_SETS; i++) {
+        VkDescriptorSetLayout layouts[ENG_VK_FRAMES_IN_FLIGHT
+                                      * ENG_RENDER_MAX_DRAW_SETS];
+        for (int32_t i = 0; i < total_sets; i++) {
             layouts[i] = set_layout;
         }
         VkDescriptorSetAllocateInfo dsai;
         memset(&dsai, 0, sizeof(dsai));
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool = pool;
-        dsai.descriptorSetCount = ENG_RENDER_MAX_DRAW_SETS;
+        dsai.descriptorSetCount = (uint32_t)total_sets;
         dsai.pSetLayouts = layouts;
-        r = vkAllocateDescriptorSets(dev, &dsai, p->dset);
+        // p->dset is [slot][draw] and contiguous: slot s's sets start
+        // at s * ENG_RENDER_MAX_DRAW_SETS (draw_mesh indexes the same
+        // way).
+        r = vkAllocateDescriptorSets(dev, &dsai, (VkDescriptorSet*)p->dset);
     }
 
     // Uniform-buffer pools: one host-visible buffer each, sliced per
-    // draw set (material at cursor*mat_size, frame at cursor*frame_size).
+    // (frame slot, draw). Slices are padded to minUniformBufferOffset-
+    // Alignment (issue #1 P1: raw mat_size/frame_size strides are
+    // invalid where the device's limit is larger); with padded strides
+    // every (slot * MAX_DRAW_SETS + cursor) * slice offset is aligned.
+    int64_t ubo_align = eng_render_ubo_align(device);
+    int64_t mat_slice = eng_render_align_up(mat_size, ubo_align);
+    int64_t frame_slice = eng_render_align_up(frame_size, ubo_align);
+    int64_t mat_pool_size =
+        (int64_t)ENG_VK_FRAMES_IN_FLIGHT * ENG_RENDER_MAX_DRAW_SETS * mat_slice;
+    int64_t frame_pool_size =
+        (int64_t)ENG_VK_FRAMES_IN_FLIGHT * ENG_RENDER_MAX_DRAW_SETS * frame_slice;
     if (r == VK_SUCCESS) {
         VkBufferCreateInfo bci;
         memset(&bci, 0, sizeof(bci));
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.size = (VkDeviceSize)(ENG_RENDER_MAX_DRAW_SETS * mat_size);
+        bci.size = (VkDeviceSize)mat_pool_size;
         bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
         r = vkCreateBuffer(dev, &bci, NULL, &mat_pool);
     }
     if (r == VK_SUCCESS) {
         r = eng_render_alloc_uniform_mem(device, dev, mat_pool,
-                                         ENG_RENDER_MAX_DRAW_SETS * mat_size,
+                                         mat_pool_size,
                                          &mat_pool_mem, &mat_pool_map);
     }
     if (r == VK_SUCCESS) {
         VkBufferCreateInfo bci;
         memset(&bci, 0, sizeof(bci));
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.size = (VkDeviceSize)(ENG_RENDER_MAX_DRAW_SETS * frame_size);
+        bci.size = (VkDeviceSize)frame_pool_size;
         bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
         r = vkCreateBuffer(dev, &bci, NULL, &frame_pool);
     }
     if (r == VK_SUCCESS) {
         r = eng_render_alloc_uniform_mem(device, dev, frame_pool,
-                                         ENG_RENDER_MAX_DRAW_SETS * frame_size,
+                                         frame_pool_size,
                                          &frame_pool_mem, &frame_pool_map);
     }
 
@@ -1630,8 +1878,9 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     }
 
     // Pipeline state: the triangle pass's fixed state (fill, no cull,
-    // dynamic viewport/scissor, no depth/blend) + the engine mesh vertex
-    // input {pos3@0, nrm3@1, tan4@2, uv2@3} when requested.
+    // dynamic viewport/scissor, no blend) + depth state when the render
+    // pass has one (issue #1 P1) + the engine mesh vertex input
+    // {pos3@0, nrm3@1, tan4@2, uv2@3} when requested.
     VkPipelineVertexInputStateCreateInfo vi = {0};
     vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
     VkVertexInputBindingDescription vbd;
@@ -1678,6 +1927,16 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     cbstate.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     cbstate.attachmentCount = 1;
     cbstate.pAttachments = &blend_att;
+    // Depth (issue #1 P1): test + write, LESS, when the render pass has
+    // a depth attachment. This is the actual fix for "rear triangles
+    // overwrite the lit front" — culling alone would not resolve
+    // intersecting objects, so the winding-agnostic no-cull convention
+    // stays and depth does the work.
+    VkPipelineDepthStencilStateCreateInfo ds = {0};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS;
     VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT,
                                     VK_DYNAMIC_STATE_SCISSOR };
     VkPipelineDynamicStateCreateInfo dyn = {0};
@@ -1696,6 +1955,7 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     pci.pRasterizationState = &rs;
     pci.pMultisampleState = &ms;
     pci.pColorBlendState = &cbstate;
+    pci.pDepthStencilState = (rp->depth_format != 0) ? &ds : NULL;
     pci.pDynamicState = &dyn;
     pci.layout = layout;
     pci.renderPass = rp->rp;
@@ -1739,13 +1999,21 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     p->frame_pool = frame_pool;
     p->frame_pool_mem = frame_pool_mem;
     p->frame_pool_map = frame_pool_map;
+    p->mat_slice = mat_slice;
+    p->frame_slice = frame_slice;
     return (uint64_t)(slot + 1);
 }
 
 void eng_render_pipeline_new_frame(uint64_t pipeline) {
     EngRenderPipeline* p = eng_render_find_pipe(pipeline);
     if (!p) return; // invalid handle: no-op (draw_mesh reports it)
-    p->set_cursor = 0;
+    // Reset every slot's draw cursor. The CPU records frames in order,
+    // so the slot being recorded now had its cursor consumed by the
+    // previous use of that slot — whose frame eng_vk's begin_frame has
+    // since waited for (issue #1 P1).
+    for (int32_t s = 0; s < ENG_VK_FRAMES_IN_FLIGHT; s++) {
+        p->cursor[s] = 0;
+    }
 }
 
 int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
@@ -1808,16 +2076,30 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
         eng__set_last_error("pipeline has no push constants; world must be empty");
         return ENG_ERR_BAD_ARG;
     }
-    if (p->set_cursor >= ENG_RENDER_MAX_DRAW_SETS) {
+    // The frame slot this draw's sets + uniform slices live on (issue
+    // #1 P1): the frame window is open (cb checked above), but query it
+    // explicitly — the slot indexes every per-frame resource below.
+    int32_t slot = eng_vk_raw_frame_slot(swapchain);
+    if (slot < 0 || slot >= ENG_VK_FRAMES_IN_FLIGHT) {
+        eng__set_last_error("draw_mesh outside the frame window");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (p->cursor[slot] >= ENG_RENDER_MAX_DRAW_SETS) {
         char msg[128];
         snprintf(msg, sizeof(msg),
-                 "draw-set budget exceeded (%d per frame; "
+                 "draw-set budget exceeded (%d per frame per slot; "
                  "eng_render_pipeline_new_frame per frame)",
                  ENG_RENDER_MAX_DRAW_SETS);
         eng__set_last_error(msg);
         return ENG_ERR_BAD_ARG;
     }
-    int32_t cursor = p->set_cursor;
+    int32_t cursor = p->cursor[slot];
+    VkDescriptorSet dset = p->dset[slot][cursor];
+    // Pool layout: [slot][draw], alignment-padded slices.
+    int64_t mat_off = ((int64_t)slot * ENG_RENDER_MAX_DRAW_SETS + cursor)
+                      * p->mat_slice;
+    int64_t frame_off = ((int64_t)slot * ENG_RENDER_MAX_DRAW_SETS + cursor)
+                        * p->frame_slice;
 
     // Resolve texture views + samplers (0 = the pipeline fallbacks).
     VkDescriptorImageInfo tinfo[ENG_RENDER_MAX_BINDINGS];
@@ -1859,11 +2141,11 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     }
 
     // Write the draw's descriptor set: material + frame uniform buffers
-    // (slices of the two pools at the cursor), texture views, samplers —
+    // (this slot's slices of the two pools), texture views, samplers —
     // one vkUpdateDescriptorSets. The buffer writes are host-side before
-    // end_frame's submit (the same convention as the triangle pass's
-    // uniform buffer; the within-frame cross-slot race is accepted and
-    // documented in ADR-06).
+    // end_frame's submit, into the frame slot's own state (issue #1 P1):
+    // an in-flight frame's slot is never touched, and this slot comes
+    // back around only after eng_vk's begin_frame waited its fence.
     VkWriteDescriptorSet writes[2 + 2 * ENG_RENDER_MAX_BINDINGS];
     // Zero-init: every field we don't set below (dstArrayElement in
     // particular) must be 0 — stack garbage there makes the driver index
@@ -1873,26 +2155,26 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     VkDescriptorBufferInfo mbi, fbi;
     memset(&mbi, 0, sizeof(mbi));
     mbi.buffer = p->mat_pool;
-    mbi.offset = (VkDeviceSize)cursor * (VkDeviceSize)p->mat_size;
+    mbi.offset = (VkDeviceSize)mat_off;
     mbi.range = (VkDeviceSize)p->mat_size;
     memset(&fbi, 0, sizeof(fbi));
     fbi.buffer = p->frame_pool;
-    fbi.offset = (VkDeviceSize)cursor * (VkDeviceSize)p->frame_size;
+    fbi.offset = (VkDeviceSize)frame_off;
     fbi.range = (VkDeviceSize)p->frame_size;
-    memcpy(p->mat_pool_map + (size_t)cursor * (size_t)p->mat_size,
+    memcpy((char*)p->mat_pool_map + (size_t)mat_off,
            material.data, (size_t)p->mat_size);
-    memcpy(p->frame_pool_map + (size_t)cursor * (size_t)p->frame_size,
+    memcpy((char*)p->frame_pool_map + (size_t)frame_off,
            frame.data, (size_t)p->frame_size);
 
     writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[nw].dstSet = p->dset[cursor];
+    writes[nw].dstSet = dset;
     writes[nw].dstBinding = (uint32_t)p->mat_binding;
     writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     writes[nw].descriptorCount = 1;
     writes[nw].pBufferInfo = &mbi;
     nw++;
     writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[nw].dstSet = p->dset[cursor];
+    writes[nw].dstSet = dset;
     writes[nw].dstBinding = (uint32_t)p->frame_binding;
     writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     writes[nw].descriptorCount = 1;
@@ -1900,7 +2182,7 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     nw++;
     for (int32_t i = 0; i < (getenv("ENG_DBG_NOTEX") ? 0 : p->n_tex); i++) {
         writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[nw].dstSet = p->dset[cursor];
+        writes[nw].dstSet = dset;
         writes[nw].dstBinding = (uint32_t)p->tex_bind[i];
         writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         writes[nw].descriptorCount = 1;
@@ -1909,7 +2191,7 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     }
     for (int32_t i = 0; i < (getenv("ENG_DBG_NOSAMP") ? 0 : p->n_samp); i++) {
         writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[nw].dstSet = p->dset[cursor];
+        writes[nw].dstSet = dset;
         writes[nw].dstBinding = (uint32_t)p->samp_bind[i];
         writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
         writes[nw].descriptorCount = 1;
@@ -1927,14 +2209,14 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
         vkCmdBindIndexBuffer(cb, m->ibo, 0, VK_INDEX_TYPE_UINT32);
     }
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout,
-                            0, 1, &p->dset[cursor], 0, NULL);
+                            0, 1, &dset, 0, NULL);
     if (p->push_size > 0) {
         vkCmdPushConstants(cb, p->layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, (uint32_t)p->push_size, world.data);
     }
     vkCmdDrawIndexed(cb, (uint32_t)m->index_count, 1, 0, 0, 0);
-    p->set_cursor = cursor + 1;
+    p->cursor[slot] = cursor + 1;
     return ENG_OK;
 }
 
@@ -1958,12 +2240,21 @@ int32_t eng_render_begin_pass(uint64_t swapchain, uint64_t render_pass,
         return ENG_ERR_BAD_ARG;
     }
 
-    VkClearValue clear;
-    memset(&clear, 0, sizeof(clear));
-    clear.color.float32[0] = clear_r;
-    clear.color.float32[1] = clear_g;
-    clear.color.float32[2] = clear_b;
-    clear.color.float32[3] = clear_a;
+    // Clear values in attachment order (color 0, depth 1): the depth
+    // clear (issue #1 P1) accompanies the color clear whenever the
+    // render pass declares a depth attachment.
+    VkClearValue clears[2];
+    memset(clears, 0, sizeof(clears));
+    clears[0].color.float32[0] = clear_r;
+    clears[0].color.float32[1] = clear_g;
+    clears[0].color.float32[2] = clear_b;
+    clears[0].color.float32[3] = clear_a;
+    uint32_t clear_count = 1;
+    if (rp->depth_format != 0) {
+        clears[1].depthStencil.depth = 1.0f;
+        clears[1].depthStencil.stencil = 0;
+        clear_count = 2;
+    }
     VkRenderPassBeginInfo bi;
     memset(&bi, 0, sizeof(bi));
     bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -1973,8 +2264,8 @@ int32_t eng_render_begin_pass(uint64_t swapchain, uint64_t render_pass,
     bi.renderArea.offset.y = y;
     bi.renderArea.extent.width = width;
     bi.renderArea.extent.height = height;
-    bi.clearValueCount = 1;
-    bi.pClearValues = &clear;
+    bi.clearValueCount = clear_count;
+    bi.pClearValues = clears;
     vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
 
     VkViewport viewport;
@@ -2003,19 +2294,32 @@ int32_t eng_render_bind_pipeline(uint64_t swapchain, uint64_t pipeline) {
         return ENG_ERR_BAD_ARG;
     }
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
-    if (p->set != VK_NULL_HANDLE) {
+    if (p->sets[0] != VK_NULL_HANDLE) {
+        // Per-frames-in-flight set (issue #1 P1): the frame window is
+        // open (cb checked above), so the slot is valid.
+        int32_t slot = eng_vk_raw_frame_slot(swapchain);
+        if (slot < 0) slot = 0;
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                p->layout, 0, 1, &p->set, 0, NULL);
+                                p->layout, 0, 1, &p->sets[slot], 0, NULL);
     }
     return ENG_OK;
 }
 
 int64_t eng_render_bind_uniform(uint64_t swapchain, uint64_t pipeline,
                                 EngF32Slice data) {
-    (void)swapchain; // CPU-side copy: no frame CB needed
+    // Frame-window dependent (issue #1 P1): the write lands in the
+    // current in-flight slot's uniform slice, matching the descriptor
+    // set bind_pipeline binds. Outside the window there is no slot to
+    // write — a stale guess could clobber an in-flight frame.
+    int32_t slot = eng_vk_raw_frame_slot(swapchain);
     EngRenderPipeline* p = eng_render_find_pipe(pipeline);
     if (!p) {
         eng__set_last_error("invalid pipeline handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (slot < 0) {
+        eng__set_last_error("bind_uniform outside the frame window "
+                            "(after begin_frame, before end_frame)");
         return ENG_ERR_BAD_ARG;
     }
     if (!p->uniform_mapped || p->uniform_size <= 0) {
@@ -2029,7 +2333,9 @@ int64_t eng_render_bind_uniform(uint64_t swapchain, uint64_t pipeline,
     int64_t bytes = data.len * (int64_t)sizeof(float);
     int64_t cap = p->uniform_size;
     int64_t n = bytes < cap ? bytes : cap;
-    memcpy(p->uniform_mapped, data.data, (size_t)n);
+    memcpy((char*)p->uniform_mapped
+               + (size_t)slot * (size_t)p->uniform_slice,
+           data.data, (size_t)n);
     if (bytes > cap) {
         char msg[128];
         snprintf(msg, sizeof(msg),
@@ -2454,6 +2760,16 @@ static VkResult eng_render_stage_ensure(int32_t slot, uint64_t device,
 // Acquire a staging slot for an upload of `need` bytes: round-robin from
 // the cursor; a pending slot is waited first (its texture's pending flag
 // clears too), so the ring is only "async" up to K textures in flight.
+//
+// Every loop path returns (wait/ensure failure or the acquired slot),
+// and ENG_RENDER_STAGING_SLOTS > 0, so the loop-exit tail is
+// unreachable — it exists so the function cannot fall off its end (UB)
+// if the slot count ever changes. MSVC's C4702 (unreachable code) is
+// silenced for the loop + tail below; the pragma is MSVC-only.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4702)
+#endif
 static EngRenderStaging* eng_render_stage_acquire(uint64_t device,
                                                   VkDevice dev, int64_t need,
                                                   VkResult* err) {
@@ -2482,9 +2798,14 @@ static EngRenderStaging* eng_render_stage_acquire(uint64_t device,
         g_stage_cursor = (slot + 1) % ENG_RENDER_STAGING_SLOTS;
         return s;
     }
+    // Unreachable tail (see the function's comment): keeps the function
+    // from falling off its end if ENG_RENDER_STAGING_SLOTS ever changes.
     *err = VK_ERROR_INITIALIZATION_FAILED;
     return NULL;
 }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 uint64_t eng_render_texture_create(uint64_t device, int32_t width,
                                    int32_t height, int32_t srgb,

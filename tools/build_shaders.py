@@ -55,29 +55,29 @@ GEN_REFLECTION = os.path.join(REPO, "tools", "gen_reflection.py")
 # render_bindings.goose. Digests are the release's per-asset sha256
 # values (GitHub-computed; verified again at fetch, so a wrong entry
 # fails loudly rather than silently).
-SLANG_VERSION = "2026.23.1"
+SLANG_VERSION = "2026.24"
 SLANG_BASE_URL = ("https://github.com/shader-slang/slang/releases/download/"
                   f"v{SLANG_VERSION}/")
 # (sys.platform, normalized arch) -> (asset, sha256)
 SLANG_RELEASES = {
     ("linux", "x86_64"): (
-        "slang-2026.23.1-linux-x86_64.tar.gz",
-        "2f62c0dec237609f810f9a0cdec8c1ee70e84c272a98d51f351773ff0657fdea"),
+        "slang-2026.24-linux-x86_64.tar.gz",
+        "3fca796a0b71bee278f1cde48fd8fb4e3d18033dd62cd3e556a2661377dc5b47"),
     ("linux", "aarch64"): (
-        "slang-2026.23.1-linux-aarch64.tar.gz",
-        "a639419b4b4c3ec37e33841384f608a37967f2085b94d473ddbe41b7d77c7444"),
+        "slang-2026.24-linux-aarch64.tar.gz",
+        "d4512f1f9edf939980dd46dd42489aa60b7bce0bf8c93622922aab73108d06d3"),
     ("win32", "x86_64"): (
-        "slang-2026.23.1-windows-x86_64.zip",
-        "88957ecbd51e0c45f6eab1c884138dc8a8f77a7f6b8963c9f01931a12e2eca43"),
+        "slang-2026.24-windows-x86_64.zip",
+        "3866878c106ec82fae7cc2f5e000c588358c23f99f4a89032661085653ae2254"),
     ("win32", "aarch64"): (
-        "slang-2026.23.1-windows-aarch64.zip",
-        "4107778886d39bea591dcb11cb74a2cb9ad85416fd76511489fa1c4d7b359c6a"),
+        "slang-2026.24-windows-aarch64.zip",
+        "801dd5fcd92fcd48e524632e3fc8c1eda7c9a29eb97c0d1634f52ce6a79c8ad1"),
     ("darwin", "x86_64"): (
-        "slang-2026.23.1-macos-x86_64.tar.gz",
-        "7133f615559b3ce894fbb38602c73754ab56dd219afad394d3196ff9f82115b5"),
+        "slang-2026.24-macos-x86_64.tar.gz",
+        "e6e072cb2eb208015ffad53522459516b08d56e7869d1f2a751da6b21dd9421d"),
     ("darwin", "aarch64"): (
-        "slang-2026.23.1-macos-aarch64.tar.gz",
-        "34b09a55e2c3b1417e11846a259638f178b725c74613b04e863c095016fb21c6"),
+        "slang-2026.24-macos-aarch64.tar.gz",
+        "6cff7c443e2e670bf166d300501c9061ce7627685046be6951aecd22098c284b"),
 }
 
 

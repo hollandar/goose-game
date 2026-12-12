@@ -26,7 +26,7 @@ Milestone overview:
 | # | Milestone | Tasks | Exit demo |
 |---|---|---|---|
 | M0 | Skeleton: build, window, Vulkan, loop, triangle | 11 | `00_triangle` renders; CI green |
-| M1 | Look at something: assets, PBR, camera, sky, IBL | 12 | `01_scene` walkable PBR room |
+| M1 | Look at something: assets, PBR, camera, sky, IBL | 13 | `01_scene` walkable PBR room |
 | M2 | Light it: multi-light, shadows, post | 7 | `02_lit` shadowed scene |
 | M3 | Bring it to life: skeletal animation | 8 | `03_anim` animated character |
 | M4 | Make it solid: Jolt physics | 10 | `04_physics` crates + character |
@@ -225,6 +225,117 @@ Milestone overview:
 - **Test:** Golden-image: lit sphere vs reference render (perceptual
   diff < threshold); sanity: white-albedo sphere under white
   directional light ≈ albedo within tolerance at roughness 1.
+
+#### M1-T7-R · Issue #1: PBR review remediation  *(in progress)*
+- **Deps:** M1-T7 · **Covers:** R-REN-3, GitHub issue #1
+  ("PBR renderer review: Vulkan sphere differs from CPU reference")
+- **Work:** M1-T7's WIP (`8c997c7`) failed review; fix every finding
+  before M1-T7 counts as done. Four steps, each independently
+  verifiable:
+  - **Step 1 — C shim correctness (issue P1s):**
+    - set `sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO` on both
+      `VkShaderModuleCreateInfo`s (`eng_render_pipeline_mesh`).
+    - keep the `VkPushConstantRange` alive through
+      `vkCreatePipelineLayout` (dangling stack pointer today).
+    - **depth:** the mesh pass draws both sides with no depth test, so
+      rear triangles overwrite the lit front. Framebuffers gain the
+      depth image + view when the render pass has a `depth_format`
+      (attachmentCount 2); `begin_pass` clears depth (1.0); both
+      pipeline paths add depth state (test + write, LESS) when the
+      pass has depth. Test 97 creates its pass with D32_SFLOAT.
+      (Culling alone would not resolve intersecting objects — depth is
+      the fix; the winding-agnostic no-cull convention stays.)
+    - **frame-in-flight race:** descriptor sets + uniform-buffer slices
+      are reset/reused every frame while an earlier submit may still be
+      executing. Make them per-frames-in-flight (K = 2, eng_vk's slot
+      via a new `eng_vk_raw_frame_slot` accessor): per-slot draw
+      cursors + descriptor sets + padded uniform slices, reused only
+      after the slot's fence (eng_vk's `begin_frame` already waits it).
+      Pad every uniform slice to
+      `minUniformBufferOffsetAlignment` (today's 64/176-byte strides
+      are invalid on devices requiring more). Same treatment for the
+      triangle pass's single uniform buffer (`bind_uniform` becomes
+      frame-window-dependent: slot from the swapchain, error outside).
+      *(Done: ctest 9/9 + run_tests.py 15/15 green; also fixed two
+      latent MSVC build breaks the WIP left — `void*` pointer
+      arithmetic in `draw_mesh` and the `getenv` C4996 / C4702
+      `/WX` warnings.)*
+  - **Step 2 — shader (issue P2s):** Schlick Fresnel multiplies the
+    specular term too (`ks = F·D·V`, not constant `f0·D·V`); normals
+    transform by the inverse-transpose normal matrix, not the raw
+    world matrix (imported node transforms can be nonuniformly
+    scaled). CPU reference mirrors both.
+    *(Done: slangc pin bumped 2026.23.1 → 2026.24 — released
+    2026-12-11, per-asset sha256s from GitHub's release digests;
+    ADR-02 amended, findings re-verified (SPIR-V 1.5 / GLSL450
+    unchanged), `render_bindings.goose` reflection byte-identical.
+    2026.24 still has no `inverse()` built-in, so the normal matrix
+    uses the cofactor identity `n ∝ x·(c1×c2) + y·(c2×c0) +
+    z·(c0×c1)` over the world-matrix columns — mul/cross only, no
+    indexing conventions. `ks = F·D·V` landed; drift gate clean;
+    ctest 9/9 + run_tests.py 15/15 green with the new SPIR-V.)*
+  - **Step 3 — test 97 (issue P2s):** the CPU reference ray-traces the
+    SAME 32×32 mesh triangles the GPU rasterizes — same f32
+    `sphere_mesh_verts/indices`, world-transformed; Möller–Trumbore
+    nearest hit with a conservative bounding-sphere prefilter
+    (`geometry::ray_hit_sphere`, radius = max world-vertex distance
+    + ε). Rays are unprojected through the f32-rounded view·proj the
+    GPU actually got, not a hand-rolled camera basis:
+    `inv = inverse(mul(proj, view))`, per-pixel NDC
+    `x = 2(px+.5)/W − 1`, `y = 2(py+.5)/H − 1` (Vulkan: NDC y grows
+    with the framebuffer row — the old `1 − 2(py+.5)/H` was reversed),
+    `z ∈ {0,1}` (ZO); `transform_point(inv, ndc)` at z=0/z=1 → ray.
+    Vertex normals → world via `transpose(inverse(W3))` (matches the
+    shader's cofactor inverse-transpose), interpolated with the hit's
+    **3D barycentric** coords (= perspective-correct), renormalized —
+    mirrors fragMain's `normalize(i.nrm)`. `shade_ggx` specular
+    carries Fresnel (`ks = f·d·vis`, was `f0·d·vis`). Compare only
+    interior pixels (hit + all 8 neighbors hit — silhouette/coverage
+    excluded). Create the pass with `render_pass_create(d, fmt, 126)`
+    (D32_SFLOAT) so Step 1's depth path is exercised. Setup failures
+    print a visible `SKIP <reason>` line (exit 0) instead of the
+    success text; `run_tests.py` reports a leading `SKIP` as skip
+    (pass-with-note, no expected.txt compare); expected.txt keeps the
+    real-run line. Temporary diagnostic prints (ppm dump, bbox scan,
+    probe pixels, maxd/mean/worst) removed so stdout == expected.txt.
+  - **Step 4 — verification:** rebuild SPIR-V + reflection tables;
+    ctest + `tools/run_tests.py` green; zero validation errors;
+    golden sphere matches the CPU reference on the interior.
+- **Test:** `97_pbr_sphere` passes on lavapipe (CI) and the real-GPU
+  sign-off machine; no Vulkan validation errors; SKIP path exercised
+  (no-device machine); `goose format`/`goose check` clean; existing
+  suites (00–96) stay green.
+- **State (2026-12-12 — handoff; resuming on a real Vulkan GPU):**
+  - **Landed, uncommitted** (HEAD `8c997c7`): Step 1 + Step 2. MSVC
+    build warning-clean; `goose format`/`check` clean; ctest 9/9 +
+    run_tests.py 15/15. **Caveat:** every Vulkan-dependent test
+    *skipped* on this host (no device), so the Step 1/2 GPU paths
+    (depth, frame-in-flight slots, mesh pipeline, 2026.24 SPIR-V) are
+    compile-verified only — **not runtime-verified**. These changes
+    must be committed/pushed before switching machines or they won't
+    carry over, and must be re-run on the GPU machine before M1-T7-R
+    counts done.
+  - **Why this host has no usable Vulkan:** Intel UHD 620 + driver
+    31.0.101.2135, but **no ICD is registered** (Khronos
+    `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` empty; the driver's own
+    `igvk64.json` sits unregistered under `…\DriverStore\FileRepository\
+    iigd_dch.inf_amd64_*\`). `C:\VulkanSDK\1.3.250.0` ships loader +
+    layers + headers only — no device. Pointing `VK_DRIVER_FILES` at
+    the driver's `igvk64.json` makes a real device enumerate (UHD 620,
+    ICD 1.3.215, loader 1.3.301), **but the Intel driver does not
+    expose `VK_EXT_headless_surface`**, so the headless swapchain path
+    (test 97, ctest `pbr_mesh`) still skips — see
+    `docs/checklists/m0-t11-real-gpu.md`. The GPU comparison can't run
+    here; it needs a proper GPU (or CI lavapipe).
+  - **First action on the GPU machine:** confirm the device is real —
+    `ctest --test-dir build\msvc -C Release -R pbr_mesh
+    --output-on-failure` must print `pbr mesh: 128x128 …` (not
+    `skip: no Vulkan …`), and `python tools/run_tests.py --filter 97
+    -v` must run the GPU branch (stdout beyond the skip line). Then
+    Step 3, then Step 4.
+  - If the new machine's ICD is also unregistered: `VK_DRIVER_FILES` →
+    the vendor ICD manifest under `DriverStore\FileRepository` (the
+    `.dll` exporting `vk_icdGetInstanceProcAddr`; here `igvk64.dll`).
 
 #### M1-T8 · First-person camera (fly fallback)
 - **Deps:** M1-T5, M0-T5 · **Covers:** R-CAM-1/2 (fly mode), R-INP-5
@@ -836,7 +947,7 @@ Milestone overview:
 | §6 Physics | M4-T1..T10 |
 | §7 Extension model | M0-T2, M5-T9, M5-T10, M7-T1/T5 |
 | §8 Assets | M1-T2..T6, M6-T7/T8 |
-| §9 Renderer | M0-T6..T9, M1-T7/T9/T10, M2-T1..T6, M6-T11 |
+| §9 Renderer | M0-T6..T9, M1-T7/T7-R/T9/T10, M2-T1..T6, M6-T11 |
 | §10 Input/actions | M0-T5, M5-T4..T6, M6-T13 |
 | §11 Camera | M1-T8, M4-T6, M6-T3 |
 | §12 Skybox | M1-T9/T10 |

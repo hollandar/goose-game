@@ -12,6 +12,12 @@
 #include <vulkan/vulkan.h>
 #include <stdint.h>
 
+// eng_vk's frames-in-flight depth (M0-T8): the number of swapchain frame
+// slots, each with its own command buffer + fence. eng_render keys its
+// per-frame uniform buffers and descriptor sets by eng_vk_raw_frame_slot
+// (issue #1 P1: descriptor reuse race), so it must match eng_vk's value.
+#define ENG_VK_FRAMES_IN_FLIGHT 2
+
 // Logical device handle (VK_NULL_HANDLE when invalid).
 VkDevice eng_vk_raw_device(uint64_t device);
 
@@ -36,5 +42,12 @@ VkImage eng_vk_raw_image(uint64_t swapchain, int32_t index);
 // The current frame's command buffer (recording state between
 // begin_frame/end_frame; VK_NULL_HANDLE outside that window).
 VkCommandBuffer eng_vk_raw_frame_cb(uint64_t swapchain);
+
+// The in-flight frame slot index (0..ENG_VK_FRAMES_IN_FLIGHT-1) the
+// swapchain's begin_frame last selected, or -1 outside the frame window
+// (issue #1 P1): eng_render indexes its per-slot uniform buffers +
+// descriptor sets by it, so a slot's state is only reused after
+// begin_frame waited that slot's fence.
+int32_t eng_vk_raw_frame_slot(uint64_t swapchain);
 
 #endif // ENG_VK_RAW_H

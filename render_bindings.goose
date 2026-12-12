@@ -9,7 +9,7 @@
 // C-side descriptor buffers. Runtime never parses Slang
 // sources; this table + the SPIR-V in shaders/spv/ are the
 // complete shader interface.
-// Generated from slangc v2026.23.1 (pinned).
+// Generated from slangc v2026.24 (pinned).
 namespace render_bindings;
 
 // === pass: material (shaders/passes/material.slang) ====================

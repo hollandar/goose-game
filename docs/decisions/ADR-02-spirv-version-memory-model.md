@@ -56,3 +56,15 @@ drift gate.
   source ⇒ byte-identical Goose module) for the drift gate to work;
   any nondeterminism found is fixed in the tool, not worked around.
 - DESIGN.md §19 item 9 closed.
+
+## Amendment (2026-12-12, M1-T7-R)
+
+Pinned release bumped **v2026.23.1 → v2026.24** (per-asset sha256
+updated in `tools/build_shaders.py`; `render_bindings.goose`
+regenerated — reflection output byte-identical apart from the version
+header). Findings re-verified against 2026.24: defaults unchanged
+(SPIR-V 1.5, `Logical GLSL450`). The decision and its revisit
+triggers are untouched; 2026.24 adds a `determinant()` built-in but
+still has no `inverse()` (mesh_pbr's normal matrix computes the
+inverse-transpose via the cofactor identity — see
+`shaders/passes/mesh_pbr.slang`).

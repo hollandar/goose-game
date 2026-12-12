@@ -35,6 +35,11 @@
 #include <GLFW/glfw3.h>
 #endif
 
+// eng_vk_raw.h carries the frames-in-flight constant shared with
+// eng_render (per-frame uniform buffers / descriptor sets) and the raw
+// accessor declarations implemented at the bottom of this file.
+#include "eng_vk_raw.h"
+
 #define ENG_VK_MAX_INSTANCES 4
 #define ENG_VK_MAX_DEVICES   4
 #define ENG_VK_MAX_PHYS      16 // physical devices probed per selection
@@ -42,11 +47,11 @@
 #define ENG_VK_MAX_SWAPCHAINS 8
 #define ENG_VK_MAX_SC_IMAGES 16 // swapchain images stored per swapchain
 
-// M0-T8: frames in flight. The CPU runs at most this many frames ahead of
-// the GPU; each has its own acquire/present semaphore pair + fence so a
-// slot can be reused the moment its fence signals. K=2 is the canonical
-// choice (one frame rendering while the previous presents); see DESIGN §9.
-#define ENG_VK_FRAMES_IN_FLIGHT 2
+// M0-T8: frames in flight (K = ENG_VK_FRAMES_IN_FLIGHT, eng_vk_raw.h).
+// The CPU runs at most this many frames ahead of the GPU; each has its
+// own acquire/present semaphore pair + fence so a slot can be reused the
+// moment its fence signals. K=2 is the canonical choice (one frame
+// rendering while the previous presents); see DESIGN §9.
 
 // --- tables (1-based handles; 0 = invalid) --------------------------------------
 
@@ -1747,6 +1752,16 @@ VkCommandBuffer eng_vk_raw_frame_cb(uint64_t swapchain) {
     EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
     if (!vsc || vsc->current_slot < 0) return VK_NULL_HANDLE;
     return vsc->frame_cb[vsc->current_slot];
+}
+
+// The in-flight frame slot begin_frame last selected (-1 outside the
+// frame window). eng_render keys per-slot uniform buffers + descriptor
+// sets by it (issue #1 P1); begin_frame waits the slot's fence before
+// reselecting it, so a slot's state is reused only once its previous
+// frame completed.
+int32_t eng_vk_raw_frame_slot(uint64_t swapchain) {
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    return vsc ? vsc->current_slot : -1;
 }
 
 #endif // ENGINE_HAS_VULKAN

@@ -112,6 +112,24 @@ float3 F_Schlick(float VoH, float3 f0) {
     return f0 + (1.0 - f0) * pow(clamp(1.0 - VoH, 0.0, 1.0), 5.0);
 }
 
+// Normal transform: (W^-1)^T, up to positive scale (the result is
+// normalized at the call site). slangc 2026.24 has transpose +
+// determinant but no inverse() (issue #1 P2 asked for the
+// inverse-transpose; this is the manual route). With W's columns
+// c0, c1, c2 the cofactor identity gives
+//     (W^-1)^T ∝ [ c1×c2 | c2×c0 | c0×c1 ]   (columns),
+// i.e. (W^-1)^T·n ∝ n.x·(c1×c2) + n.y·(c2×c0) + n.z·(c0×c1) — written
+// with mul/cross only, so no matrix-indexing convention is involved.
+// The dropped 1/det scale is positive for proper transforms (glTF node
+// transforms are); a mirrored node would need the sign, which
+// normalize() cannot restore — same limitation the raw-world path had.
+float3 normalToWorld(float3x3 w, float3 n) {
+    float3 c0 = mul(w, float3(1.0, 0.0, 0.0));
+    float3 c1 = mul(w, float3(0.0, 1.0, 0.0));
+    float3 c2 = mul(w, float3(0.0, 0.0, 1.0));
+    return n.x * cross(c1, c2) + n.y * cross(c2, c0) + n.z * cross(c0, c1);
+}
+
 V2F vertMain(
     float3 position, // vertex-buffer location 0 (SV_Position output below)
     float3 nrm,      // 1
@@ -120,13 +138,16 @@ V2F vertMain(
     V2F o;
     float4 wp = mul(world.world, float4(position, 1.0));
     o.pos = mul(frame.proj, mul(frame.view, wp));
-    // The glTF import stores object-space attributes (M1-T5); the world
-    // matrix (rotation + uniform scale per node) brings them to world.
-    // Tangents stay RAW (no normalize): a mesh without TANGENT carries
-    // zeros, and normalizing there would bake NaN into the interpolator
-    // — the fragment stage checks degeneracy instead.
+    // The glTF import stores object-space attributes (M1-T5). Normals
+    // transform by the INVERSE-TRANSPOSE of the world 3x3 (issue #1 P2:
+    // imported node transforms can be nonuniformly scaled, where the raw
+    // world matrix skews normals off the surface). Tangents stay RAW
+    // (no normalize): a mesh without TANGENT carries zeros, and
+    // normalizing there would bake NaN into the interpolator — the
+    // fragment stage checks degeneracy instead — and Gram-Schmidt
+    // re-orthonormalizes T against the corrected N anyway.
     float3x3 w3 = (float3x3)world.world;
-    o.nrm = normalize(mul(w3, nrm));
+    o.nrm = normalize(normalToWorld(w3, nrm));
     o.tan = float4(mul(w3, tan.xyz), tan.w);
     o.uv  = uv;
     o.vdir = frame.cam_pos - wp.xyz;
@@ -181,8 +202,11 @@ float4 fragMain(V2F i) : SV_Target {
     float  a  = roughness * roughness;
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
     // Energy conservation: diffuse keeps what Fresnel does not reflect.
-    float3 kd = (float3(1.0) - F_Schlick(VoH, f0)) * (1.0 - metallic);
-    float3 ks = f0 * D_GGX(NoH, a) * V_Smith(NoV, NoL, a);
+    // The specular lobe carries the SAME Fresnel factor (issue #1 P2:
+    // ks = F·D·V — a constant f0 underestimates grazing specular).
+    float3 F = F_Schlick(VoH, f0);
+    float3 kd = (float3(1.0) - F) * (1.0 - metallic);
+    float3 ks = F * D_GGX(NoH, a) * V_Smith(NoV, NoL, a);
     float3 color = (kd * (albedo / PI) + ks) * frame.light_color * NoL;
     color = color * occlusion + emissive;
 
