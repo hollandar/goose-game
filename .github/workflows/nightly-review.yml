@@ -1,0 +1,205 @@
+# Nightly agent code review — Copilot CLI reviews new commits on main
+# and raises the observations as one issue.
+#
+# Mechanics:
+#   * A moving lightweight tag `review-baseline` marks the last
+#     reviewed commit on main. The tag only moves AFTER a successful
+#     review + issue raise, so a failed night re-reviews the same range.
+#   * First run (no tag yet): reviews HEAD~1..HEAD (the latest commit).
+#   * No new commits -> the job exits without invoking the agent or
+#     raising an issue (the run log is the record).
+#   * Findings -> one "[review] nightly code review <date>" issue per
+#     night (a same-day manual re-run comments on the existing issue
+#     instead of duplicating it). No findings -> step summary +
+#     artifact only, no issue.
+#   * The review contract lives in .github/agent-review-prompt.md.
+#
+# Auth: GITHUB_TOKEN (no secrets to rotate). Requires the Copilot CLI
+# policy ("Allow use of Copilot CLI") for the account/org; on a
+# personally-owned repo the requests bill to the owner's Copilot seat.
+# To bill elsewhere, add a PAT with the "Copilot Requests" permission
+# as a repo secret and swap the env below to
+# COPILOT_GITHUB_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}.
+#
+# Note: issues created with GITHUB_TOKEN do not trigger other
+# workflows, so there is no review-loop risk.
+name: Nightly agent code review
+
+on:
+  schedule:
+    # Nightly, 04:17 UTC — off-peak, away from the :00 cron pile-up.
+    # Scheduled runs can be delayed by minutes on busy days; that is
+    # fine for a nightly.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write          # move the review-baseline tag
+  issues: write            # raise the nightly findings issue
+  copilot-requests: write  # Copilot CLI requests (GITHUB_TOKEN auth)
+
+# One review at a time; a manual dispatch must not race the nightly.
+concurrency:
+  group: nightly-review
+  cancel-in-progress: false
+
+jobs:
+  review:
+    name: Agent review of new main commits
+    # The schedule always runs on the default branch, but a manual
+    # dispatch can pick any ref — the review is defined for main only.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Full history: the baseline tag may be far behind after a
+          # skipped/failed night, and the diff spans the whole range.
+          fetch-depth: 0
+
+      - name: Resolve commits since the last review
+        id: range
+        run: |
+          set -euo pipefail
+          # --verify --quiet: a missing tag must yield an EMPTY string —
+          # plain rev-parse echoes the unresolvable argument to stdout.
+          BASE=$(git rev-parse --verify --quiet review-baseline || true)
+          if [ -z "$BASE" ]; then
+            # First run: no baseline tag yet — review the latest commit
+            # (HEAD~1..HEAD). A single-commit repo falls through to the
+            # root commit and reviews nothing (count 0).
+            BASE=$(git rev-parse HEAD~1 2>/dev/null \
+                   || git rev-list --max-parents=0 HEAD)
+            echo "::notice::No review-baseline tag; first run reviews HEAD~1..HEAD"
+          fi
+          COUNT=$(git rev-list --count "$BASE"..HEAD)
+          HEAD_SHA=$(git rev-parse HEAD)
+          {
+            echo "base=$BASE"
+            echo "head=$HEAD_SHA"
+            echo "count=$COUNT"
+            if [ "$COUNT" -eq 0 ]; then
+              echo "has_new=false"
+              echo "No new commits on main since ${BASE:0:8} — nothing to review."
+            else
+              echo "has_new=true"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare review context
+        if: steps.range.outputs.has_new == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p review-input
+          BASE="${{ steps.range.outputs.base }}"
+          git log --reverse --format='- %h %s (%an)' "$BASE"..HEAD \
+            > review-input/commits.md
+          git diff --stat "$BASE"..HEAD > review-input/diffstat.md
+          git diff "$BASE"..HEAD > review-input/diff.patch
+          # Cap the patch so a huge night cannot blow the context limit;
+          # the truncation is marked in the file itself.
+          MAX=$((1024 * 1024))
+          if [ "$(stat -c%s review-input/diff.patch)" -gt "$MAX" ]; then
+            head -c "$MAX" review-input/diff.patch \
+              > review-input/diff.patch.trunc
+            {
+              cat review-input/diff.patch.trunc
+              echo ""
+              echo "... (diff truncated at 1 MiB — see the run's commits"
+              echo "for the full range; re-run with a manual dispatch to"
+              echo "review the remainder)"
+            } > review-input/diff.patch.new
+            mv review-input/diff.patch.new review-input/diff.patch
+            rm review-input/diff.patch.trunc
+          fi
+          wc -l review-input/*
+
+      - name: Install Copilot CLI
+        if: steps.range.outputs.has_new == 'true'
+        run: |
+          npm install -g @github/copilot
+          copilot --version
+
+      - name: Run agent review
+        if: steps.range.outputs.has_new == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          # Least privilege: read the repo, run read-only git, write
+          # exactly one file. Everything else (shell writes, URLs,
+          # commits, pushes) stays denied in this unattended run.
+          copilot \
+            -p "$(cat .github/agent-review-prompt.md)" \
+            --no-auto-update \
+            -s --no-ask-user \
+            --allow-tool='read' \
+            --allow-tool='shell(git log:*),shell(git show:*),shell(git diff:*)' \
+            --allow-tool='write(review-findings.md)' \
+            review-input/diff.patch
+
+      - name: Raise the findings issue
+        if: steps.range.outputs.has_new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ ! -f review-findings.md ]; then
+            echo "::error::the review produced no review-findings.md"
+            exit 1
+          fi
+          BASE="${{ steps.range.outputs.base }}"
+          HEAD_SHA="${{ steps.range.outputs.head }}"
+          COUNT="${{ steps.range.outputs.count }}"
+          if grep -qx 'NO_FINDINGS' review-findings.md; then
+            {
+              echo "### Nightly agent review — no findings"
+              echo ""
+              echo "Reviewed \`main\` [\`${BASE:0:8}...${HEAD_SHA:0:8}\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$BASE...$HEAD_SHA) ($COUNT commit(s)); the agent found nothing to raise."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "No findings — no issue raised."
+            exit 0
+          fi
+          TITLE="[review] nightly code review $(date -u +%F)"
+          {
+            echo "## Agent code review — $(date -u '+%Y-%m-%d %H:%M') UTC"
+            echo ""
+            echo "Reviewed \`main\` [\`${BASE:0:8}...${HEAD_SHA:0:8}\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$BASE...$HEAD_SHA) ($COUNT commit(s)):"
+            echo ""
+            cat review-input/commits.md
+            echo ""
+            cat review-findings.md
+            echo ""
+            echo "---"
+            echo ""
+            echo "_Raised automatically by the nightly review workflow — [run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). The review baseline does not move until this issue is handled or the tag is moved manually._"
+          } > review-issue-body.md
+          # Same-day manual re-run: comment on the existing issue
+          # instead of raising a duplicate.
+          EXISTING=$(gh issue list --state open --limit 200 --json number,title \
+            --jq ".[] | select(.title == \"$TITLE\") | .number" | head -1)
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body-file review-issue-body.md
+            echo "Appended to existing issue #$EXISTING."
+          else
+            gh issue create --title "$TITLE" --body-file review-issue-body.md
+          fi
+
+      - name: Move the review baseline
+        # Only after the review + issue raise succeeded (default success
+        # chaining): a failed night re-reviews the same range tomorrow.
+        if: steps.range.outputs.has_new == 'true'
+        run: |
+          git tag -f review-baseline "${{ steps.range.outputs.head }}"
+          git push --force origin refs/tags/review-baseline
+
+      - name: Upload review artifacts
+        if: steps.range.outputs.has_new == 'true' && !cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-review
+          path: |
+            review-input/
+            review-findings.md
+          if-no-files-found: ignore
