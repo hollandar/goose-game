@@ -416,8 +416,9 @@ Milestone overview:
   dt guards) + `test/integration/30_fp_capture` (toggle → shim flag
   readback, GLFW-under-Xvfb and stub parity); manual half in
   `docs/checklists/m1-t8-fp-camera.md` (12-point feel checklist with a
-  throwaway windowed harness — sign-off pending a display machine,
-  same status as the M0-T11 real-GPU checklist). Suite 17/17 green.
+  throwaway windowed harness — signed off 2026-12-13 on the Windows RX
+  7800 XT host, all 12 checks; record + a goose-v2026.6 harness-import
+  fix in the checklist). Suite 17/17 green.
   Notes: view() guards look_at's degenerate pole independently of the
   controller clamp; movement is intentionally not capture-gated (the
   action layer's contexts decide, R-INP-4).

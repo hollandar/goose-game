@@ -38,8 +38,15 @@ harness, not a shipped example:
 // fp_feel — M1-T8 manual feel-check harness (docs/checklists/m1-t8-fp-camera.md).
 // WASD move, Shift sprint, Ctrl crouch, Space/C fly up/down, click capture,
 // Esc release. Prints camera state once a second.
-import engine;
-import camera;
+//
+// Package-path imports, not bare `import engine;`: from a root-level
+// program a bare import resolves as a local file beside the program and
+// goose does NOT build the engine C sidecar package — tcc then links with
+// no engine library and fails with eight unresolved eng_window_*
+// references. The `from "."` form resolves the package (sidecar build
+// runs) and links; same style as examples/01_scene.
+import engine from ".";
+import engine.camera;
 import std;
 import math;
 import os;
@@ -156,7 +163,49 @@ rm fp_feel.goose
 git status   # must be clean
 ```
 
-- [ ] All 12 checks pass
-- [ ] `python3 tools/run_tests.py` still green (98_fp_camera, 30_fp_capture included)
+- [x] All 12 checks pass
+- [x] `python3 tools/run_tests.py` still green (98_fp_camera, 30_fp_capture included)
 
-Signed: ______________________  Date: ____________  Machine/driver: ______________________
+Signed: Adrian (operator)  Date: 2026-12-13  Machine/driver: Windows, AMD RX 7800 XT, driver 26.11.2
+
+## Sign-off record — Windows host (2026-12-13)
+
+Reference commit `e42b1cf` (the `M1-T8:` commit `ec15524` or later, as
+required). Run through the GLFW/Win32 backend on the RX 7800 XT display
+machine with `Enter-VsDevShell -Arch amd64` (a plain shell has no
+`cl.exe`; the default x86 dev shell fails to link the x64 sidecar — the
+same environment note as the M0-T11 record).
+
+**All 12 feel checks pass** (operator attestation). Corroborating state
+lines from the final session: capture/release transitions
+(`captured true mode 2` ↔ `captured false mode 0`, four times),
+consecutive identical lines while idle (no look drift after stopping),
+`pos` moving only while keys are held with yaw-relative direction, and
+`y` rising under Space. The speed/clamp checks (5, 7, 8, 9) and the
+free-mouse gate (3) were verified in a focused follow-up pass after the
+first session's taps left per-second deltas unreadable.
+
+Suite gate: `tools/run_tests.py` on this host the same day — 17 passed /
+3 skipped (no headless surface) / 0 failed, 98_fp_camera and
+30_fp_capture included.
+
+### Harness finding (goose v2026.6): bare imports skip the C sidecar
+
+The harness as originally written here used bare `import engine;` /
+`import camera;`. From a root-level program those resolve as local files
+beside the program, and goose does **not** build the engine C sidecar
+package for them: `goose run` goes straight to tcc, which links with no
+engine library and fails with eight unresolved `eng_window_*`
+references (`eng_window_create`, `_set_vsync`, `_set_cursor_mode`,
+`_poll_events`, `_should_close`, `_get_cursor_mode`, `_destroy`,
+`_term`). The snippet above now uses package-path imports
+(`import engine from ".";` + `import engine.camera;`, the style
+`examples/01_scene` uses); that resolves the package, triggers the
+sidecar build, and links.
+
+Two red herrings worth not repeating: wiping `~/.goose/build/pkg` does
+**not** help (the cache was healthy; this is import resolution, not
+staleness — a wiped cache simply rebuilds and fails identically), and
+the failure is program-specific, not host-specific: `examples/01_scene`
+linked and ran fine throughout (it imports `engine from "../.."`), which
+is what proved the toolchain healthy.
