@@ -82,6 +82,46 @@ def cb_uniform_size(ptype, name):
     return elem, size
 
 
+def struct_payload_size(struct_type, name):
+    """Payload size (bytes) of a struct type's reflected sizes list —
+    the std430 total of a storage buffer's block (M2-T1: the slangc
+    reflection reports it under sizes[0].kind == "uniform" for
+    structured buffers too)."""
+    sizes = struct_type.get("sizes", [])
+    size = next((s.get("value") for s in sizes if s.get("kind") == "uniform"),
+                None)
+    if size is None:
+        fail(f"parameter {name!r}: no payload size in reflection")
+    return size
+
+
+def emit_fields(out, prefix, elem, name):
+    """The per-field offset/size table shared by constant buffers and
+    storage buffers (slangc reports both field layouts the same way —
+    binding.kind "uniform"). Array fields also carry elementStride, which
+    the Goose-side packers need (light records at a fixed stride)."""
+    for field in elem.get("fields", []):
+        fb = field.get("binding", {})
+        if fb.get("kind") != "uniform":
+            fail(f"field {field.get('name')!r} of {name!r}: unsupported "
+                 f"binding kind {fb.get('kind')!r}")
+        fname = field["name"]
+        offset = fb.get("offset")
+        fsize = fb.get("size")
+        ftype = type_desc(field.get("type", {}))
+        out.append(f"// Field {fname!r}: offset {offset}, size {fsize}, "
+                   f"{ftype}.")
+        out.append(f"const {prefix}_{ident(name)}_{ident(fname)}_OFFSET: i64 "
+                   f"= {offset};")
+        out.append(f"const {prefix}_{ident(name)}_{ident(fname)}_SIZE: i64 "
+                   f"= {fsize};")
+        stride = fb.get("elementStride")
+        if stride:
+            out.append(f"const {prefix}_{ident(name)}_{ident(fname)}_STRIDE: "
+                       f"i64 = {stride};")
+        out.append("")
+
+
 def emit_parameter(out, prefix, param):
     """Emit constants for one reflected parameter.
 
@@ -115,6 +155,23 @@ def emit_parameter(out, prefix, param):
     bnum = binding.get("index", 0)
 
     if tkind == "resource":
+        if ptype.get("baseShape") == "structuredBuffer":
+            # Storage buffer (M2-T1's light list): binding index + payload
+            # size (the std430 block) + the field offset/stride table —
+            # the Goose-side packers fill the block from these.
+            elem = ptype.get("resultType", {})
+            if elem.get("kind") != "struct":
+                fail(f"parameter {name!r}: storage buffer of non-struct type "
+                     f"{elem.get('kind')!r} (extend gen_reflection.py)")
+            size = struct_payload_size(elem, name)
+            out.append(f"// Storage buffer {name!r} — descriptor set {slot}, "
+                       f"binding {bnum}, {size} bytes (std430-padded).")
+            out.append(f"const {prefix}_{ident(name)}_SET: i32 = {slot};")
+            out.append(f"const {prefix}_{ident(name)}_BINDING: i32 = {bnum};")
+            out.append(f"const {prefix}_{ident(name)}_SIZE: i64 = {size};")
+            out.append("")
+            emit_fields(out, prefix, elem, name)
+            return
         # Sampled texture (M1-T7): the binding index is the whole Goose-
         # side interface — the C pipeline creates the descriptor layout,
         # draws pass texture handles.
@@ -136,10 +193,9 @@ def emit_parameter(out, prefix, param):
 
     if tkind != "constantBuffer":
         fail(f"parameter {name!r}: unsupported type kind {tkind!r} "
-             "(extend gen_reflection.py for storage buffers)")
+             "(extend gen_reflection.py)")
 
     elem, size = cb_uniform_size(ptype, name)
-    fields = elem.get("fields", [])
 
     # slangc binding: space = descriptor set, index = binding within it.
     # Block-level constants carry the parameter name (PASS_VARIANT_PARAM_
@@ -153,22 +209,7 @@ def emit_parameter(out, prefix, param):
     out.append(f"const {prefix}_{ident(name)}_UNIFORMS_SIZE: i64 = {size};")
     out.append("")
 
-    for field in fields:
-        fb = field.get("binding", {})
-        if fb.get("kind") != "uniform":
-            fail(f"field {field.get('name')!r} of {name!r}: unsupported "
-                 f"binding kind {fb.get('kind')!r}")
-        fname = field["name"]
-        offset = fb.get("offset")
-        fsize = fb.get("size")
-        ftype = type_desc(field.get("type", {}))
-        out.append(f"// Field {fname!r}: offset {offset}, size {fsize}, "
-                   f"{ftype}.")
-        out.append(f"const {prefix}_{ident(name)}_{ident(fname)}_OFFSET: i64 "
-                   f"= {offset};")
-        out.append(f"const {prefix}_{ident(name)}_{ident(fname)}_SIZE: i64 "
-                   f"= {fsize};")
-        out.append("")
+    emit_fields(out, prefix, elem, name)
 
 
 def main():

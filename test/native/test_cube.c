@@ -458,7 +458,8 @@ int main(void) {
     eng_render_pipeline_new_frame(pipe_def);
     CHECK(eng_render_draw_mesh(sc, pipe_def, mesh, mg, fr,
                                (EngU64Slice){ tex5, 5 },
-                               (EngU64Slice){ samp5, 5 }, wg) == ENG_OK);
+                               (EngU64Slice){ samp5, 5 }, wg,
+                               (EngF32Slice){ NULL, 0 }) == ENG_OK);
     CHECK(eng_render_end_pass(sc) == ENG_OK);
     CHECK(eng_render_readback_record(rb_a, sc, (int32_t)fidx) == ENG_OK);
     CHECK(eng_vk_swapchain_end_frame(sc, fidx) == ENG_OK);
@@ -480,20 +481,23 @@ int main(void) {
     uint64_t mesh_tex_cube_in_2d[] = { 0, 0, cubemap, 0, 0, 0 };
     CHECK(eng_render_draw_mesh(sc, pipe_ibl, mesh, mg, fr,
                                (EngU64Slice){ mesh_tex_cube_in_2d, 6 },
-                               (EngU64Slice){ samp6, 6 }, wg)
+                               (EngU64Slice){ samp6, 6 }, wg,
+                               (EngF32Slice){ NULL, 0 })
           == ENG_ERR_BAD_ARG);
     CHECK(strstr(eng_last_error(), "2D") != NULL);
     // A 2D texture in the cube slot (list index 5): rejected.
     uint64_t mesh_tex_2d_in_cube[] = { 0, 0, 0, 0, 0, tex2d };
     CHECK(eng_render_draw_mesh(sc, pipe_ibl, mesh, mg, fr,
                                (EngU64Slice){ mesh_tex_2d_in_cube, 6 },
-                               (EngU64Slice){ samp6, 6 }, wg)
+                               (EngU64Slice){ samp6, 6 }, wg,
+                               (EngF32Slice){ NULL, 0 })
           == ENG_ERR_BAD_ARG);
     CHECK(strstr(eng_last_error(), "cubemap") != NULL);
     // The identity draw: all six slots unbound (black cube fallback).
     CHECK(eng_render_draw_mesh(sc, pipe_ibl, mesh, mg, fr,
                                (EngU64Slice){ tex6, 6 },
-                               (EngU64Slice){ samp6, 6 }, wg) == ENG_OK);
+                               (EngU64Slice){ samp6, 6 }, wg,
+                               (EngF32Slice){ NULL, 0 }) == ENG_OK);
     CHECK(eng_render_end_pass(sc) == ENG_OK);
     CHECK(eng_render_readback_record(rb_b, sc, (int32_t)fidx) == ENG_OK);
     CHECK(eng_vk_swapchain_end_frame(sc, fidx) == ENG_OK);

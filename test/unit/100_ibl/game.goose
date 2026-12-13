@@ -639,7 +639,7 @@ fn main() {
                        info.height as u32, 0.0, 0.0, 0.0, 1.0);
     render::pipeline_new_frame(mpipe);
     check("A draw", render::draw_mesh(sc, mpipe, qmesh.handle,
-          mat_b, frame, tex5, samp5, world) == 0);
+          mat_b, frame, tex5, samp5, world, []) == 0);
     render::end_pass(sc);
     render::readback_record(rbA, sc, fa as i32);
     check("A end_frame", render::end_frame(sc, fa) == 0);
@@ -653,7 +653,7 @@ fn main() {
                        info.height as u32, 0.0, 0.0, 0.0, 1.0);
     render::pipeline_new_frame(ipipe);
     check("B draw", render::draw_mesh(sc, ipipe, qmesh.handle,
-          mat_b, frame, tex6z, samp6z, world) == 0);
+          mat_b, frame, tex6z, samp6z, world, []) == 0);
     render::end_pass(sc);
     render::readback_record(rbB, sc, fb_idx as i32);
     check("B end_frame", render::end_frame(sc, fb_idx) == 0);
@@ -667,7 +667,7 @@ fn main() {
                        info.height as u32, 0.0, 0.0, 0.0, 1.0);
     render::pipeline_new_frame(ipipe);
     check("C draw", render::draw_mesh(sc, ipipe, qmesh.handle,
-          mat_b, frame, tex6w, samp6c, world) == 0);
+          mat_b, frame, tex6w, samp6c, world, []) == 0);
     render::end_pass(sc);
     render::readback_record(rbC, sc, fc as i32);
     check("C end_frame", render::end_frame(sc, fc) == 0);
@@ -681,7 +681,7 @@ fn main() {
                        info.height as u32, 0.0, 0.0, 0.0, 1.0);
     render::pipeline_new_frame(ipipe);
     check("D draw", render::draw_mesh(sc, ipipe, qmesh.handle,
-          mat_m01, frame_nl, tex6g, samp6c, world) == 0);
+          mat_m01, frame_nl, tex6g, samp6c, world, []) == 0);
     render::end_pass(sc);
     render::readback_record(rbD, sc, fd as i32);
     check("D end_frame", render::end_frame(sc, fd) == 0);
@@ -720,7 +720,7 @@ fn main() {
                        info.height as u32, 0.0, 0.0, 0.0, 1.0);
     render::pipeline_new_frame(ipipe);
     check("E draw", render::draw_mesh(sc, ipipe, qmesh.handle,
-          mat_m05, frame_nl, tex6g, samp6c, world) == 0);
+          mat_m05, frame_nl, tex6g, samp6c, world, []) == 0);
     render::end_pass(sc);
     render::readback_record(rbE, sc, fe as i32);
     check("E end_frame", render::end_frame(sc, fe) == 0);
@@ -733,7 +733,7 @@ fn main() {
                        info.height as u32, 0.0, 0.0, 0.0, 1.0);
     render::pipeline_new_frame(ipipe);
     check("F draw", render::draw_mesh(sc, ipipe, qmesh.handle,
-          mat_m10, frame_nl, tex6g, samp6c, world) == 0);
+          mat_m10, frame_nl, tex6g, samp6c, world, []) == 0);
     render::end_pass(sc);
     render::readback_record(rbF, sc, ff as i32);
     check("F end_frame", render::end_frame(sc, ff) == 0);

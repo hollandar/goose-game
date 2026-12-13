@@ -703,7 +703,7 @@ fn main() {
                         samp6[0] = samp_alb;
                     }
                     render::draw_mesh(sc, mpipe, draws[dk].mesh, matp, frame,
-                                      tex6, samp6, mat4_f32(wt.matrix));
+                                      tex6, samp6, mat4_f32(wt.matrix), []);
                 }
                 dk += 1;
             }

@@ -468,6 +468,10 @@ let MESH_PBR_IBL_VERTEX_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_ibl.vertex.spv");
 let MESH_PBR_IBL_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_ibl.fragment.spv");
+let MESH_PBR_LIGHTS_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_lights.vertex.spv");
+let MESH_PBR_LIGHTS_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_lights.fragment.spv");
 
 // Skybox pass SPIR-V (shaders/passes/skybox.slang, M1-T9): the
 // background pass — full-screen triangle, depth test + write off.
@@ -490,6 +494,11 @@ const BIND_SAMPLER: i64 = 2;
 // sky path).
 const BIND_TEXTURE_CUBE: i64 = 3;
 
+// M2-T1 (R-REN-5): storage buffer (the per-view light list). The C
+// mesh pipeline allows at most one per spec; draw_mesh's trailing
+// `lights` slice carries its block (size = the reflected *_SIZE).
+const BIND_STORAGE_BUFFER: i64 = 4;
+
 extern fn eng_render_render_pass_create(device: u64, color_format: i32, depth_format: i32) -> u64 = "eng_render_render_pass_create";
 extern fn eng_render_staging_destroy(device: u64) = "eng_render_staging_destroy";
 extern fn eng_render_render_pass_destroy(render_pass: u64) = "eng_render_render_pass_destroy";
@@ -497,7 +506,7 @@ extern fn eng_render_pipeline_create(device: u64, render_pass: u64, vert_spv: co
 extern fn eng_render_pipeline_destroy(pipeline: u64) = "eng_render_pipeline_destroy";
 extern fn eng_render_pipeline_mesh(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:], push_size: i64, vertex_input: i32, normal_binding: i32) -> u64 = "eng_render_pipeline_mesh";
 extern fn eng_render_pipeline_new_frame(pipeline: u64) = "eng_render_pipeline_new_frame";
-extern fn eng_render_draw_mesh(swapchain: u64, pipeline: u64, mesh: u64, material: const f32[:], frame: const f32[:], textures: const u64[:], samplers: const u64[:], world: const f32[:]) -> i32 = "eng_render_draw_mesh";
+extern fn eng_render_draw_mesh(swapchain: u64, pipeline: u64, mesh: u64, material: const f32[:], frame: const f32[:], textures: const u64[:], samplers: const u64[:], world: const f32[:], lights: const f32[:]) -> i32 = "eng_render_draw_mesh";
 extern fn eng_render_pipeline_sky(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:]) -> u64 = "eng_render_pipeline_sky";
 extern fn eng_render_draw_sky(swapchain: u64, pipeline: u64, frame: const f32[:], textures: const u64[:], samplers: const u64[:]) -> i32 = "eng_render_draw_sky";
 extern fn eng_render_framebuffer_create(device: u64, render_pass: u64, swapchain: u64, image_index: i32, width: i32, height: i32) -> u64 = "eng_render_framebuffer_create";
@@ -673,6 +682,20 @@ fn mesh_pbr_ibl_bindings() -> i64[>..] {
     return b;
 }
 
+/// The 'pbr_lights' variant's binding spec (M2-T1, R-REN-5):
+/// mesh_pbr_bindings()' list plus the light-list storage buffer
+/// (binding 14, reflected from the pbr_lights variant). draw_mesh's
+/// `lights` slice carries the block — scene.goose's light_list_build
+/// output, MESH_PBR_PBR_LIGHTS_LIGHT_LIST_SIZE/4 floats. Flat
+/// (binding, kind, size) i64 triples.
+fn mesh_pbr_lights_bindings() -> i64[>..] {
+    var b = mesh_pbr_bindings();
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_LIGHT_LIST_BINDING);
+    b.push(BIND_STORAGE_BUFFER);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_LIGHT_LIST_SIZE);
+    return b;
+}
+
 /// Create the mesh PBR pipeline (mesh_pbr pass). `no_normal` picks the
 /// 'pbr_no_normal' variant (flat +Z, no tangent frame); `ibl` picks
 /// 'pbr_ibl' (default + the M1-T10 IBL bindings 12/13); false/false =
@@ -724,6 +747,36 @@ fn mesh_pipeline(d: VkDevice&, rp: RenderPass&, no_normal: bool,
     return p;
 }
 
+/// Create the mesh PBR pipeline with the per-view light list (M2-T1,
+/// R-REN-5): the 'pbr_lights' variant — default + the binding-14
+/// storage buffer, fragment stage looping over the culled light list
+/// (budget = the PBR_LIGHT_BUDGET permutation constant). The frame and
+/// material blocks are unchanged; draw_mesh's `lights` slice carries
+/// the block (scene.goose's light_list_build output,
+/// MESH_PBR_PBR_LIGHTS_LIGHT_LIST_SIZE/4 floats). PBR_LIGHTS + PBR_IBL
+/// is not a variant yet (M2-T2 combines them) — this is the lights-
+/// only permutation, normals on.
+/// Example:
+///     var p = render::mesh_pipeline_lights(d, rp);
+fn mesh_pipeline_lights(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var b = mesh_pbr_lights_bindings();
+    p.handle = eng_render_pipeline_mesh(
+        d.handle, rp.handle,
+        MESH_PBR_LIGHTS_VERTEX_SPV, MESH_PBR_LIGHTS_FRAGMENT_SPV,
+        render_bindings::MESH_PBR_PBR_LIGHTS_VERTEX_ENTRY,
+        render_bindings::MESH_PBR_PBR_LIGHTS_FRAGMENT_ENTRY,
+        b, // (binding, kind, size) i64 triples; C reads len / 3
+        render_bindings::MESH_PBR_DEFAULT_WORLD_PUSH_SIZE,
+        1, // engine mesh vertex input
+        render_bindings::MESH_PBR_DEFAULT_NORMAL_TEX_BINDING);
+    if p.handle == 0 {
+        p.error = last_error();
+        log("mesh pipeline creation failed", p.error);
+    }
+    return p;
+}
+
 /// Reset the pipeline's per-frame draw-set cursor. Call once per frame,
 /// before that frame's draw_mesh calls (a frame exceeding the 32-set
 /// budget fails the draw with a clear error).
@@ -754,19 +807,25 @@ fn pipeline_new_frame(p: Pipeline&) {
 ///   samplers: one handle per sampler binding; 0 = the default sampler.
 ///   world:    column-major mat4 as MESH_PBR_DEFAULT_WORLD_PUSH_SIZE/4
 ///             floats (mat.goose convention, matches the shader).
+///   lights:   the storage-buffer block (M2-T1, R-REN-5): the per-view
+///             light list — scene.goose's light_list_build output,
+///             MESH_PBR_PBR_LIGHTS_LIGHT_LIST_SIZE/4 floats. Empty for
+///             pipelines without a storage binding (all existing
+///             variants); ERR_BAD_ARG otherwise (size mismatch).
 /// ENG_OK / ERR_BAD_ARG (bad handles, wrong sizes, outside the frame
 /// window, draw-set budget exceeded, upload not waited; reason in
 /// last_error).
 /// Example:
 ///     render::draw_mesh(sc, p, mesh.handle, mat_floats, frame_floats,
-///                       tex_handles, samp_handles, world_floats);
+///                       tex_handles, samp_handles, world_floats, []);
 fn draw_mesh(sc: Swapchain&, p: Pipeline&, mesh: u64,
              material: const f32[:], frame: const f32[:],
              textures: const u64[:], samplers: const u64[:],
-             world: const f32[:]) -> i32 {
+             world: const f32[:], lights: const f32[:]) -> i32 {
     if sc.handle == 0 || p.handle == 0 { return ERR_BAD_ARG; }
     return eng_render_draw_mesh(sc.handle, p.handle, mesh,
-                                material, frame, textures, samplers, world);
+                                material, frame, textures, samplers, world,
+                                lights);
 }
 
 // === Skybox background pass (M1-T9, R-SKY-1/2) ====================================

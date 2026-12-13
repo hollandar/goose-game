@@ -465,9 +465,9 @@ fn main() {
                        info.height as u32, 0.0, 0.0, 0.0, 1.0);
     render::pipeline_new_frame(pipe);
     check("draw golden", render::draw_mesh(sc, pipe, mesh.handle,
-          mat_gold, frame, tex0, samp0, wgf) == 0);
+          mat_gold, frame, tex0, samp0, wgf, []) == 0);
     check("draw white", render::draw_mesh(sc, pipe, mesh.handle,
-          mat_white, frame, tex0, samp0, wwf) == 0);
+          mat_white, frame, tex0, samp0, wwf, []) == 0);
     render::end_pass(sc);
     render::readback_record(rb, sc, fidx as i32);
     check("end_frame", render::end_frame(sc, fidx) == 0);

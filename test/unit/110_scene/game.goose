@@ -4,12 +4,14 @@
 // cascade over a 3-deep hierarchy (golden matrices after build, after a
 // root move with the deepest entity queried first, after reparent, and
 // after the root's deletion; R-ENT-3), and the versioned-binary scene
-// save/load (exact handle/layout restore, save->load->save byte-identity
-// via an FNV-1a hash, and clear errors for a version mismatch, bad magic,
-// truncation, unknown component bits, dangling parents and cycles;
-// R-ENT-4 v0, DESIGN §10.5). Pure Goose, no window, no Vulkan —
-// environment-independent like 40_accumulator. Deterministic stdout is
-// compared against expected.txt by tools/run_tests.py.
+// save/load (exact handle/layout restore — including the M2-T1 Light
+// component, scene format v2 — save->load->save byte-identity via an
+// FNV-1a hash, and clear errors for a version mismatch (v1 files and
+// future versions alike), bad magic, truncation, unknown component bits,
+// bad Light payloads, dangling parents and cycles; R-ENT-4, DESIGN
+// §10.5). Pure Goose, no window, no Vulkan — environment-independent
+// like 40_accumulator. Deterministic stdout is compared against
+// expected.txt by tools/run_tests.py.
 import engine from "../../..";
 import engine.scene;
 import std;
@@ -157,6 +159,28 @@ fn main() {
     check("components: world_transform_get missing -> false", !wok2);
     check("components: mesh index beyond the table -> ERR_NO_ASSET",
           scene::mesh_renderer_set(bare, scene::MeshRenderer { mesh: 99 }) == scene::ERR_NO_ASSET);
+    // Light validation (M2-T1): kind range, punctual range, spot cone.
+    check("light: bad kind -> ERR_BAD_ARG",
+          scene::light_set(bare, scene::Light { kind: 3 }) == scene::ERR_BAD_ARG);
+    check("light: zero range (point) -> ERR_BAD_ARG",
+          scene::light_set(bare, scene::Light { kind: scene::LIGHT_POINT, range: 0.0 })
+          == scene::ERR_BAD_ARG);
+    check("light: negative range (spot) -> ERR_BAD_ARG",
+          scene::light_set(bare, scene::Light { kind: scene::LIGHT_SPOT, range: -1.0 })
+          == scene::ERR_BAD_ARG);
+    check("light: inner > outer -> ERR_BAD_ARG",
+          scene::light_set(bare, scene::Light { kind: scene::LIGHT_SPOT, inner_deg: 40.0, outer_deg: 20.0 })
+          == scene::ERR_BAD_ARG);
+    check("light: outer > 90 -> ERR_BAD_ARG",
+          scene::light_set(bare, scene::Light { kind: scene::LIGHT_SPOT, outer_deg: 95.0 })
+          == scene::ERR_BAD_ARG);
+    check("light: directional ignores range/cones",
+          scene::light_set(bare, scene::Light { kind: scene::LIGHT_DIRECTIONAL, range: 0.0 }) == 0);
+    check("light: mask carries COMP_LIGHT", scene::has_component(bare, scene::COMP_LIGHT));
+    check("light: light_remove", scene::light_remove(bare) == 0);
+    check("light: mask cleared", !scene::has_component(bare, scene::COMP_LIGHT));
+    let _, lk = scene::light_get(bare);
+    check("light: get after remove -> false", !lk);
 
     // --- 3-deep hierarchy: golden world matrices (R-ENT-3) --------------------
     let h = build_hierarchy();
@@ -297,6 +321,17 @@ fn main() {
     t2.scale = vec3<f64> { 2.0, 2.0, 2.0 };
     t2.parent = e1;
     check("save: e2 transform", scene::transform_set(e2, t2) == 0);
+    // e2 carries a Light (M2-T1): a spot with a distinctive payload —
+    // the v2 round-trip must restore every field exactly.
+    var lt2 = scene::Light { .. };
+    lt2.kind = scene::LIGHT_SPOT;
+    lt2.color = vec3<f64> { 0.25, 0.5, 1.0 };
+    lt2.intensity = 3.25;
+    lt2.range = 7.5;
+    lt2.inner_deg = 12.0;
+    lt2.outer_deg = 34.0;
+    lt2.shadows = true;
+    check("save: e2 light", scene::light_set(e2, lt2) == 0);
     var t3 = scene::Transform { .. };
     t3.pos = vec3<f64> { -4.0, 0.5, 2.0 };
     t3.parent = scene::ENTITY_NONE;
@@ -332,6 +367,15 @@ fn main() {
     let lm1, lmok = scene::mesh_renderer_get(e1);
     check("load: e1 mesh renderer restored",
           lmok && lm1.mesh == i_box && lm1.material == i_mat && lm1.flags == 3);
+    let ll2, ll2ok = scene::light_get(e2);
+    check("load: e2 light restored (every field)",
+          ll2ok && ll2.kind == scene::LIGHT_SPOT
+          && near3(ll2.color, vec3<f64> { 0.25, 0.5, 1.0 })
+          && near(ll2.intensity, 3.25) && near(ll2.range, 7.5)
+          && near(ll2.inner_deg, 12.0) && near(ll2.outer_deg, 34.0)
+          && ll2.shadows);
+    let _, lmok2 = scene::light_get(e1);
+    check("load: e1 has no light", !lmok2);
     let wl1, wl1ok = scene::world_transform_get(e1);
     let wl2, wl2ok = scene::world_transform_get(e2);
     check("load: worlds recomputed (e2 = e1 * local)",
@@ -354,9 +398,14 @@ fn main() {
 
     // --- load error paths: clear errors, never crashes (R-ENT-4 v0) -----------
     var bad_version = copy_of(bytes1);
-    bad_version[4] = 2; bad_version[5] = 0; bad_version[6] = 0; bad_version[7] = 0;
+    bad_version[4] = 3; bad_version[5] = 0; bad_version[6] = 0; bad_version[7] = 0;
     check("errors: version mismatch -> ERR_VERSION", scene::load(bad_version) == scene::ERR_VERSION);
     check("errors: failed load leaves the scene empty", scene::entity_count() == 0);
+    // A v1 file (the M2-T1 predecessor format) is version-rejected too —
+    // before its records are read, so its mask-4 bit never matters.
+    var v1_file = copy_of(bytes1);
+    v1_file[4] = 1; v1_file[5] = 0; v1_file[6] = 0; v1_file[7] = 0;
+    check("errors: v1 file -> ERR_VERSION", scene::load(v1_file) == scene::ERR_VERSION);
     var bad_magic = copy_of(bytes1);
     bad_magic[0] = 0xFF;
     check("errors: bad magic -> ERR_FORMAT", scene::load(bad_magic) == scene::ERR_FORMAT);
@@ -367,8 +416,9 @@ fn main() {
     trailing.push(0);
     check("errors: trailing bytes -> ERR_FORMAT", scene::load(trailing) == scene::ERR_FORMAT);
 
-    // A hand-built file with an unknown component bit (bit 2): strict v0
-    // rejects it instead of guessing.
+    // A hand-built file with an unknown component bit (bit 3): strict
+    // rejects it instead of guessing. (Bit 2 was the unknown bit in v1;
+    // M2-T1 made it COMP_LIGHT, so the test moves to the next bit.)
     var unknown_bit: u8[>..] = [];
     binary::write_u32le(unknown_bit, scene::SCENE_MAGIC);
     binary::write_u32le(unknown_bit, scene::SCENE_VERSION);
@@ -382,9 +432,58 @@ fn main() {
     binary::write_u32le(unknown_bit, 1); // one entity
     binary::write_u32le(unknown_bit, 0); // slot 0
     binary::write_u32le(unknown_bit, 1); // gen 1
-    binary::write_u32le(unknown_bit, 4); // mask: bit 2 — unknown
+    binary::write_u32le(unknown_bit, 8); // mask: bit 3 — unknown
     binary::write_u32le(unknown_bit, 0); // parent
     check("errors: unknown component bit -> ERR_FORMAT", scene::load(unknown_bit) == scene::ERR_FORMAT);
+
+    // A Light record with an out-of-range kind (v2's new validation):
+    // the full payload is present, so the kind check is what fails.
+    var bad_light: u8[>..] = [];
+    binary::write_u32le(bad_light, scene::SCENE_MAGIC);
+    binary::write_u32le(bad_light, scene::SCENE_VERSION);
+    binary::write_u32le(bad_light, 0); // env tex
+    binary::write_f32le(bad_light, 0.0);
+    binary::write_f32le(bad_light, 0.0);
+    binary::write_f32le(bad_light, 0.0);
+    binary::write_f32le(bad_light, 1.0);
+    binary::write_u8(bad_light, 0);
+    binary::write_u32le(bad_light, 0); // no assets
+    binary::write_u32le(bad_light, 1); // one entity
+    binary::write_u32le(bad_light, 0); // slot 0
+    binary::write_u32le(bad_light, 1); // gen 1
+    binary::write_u32le(bad_light, 4); // mask: Light only
+    binary::write_u32le(bad_light, 0); // parent
+    binary::write_i32le(bad_light, 7); // kind: out of range
+    binary::write_f64le(bad_light, 1.0);
+    binary::write_f64le(bad_light, 1.0);
+    binary::write_f64le(bad_light, 1.0);
+    binary::write_f64le(bad_light, 1.0); // intensity
+    binary::write_f64le(bad_light, 1.0); // range
+    binary::write_f64le(bad_light, 0.0); // inner
+    binary::write_f64le(bad_light, 30.0); // outer
+    binary::write_u8(bad_light, 0); // shadows
+    check("errors: bad light kind -> ERR_FORMAT", scene::load(bad_light) == scene::ERR_FORMAT);
+
+    // A truncated Light payload (the record stops mid-color).
+    var trunc_light: u8[>..] = [];
+    binary::write_u32le(trunc_light, scene::SCENE_MAGIC);
+    binary::write_u32le(trunc_light, scene::SCENE_VERSION);
+    binary::write_u32le(trunc_light, 0); // env tex
+    binary::write_f32le(trunc_light, 0.0);
+    binary::write_f32le(trunc_light, 0.0);
+    binary::write_f32le(trunc_light, 0.0);
+    binary::write_f32le(trunc_light, 1.0);
+    binary::write_u8(trunc_light, 0);
+    binary::write_u32le(trunc_light, 0); // no assets
+    binary::write_u32le(trunc_light, 1); // one entity
+    binary::write_u32le(trunc_light, 0); // slot 0
+    binary::write_u32le(trunc_light, 1); // gen 1
+    binary::write_u32le(trunc_light, 4); // mask: Light only
+    binary::write_u32le(trunc_light, 0); // parent
+    binary::write_i32le(trunc_light, 1); // kind: point
+    binary::write_f64le(trunc_light, 1.0); // color.x — then nothing
+    check("errors: truncated light payload -> ERR_FORMAT",
+          scene::load(trunc_light) == scene::ERR_FORMAT);
 
     // A dangling parent handle (slot 5 gen 3 was never saved).
     var dangling: u8[>..] = [];

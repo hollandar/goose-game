@@ -10,10 +10,12 @@
 //   detectable error, never aliasing (R-ENT-1).
 // - Components are plain fixed-size structs in slot-indexed parallel
 //   arrays — contiguous per component type (§10.2). v0 ships Transform,
-//   WorldTransform and MeshRenderer; Light lands with M2-T1, Camera stays
-//   in the camera module until the render views read it, and game-owned
-//   components are the M5-T2 story (DESIGN §10.3). A deleted entity
-//   leaves a hole, not a compaction — M5-T1 may compact.
+//   WorldTransform, MeshRenderer and Light (M2-T1: kind/color/
+//   intensity/range/spot cones/shadow flags — the light-list builder
+//   consumes them); Camera stays in the camera module until the render
+//   views read it, and game-owned components are the M5-T2 story
+//   (DESIGN §10.3). A deleted entity leaves a hole, not a compaction —
+//   M5-T1 may compact.
 // - The hierarchy is Transform.parent plus child/sibling links, with a
 //   dirty-flag world-transform cascade (§10.2's "world-transform
 //   cascade"): any write that changes a world marks the whole subtree
@@ -26,6 +28,13 @@
 //   cached worlds, child links) is never stored — it is recomputed on
 //   load, which is what makes save -> load -> save byte-identical
 //   (pinned by test/unit/110_scene's round-trip hash check).
+// - The per-view light list (M2-T1, R-REN-5): light_list_build culls
+//   the scene's Light components (frustum overlap of each punctual
+//   light's range sphere; directional lights are never culled) and
+//   packs the survivors — directional first, then punctual in slot
+//   order — into the shader's storage-buffer block, dropping (and
+//   warning about) anything past the budget. The block layout mirrors
+//   mesh_pbr.slang's LightBlock; render.goose's draw_mesh carries it.
 //
 // Conventions (pinned by test/unit/110_scene against hand-computed values):
 // - Transform local = compose(pos, rot, scale) (quat::compose: scale,
@@ -46,8 +55,11 @@ import std;
 import vec;    // vec3/vec4 (bare, like geometry/camera)
 import mat;    // mul (bare)
 import quat;   // compose, angle_axis (bare)
+import math;   // cos/radians (spot cone cosines, M2-T1)
 import binary; // scene file reads/writes — namespaced: binary::reader etc.
 import engine; // log facade for load diagnostics (assets' pattern)
+import geometry; // Frustum + sphere overlap (the light-list cull, M2-T1)
+import render_bindings; // reflected light-list block layout (M2-T1)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "scene" }
@@ -127,10 +139,14 @@ fn entity_valid(e: u32) -> bool {
 /// component_mask()'s bits.
 const COMP_TRANSFORM:     u32 = 1;
 const COMP_MESH_RENDERER: u32 = 2;
-/// Every bit v0 knows how to store and load. A scene file with other
-/// bits set is ERR_FORMAT (strict v0; typed forward-compat diagnostics
-/// are M5-T3).
-const COMP_ALL: u32 = COMP_TRANSFORM | COMP_MESH_RENDERER;
+// M2-T1 (R-ENT-2's Light row): the light component. Bit 3 (value 4) —
+// scene v1 files that carried mask 4 for an unknown bit are version-
+// rejected before the mask check ever sees them.
+const COMP_LIGHT: u32 = 4;
+/// Every bit the current format knows how to store and load. A scene
+/// file with other bits set is ERR_FORMAT (strict; typed forward-compat
+/// diagnostics are M5-T3).
+const COMP_ALL: u32 = COMP_TRANSFORM | COMP_MESH_RENDERER | COMP_LIGHT;
 
 /// Local transform + hierarchy link + dirty flag (DESIGN §10.2's
 /// Transform row). `parent` is an entity handle (ENTITY_NONE = root);
@@ -171,6 +187,32 @@ struct MeshRenderer {
     flags:    i32 = 0,
 }
 
+/// Light kinds (Light.kind — DESIGN §10.2's Light row). Directional
+/// lights shine along the entity's world -Z (the camera's forward
+/// convention); point/spot lights emit from the entity's world
+/// translation.
+const LIGHT_DIRECTIONAL: i32 = 0;
+const LIGHT_POINT:       i32 = 1;
+const LIGHT_SPOT:        i32 = 2;
+
+/// A light source (M2-T1, R-REN-5): kind, linear color, intensity
+/// multiplier, range (punctual), spot cone half-angles (degrees; spot
+/// only), and the cast-shadow flag (read by M2-T3's shadow passes —
+/// stored from here on). Placement comes from the entity's Transform:
+/// directional uses the world +Z axis as the direction TOWARD the
+/// light (it shines along -Z), punctual lights use the world
+/// translation. light_list_build consumes these into the shader's
+/// storage-buffer block (frustum + range culling, budget drops).
+struct Light {
+    kind:      i32       = LIGHT_DIRECTIONAL,
+    color:     vec3<f64> = vec3<f64> { 1.0, 1.0, 1.0 }, // linear
+    intensity: f64       = 1.0,
+    range:     f64       = 10.0,    // point/spot (m); directional ignores
+    inner_deg: f64       = 0.0,     // spot inner cone half-angle (deg)
+    outer_deg: f64       = 30.0,    // spot outer cone half-angle (deg)
+    shadows:   bool      = false,   // M2-T3 reads it; stored from here
+}
+
 /// The scene's environment record (DESIGN §10.4/§10.5): the sky
 /// parameters plus the environment texture as an asset-table index.
 /// The runtime sky singleton is sky::Environment (GPU handles); the
@@ -201,6 +243,7 @@ var g_comp_mask:    u32[>..]            = [];
 var g_transforms:   Transform[>..]      = [];
 var g_worlds:       WorldTransform[>..] = [];
 var g_meshes:       MeshRenderer[>..]   = [];
+var g_lights:       Light[>..]          = [];
 var g_child_head:   u32[>..]            = []; // first child's handle (NONE = none)
 var g_next_sibling: u32[>..]            = []; // next sibling's handle (NONE = last)
 var g_assets:       AssetEntry[>..]     = [];
@@ -217,6 +260,7 @@ fn slot_ensure(i: i64) {
         g_transforms.push(Transform { .. });
         g_worlds.push(WorldTransform { .. });
         g_meshes.push(MeshRenderer { .. });
+        g_lights.push(Light { .. });
         g_child_head.push(ENTITY_NONE);
         g_next_sibling.push(ENTITY_NONE);
     }
@@ -232,6 +276,7 @@ fn slot_assign(i: i64, gen: u32) {
     g_transforms[i] = Transform { .. };
     g_worlds[i] = WorldTransform { .. };
     g_meshes[i] = MeshRenderer { .. };
+    g_lights[i] = Light { .. };
     g_child_head[i] = ENTITY_NONE;
     g_next_sibling[i] = ENTITY_NONE;
 }
@@ -272,6 +317,7 @@ fn entity_delete(e: u32) -> bool {
     g_transforms[i] = Transform { .. };
     g_worlds[i] = WorldTransform { .. };
     g_meshes[i] = MeshRenderer { .. };
+    g_lights[i] = Light { .. };
     g_child_head[i] = ENTITY_NONE;
     g_next_sibling[i] = ENTITY_NONE;
     g_slot_used[i] = false;
@@ -585,6 +631,202 @@ fn mesh_renderer_remove(e: u32) -> i32 {
     return 0;
 }
 
+// === Light component (M2-T1, R-REN-5) =============================================
+
+/// The entity's Light (a copy). False = no entity or no such component.
+/// Example:
+///     let lt, ok = scene::light_get(e);
+fn light_get(e: u32) -> Light, bool {
+    if !entity_valid(e) { return Light { .. }, false; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_LIGHT) == 0 { return Light { .. }, false; }
+    return g_lights[i], true;
+}
+
+/// Add or replace `e`'s Light. Rejected (ERR_BAD_ARG): an unknown kind,
+/// a non-positive range on a punctual light, or a spot cone that is not
+/// 0 <= inner_deg <= outer_deg <= 90. ERR_NO_ENTITY on a stale handle.
+/// The component is placement-independent — the entity's Transform
+/// (when it has one) positions the light; light_list_build skips Light
+/// entities without a Transform.
+/// Example:
+///     var lt = scene::Light { .. };
+///     lt.kind = scene::LIGHT_POINT;
+///     lt.range = 8.0;
+///     scene::light_set(e, lt);
+fn light_set(e: u32, lt: Light) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    if lt.kind < LIGHT_DIRECTIONAL || lt.kind > LIGHT_SPOT { return ERR_BAD_ARG; }
+    if lt.kind != LIGHT_DIRECTIONAL && !(lt.range > 0.0) { return ERR_BAD_ARG; }
+    if lt.kind == LIGHT_SPOT {
+        if !(lt.inner_deg >= 0.0 && lt.outer_deg <= 90.0
+             && lt.inner_deg <= lt.outer_deg) {
+            return ERR_BAD_ARG;
+        }
+    }
+    let i = entity_index(e) as i64;
+    g_lights[i] = lt;
+    g_comp_mask[i] |= COMP_LIGHT;
+    return 0;
+}
+
+/// Remove the Light. ERR_NO_ENTITY / ERR_NO_COMPONENT on a stale handle
+/// / missing component.
+fn light_remove(e: u32) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_LIGHT) == 0 { return ERR_NO_COMPONENT; }
+    if (g_comp_mask[i] & COMP_LIGHT) != 0 { g_comp_mask[i] -= COMP_LIGHT; }
+    g_lights[i] = Light { .. };
+    return 0;
+}
+
+// === Per-view light list (M2-T1, R-REN-5) =========================================
+//
+// light_list_build culls the scene's Light components and packs the
+// survivors into the shader's storage-buffer block (mesh_pbr.slang's
+// LightBlock; the block-level layout — count at byte 0, records at the
+// reflected offset with the reflected stride — comes from the generated
+// render_bindings tables, the record's four float4s from the shader
+// source, pinned by test/unit/120_lights' golden).
+//
+// Culling is exact: a punctual light survives when its range sphere
+// (center = world translation, radius = range) overlaps the view
+// frustum — a sphere disjoint from the frustum cannot light a single
+// visible fragment, and a sphere that overlaps one can. Directional
+// lights are never culled (no position; the sun lights the whole view).
+//
+// Ordering makes drops deterministic: directional lights first (the
+// sun outranks everything), then point/spot lights — each group in
+// ascending slot order. The list truncates at `budget` (the shader
+// permutation's PBR_LIGHT_BUDGET — the pbr_lights variant compiles
+// with 8); the overflow is dropped and warned about (stderr via
+// engine::log — stdout stays deterministic for expected.txt).
+
+/// The entity's world +Z axis (the world matrix's third column),
+/// normalized — the direction TOWARD a directional light (it shines
+/// along -Z, the camera's forward convention). A degenerate linear part
+/// (zero scale) falls back to +Z so the record stays finite.
+fn world_axis_z(m: vec4<f64>[4]) -> vec3<f64> {
+    let v = vec3<f64> { m[2].x, m[2].y, m[2].z };
+    let l = length(v);
+    if l < 1e-12 { return vec3<f64> { 0.0, 0.0, 1.0 }; }
+    return v / l;
+}
+
+/// Push one LightData record — the four float4s the shader declares
+/// (pos_dir, color, params, spot_dir) — onto the block. The scene
+/// stores f64; the block is the shader's f32 storage, so the casts
+/// happen here (120_lights' CPU reference packs identically).
+fn light_pack_rec(out: f32[>..]&, pos_dir: vec3<f64>, color: vec3<f64>,
+                  intensity: f64, range: f64, kind: f64,
+                  cos_outer: f64, cos_inner: f64, spot_dir: vec3<f64>) {
+    out.push(pos_dir.x as f32);
+    out.push(pos_dir.y as f32);
+    out.push(pos_dir.z as f32);
+    out.push(0.0); // pos_dir.w unused
+    out.push(color.x as f32);
+    out.push(color.y as f32);
+    out.push(color.z as f32);
+    out.push(intensity as f32); // color.w = intensity
+    out.push(range as f32);     // params.x
+    out.push(kind as f32);      // params.y: 0 directional, 1 point, 2 spot
+    out.push(cos_outer as f32); // params.z (spot only)
+    out.push(cos_inner as f32); // params.w (spot only)
+    out.push(spot_dir.x as f32);
+    out.push(spot_dir.y as f32);
+    out.push(spot_dir.z as f32);
+    out.push(0.0); // spot_dir.w unused
+}
+
+/// Build the per-view light-list block (the shader's storage-buffer
+/// payload — see the section comment for the culling rule, ordering and
+/// budget). `vp` is the view-projection matrix (camera::view_projection
+/// 's ZO-depth output); `budget` must match the shader permutation's
+/// PBR_LIGHT_BUDGET. Returns exactly (32 + 64 * budget) / 4 floats —
+/// the reflected block layout — zero-filled past the last record, so
+/// draw_mesh's size check passes for a matching pipeline. Entities with
+/// a Light but no Transform are skipped (unplaceable).
+/// Example:
+///     let vp = camera::view_projection(cam, aspect);
+///     var block = scene::light_list_build(vp, 8);
+///     render::draw_mesh(sc, pipe, mesh, mat, frame, tex, samp, world, block);
+fn light_list_build(vp: vec4<f64>[4], budget: i64) -> f32[>..] {
+    var out: f32[>..] = [];
+    // Block header: count at float 0 (filled below), then the std430
+    // pad up to the records' reflected offset — zeroed (the shader
+    // never reads it; zero keeps the block byte-deterministic).
+    out.push(0.0);
+    let rec_off =
+        render_bindings::MESH_PBR_PBR_LIGHTS_LIGHT_LIST_LIGHTS_OFFSET / 4;
+    while out.len < rec_off { out.push(0.0); }
+    var bud = budget;
+    if bud < 0 { bud = 0; }
+    let f = geometry::frustum_from_view_projection(vp);
+    var kept:    i64 = 0;
+    var dropped: i64 = 0;
+    // Pass 1 — directional lights: never culled, slot order, ahead of
+    // every punctual light (a budget overrun drops punctual first).
+    for s in 0..g_slot_used.len {
+        if !g_slot_used[s] || (g_comp_mask[s] & COMP_LIGHT) == 0 { continue; }
+        if (g_comp_mask[s] & COMP_TRANSFORM) == 0 { continue; }
+        let lt = g_lights[s];
+        if lt.kind != LIGHT_DIRECTIONAL { continue; }
+        if kept >= bud { dropped += 1; continue; }
+        let w, wok = world_transform_get(entity_pack(s as u32, g_slot_gen[s]));
+        if !wok { continue; }
+        let toward = world_axis_z(w.matrix);
+        light_pack_rec(out, toward, lt.color, lt.intensity,
+                       0.0, 0.0, 0.0, 0.0, vec3<f64> { 0.0, 0.0, 0.0 });
+        kept += 1;
+    }
+    // Pass 2 — point/spot lights: culled when the range sphere misses
+    // the frustum, slot order.
+    for s in 0..g_slot_used.len {
+        if !g_slot_used[s] || (g_comp_mask[s] & COMP_LIGHT) == 0 { continue; }
+        if (g_comp_mask[s] & COMP_TRANSFORM) == 0 { continue; }
+        let lt = g_lights[s];
+        if lt.kind == LIGHT_DIRECTIONAL { continue; }
+        let w, wok = world_transform_get(entity_pack(s as u32, g_slot_gen[s]));
+        if !wok { continue; }
+        let pos = vec3<f64> { w.matrix[3].x, w.matrix[3].y, w.matrix[3].z };
+        // light_set validated the range; the clamp is belt-and-braces
+        // for a hand-loaded file (a zero/negative range lights nothing).
+        let rng = if lt.range > 0.0 { lt.range } else { 1e-6 };
+        if !geometry::frustum_sphere_overlap(f, geometry::sphere_new(pos, rng)) {
+            continue;
+        }
+        if kept >= bud { dropped += 1; continue; }
+        var cos_o = 0.0;
+        var cos_i = 0.0;
+        var spot = vec3<f64> { 0.0, 0.0, 0.0 };
+        if lt.kind == LIGHT_SPOT {
+            cos_o = cos(radians(lt.outer_deg));
+            cos_i = cos(radians(lt.inner_deg));
+            // The spot points along the entity's world -Z (the forward
+            // convention): the negated +Z axis.
+            let zaxis = world_axis_z(w.matrix);
+            spot = vec3<f64> { -zaxis.x, -zaxis.y, -zaxis.z };
+        }
+        light_pack_rec(out, pos, lt.color, lt.intensity, rng,
+                       lt.kind, cos_o, cos_i, spot);
+        kept += 1;
+    }
+    // The block is always the full permutation size — zero-filled past
+    // the last record (the shader's loop bound is count, so the tail is
+    // never read; the fill keeps draw_mesh's size check exact).
+    let total = rec_off + 16 * bud;
+    while out.len < total { out.push(0.0); }
+    out[0] = kept;
+    if dropped > 0 {
+        var msg: u8[>..] = [];
+        format(msg, "light list over budget (", bud,
+               "): dropped ", dropped, " light(s)");
+        engine::log(msg, engine::LOG_WARN, "scene");
+    }
+    return out;
+}
+
 // === Asset table (R-ENT-4: assets by path + hash) =================================
 
 /// Longest stored path (bytes) — the registry's rule: u8[..256] holds
@@ -651,12 +893,12 @@ fn environment_set(env: Environment) -> i32 {
     return 0;
 }
 
-// === Scene file format v1 (DESIGN §10.5) ==========================================
+// === Scene file format v2 (DESIGN §10.5) ==========================================
 //
 // Versioned little-endian binary (the std binary module; floats keep
 // their bits exactly):
 //
-//   header    magic "BSCN" (u32), version (u32, = 1)
+//   header    magic "BSCN" (u32), version (u32, = 2)
 //   env       tex (u32 asset idx), yaw/pitch/roll/intensity (f32), cubemap (u8)
 //   assets    count (u32); per entry: path len (u32), path bytes, hash (u64)
 //   entities  count (u32); per record, ascending slot order:
@@ -665,15 +907,23 @@ fn environment_set(env: Environment) -> i32 {
 //             component's payload in COMP_* bit order:
 //               Transform:    pos 3xf64, rot quat 4xf64 (x,y,z,w), scale 3xf64
 //               MeshRenderer: mesh (u32), material (u32), flags (i32)
+//               Light:        kind (i32), color 3xf64, intensity (f64),
+//                             range (f64), inner_deg (f64), outer_deg (f64),
+//                             shadows (u8)          (M2-T1; v2)
+//
+// v2 (M2-T1) adds the Light component (COMP_LIGHT = 4) — v1 files are
+// version-rejected (ERR_VERSION) before their records are read. v1's
+// payload order and every v1 field are unchanged, so a v2 scene without
+// Light components differs from its v1 form only in the version word.
 //
 // Runtime state (dirty/valid flags, cached worlds, child links) is never
 // stored — it is recomputed on load, which is what makes save -> load ->
 // save byte-identical. Unknown component bits, dangling or cyclic
 // parents, out-of-range slots/generations and trailing bytes are
-// ERR_FORMAT (strict v0; typed loader diagnostics are M5-T3).
+// ERR_FORMAT (strict; typed loader diagnostics are M5-T3).
 
 const SCENE_MAGIC:   u32 = 0x4E435342; // "BSCN"
-const SCENE_VERSION: u32 = 1;
+const SCENE_VERSION: u32 = 2;
 
 /// Serialize the scene to a scene-file image. Cannot fail: every field
 /// has a bounded representation (paths <= 255 bytes, slots < 2^22).
@@ -732,6 +982,18 @@ fn save() -> u8[>..] {
             binary::write_u32le(out, g_meshes[i].material);
             binary::write_i32le(out, g_meshes[i].flags);
         }
+        if (mask & COMP_LIGHT) != 0 {
+            let lt = g_lights[i];
+            binary::write_i32le(out, lt.kind);
+            binary::write_f64le(out, lt.color.x);
+            binary::write_f64le(out, lt.color.y);
+            binary::write_f64le(out, lt.color.z);
+            binary::write_f64le(out, lt.intensity);
+            binary::write_f64le(out, lt.range);
+            binary::write_f64le(out, lt.inner_deg);
+            binary::write_f64le(out, lt.outer_deg);
+            binary::write_u8(out, if lt.shadows { 1 } else { 0 });
+        }
     }
     return out;
 }
@@ -747,11 +1009,11 @@ fn load_fail(code: i32, msg: const u8[:]) -> i32 {
 
 /// Load a scene-file image, replacing the current scene (the scene is
 /// cleared first; on any failure it is left empty and the reason is
-/// logged). Codes: 0 = ok, ERR_VERSION (version is not 1), ERR_FORMAT
-/// (bad magic, truncation, unknown component bits, dangling or cyclic
-/// parents, out-of-range slots/generations/asset indices, trailing
-/// bytes). The file is read by the caller — os::read_file into a
-/// u8[>..], then scene::load(buf).
+/// logged). Codes: 0 = ok, ERR_VERSION (version is not SCENE_VERSION),
+/// ERR_FORMAT (bad magic, truncation, unknown component bits, dangling
+/// or cyclic parents, out-of-range slots/generations/asset indices,
+/// trailing bytes). The file is read by the caller — os::read_file into
+/// a u8[>..], then scene::load(buf).
 /// Example:
 ///     var buf: u8[>..] = [];
 ///     if os::read_file("level.scene", buf) { scene::load(buf); }
@@ -860,10 +1122,39 @@ fn load(data: const u8[:]) -> i32 {
             mr.material = material;
             mr.flags = flags;
         }
+        var lt = Light { .. };
+        if (mask & COMP_LIGHT) != 0 {
+            let kind, l1 = binary::read_i32le(r);
+            let cx, l2 = binary::read_f64le(r);
+            let cy, l3 = binary::read_f64le(r);
+            let cz, l4 = binary::read_f64le(r);
+            let inten, l5 = binary::read_f64le(r);
+            let rng, l6 = binary::read_f64le(r);
+            let inner, l7 = binary::read_f64le(r);
+            let outer, l8 = binary::read_f64le(r);
+            let shad, l9 = binary::read_u8(r);
+            if !(l1 && l2 && l3 && l4 && l5 && l6 && l7 && l8 && l9) {
+                return load_fail(ERR_FORMAT, "scene file: truncated Light payload");
+            }
+            if kind < LIGHT_DIRECTIONAL || kind > LIGHT_SPOT {
+                return load_fail(ERR_FORMAT, "scene file: Light kind out of range");
+            }
+            if shad > 1 {
+                return load_fail(ERR_FORMAT, "scene file: Light shadow flag not 0/1");
+            }
+            lt.kind = kind;
+            lt.color = vec3<f64> { cx, cy, cz };
+            lt.intensity = inten;
+            lt.range = rng;
+            lt.inner_deg = inner;
+            lt.outer_deg = outer;
+            lt.shadows = shad == 1;
+        }
         slot_assign(slot, gen);
         g_comp_mask[slot] = mask;
         if (mask & COMP_TRANSFORM) != 0 { g_transforms[slot] = t; }
         if (mask & COMP_MESH_RENDERER) != 0 { g_meshes[slot] = mr; }
+        if (mask & COMP_LIGHT) != 0 { g_lights[slot] = lt; }
     }
     // Parents must resolve to a loaded entity with a Transform, and the
     // hierarchy must be acyclic (a cycle would spin world_ensure's
@@ -919,6 +1210,7 @@ fn clear() {
     g_transforms = [];
     g_worlds = [];
     g_meshes = [];
+    g_lights = [];
     g_child_head = [];
     g_next_sibling = [];
     g_assets = [];

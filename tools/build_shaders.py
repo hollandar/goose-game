@@ -135,6 +135,14 @@ PASSES = [
                 "stages": {"vertex": "vertMain", "fragment": "fragMain"},
                 "defines": ["PBR_IBL"],
             },
+            "pbr_lights": {
+                # M2-T1 (R-REN-5): the per-view light-list variant —
+                # binding 14 storage buffer + the loop over it. The
+                # budget constant (PBR_LIGHT_BUDGET in the source,
+                # overridable with -D) is the permutation's light budget.
+                "stages": {"vertex": "vertMain", "fragment": "fragMain"},
+                "defines": ["PBR_LIGHTS"],
+            },
         },
     },
     {

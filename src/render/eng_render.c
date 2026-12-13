@@ -140,6 +140,17 @@ typedef struct EngRenderPipeline {
     VkBuffer frame_pool;      // SLOTS x MAX_DRAW_SETS x frame_slice, mapped
     VkDeviceMemory frame_pool_mem;
     void* frame_pool_map;
+    // M2-T1 (R-REN-5): the storage-buffer path (the per-view light
+    // list). At most one ENG_RENDER_BIND_STORAGE_BUFFER per mesh
+    // pipeline; zero-sized when the spec has none (draw_mesh then
+    // requires an empty `lights`). Same per-(slot, cursor) slicing as
+    // mat/frame pools, but SSBO alignment (minStorageBufferOffsetAlignment).
+    int32_t light_binding;    // -1 when the spec has no storage binding
+    int64_t light_size;       // payload bytes (std430 block)
+    int64_t light_slice;      // per-draw stride, alignment-padded
+    VkBuffer light_pool;      // SLOTS x MAX_DRAW_SETS x light_slice, mapped
+    VkDeviceMemory light_pool_mem;
+    void* light_pool_map;
     int32_t cursor[ENG_VK_FRAMES_IN_FLIGHT]; // per-slot draw cursors
     VkImage fb_white, fb_flat;          // 1x1 fallback textures
     VkDeviceMemory fb_white_mem, fb_flat_mem;
@@ -398,9 +409,10 @@ void eng_render_pipeline_new_frame(uint64_t pipeline) { (void)pipeline; }
 int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                              uint64_t mesh, EngF32Slice material,
                              EngF32Slice frame, EngU64Slice textures,
-                             EngU64Slice samplers, EngF32Slice world) {
+                             EngU64Slice samplers, EngF32Slice world,
+                             EngF32Slice lights) {
     (void)swapchain; (void)pipeline; (void)mesh; (void)material; (void)frame;
-    (void)textures; (void)samplers; (void)world;
+    (void)textures; (void)samplers; (void)world; (void)lights;
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
 }
 uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
@@ -964,6 +976,20 @@ static int64_t eng_render_ubo_align(uint64_t device) {
     return a > 0 ? a : 16;
 }
 
+// minStorageBufferOffsetAlignment of the device (M2-T1: the light-list
+// pool slices are offset into their pool like the uniform pools, and
+// every offset must honor the SSBO limit). Falls back to 16 when the
+// physical device is unreachable.
+static int64_t eng_render_ssbo_align(uint64_t device) {
+    VkPhysicalDevice pd = eng_vk_raw_physical(device);
+    if (pd == VK_NULL_HANDLE) return 16;
+    VkPhysicalDeviceProperties props;
+    memset(&props, 0, sizeof(props));
+    vkGetPhysicalDeviceProperties(pd, &props);
+    int64_t a = (int64_t)props.limits.minStorageBufferOffsetAlignment;
+    return a > 0 ? a : 16;
+}
+
 // Allocate + bind + persistently map a host-visible buffer: host-visible
 // (the uniform buffers are CPU-written every frame via eng_render_bind_uniform;
 // the M0-T11 staging buffer is CPU-read after wait_idle), host-coherent
@@ -1374,6 +1400,9 @@ void eng_render_pipeline_destroy(uint64_t pipeline) {
         if (p->frame_pool_map) vkUnmapMemory(dev, p->frame_pool_mem);
         if (p->frame_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->frame_pool_mem, NULL);
         if (p->frame_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->frame_pool, NULL);
+        if (p->light_pool_map) vkUnmapMemory(dev, p->light_pool_mem);
+        if (p->light_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->light_pool_mem, NULL);
+        if (p->light_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->light_pool, NULL);
         if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
         if (p->fb_flat_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_flat_view, NULL);
         if (p->fb_cube_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_cube_view, NULL);
@@ -1657,13 +1686,16 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
 
     // Binding validation: kinds sane, uniform sizes positive multiples
     // of 4, exactly two uniform buffers (material = lower binding index,
-    // frame = higher — the draw_mesh convention), and normal_binding
-    // (when set) naming one of the texture bindings.
+    // frame = higher — the draw_mesh convention), at most one storage
+    // buffer (M2-T1's light list — draw_mesh's `lights` rides it), and
+    // normal_binding (when set) naming one of the texture bindings.
     int n_ub = 0, n_tex = 0, n_samp = 0;
     int32_t ub_bindings[2] = { -1, -1 };
     int32_t b_binding[ENG_RENDER_MAX_BINDINGS];
     int32_t b_kind[ENG_RENDER_MAX_BINDINGS];
     int64_t b_size[ENG_RENDER_MAX_BINDINGS];
+    int32_t light_binding = -1; // M2-T1: at most one storage binding
+    int64_t light_size = 0;
     for (int32_t i = 0; i < binding_count; i++) {
         b_binding[i] = (int32_t)bindings.data[3 * i];
         b_kind[i] = (int32_t)bindings.data[3 * i + 1];
@@ -1684,6 +1716,18 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
             n_tex++;
         } else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER) {
             n_samp++;
+        } else if (b_kind[i] == ENG_RENDER_BIND_STORAGE_BUFFER) {
+            if (b_size[i] <= 0 || (b_size[i] % 4) != 0) {
+                eng__set_last_error("storage binding size must be a positive multiple of 4");
+                return 0;
+            }
+            if (light_binding >= 0) {
+                eng__set_last_error("mesh pipeline allows at most one "
+                                    "storage binding (the light list)");
+                return 0;
+            }
+            light_binding = b_binding[i];
+            light_size = b_size[i];
         } else {
             eng__set_last_error("unknown binding kind");
             return 0;
@@ -1731,6 +1775,8 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     p->used = 1;
     p->dev = dev;
     p->is_mesh = 1;
+    p->light_binding = light_binding; // -1 when the spec has none
+    p->light_size = light_size;
     p->mat_binding = mat_binding;
     p->frame_binding = frame_binding;
     p->mat_size = mat_size;
@@ -1770,6 +1816,9 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     VkDeviceMemory mat_pool_mem = VK_NULL_HANDLE, frame_pool_mem = VK_NULL_HANDLE;
     void* mat_pool_map = NULL;
     void* frame_pool_map = NULL;
+    VkBuffer light_pool = VK_NULL_HANDLE;
+    VkDeviceMemory light_pool_mem = VK_NULL_HANDLE;
+    void* light_pool_map = NULL;
 
     // Shader modules + entry points (names from the desc: the
     // render_bindings *_ENTRY tables). sType is mandatory (issue #1 P1:
@@ -1839,6 +1888,8 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
                     ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
                 : b_kind[i] == ENG_RENDER_BIND_SAMPLER
                     ? VK_DESCRIPTOR_TYPE_SAMPLER
+                : b_kind[i] == ENG_RENDER_BIND_STORAGE_BUFFER
+                    ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
                     : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             slbs[i].descriptorCount = 1;
             slbs[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT
@@ -1881,11 +1932,16 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     const int32_t total_sets =
         ENG_VK_FRAMES_IN_FLIGHT * ENG_RENDER_MAX_DRAW_SETS;
     if (r == VK_SUCCESS) {
-        VkDescriptorPoolSize dps[3];
+        VkDescriptorPoolSize dps[4];
         int nd = 0;
         dps[nd].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         dps[nd].descriptorCount = (uint32_t)(2 * total_sets);
         nd++;
+        if (p->light_size > 0) {
+            dps[nd].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            dps[nd].descriptorCount = (uint32_t)total_sets;
+            nd++;
+        }
         if (n_tex > 0) {
             dps[nd].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             dps[nd].descriptorCount = (uint32_t)(n_tex * total_sets);
@@ -1962,6 +2018,31 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
                                          frame_pool_size,
                                          &frame_pool_mem, &frame_pool_map);
     }
+    // M2-T1: the light-list storage pool (only when the spec has a
+    // storage binding). Same [slot][draw] slicing as mat/frame, but
+    // SSBO-aligned slices (minStorageBufferOffsetAlignment can exceed
+    // the UBO limit).
+    int64_t light_slice = 0;
+    if (r == VK_SUCCESS && p->light_size > 0) {
+        light_slice = eng_render_align_up(p->light_size,
+                                          eng_render_ssbo_align(device));
+        int64_t light_pool_size =
+            (int64_t)ENG_VK_FRAMES_IN_FLIGHT * ENG_RENDER_MAX_DRAW_SETS
+            * light_slice;
+        VkBufferCreateInfo bci;
+        memset(&bci, 0, sizeof(bci));
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = (VkDeviceSize)light_pool_size;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        r = vkCreateBuffer(dev, &bci, NULL, &light_pool);
+    }
+    if (r == VK_SUCCESS && light_pool != VK_NULL_HANDLE) {
+        r = eng_render_alloc_uniform_mem(device, dev, light_pool,
+                                         (int64_t)ENG_VK_FRAMES_IN_FLIGHT
+                                         * ENG_RENDER_MAX_DRAW_SETS
+                                         * light_slice,
+                                         &light_pool_mem, &light_pool_map);
+    }
 
     // Fallbacks (ADR-06): white sRGB 1x1 (identity for albedo/metal-
     // rough/occlusion/emissive under glTF multiplication) + flat-normal
@@ -2014,6 +2095,9 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
         if (frame_pool_map) vkUnmapMemory(dev, frame_pool_mem);
         if (frame_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, frame_pool_mem, NULL);
         if (frame_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, frame_pool, NULL);
+        if (light_pool_map) vkUnmapMemory(dev, light_pool_mem);
+        if (light_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, light_pool_mem, NULL);
+        if (light_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, light_pool, NULL);
         if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
         if (p->fb_flat_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_flat_view, NULL);
         if (p->fb_cube_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_cube_view, NULL);
@@ -2131,6 +2215,9 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
         if (frame_pool_map) vkUnmapMemory(dev, frame_pool_mem);
         if (frame_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, frame_pool_mem, NULL);
         if (frame_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, frame_pool, NULL);
+        if (light_pool_map) vkUnmapMemory(dev, light_pool_mem);
+        if (light_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, light_pool_mem, NULL);
+        if (light_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, light_pool, NULL);
         if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
         if (p->fb_flat_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_flat_view, NULL);
         if (p->fb_white != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_white, NULL);
@@ -2160,6 +2247,10 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     p->frame_pool = frame_pool;
     p->frame_pool_mem = frame_pool_mem;
     p->frame_pool_map = frame_pool_map;
+    p->light_pool = light_pool;
+    p->light_pool_mem = light_pool_mem;
+    p->light_pool_map = light_pool_map;
+    p->light_slice = light_slice;
     p->mat_slice = mat_slice;
     p->frame_slice = frame_slice;
     return (uint64_t)(slot + 1);
@@ -2180,7 +2271,8 @@ void eng_render_pipeline_new_frame(uint64_t pipeline) {
 int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                              uint64_t mesh, EngF32Slice material,
                              EngF32Slice frame, EngU64Slice textures,
-                             EngU64Slice samplers, EngF32Slice world) {
+                             EngU64Slice samplers, EngF32Slice world,
+                             EngF32Slice lights) {
     const char* why = NULL;
     VkCommandBuffer cb = eng_render_frame_cb(swapchain, &why);
     EngRenderPipeline* p = eng_render_find_pipe(pipeline);
@@ -2245,6 +2337,24 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
         eng__set_last_error("pipeline has no push constants; world must be empty");
         return ENG_ERR_BAD_ARG;
     }
+    // M2-T1 (R-REN-5): the storage-buffer block (the per-view light
+    // list). Pipelines with a storage binding require the exact block
+    // (light_size bytes); those without require an empty list. len is
+    // authoritative (a zero-length list may carry any data pointer).
+    if (p->light_size > 0) {
+        if (!lights.data || lights.len * 4 != p->light_size) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "light-list floats %lld != block size %lld bytes",
+                     (long long)(lights.data ? lights.len : 0),
+                     (long long)p->light_size);
+            eng__set_last_error(msg);
+            return ENG_ERR_BAD_ARG;
+        }
+    } else if (lights.len != 0) {
+        eng__set_last_error("pipeline has no storage binding; lights must be empty");
+        return ENG_ERR_BAD_ARG;
+    }
     // The frame slot this draw's sets + uniform slices live on (issue
     // #1 P1): the frame window is open (cb checked above), but query it
     // explicitly — the slot indexes every per-frame resource below.
@@ -2269,6 +2379,8 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                       * p->mat_slice;
     int64_t frame_off = ((int64_t)slot * ENG_RENDER_MAX_DRAW_SETS + cursor)
                         * p->frame_slice;
+    int64_t light_off = ((int64_t)slot * ENG_RENDER_MAX_DRAW_SETS + cursor)
+                        * p->light_slice;
 
     // Resolve texture views + samplers (0 = the pipeline fallbacks).
     // M1-T10: cube slots resolve to the cube fallback and validate that
@@ -2327,13 +2439,17 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     // end_frame's submit, into the frame slot's own state (issue #1 P1):
     // an in-flight frame's slot is never touched, and this slot comes
     // back around only after eng_vk's begin_frame waited its fence.
-    VkWriteDescriptorSet writes[2 + 2 * ENG_RENDER_MAX_BINDINGS];
+    VkWriteDescriptorSet writes[3 + 2 * ENG_RENDER_MAX_BINDINGS];
     // Zero-init: every field we don't set below (dstArrayElement in
     // particular) must be 0 — stack garbage there makes the driver index
     // descriptors at a wild offset (segfault inside vkUpdateDescriptorSets).
     memset(writes, 0, sizeof(writes));
     int nw = 0;
-    VkDescriptorBufferInfo mbi, fbi;
+    // mbi/fbi/lbi live at function scope: writes[] holds pointers into
+    // them until the vkUpdateDescriptorSets below — a block-scoped
+    // descriptor-info variable leaves vkUpdateDescriptorSets reading a
+    // dead stack slot (garbage VkBuffer handle -> segfault in the driver).
+    VkDescriptorBufferInfo mbi, fbi, lbi;
     memset(&mbi, 0, sizeof(mbi));
     mbi.buffer = p->mat_pool;
     mbi.offset = (VkDeviceSize)mat_off;
@@ -2342,10 +2458,18 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     fbi.buffer = p->frame_pool;
     fbi.offset = (VkDeviceSize)frame_off;
     fbi.range = (VkDeviceSize)p->frame_size;
+    memset(&lbi, 0, sizeof(lbi));
+    lbi.buffer = p->light_pool;
+    lbi.offset = (VkDeviceSize)light_off;
+    lbi.range = (VkDeviceSize)p->light_size;
     memcpy((char*)p->mat_pool_map + (size_t)mat_off,
            material.data, (size_t)p->mat_size);
     memcpy((char*)p->frame_pool_map + (size_t)frame_off,
            frame.data, (size_t)p->frame_size);
+    if (p->light_size > 0) {
+        memcpy((char*)p->light_pool_map + (size_t)light_off,
+               lights.data, (size_t)p->light_size);
+    }
 
     writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[nw].dstSet = dset;
@@ -2361,6 +2485,17 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     writes[nw].descriptorCount = 1;
     writes[nw].pBufferInfo = &fbi;
     nw++;
+    if (p->light_size > 0) {
+        // M2-T1: the storage-buffer block (light list) — this draw's
+        // slice of the light pool, same (slot, cursor) indexing.
+        writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[nw].dstSet = dset;
+        writes[nw].dstBinding = (uint32_t)p->light_binding;
+        writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[nw].descriptorCount = 1;
+        writes[nw].pBufferInfo = &lbi;
+        nw++;
+    }
     for (int32_t i = 0; i < (getenv("ENG_DBG_NOTEX") ? 0 : p->n_tex); i++) {
         writes[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[nw].dstSet = dset;

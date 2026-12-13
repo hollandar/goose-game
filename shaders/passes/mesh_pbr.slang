@@ -25,7 +25,17 @@
 //               term and — under PBR_IBL — the IBL term: ambient
 //               occlusion proper, M1-T10; the fallback is 1.0 = no-op)
 //   emissive  = emissive      x emissive_tex
-// One directional light (M2 extends to punctual / shadowed).
+// The default variants shade one directional light (the frame block's
+// light_dir/light_color).
+//
+// M2-T1 (R-REN-5) adds the 'pbr_lights' variant: the per-view culled
+// light list (scene.goose's light_list_build — frustum + range) rides a
+// storage buffer at binding 14 and the fragment stage loops over it
+// instead of the frame block's single directional light. The frame and
+// material blocks are UNCHANGED, so the default variant (and every
+// golden built on it) is untouched; the list path reproduces the
+// single-light result when the list carries exactly that one light
+// (test/unit/120_lights pins the equivalence).
 //
 // Conventions:
 //   * All shading math is LINEAR. The swapchain format decides whether
@@ -41,6 +51,7 @@
 //       6/7   normal  tex/sampler     8/9  occlusion tex/sampler
 //       10/11 emissive tex/sampler
 //       12/13 env cube tex/sampler    (PBR_IBL variant only — M1-T10)
+//       14    light list SSBO         (PBR_LIGHTS variant only — M2-T1)
 //     Push constant: world matrix (64 B, both stages).
 //
 // Variants (build_shaders.py):
@@ -54,6 +65,14 @@
 //                      fallback = zero radiance) reproduces the default
 //                      variant's output exactly — the 100_ibl test pins
 //                      that identity.
+//   pbr_lights         default + the per-view light-list loop over the
+//                      binding-14 storage buffer (M2-T1, R-REN-5). The
+//                      budget is the PBR_LIGHT_BUDGET constant below
+//                      (per-permutation, overridable with -D); the
+//                      builder orders directional lights first, so a
+//                      budget overrun drops punctual lights before the
+//                      sun. PBR_LIGHTS + PBR_IBL together is not a
+//                      variant yet (M2-T2 combines them).
 
 struct PbrUniforms {
     float4 base_color;  // linear albedo tint (glTF baseColorFactor)
@@ -71,6 +90,45 @@ struct FrameUniforms {
     float3   cam_pos;   // world space (specular view vector)
     float4   fog;       // rgb = fog color (linear), w = density (1/m);
                         // density 0 = fog off (R-SKY-4 distance fog, v1)
+};
+
+// --- Per-view light list (M2-T1, R-REN-5) -------------------------------------
+//
+// scene.goose's light_list_build culls the scene's Light components
+// (frustum + range) and packs them into this block; the budget is the
+// permutation constant below. std430: count + pad fill the first 16
+// bytes, the records follow at offset 16 with a 64-byte stride.
+//
+// count is a FLOAT, not a uint: the C side copies plain f32 slices into
+// the storage buffer (eng_render_draw_mesh's `lights`), so every field
+// is f32 — the Goose side packs integers as exactly-representable
+// floats (kind 0/1/2, count). The shader reads it as the loop bound.
+
+#ifndef PBR_LIGHT_BUDGET
+#define PBR_LIGHT_BUDGET 8
+#endif
+
+struct LightData {
+    float4 pos_dir; // xyz: world position (point/spot) OR the normalized
+                    //      direction TOWARD the light (directional — the
+                    //      light entity's world +Z axis; it shines along
+                    //      its -Z, the camera's forward convention).
+                    //      w unused.
+    float4 color;   // rgb: linear light color, w: intensity (multiplier).
+    float4 params;  // x: range (point/spot, m — the window radius),
+                    // y: kind (0 directional, 1 point, 2 spot),
+                    // z: cos(outer half-angle), w: cos(inner half-angle)
+                    //    (spot only; inner <= outer, degrees -> cos in
+                    //    the builder).
+    float4 spot_dir; // xyz: the direction the spot POINTS (world, from
+                     // the light position — the entity's -Z axis); w
+                     // unused. Zero for directional/point.
+};
+
+struct LightBlock {
+    float count;   // valid records (<= PBR_LIGHT_BUDGET)
+    float3 pad;
+    LightData lights[PBR_LIGHT_BUDGET];
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<PbrUniforms> material;
@@ -93,6 +151,13 @@ struct FrameUniforms {
 // l-th roughness band, so roughness selects the mip via lod_max below.
 [[vk::binding(12, 0)]] TextureCube env_cube;
 [[vk::binding(13, 0)]] SamplerState env_cube_samp;
+#endif
+#ifdef PBR_LIGHTS
+// M2-T1 (R-REN-5): the per-view culled light list. Declared only in the
+// pbr_lights variant — binding 14, read-only storage. The frame block's
+// light_dir/light_color go unused here (the list carries the sun too);
+// they stay in the block so every variant shares one reflected layout.
+[[vk::binding(14, 0)]] StructuredBuffer<LightBlock> light_list;
 #endif
 
 struct WorldPush {
@@ -211,23 +276,80 @@ float4 fragMain(V2F i) : SV_Target {
 #endif
 
     float3 V = normalize(i.vdir);
-    float3 L = normalize(frame.light_dir);
-    float3 H = normalize(V + L);
-    float NoL = clamp(dot(N, L), 0.0, 1.0);
+    // NoV is light-independent (the view vector); the IBL terms below
+    // need it under every variant.
     float NoV = clamp(abs(dot(N, V)), 1e-4, 1.0);
-    float NoH = clamp(dot(N, H), 0.0, 1.0);
-    float VoH = clamp(dot(V, H), 0.0, 1.0);
 
-    // --- direct lighting (one directional light; M2 extends) ---------------
+    // --- direct lighting ------------------------------------------------------
     float  a  = roughness * roughness;
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
     // Energy conservation: diffuse keeps what Fresnel does not reflect.
     // The specular lobe carries the SAME Fresnel factor (issue #1 P2:
     // ks = F·D·V — a constant f0 underestimates grazing specular).
+    float3 color;
+#ifdef PBR_LIGHTS
+    // Per-view light list (M2-T1, R-REN-5): the builder (scene.goose's
+    // light_list_build) culls frustum + range and orders DIRECTIONAL
+    // lights first, so a budget overrun drops punctual lights before the
+    // sun. The loop bound is the block's count clamped to the budget —
+    // both sides of the min are compile-time-ish integers the driver
+    // can unroll.
+    float3 P = frame.cam_pos - i.vdir; // the fragment's world position
+    color = float3(0.0, 0.0, 0.0);
+    uint nlights = min(uint(light_list[0].count), uint(PBR_LIGHT_BUDGET));
+    for (uint li = 0; li < nlights; li++) {
+        LightData ld = light_list[0].lights[li];
+        float3 lcol = ld.color.rgb * ld.color.w;
+        float3 L;
+        float atten = 1.0;
+        if (ld.params.y < 0.5) {
+            // Directional: pos_dir is the (normalized) direction toward
+            // the light; no attenuation.
+            L = normalize(ld.pos_dir.xyz);
+        } else {
+            // Point/spot: inverse-square falloff with a smooth range
+            // window (q^2 -> 0 at the range edge). M2-T2 refines the
+            // exact curve + pins the 2x-distance energy sanity.
+            float3 dv = ld.pos_dir.xyz - P;
+            float dist = length(dv);
+            L = dv / max(dist, 1e-6);
+            atten = 1.0 / max(dist * dist, 1e-4);
+            float q = clamp(1.0 - pow(dist / max(ld.params.x, 1e-4), 4.0),
+                            0.0, 1.0);
+            atten *= q * q;
+            if (ld.params.y > 1.5) {
+                // Spot cone: 1 inside the inner half-angle, 0 outside
+                // the outer one, smoothstep between (spot_dir points
+                // FROM the light; -L points from the light to the
+                // fragment).
+                float cd = dot(-L, normalize(ld.spot_dir.xyz));
+                float co = ld.params.z;
+                float ci = ld.params.w;
+                float spot = (ci > co) ? smoothstep(co, ci, cd)
+                                       : (cd >= co ? 1.0 : 0.0);
+                atten *= spot;
+            }
+        }
+        float3 H = normalize(V + L);
+        float NoL = clamp(dot(N, L), 0.0, 1.0);
+        float NoH = clamp(dot(N, H), 0.0, 1.0);
+        float VoH = clamp(dot(V, H), 0.0, 1.0);
+        float3 F = F_Schlick(VoH, f0);
+        float3 kd = (float3(1.0) - F) * (1.0 - metallic);
+        float3 ks = F * D_GGX(NoH, a) * V_Smith(NoV, NoL, a);
+        color += (kd * (albedo / PI) + ks) * lcol * atten * NoL;
+    }
+#else
+    float3 L = normalize(frame.light_dir);
+    float3 H = normalize(V + L);
+    float NoL = clamp(dot(N, L), 0.0, 1.0);
+    float NoH = clamp(dot(N, H), 0.0, 1.0);
+    float VoH = clamp(dot(V, H), 0.0, 1.0);
     float3 F = F_Schlick(VoH, f0);
     float3 kd = (float3(1.0) - F) * (1.0 - metallic);
     float3 ks = F * D_GGX(NoH, a) * V_Smith(NoV, NoL, a);
-    float3 color = (kd * (albedo / PI) + ks) * frame.light_color * NoL;
+    color = (kd * (albedo / PI) + ks) * frame.light_color * NoL;
+#endif
 
 #ifdef PBR_IBL
     // --- image-based lighting (M1-T10, R-REN-4) -----------------------------

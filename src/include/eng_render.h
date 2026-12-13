@@ -83,6 +83,13 @@ void eng_render_pipeline_destroy(uint64_t pipeline);
 // unbound (0) slot gets the pipeline's 1x1 cube fallback instead of the
 // 2D one — a 2D view sampled as TextureCube is undefined behavior.
 #define ENG_RENDER_BIND_TEXTURE_CUBE 3
+// M2-T1 (R-REN-5): storage buffer (shader StructuredBuffer). Same
+// role as a uniform buffer but a different descriptor type, and the
+// mesh pipeline allows at most ONE per spec — it rides the draw's
+// per-(slot, cursor) pool slice like mat/frame, through draw_mesh's
+// trailing `lights` parameter. size = the block's payload bytes
+// (std430-padded, render_bindings' *_SIZE).
+#define ENG_RENDER_BIND_STORAGE_BUFFER 4
 
 #define ENG_RENDER_MAX_BINDINGS 16
 // Per-frame draw sets per mesh pipeline: each draw gets its own set +
@@ -144,13 +151,18 @@ void eng_render_pipeline_new_frame(uint64_t pipeline);
 //   samplers:  one handle per sampler binding; 0 = default sampler.
 //   world:     push-constant floats (column-major mat4,
 //              ENG_RENDER_..._PUSH_SIZE/4); empty when push_size == 0.
+//   lights:    storage-buffer block floats (M2-T1, R-REN-5: the
+//              per-view light list — scene.goose's light_list_build
+//              output); exactly the pipeline's ENG_RENDER_BIND_STORAGE_BUFFER
+//              size/4 when it has one, empty otherwise.
 // ENG_OK / ENG_ERR_BAD_ARG (bad handles, wrong sizes, null handle-list
 // pointer, outside the frame window, draw-set budget exceeded, upload
 // not waited, cube/2D kind mismatch).
 int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                              uint64_t mesh, EngF32Slice material,
                              EngF32Slice frame, EngU64Slice textures,
-                             EngU64Slice samplers, EngF32Slice world);
+                             EngU64Slice samplers, EngF32Slice world,
+                             EngF32Slice lights);
 
 // --- Skybox background pass (M1-T9, R-SKY-1/2) ----------------------------------
 //

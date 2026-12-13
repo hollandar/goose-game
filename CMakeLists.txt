@@ -402,6 +402,14 @@ if(ENGINE_BUILD_TESTS)
     ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv")
   add_test(NAME pbr_mesh COMMAND test_pbr_mesh)
 
+  # M2-T1 debug repro: the 'pbr_lights' pipeline (binding-14 storage
+  # buffer) drawn natively — isolates the Goose 120_lights segfault.
+  add_executable(test_pbr_lights test/native/test_pbr_lights.c)
+  target_link_libraries(test_pbr_lights PRIVATE engine_native)
+  target_compile_definitions(test_pbr_lights PRIVATE
+    ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv")
+  add_test(NAME pbr_lights COMMAND test_pbr_lights)
+
   # Sky pipeline test (M1-T9 + issue #2): pipeline_sky create + draw_sky
   # recording, and the handle-list validation contract — sized lists
   # with null data pointers must fail ENG_ERR_BAD_ARG up front, not

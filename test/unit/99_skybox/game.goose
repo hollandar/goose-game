@@ -498,9 +498,9 @@ fn main() {
           render::draw_sky(sc, spipe, sky_blk, sky_tex, sky_samp) == 0);
     render::pipeline_new_frame(mpipe);
     check("B draw near", render::draw_mesh(sc, mpipe, qmesh.handle,
-          mat_white, frame0, tex0, samp0, wnf) == 0);
+          mat_white, frame0, tex0, samp0, wnf, []) == 0);
     check("B draw far", render::draw_mesh(sc, mpipe, qmesh.handle,
-          mat_white, frame0, tex0, samp0, wff) == 0);
+          mat_white, frame0, tex0, samp0, wff, []) == 0);
     render::end_pass(sc);
     render::readback_record(rbB, sc, fb_idx as i32);
     check("B end_frame", render::end_frame(sc, fb_idx) == 0);
@@ -516,9 +516,9 @@ fn main() {
           render::draw_sky(sc, spipe, sky_blk, sky_tex, sky_samp) == 0);
     render::pipeline_new_frame(mpipe);
     check("C draw near", render::draw_mesh(sc, mpipe, qmesh.handle,
-          mat_white, frameF, tex0, samp0, wnf) == 0);
+          mat_white, frameF, tex0, samp0, wnf, []) == 0);
     check("C draw far", render::draw_mesh(sc, mpipe, qmesh.handle,
-          mat_white, frameF, tex0, samp0, wff) == 0);
+          mat_white, frameF, tex0, samp0, wff, []) == 0);
     render::end_pass(sc);
     render::readback_record(rbC, sc, fc as i32);
     check("C end_frame", render::end_frame(sc, fc) == 0);

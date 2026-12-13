@@ -654,6 +654,52 @@ Milestone overview:
 - **Test:** Unit: culling correctness on synthetic scene (inside/
   outside/out-of-range cases); over-budget lights → deterministic
   drop + log warning; draw still correct (golden).
+- **State (2026-12-14 — done, lavapipe host):** Light components +
+  per-view light list (R-REN-5). `scene.goose`: `Light` (kind
+  directional/point/spot, linear color, intensity, range, spot cone
+  half-angles, shadow flag — stored here, read by M2-T3) as
+  `COMP_LIGHT` (bit 4) with the slot lifecycle hooked into
+  entity-delete/clear; `light_set` validates kind, punctual range > 0
+  and inner ≤ outer ≤ 90°. Scene files v2: Light payload after
+  MeshRenderer in the component bit order, validated strictly on load
+  (bad kind / truncation → `ERR_FORMAT`; v1 files version-rejected
+  before the mask check). `light_list_build(view_proj, budget)`:
+  punctual lights survive only when their range sphere overlaps the
+  frustum (exact sphere test, `geometry::frustum_sphere_overlap`;
+  directional lights are never culled; Light entities without a
+  Transform are skipped); ordering is directional-first (stable) then
+  slot order, so a budget overrun drops punctual lights before the sun
+  — deterministic, with a stderr warning. Packs the reflected 136-float
+  block (count f32 @0, 64 B-stride records @32: pos_dir / color /
+  params / spot_dir, f64→f32 at pack time, degenerate-axis fallback).
+  C side: `ENG_RENDER_BIND_STORAGE_BUFFER` (kind 4);
+  `eng_render_draw_mesh` takes a trailing `lights` slice over a
+  per-(slot, cursor) SSBO-aligned light pool mirroring the mat/frame
+  pools; a pipeline carries at most one storage binding, and the slice
+  length is validated against the block size (mismatch → `ERR_BAD_ARG`).
+  Shader: new `mesh_pbr` variant `pbr_lights` (`PBR_LIGHTS` define,
+  `PBR_LIGHT_BUDGET` 8, StructuredBuffer at binding 14) — fragMain
+  loops `min(count, budget)`: directional = normalized toward-light
+  direction, punctual = inverse-square × range-window q², spot =
+  smoothstep cone. The default/ibl variants are untouched, so the
+  existing goldens stay byte-identical (drift `--check` clean);
+  `render.goose` grew `mesh_pipeline_lights` + the `MESH_PBR_LIGHTS_*`
+  SPV embeds + `mesh_pbr_lights_bindings()`, and
+  `tools/gen_reflection.py` emits storage-buffer reflection.
+  Tests: `test/unit/120_lights` — part 1 (pure, runs everywhere):
+  culling inside/outside/out-of-range, budget truncation determinism +
+  warning, block packing; GPU half: golden 128² sphere draw lit through
+  the REAL builder output (CPU twin reads the same f32 block; max ≤ 6 /
+  mean ≤ 1.5), SKIPs without a device. `test/native/test_pbr_lights.c`
+  — Goose-free storage-path regression: count=0 → unlit quad, count=1
+  point light → lit center, both via per-frame `readback_record`.
+  `110_scene` updated for v2 (Light round-trip, bad-kind/truncation/
+  v1-rejection error paths). Suite 21/21, ctest 13/13. Note: debugging
+  the first segfault exposed a real driver crash — `draw_mesh` had
+  stored a `pBufferInfo` pointer to a block-scoped
+  `VkDescriptorBufferInfo` (dead stack slot by the time
+  `vkUpdateDescriptorSets` ran); `lbi` now lives at function scope
+  beside `mbi`/`fbi`, with the rule pinned in a comment.
 
 #### M2-T2 · Point & spot lighting in PBR
 - **Deps:** M2-T1 · **Covers:** R-REN-5
