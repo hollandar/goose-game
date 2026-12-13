@@ -382,6 +382,16 @@ Milestone overview:
     does not expose VK_EXT_headless_surface); lavapipe/CI coverage is
     the M1 gate, so this only adds real-driver confirmation when such
     a machine is available.
+    Update 2026-12-13: such a machine showed up — the Linux host's
+    AMD Radeon AI PRO R9700 (RADV exposes VK_EXT_headless_surface).
+    Signed off in `docs/checklists/m0-t11-real-gpu.md` (record pending
+    signature): ctest 11/11 + demo/golden on RADV, byte-identical to
+    the lavapipe reference (`--strict` all-exact); Goose suites 19/20 —
+    the one failure is `unit/100_ibl`'s strict monotonicity assertion,
+    driver-dependent on RADV (var(0.5) flatlines to 0.0; passes on
+    llvmpipe), flagged for M1-T10 follow-up, not an M0-T11 blocker.
+    Also documented there: the host's libdrm-shadowing gotcha that
+    hard-fails RADV (needs `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu`).
 
 #### M1-T8 · First-person camera (fly fallback)
 - **Deps:** M1-T5, M0-T5 · **Covers:** R-CAM-1/2 (fly mode), R-INP-5

@@ -1,8 +1,8 @@
 # M0-T11 · Real-GPU sign-off — `examples/00_triangle`
 
 The manual half of M0-T11's test criteria ("manual checklist signed off on
-a real GPU"). CI covers the headless/lavapipe path; this covers the two
-things CI cannot:
+a real GPU"). CI covers the headless/lavapipe path; this covers the things
+CI cannot:
 
 1. The **windowed** render path — real GPU + real display, so the demo
    takes GLFW → Vulkan surface instead of the `VK_EXT_headless_surface`
@@ -10,6 +10,12 @@ things CI cannot:
 2. The **MSVC** build — the native layer had only ever been compiled with
    gcc; commit `bb1a318` added MSVC flag compatibility but has never been
    through `cl.exe`.
+3. The **headless path on a real (non-lavapipe) driver** — added after the
+   Windows sign-off: the Linux host's AMD GPU runs RADV, which exposes
+   `VK_EXT_headless_surface`, confirming the fallback path on real silicon
+   rather than CI's lavapipe (see "Linux sign-off" below).
+
+Records accumulate per host: fill in a section, commit it back.
 
 **Reference commit:** `bb1a318` or later (`git log -1` must show it).
 
@@ -204,6 +210,64 @@ Items 1–3 touch M0-T7/T8/T9 engine code rather than M0-T11 itself — CI
 (lavapipe) should re-run to confirm no regression there. Local state after
 the fixes: ctest 5/5 (swapchain validation delta 0), demo runs windowed,
 `verify_golden.py` all `ok`.
+
+## Linux sign-off — real-GPU headless path (2026-12-13)
+
+The Windows host cannot run the headless path (neither AMD nor Intel driver
+exposes `VK_EXT_headless_surface`), so the real-GPU confirmation of that
+path came from a Linux host: an AMD Radeon AI PRO R9700 (Navi 48 / gfx1201)
+under RADV. Ran in a clean detached worktree of the reference commit (the
+main tree carried unrelated M1-T12 WIP); the M0 demo path is unchanged
+between the Windows sign-off and this commit.
+
+| Field | Value |
+|---|---|
+| Date | 2026-12-13 |
+| OS build | Ubuntu x86_64, kernel 7.0.0-48-generic |
+| GPU / driver version | AMD Radeon AI PRO R9700 (Navi 48, gfx1201) — RADV, Mesa 26.2.4, Vulkan instance 1.4.341; `test_vk` confirms device type DISCRETE (vendor 0x1002, device 7551, 5 queue families) |
+| Goose version | v2026.6 (runtime 7dae532b125a) |
+| Reference commit | `ac017b0` (clean worktree) |
+| Shader drift gate | PASS — `build_shaders.py` regenerated `render_bindings.goose` byte-identical; `--check` OK |
+| Native build + ctest | PASS — ci preset (gcc) builds; **11/11** ctest on RADV: `core`, `vk`, `vk_no_icd`, `swapchain`, `render`, `assets`, `gltf`, `mesh`, `pbr_mesh`, `sky`, `cube`. `render` golden-matches ±1 on real silicon. Caveat: this host has no `VK_LAYER_KHRONOS_validation`, so the zero-validation-error gate passes trivially here (the Windows hosts covered that) |
+| Goose suite | **19/20** — one failure, `unit/100_ibl`, driver-dependent, **not an M0-T11 blocker** (details below) |
+| Demo + golden | PASS — `00_triangle` on the R9700 via headless surface: 120 frames, swapchain 1280x720 · 4 images · fmt 37, clean `bye`, exit 0. `verify_golden.py`: every line `ok`; **`--strict`: all 921 600 pixels exact** (red 460 800 == clear 460 800 == 50%). Golden sha256 `de2dc9c5…414f` identical across three RADV runs, the earlier lavapipe run, and the Windows-era llvmpipe comparison — the M0 pass is byte-exact across drivers |
+| CLI + degradation | PASS — `--vulkan-device=R9700` forces the AMD device (selection proof; a non-matching pref logs `no Vulkan device matching …` and falls back to window-only mode with the loop still live, exit 0); `--window-size=640x360` → swapchain + golden at 640x360 |
+| Windowed path | N/A on this host — no `libx11-dev` (GLFW fetch skipped) and no display session. Covered by CI's Xvfb job and the Windows sign-off above |
+| Signed off by | (pending — Adrian; verification executed by the OpenCode agent) |
+
+### Linux sign-off notes (2026-12-13)
+
+**Environment gotcha — libdrm shadowing breaks RADV on this host.**
+`/etc/ld.so.conf.d/20-amdgpu.conf` prepends `/opt/amdgpu/lib/x86_64-linux-gnu`
+(an AMD driver-stack bundle) to the linker search path; it ships
+`libdrm_amdgpu` **2.4.131**. Mesa ≥ 26.2 queries
+`amdgpu_sw_info_address_prt_wa_control_bit` (added in libdrm 2.4.132; an
+advisory PRT-workaround value per libdrm's own header) on gfx1201 and turns
+the query's failure into a hard `VK_ERROR_INITIALIZATION_FAILED` — RADV then
+enumerates no device and only llvmpipe remains. Every run above therefore used
+`LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu` to force the system libdrm
+2.4.134 first. Permanent fixes: update or drop the `/opt/amdgpu` bundle (or
+its ld.so.conf entry), or upstream a Mesa change treating the advisory query
+as non-fatal. Symptom if it bites you: `amdgpu_query_sw_info(...) failed` on
+stderr and `vulkaninfo --summary` showing only llvmpipe.
+
+**`unit/100_ibl` monotonicity — driver-dependent (M1-T10 follow-up, not M0).**
+The check `var(0.5) > var(1.0)` (prefiltered-checkerboard variance must
+strictly decrease with roughness) fails on RADV but passes on llvmpipe:
+
+| | var(0.1) | var(0.5) | var(1.0) |
+|---|---|---|---|
+| RADV (R9700) | 5098.6 | **0.0** | 0.0 |
+| llvmpipe | 8735.7 | 623.5 | 0.0 |
+
+RADV's prefiltered IBL is already perfectly flat at roughness 0.5 (the
+checkerboard contrast is fully gone), so the strict `>` inverts on equality;
+lavapipe still retains 623.5 there. The M0 demo path never touches IBL, so
+this does not affect the M0-T11 sign-off. Follow-up for M1-T10: relax the
+assertion to `>=` (or a tolerance) and/or investigate RADV's LOD/mip
+selection in the prefilter path — the 40% variance gap at roughness 0.1
+suggests the two drivers pick different filter sharpness, which is worth
+understanding before the IBL golden becomes a visual reference.
 
 **On failure:** attach `golden.ppm` + the full console output. M0-T11
 stays open until the failure is resolved and this checklist passes.
