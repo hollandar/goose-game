@@ -26,3 +26,4 @@ tools/slang_new/
 # Local/editor state
 .cache/
 *.user
+*.swp
