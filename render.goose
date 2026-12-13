@@ -450,10 +450,12 @@ let TRIANGLE_VERTEX_SPV: const u8[:] =
 let TRIANGLE_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/triangle__default.fragment.spv");
 
-// Mesh PBR pass SPIR-V (shaders/passes/mesh_pbr.slang, M1-T7). Two
-// variants share the binding layout: 'default' (normals on, full TBN
-// path) and 'pbr_no_normal' (flat +Z — PLAN M1-T7's "normals on/off"
-// specialization).
+// Mesh PBR pass SPIR-V (shaders/passes/mesh_pbr.slang, M1-T7 + M1-T10).
+// Variants: 'default' (normals on, full TBN path), 'pbr_no_normal'
+// (flat +Z — PLAN M1-T7's "normals on/off" specialization) and
+// 'pbr_ibl' (default + the prefiltered-cubemap IBL bindings 12/13 —
+// M1-T10, R-REN-4; the uniform blocks are unchanged, so an unbound cube
+// reproduces the default variant exactly).
 let MESH_PBR_VERTEX_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__default.vertex.spv");
 let MESH_PBR_FRAGMENT_SPV: const u8[:] =
@@ -462,6 +464,10 @@ let MESH_PBR_NO_NORMAL_VERTEX_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_no_normal.vertex.spv");
 let MESH_PBR_NO_NORMAL_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_no_normal.fragment.spv");
+let MESH_PBR_IBL_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_ibl.vertex.spv");
+let MESH_PBR_IBL_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_ibl.fragment.spv");
 
 // Skybox pass SPIR-V (shaders/passes/skybox.slang, M1-T9): the
 // background pass — full-screen triangle, depth test + write off.
@@ -476,6 +482,13 @@ let SKYBOX_FRAGMENT_SPV: const u8[:] =
 const BIND_UNIFORM: i64 = 0;
 const BIND_TEXTURE: i64 = 1;
 const BIND_SAMPLER: i64 = 2;
+// M1-T10: cubemap slot (shader TextureCube). Draws validate that a
+// nonzero handle here is a cubemap texture (assets.goose's
+// texture_upload_cube) and reject a 2D one — and vice versa for
+// BIND_TEXTURE; an unbound (0) slot gets the pipeline's 1x1 cube
+// fallback (black for the mesh path = zero IBL radiance, white for the
+// sky path).
+const BIND_TEXTURE_CUBE: i64 = 3;
 
 extern fn eng_render_render_pass_create(device: u64, color_format: i32, depth_format: i32) -> u64 = "eng_render_render_pass_create";
 extern fn eng_render_staging_destroy(device: u64) = "eng_render_staging_destroy";
@@ -642,28 +655,62 @@ fn mesh_pbr_bindings() -> i64[>..] {
     return b;
 }
 
+/// The 'pbr_ibl' variant's binding spec (M1-T10): mesh_pbr_bindings()'
+/// list plus the prefiltered environment cube + sampler pair (bindings
+/// 12/13, reflected from the pbr_ibl variant). The cube slot is
+/// BIND_TEXTURE_CUBE: draw_mesh validates cube/2D handle kinds and an
+/// unbound slot samples the pipeline's 1x1 BLACK cube fallback — zero
+/// IBL radiance, the exact identity vs the default variant (100_ibl
+/// pins that). Flat (binding, kind, size) i64 triples.
+fn mesh_pbr_ibl_bindings() -> i64[>..] {
+    var b = mesh_pbr_bindings();
+    b.push(render_bindings::MESH_PBR_PBR_IBL_ENV_CUBE_BINDING);
+    b.push(BIND_TEXTURE_CUBE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_IBL_ENV_CUBE_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    return b;
+}
+
 /// Create the mesh PBR pipeline (mesh_pbr pass). `no_normal` picks the
-/// 'pbr_no_normal' variant (flat +Z, no tangent frame); false = 'default'
-/// (full TBN path). The pipeline owns its fallbacks (white 1x1 + flat-
-/// normal 1x1 + default sampler, ADR-06): draw_mesh's handle 0 in a
+/// 'pbr_no_normal' variant (flat +Z, no tangent frame); `ibl` picks
+/// 'pbr_ibl' (default + the M1-T10 IBL bindings 12/13); false/false =
+/// 'default' (full TBN path). The two flags are mutually exclusive —
+/// there is no pbr_no_normal+ibl variant. The pipeline owns its
+/// fallbacks (white 1x1 + flat-normal 1x1 + default sampler, ADR-06;
+/// plus a 1x1 black cube when `ibl`): draw_mesh's handle 0 in a
 /// texture/sampler slot binds them. handle == 0 on failure: error set +
 /// logged. uniform_size is 0 — draw_mesh takes the material + frame
 /// blocks explicitly.
 /// Example:
-///     var p = render::mesh_pipeline(d, rp, false);
-fn mesh_pipeline(d: VkDevice&, rp: RenderPass&, no_normal: bool) -> Pipeline {
+///     var p = render::mesh_pipeline(d, rp, false, false);
+fn mesh_pipeline(d: VkDevice&, rp: RenderPass&, no_normal: bool,
+                 ibl: bool) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    if no_normal && ibl {
+        p.error = "no pbr_no_normal + pbr_ibl variant (pick one)";
+        log("mesh pipeline creation failed", p.error);
+        return p;
+    }
     var vert = MESH_PBR_VERTEX_SPV;
     var frag = MESH_PBR_FRAGMENT_SPV;
     var ventry = render_bindings::MESH_PBR_DEFAULT_VERTEX_ENTRY;
     var fentry = render_bindings::MESH_PBR_DEFAULT_FRAGMENT_ENTRY;
+    var b = mesh_pbr_bindings();
     if no_normal {
         vert = MESH_PBR_NO_NORMAL_VERTEX_SPV;
         frag = MESH_PBR_NO_NORMAL_FRAGMENT_SPV;
         ventry = render_bindings::MESH_PBR_PBR_NO_NORMAL_VERTEX_ENTRY;
         fentry = render_bindings::MESH_PBR_PBR_NO_NORMAL_FRAGMENT_ENTRY;
     }
-    var b = mesh_pbr_bindings();
+    if ibl {
+        vert = MESH_PBR_IBL_VERTEX_SPV;
+        frag = MESH_PBR_IBL_FRAGMENT_SPV;
+        ventry = render_bindings::MESH_PBR_PBR_IBL_VERTEX_ENTRY;
+        fentry = render_bindings::MESH_PBR_PBR_IBL_FRAGMENT_ENTRY;
+        b = mesh_pbr_ibl_bindings();
+    }
     p.handle = eng_render_pipeline_mesh(
         d.handle, rp.handle, vert, frag, ventry, fentry,
         b, // (binding, kind, size) i64 triples; C reads len / 3
@@ -698,9 +745,12 @@ fn pipeline_new_frame(p: Pipeline&) {
 ///             (view, proj, light_dir, light_color, cam_pos — std140,
 ///             vec3s padded to 16).
 ///   textures: one handle per texture binding, in mesh_pbr_bindings()'
-///             order; 0 = the pipeline's fallback (identity under
-///             glTF multiplication, ADR-06). Nonzero handles must be
-///             waited (texture_wait).
+///             order (mesh_pbr_ibl_bindings() appends the env cube);
+///             0 = the pipeline's fallback (identity under glTF
+///             multiplication, ADR-06; the cube slot's black 1x1 cube =
+///             zero IBL radiance). Nonzero handles must be waited
+///             (texture_wait); a cube slot rejects a 2D handle and a
+///             2D slot rejects a cubemap (ERR_BAD_ARG).
 ///   samplers: one handle per sampler binding; 0 = the default sampler.
 ///   world:    column-major mat4 as MESH_PBR_DEFAULT_WORLD_PUSH_SIZE/4
 ///             floats (mat.goose convention, matches the shader).
@@ -732,9 +782,12 @@ fn draw_mesh(sc: Swapchain&, p: Pipeline&, mesh: u64,
 /// The skybox binding spec, built from the reflected tables: the sky
 /// uniform buffer, then the texture/sampler pairs in binding order
 /// (draw_sky pairs the handle lists with these in order — equirect
-/// first, cubemap second). Flat (binding, kind, size) i64 triples —
-/// the C API takes the flat form because Goose structs are packed, not
-/// C structs.
+/// first, cubemap second). The cubemap slot is BIND_TEXTURE_CUBE
+/// (M1-T10): draws validate cube/2D handle kinds, and an unbound slot
+/// samples the pipeline's 1x1 white cube fallback (the sky path's
+/// blank canvas, same role as its 2D white fallback). Flat
+/// (binding, kind, size) i64 triples — the C API takes the flat form
+/// because Goose structs are packed, not C structs.
 fn skybox_bindings() -> i64[>..] {
     var b: i64[>..] = [];
     b.push(render_bindings::SKYBOX_DEFAULT_SKY_UNIFORMS_BINDING);
@@ -747,7 +800,7 @@ fn skybox_bindings() -> i64[>..] {
     b.push(BIND_SAMPLER);
     b.push(0);
     b.push(render_bindings::SKYBOX_DEFAULT_ENV_CUBE_BINDING);
-    b.push(BIND_TEXTURE);
+    b.push(BIND_TEXTURE_CUBE);
     b.push(0);
     b.push(render_bindings::SKYBOX_DEFAULT_ENV_CUBE_SAMP_BINDING);
     b.push(BIND_SAMPLER);
@@ -785,8 +838,10 @@ fn sky_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 ///   frame:    exactly SKYBOX_DEFAULT_SKY_UNIFORMS_SIZE/4 floats
 ///             (sky.goose's sky_frame() fills these).
 ///   textures: one handle per texture binding, in skybox_bindings()'
-///             order (equirect, cubemap); 0 = the pipeline fallback.
-///             Nonzero handles must be waited (texture_wait).
+///             order (equirect, cubemap); 0 = the pipeline fallback
+///             (white; the cube slot's is a white 1x1 cube). Nonzero
+///             handles must be waited (texture_wait); a cube slot
+///             rejects a 2D handle and vice versa (ERR_BAD_ARG).
 ///   samplers: one handle per sampler binding; 0 = the default sampler.
 /// ENG_OK / ERR_BAD_ARG (bad handles, wrong sizes, outside the frame
 /// window, upload not waited; reason in last_error).

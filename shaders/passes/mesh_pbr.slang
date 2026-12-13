@@ -21,9 +21,9 @@
 //   normal    = tangent-space normal_tex (vertex TBN; meshes without
 //               TANGENT keep the vertex normal — glTF requires
 //               TANGENT for normal maps)
-//   occlusion = occlusion_tex, applied to the lit color (pre-IBL
-//               approximation — ambient occlusion proper arrives with
-//               M1-T10's IBL; the fallback is 1.0 = no-op)
+//   occlusion = occlusion_tex, applied to the lit color (the direct
+//               term and — under PBR_IBL — the IBL term: ambient
+//               occlusion proper, M1-T10; the fallback is 1.0 = no-op)
 //   emissive  = emissive      x emissive_tex
 // One directional light (M2 extends to punctual / shadowed).
 //
@@ -40,12 +40,20 @@
 //       2/3   albedo  tex/sampler     4/5  metal-rough tex/sampler
 //       6/7   normal  tex/sampler     8/9  occlusion tex/sampler
 //       10/11 emissive tex/sampler
+//       12/13 env cube tex/sampler    (PBR_IBL variant only — M1-T10)
 //     Push constant: world matrix (64 B, both stages).
 //
 // Variants (build_shaders.py):
 //   default            normals on (full TBN path)
 //   pbr_no_normal      normals off — flat +Z, no tangent frame
 //                      (PLAN M1-T7's "specialization: normals on/off")
+//   pbr_ibl            default + image-based lighting from a prefiltered
+//                      cubemap (bindings 12/13; M1-T10, R-REN-4). The
+//                      frame/material blocks are UNCHANGED, so an
+//                      unbound cube slot (the pipeline's 1x1 black cube
+//                      fallback = zero radiance) reproduces the default
+//                      variant's output exactly — the 100_ibl test pins
+//                      that identity.
 
 struct PbrUniforms {
     float4 base_color;  // linear albedo tint (glTF baseColorFactor)
@@ -77,6 +85,15 @@ struct FrameUniforms {
 [[vk::binding(9, 0)]] SamplerState occlusion_samp;
 [[vk::binding(10, 0)]] Texture2D emissive_tex;
 [[vk::binding(11, 0)]] SamplerState emissive_samp;
+#ifdef PBR_IBL
+// M1-T10 (R-REN-4): the prefiltered environment cubemap + its sampler.
+// Declared only in the pbr_ibl variant — the default variant's binding
+// set (and every existing golden) is untouched. The cube's contents are
+// prefiltered radiance (linear; UNORM upload): mip level l holds the
+// l-th roughness band, so roughness selects the mip via lod_max below.
+[[vk::binding(12, 0)]] TextureCube env_cube;
+[[vk::binding(13, 0)]] SamplerState env_cube_samp;
+#endif
 
 struct WorldPush {
     float4x4 world; // node transform (ADR-04: per-draw, CPU-side)
@@ -211,6 +228,46 @@ float4 fragMain(V2F i) : SV_Target {
     float3 kd = (float3(1.0) - F) * (1.0 - metallic);
     float3 ks = F * D_GGX(NoH, a) * V_Smith(NoV, NoL, a);
     float3 color = (kd * (albedo / PI) + ks) * frame.light_color * NoL;
+
+#ifdef PBR_IBL
+    // --- image-based lighting (M1-T10, R-REN-4) -----------------------------
+    // Split-sum approximation of the reflected-radiance integral over the
+    // environment: prefiltered specular x analytic environment BRDF, plus
+    // a diffuse irradiance term.
+    //
+    // Specular: the prefiltered cube's mip for this roughness, sampled
+    // along the reflection direction. lod_max = log2(face width) — the
+    // full-chain mapping (level l ~ roughness l/lod_max band); roughness
+    // is already clamped to [0.045, 1] above, and the explicit LOD
+    // clamps to the cube's top level for partial chains. The analytic
+    // env BRDF is the Lagarde/Filament fit (split-sum's second factor:
+    // f0 * A + B approximating the Fresnel-weighted lobe integral).
+    //
+    // Diffuse: the coarsest mip (all directions averaged — an irradiance
+    // proxy) x albedo x (1 - metallic). For a uniform environment this
+    // is exact (outgoing radiance = albedo * incident radiance).
+    //
+    // An unbound slot samples the pipeline's 1x1 BLACK cube fallback:
+    // both terms are zero radiance, so the pbr_ibl variant with no cube
+    // bound reproduces the default variant bit-for-bit (100_ibl pins it).
+    float3 R = reflect(-V, N);
+    uint env_w, env_h;
+    env_cube.GetDimensions(env_w, env_h); // cube: width == height
+    float lod_max = log2(float(env_w));
+    float3 pre = env_cube.SampleLevel(env_cube_samp, R,
+                                      roughness * lod_max).rgb;
+    float3 irr = env_cube.SampleLevel(env_cube_samp, N, lod_max).rgb;
+    float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    float4 c1 = float4(1.0, 0.0425, 1.0, -0.04);
+    float4 rc = roughness * c0 + c1;
+    float a004 = min(rc.x * rc.x, exp2(-9.28 * NoV)) * rc.x + rc.y;
+    float2 ab = float2(-1.04, 1.04) * a004 + rc.zw;
+    color += pre * (f0 * ab.x + ab.y) + irr * albedo * (1.0 - metallic);
+#endif
+
+    // Occlusion scales the lit color — direct AND (pbr_ibl) ambient:
+    // this is the ambient-occlusion application M1-T7's comment deferred
+    // to M1-T10.
     color = color * occlusion + emissive;
 
     // Distance fog (R-SKY-4 v1): exponential, exp(-density * dist); the

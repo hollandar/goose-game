@@ -145,6 +145,116 @@ const MESH_PBR_DEFAULT_EMISSIVE_SAMP_BINDING: i32 = 11;
 const MESH_PBR_DEFAULT_WORLD_PUSH_BINDING: i32 = 0;
 const MESH_PBR_DEFAULT_WORLD_PUSH_SIZE: i64 = 64;
 
+// variant 'pbr_ibl': stages fragment=fragMain, vertex=vertMain.
+const MESH_PBR_PBR_IBL_FRAGMENT_ENTRY: u8[:] = "fragMain";
+const MESH_PBR_PBR_IBL_VERTEX_ENTRY: u8[:] = "vertMain";
+
+// Uniform block 'material' — descriptor set 0, binding 0, 64 bytes (std140-padded).
+const MESH_PBR_PBR_IBL_MATERIAL_UNIFORMS_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_MATERIAL_UNIFORMS_BINDING: i32 = 0;
+const MESH_PBR_PBR_IBL_MATERIAL_UNIFORMS_SIZE: i64 = 64;
+
+// Field 'base_color': offset 0, size 16, f32 x4.
+const MESH_PBR_PBR_IBL_MATERIAL_BASE_COLOR_OFFSET: i64 = 0;
+const MESH_PBR_PBR_IBL_MATERIAL_BASE_COLOR_SIZE: i64 = 16;
+
+// Field 'metal_rough': offset 16, size 8, f32 x2.
+const MESH_PBR_PBR_IBL_MATERIAL_METAL_ROUGH_OFFSET: i64 = 16;
+const MESH_PBR_PBR_IBL_MATERIAL_METAL_ROUGH_SIZE: i64 = 8;
+
+// Field 'emissive': offset 32, size 12, f32 x3.
+const MESH_PBR_PBR_IBL_MATERIAL_EMISSIVE_OFFSET: i64 = 32;
+const MESH_PBR_PBR_IBL_MATERIAL_EMISSIVE_SIZE: i64 = 12;
+
+// Field 'tiling': offset 48, size 8, f32 x2.
+const MESH_PBR_PBR_IBL_MATERIAL_TILING_OFFSET: i64 = 48;
+const MESH_PBR_PBR_IBL_MATERIAL_TILING_SIZE: i64 = 8;
+
+// Field 'offset': offset 56, size 8, f32 x2.
+const MESH_PBR_PBR_IBL_MATERIAL_OFFSET_OFFSET: i64 = 56;
+const MESH_PBR_PBR_IBL_MATERIAL_OFFSET_SIZE: i64 = 8;
+
+// Uniform block 'frame' — descriptor set 0, binding 1, 192 bytes (std140-padded).
+const MESH_PBR_PBR_IBL_FRAME_UNIFORMS_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_FRAME_UNIFORMS_BINDING: i32 = 1;
+const MESH_PBR_PBR_IBL_FRAME_UNIFORMS_SIZE: i64 = 192;
+
+// Field 'view': offset 0, size 64, matrix 4x4.
+const MESH_PBR_PBR_IBL_FRAME_VIEW_OFFSET: i64 = 0;
+const MESH_PBR_PBR_IBL_FRAME_VIEW_SIZE: i64 = 64;
+
+// Field 'proj': offset 64, size 64, matrix 4x4.
+const MESH_PBR_PBR_IBL_FRAME_PROJ_OFFSET: i64 = 64;
+const MESH_PBR_PBR_IBL_FRAME_PROJ_SIZE: i64 = 64;
+
+// Field 'light_dir': offset 128, size 12, f32 x3.
+const MESH_PBR_PBR_IBL_FRAME_LIGHT_DIR_OFFSET: i64 = 128;
+const MESH_PBR_PBR_IBL_FRAME_LIGHT_DIR_SIZE: i64 = 12;
+
+// Field 'light_color': offset 144, size 12, f32 x3.
+const MESH_PBR_PBR_IBL_FRAME_LIGHT_COLOR_OFFSET: i64 = 144;
+const MESH_PBR_PBR_IBL_FRAME_LIGHT_COLOR_SIZE: i64 = 12;
+
+// Field 'cam_pos': offset 160, size 12, f32 x3.
+const MESH_PBR_PBR_IBL_FRAME_CAM_POS_OFFSET: i64 = 160;
+const MESH_PBR_PBR_IBL_FRAME_CAM_POS_SIZE: i64 = 12;
+
+// Field 'fog': offset 176, size 16, f32 x4.
+const MESH_PBR_PBR_IBL_FRAME_FOG_OFFSET: i64 = 176;
+const MESH_PBR_PBR_IBL_FRAME_FOG_SIZE: i64 = 16;
+
+// Texture 'albedo_tex' (texture2D) — descriptor set 0, binding 2.
+const MESH_PBR_PBR_IBL_ALBEDO_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_ALBEDO_TEX_BINDING: i32 = 2;
+
+// Sampler 'albedo_samp' — descriptor set 0, binding 3.
+const MESH_PBR_PBR_IBL_ALBEDO_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_ALBEDO_SAMP_BINDING: i32 = 3;
+
+// Texture 'metal_rough_tex' (texture2D) — descriptor set 0, binding 4.
+const MESH_PBR_PBR_IBL_METAL_ROUGH_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_METAL_ROUGH_TEX_BINDING: i32 = 4;
+
+// Sampler 'metal_rough_samp' — descriptor set 0, binding 5.
+const MESH_PBR_PBR_IBL_METAL_ROUGH_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_METAL_ROUGH_SAMP_BINDING: i32 = 5;
+
+// Texture 'normal_tex' (texture2D) — descriptor set 0, binding 6.
+const MESH_PBR_PBR_IBL_NORMAL_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_NORMAL_TEX_BINDING: i32 = 6;
+
+// Sampler 'normal_samp' — descriptor set 0, binding 7.
+const MESH_PBR_PBR_IBL_NORMAL_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_NORMAL_SAMP_BINDING: i32 = 7;
+
+// Texture 'occlusion_tex' (texture2D) — descriptor set 0, binding 8.
+const MESH_PBR_PBR_IBL_OCCLUSION_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_OCCLUSION_TEX_BINDING: i32 = 8;
+
+// Sampler 'occlusion_samp' — descriptor set 0, binding 9.
+const MESH_PBR_PBR_IBL_OCCLUSION_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_OCCLUSION_SAMP_BINDING: i32 = 9;
+
+// Texture 'emissive_tex' (texture2D) — descriptor set 0, binding 10.
+const MESH_PBR_PBR_IBL_EMISSIVE_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_EMISSIVE_TEX_BINDING: i32 = 10;
+
+// Sampler 'emissive_samp' — descriptor set 0, binding 11.
+const MESH_PBR_PBR_IBL_EMISSIVE_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_EMISSIVE_SAMP_BINDING: i32 = 11;
+
+// Texture 'env_cube' (textureCube) — descriptor set 0, binding 12.
+const MESH_PBR_PBR_IBL_ENV_CUBE_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_ENV_CUBE_BINDING: i32 = 12;
+
+// Sampler 'env_cube_samp' — descriptor set 0, binding 13.
+const MESH_PBR_PBR_IBL_ENV_CUBE_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_IBL_ENV_CUBE_SAMP_BINDING: i32 = 13;
+
+// Push constant 'world' — 64 bytes, all stages (push index 0).
+const MESH_PBR_PBR_IBL_WORLD_PUSH_BINDING: i32 = 0;
+const MESH_PBR_PBR_IBL_WORLD_PUSH_SIZE: i64 = 64;
+
 // variant 'pbr_no_normal': stages fragment=fragMain, vertex=vertMain.
 const MESH_PBR_PBR_NO_NORMAL_FRAGMENT_ENTRY: u8[:] = "fragMain";
 const MESH_PBR_PBR_NO_NORMAL_VERTEX_ENTRY: u8[:] = "vertMain";

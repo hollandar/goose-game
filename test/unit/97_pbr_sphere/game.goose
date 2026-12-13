@@ -382,7 +382,7 @@ fn main() {
     // (LESS) when the pass has a depth format.
     var rp = render::render_pass_create(d, fmt, 126);
     check("render pass", rp.handle != 0);
-    var pipe = render::mesh_pipeline(d, rp, false);
+    var pipe = render::mesh_pipeline(d, rp, false, false);
     check("mesh pipeline", pipe.handle != 0);
     var rb = render::readback_create(d, sc, info.width, info.height);
     check("readback", rb.handle != 0);

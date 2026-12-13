@@ -124,6 +124,7 @@ typedef struct EngRenderPipeline {
     int64_t mat_size, frame_size;   // payload bytes
     int64_t mat_slice, frame_slice; // per-draw strides, alignment-padded
     int32_t tex_bind[ENG_RENDER_MAX_BINDINGS]; // texture bindings, order
+    int32_t tex_cube[ENG_RENDER_MAX_BINDINGS]; // parallel: 1 = cubemap slot
     int32_t samp_bind[ENG_RENDER_MAX_BINDINGS]; // sampler bindings, order
     int32_t n_tex, n_samp;
     int32_t normal_binding;   // flat-normal fallback's texture binding
@@ -143,6 +144,13 @@ typedef struct EngRenderPipeline {
     VkImage fb_white, fb_flat;          // 1x1 fallback textures
     VkDeviceMemory fb_white_mem, fb_flat_mem;
     VkImageView fb_white_view, fb_flat_view;
+    // M1-T10: 1x1 cubemap fallback for ENG_RENDER_BIND_TEXTURE_CUBE slots
+    // (created only when the spec has cube bindings — black for the mesh
+    // path = zero IBL radiance = the exact no-IBL identity; white for the
+    // sky path = the same "blank canvas" as its 2D fallback).
+    VkImage fb_cube;
+    VkDeviceMemory fb_cube_mem;
+    VkImageView fb_cube_view;
     VkSampler fb_sampler;                // default linear clamp sampler
 
     // M1-T9 sky pass (eng_render_pipeline_sky): one uniform buffer
@@ -211,6 +219,9 @@ typedef struct EngRenderTexture {
     VkDeviceMemory mem;
     VkFormat format;
     int32_t width, height, mip_levels, srgb;
+    int32_t is_cube;       // M1-T10: created via _create_cube (the draw
+                           // paths validate BIND_TEXTURE_CUBE slots and
+                           // reject a cube in a BIND_TEXTURE slot)
 #endif
 } EngRenderTexture;
 
@@ -371,6 +382,12 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
                                    int32_t mip_levels, EngU8Slice chain) {
     (void)device; (void)width; (void)height; (void)srgb; (void)mip_levels;
     (void)chain;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+uint64_t eng_render_texture_create_cube(uint64_t device, int32_t size,
+                                        int32_t srgb, int32_t mip_levels,
+                                        EngU8Slice chain) {
+    (void)device; (void)size; (void)srgb; (void)mip_levels; (void)chain;
     ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
 }
 int32_t eng_render_texture_wait(uint64_t texture) {
@@ -1294,22 +1311,29 @@ void eng_render_pipeline_destroy(uint64_t pipeline) {
         if (p->frame_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->frame_pool, NULL);
         if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
         if (p->fb_flat_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_flat_view, NULL);
+        if (p->fb_cube_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_cube_view, NULL);
         if (p->fb_white != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_white, NULL);
         if (p->fb_flat != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_flat, NULL);
+        if (p->fb_cube != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_cube, NULL);
         if (p->fb_white_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_white_mem, NULL);
         if (p->fb_flat_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_flat_mem, NULL);
+        if (p->fb_cube_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_cube_mem, NULL);
         if (p->fb_sampler != VK_NULL_HANDLE) vkDestroySampler(dev, p->fb_sampler, NULL);
     }
     if (p->is_sky) {
         // M1-T9 sky pass: the uniform pool + the white/sampler
         // fallbacks (descriptor sets belong to the pool — destroying it
-        // frees them; fb_flat is unused by this path).
+        // frees them; fb_flat is unused by this path). fb_cube (M1-T10)
+        // exists only when the spec declares cube bindings.
         if (p->sky_pool_map) vkUnmapMemory(dev, p->sky_pool_mem);
         if (p->sky_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->sky_pool_mem, NULL);
         if (p->sky_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->sky_pool, NULL);
         if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
+        if (p->fb_cube_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_cube_view, NULL);
         if (p->fb_white != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_white, NULL);
+        if (p->fb_cube != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_cube, NULL);
         if (p->fb_white_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_white_mem, NULL);
+        if (p->fb_cube_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_cube_mem, NULL);
         if (p->fb_sampler != VK_NULL_HANDLE) vkDestroySampler(dev, p->fb_sampler, NULL);
     }
     if (p->uniform_mapped) vkUnmapMemory(dev, p->uniform_mem);
@@ -1329,10 +1353,14 @@ void eng_render_pipeline_destroy(uint64_t pipeline) {
 // One 1x1 fallback texture (ADR-06): synchronous one-time upload with a
 // private command pool + fence (creation-time only — the staging ring
 // stays for the async asset path). The image stays SHADER_READ_ONLY;
-// the caller owns img/mem/view until it destroys them.
+// the caller owns img/mem/view until it destroys them. `cube` (M1-T10)
+// builds a 6-face 1x1 cubemap instead (all faces the same color — the
+// IBL/sky cube fallbacks are color-constant, so face order is
+// irrelevant to them); the source buffer carries 6 texels.
 static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
                                          VkFormat format,
                                          const uint8_t rgba[4],
+                                         int32_t cube,
                                          VkImage* out_img,
                                          VkDeviceMemory* out_mem,
                                          VkImageView* out_view) {
@@ -1355,7 +1383,8 @@ static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.extent = (VkExtent3D){ 1, 1, 1 };
     ii.mipLevels = 1;
-    ii.arrayLayers = 1;
+    ii.arrayLayers = cube ? 6 : 1;
+    if (cube) ii.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     ii.format = format;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -1397,13 +1426,13 @@ static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
     VkBufferCreateInfo bci;
     memset(&bci, 0, sizeof(bci));
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = 4;
+    bci.size = cube ? 24 : 4; // 6 faces x 1 texel x 4 bytes for a cube
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     r = vkCreateBuffer(dev, &bci, NULL, &buf);
     if (r != VK_SUCCESS) goto fail;
-    r = eng_render_alloc_uniform_mem(device, dev, buf, 4, &bmem, &bmap);
+    r = eng_render_alloc_uniform_mem(device, dev, buf, bci.size, &bmem, &bmap);
     if (r != VK_SUCCESS) goto fail;
-    memcpy(bmap, rgba, 4);
+    for (int32_t f = 0; f < (cube ? 6 : 1); f++) memcpy(bmap + f * 4, rgba, 4);
 
     VkCommandPoolCreateInfo cpi;
     memset(&cpi, 0, sizeof(cpi));
@@ -1436,7 +1465,7 @@ static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
     b.image = img;
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.subresourceRange.levelCount = 1;
-    b.subresourceRange.layerCount = 1;
+    b.subresourceRange.layerCount = cube ? 6 : 1;
     b.srcQueueFamilyIndex = ufam;
     b.dstQueueFamilyIndex = ufam;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -1445,7 +1474,9 @@ static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
     VkBufferImageCopy region;
     memset(&region, 0, sizeof(region));
     region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.layerCount = 1;
+    // One region for all faces: the source buffer is face-major 4-byte
+    // texels, so layerCount 6 reads them in order (+X first).
+    region.imageSubresource.layerCount = cube ? 6 : 1;
     region.imageExtent = (VkExtent3D){ 1, 1, 1 };
     vkCmdCopyBufferToImage(cb, buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            1, &region);
@@ -1458,7 +1489,7 @@ static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
     b.image = img;
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.subresourceRange.levelCount = 1;
-    b.subresourceRange.layerCount = 1;
+    b.subresourceRange.layerCount = cube ? 6 : 1;
     b.srcQueueFamilyIndex = ufam;
     b.dstQueueFamilyIndex = ufam;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1486,11 +1517,11 @@ static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
     memset(&vi, 0, sizeof(vi));
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = img;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
     vi.format = format;
     vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     vi.subresourceRange.levelCount = 1;
-    vi.subresourceRange.layerCount = 1;
+    vi.subresourceRange.layerCount = cube ? 6 : 1;
     r = vkCreateImageView(dev, &vi, NULL, &view);
     if (r != VK_SUCCESS) goto fail;
 
@@ -1582,7 +1613,8 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
             }
             if (n_ub < 2) ub_bindings[n_ub] = b_binding[i];
             n_ub++;
-        } else if (b_kind[i] == ENG_RENDER_BIND_TEXTURE) {
+        } else if (b_kind[i] == ENG_RENDER_BIND_TEXTURE ||
+                   b_kind[i] == ENG_RENDER_BIND_TEXTURE_CUBE) {
             n_tex++;
         } else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER) {
             n_samp++;
@@ -1643,10 +1675,14 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     {
         int ti = 0, si = 0;
         for (int32_t i = 0; i < binding_count; i++) {
-            if (b_kind[i] == ENG_RENDER_BIND_TEXTURE)
-                p->tex_bind[ti++] = b_binding[i];
-            else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER)
+            if (b_kind[i] == ENG_RENDER_BIND_TEXTURE ||
+                b_kind[i] == ENG_RENDER_BIND_TEXTURE_CUBE) {
+                p->tex_bind[ti] = b_binding[i];
+                p->tex_cube[ti] = (b_kind[i] == ENG_RENDER_BIND_TEXTURE_CUBE);
+                ti++;
+            } else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER) {
                 p->samp_bind[si++] = b_binding[i];
+            }
         }
         p->n_tex = ti;
         p->n_samp = si;
@@ -1730,12 +1766,14 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
         memset(slbs, 0, sizeof(slbs));
         for (int32_t i = 0; i < binding_count; i++) {
             slbs[i].binding = (uint32_t)b_binding[i];
+            // A cubemap slot is a SAMPLED_IMAGE descriptor too — the
+            // image VIEW's type (CUBE vs 2D) is what makes it one.
             slbs[i].descriptorType =
                 b_kind[i] == ENG_RENDER_BIND_UNIFORM
                     ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                : b_kind[i] == ENG_RENDER_BIND_TEXTURE
-                    ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                    : VK_DESCRIPTOR_TYPE_SAMPLER;
+                : b_kind[i] == ENG_RENDER_BIND_SAMPLER
+                    ? VK_DESCRIPTOR_TYPE_SAMPLER
+                    : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             slbs[i].descriptorCount = 1;
             slbs[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT
                                | VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -1866,14 +1904,26 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     if (r == VK_SUCCESS) {
         static const uint8_t white[4] = { 255, 255, 255, 255 };
         r = eng_render_make_fallback(device, dev, VK_FORMAT_R8G8B8A8_SRGB,
-                                     white, &p->fb_white, &p->fb_white_mem,
+                                     white, 0, &p->fb_white, &p->fb_white_mem,
                                      &p->fb_white_view);
     }
     if (r == VK_SUCCESS) {
         static const uint8_t flatn[4] = { 128, 128, 255, 255 };
         r = eng_render_make_fallback(device, dev, VK_FORMAT_R8G8B8A8_UNORM,
-                                     flatn, &p->fb_flat, &p->fb_flat_mem,
+                                     flatn, 0, &p->fb_flat, &p->fb_flat_mem,
                                      &p->fb_flat_view);
+    }
+    // M1-T10: cube slots get a 1x1 BLACK cube (UNORM — IBL radiance is
+    // linear data, not albedo): zero radiance makes an unbound IBL slot
+    // the exact identity (the 100_ibl test pins unbound pbr_ibl == the
+    // default variant, byte-for-byte).
+    int32_t has_cube = 0;
+    for (int32_t i = 0; i < p->n_tex && !has_cube; i++) has_cube = p->tex_cube[i];
+    if (r == VK_SUCCESS && has_cube) {
+        static const uint8_t black[4] = { 0, 0, 0, 255 };
+        r = eng_render_make_fallback(device, dev, VK_FORMAT_R8G8B8A8_UNORM,
+                                     black, 1, &p->fb_cube, &p->fb_cube_mem,
+                                     &p->fb_cube_view);
     }
     if (r == VK_SUCCESS) {
         VkSamplerCreateInfo sci;
@@ -1900,10 +1950,13 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
         if (frame_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, frame_pool, NULL);
         if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
         if (p->fb_flat_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_flat_view, NULL);
+        if (p->fb_cube_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_cube_view, NULL);
         if (p->fb_white != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_white, NULL);
         if (p->fb_flat != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_flat, NULL);
+        if (p->fb_cube != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_cube, NULL);
         if (p->fb_white_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_white_mem, NULL);
         if (p->fb_flat_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_flat_mem, NULL);
+        if (p->fb_cube_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_cube_mem, NULL);
         if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, pool, NULL);
         if (layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, layout, NULL);
         if (set_layout != VK_NULL_HANDLE) {
@@ -2152,6 +2205,10 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                         * p->frame_slice;
 
     // Resolve texture views + samplers (0 = the pipeline fallbacks).
+    // M1-T10: cube slots resolve to the cube fallback and validate that
+    // a nonzero handle really is a cubemap (and vice versa) — a 2D view
+    // sampled as TextureCube (or the reverse) is undefined behavior the
+    // validation layers would only catch at draw time.
     VkDescriptorImageInfo tinfo[ENG_RENDER_MAX_BINDINGS];
     VkDescriptorImageInfo sinfo[ENG_RENDER_MAX_BINDINGS];
     memset(tinfo, 0, sizeof(tinfo));
@@ -2159,8 +2216,10 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     for (int32_t i = 0; i < p->n_tex; i++) {
         uint64_t h = textures.data[i];
         if (h == 0) {
-            tinfo[i].imageView = (p->normal_binding == p->tex_bind[i])
-                                     ? p->fb_flat_view : p->fb_white_view;
+            tinfo[i].imageView = p->tex_cube[i]
+                                     ? p->fb_cube_view
+                                     : (p->normal_binding == p->tex_bind[i])
+                                           ? p->fb_flat_view : p->fb_white_view;
         } else {
             EngRenderTexture* t = eng_render_find_tex(h);
             if (!t) {
@@ -2170,6 +2229,12 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
             if (t->pending) {
                 eng__set_last_error("texture upload not waited "
                                     "(eng_render_texture_wait)");
+                return ENG_ERR_BAD_ARG;
+            }
+            if (t->is_cube != p->tex_cube[i]) {
+                eng__set_last_error(p->tex_cube[i]
+                    ? "binding expects a cubemap; handle is a 2D texture"
+                    : "binding expects a 2D texture; handle is a cubemap");
                 return ENG_ERR_BAD_ARG;
             }
             tinfo[i].imageView = t->view;
@@ -2337,7 +2402,8 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
             ub_binding = b_binding[i];
             ub_size = b_size[i];
             n_ub++;
-        } else if (b_kind[i] == ENG_RENDER_BIND_TEXTURE) {
+        } else if (b_kind[i] == ENG_RENDER_BIND_TEXTURE ||
+                   b_kind[i] == ENG_RENDER_BIND_TEXTURE_CUBE) {
             n_tex++;
         } else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER) {
             n_samp++;
@@ -2373,10 +2439,14 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
     {
         int ti = 0, si = 0;
         for (int32_t i = 0; i < binding_count; i++) {
-            if (b_kind[i] == ENG_RENDER_BIND_TEXTURE)
-                p->tex_bind[ti++] = b_binding[i];
-            else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER)
+            if (b_kind[i] == ENG_RENDER_BIND_TEXTURE ||
+                b_kind[i] == ENG_RENDER_BIND_TEXTURE_CUBE) {
+                p->tex_bind[ti] = b_binding[i];
+                p->tex_cube[ti] = (b_kind[i] == ENG_RENDER_BIND_TEXTURE_CUBE);
+                ti++;
+            } else if (b_kind[i] == ENG_RENDER_BIND_SAMPLER) {
                 p->samp_bind[si++] = b_binding[i];
+            }
         }
         p->n_tex = ti;
         p->n_samp = si;
@@ -2450,12 +2520,14 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
         memset(slbs, 0, sizeof(slbs));
         for (int32_t i = 0; i < binding_count; i++) {
             slbs[i].binding = (uint32_t)b_binding[i];
+            // A cubemap slot is a SAMPLED_IMAGE descriptor too (the
+            // image view's type is what makes it one — mesh path note).
             slbs[i].descriptorType =
                 b_kind[i] == ENG_RENDER_BIND_UNIFORM
                     ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                : b_kind[i] == ENG_RENDER_BIND_TEXTURE
-                    ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                    : VK_DESCRIPTOR_TYPE_SAMPLER;
+                : b_kind[i] == ENG_RENDER_BIND_SAMPLER
+                    ? VK_DESCRIPTOR_TYPE_SAMPLER
+                    : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             slbs[i].descriptorCount = 1;
             slbs[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT
                                | VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -2540,12 +2612,22 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
     }
 
     // Fallbacks (ADR-06): white sRGB 1x1 for empty texture slots + the
-    // default linear clamp sampler for empty sampler slots.
+    // default linear clamp sampler for empty sampler slots. M1-T10:
+    // cube bindings (the skybox cubemap path) get a 1x1 WHITE cube —
+    // the same blank-canvas identity as the 2D fallback.
     if (r == VK_SUCCESS) {
         static const uint8_t white[4] = { 255, 255, 255, 255 };
         r = eng_render_make_fallback(device, dev, VK_FORMAT_R8G8B8A8_SRGB,
-                                     white, &p->fb_white, &p->fb_white_mem,
+                                     white, 0, &p->fb_white, &p->fb_white_mem,
                                      &p->fb_white_view);
+    }
+    int32_t has_cube = 0;
+    for (int32_t i = 0; i < p->n_tex && !has_cube; i++) has_cube = p->tex_cube[i];
+    if (r == VK_SUCCESS && has_cube) {
+        static const uint8_t white[4] = { 255, 255, 255, 255 };
+        r = eng_render_make_fallback(device, dev, VK_FORMAT_R8G8B8A8_SRGB,
+                                     white, 1, &p->fb_cube, &p->fb_cube_mem,
+                                     &p->fb_cube_view);
     }
     if (r == VK_SUCCESS) {
         VkSamplerCreateInfo sci;
@@ -2564,7 +2646,8 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
     }
 
     // Initial per-slot descriptor writes: UBO -> the slot's slice,
-    // textures -> the white fallback, samplers -> the default sampler.
+    // textures -> the fallback (2D white, or the white cube for cube
+    // slots), samplers -> the default sampler.
     // draw_sky rewrites the image/sampler entries per draw (the UBO
     // entry is static — the slice contents are what change).
     if (r == VK_SUCCESS) {
@@ -2576,8 +2659,11 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
         bi.range = (VkDeviceSize)ub_size;
         VkDescriptorImageInfo ti;
         memset(&ti, 0, sizeof(ti));
-        ti.imageView = p->fb_white_view;
         ti.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkDescriptorImageInfo tinfo_cube;
+        memset(&tinfo_cube, 0, sizeof(tinfo_cube));
+        tinfo_cube.imageView = p->fb_cube_view;
+        tinfo_cube.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         VkDescriptorImageInfo si;
         memset(&si, 0, sizeof(si));
         si.sampler = p->fb_sampler;
@@ -2597,7 +2683,7 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
                 writes[nw].dstBinding = (uint32_t)p->tex_bind[i];
                 writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                 writes[nw].descriptorCount = 1;
-                writes[nw].pImageInfo = &ti;
+                writes[nw].pImageInfo = p->tex_cube[i] ? &tinfo_cube : &ti;
                 nw++;
             }
             for (int32_t i = 0; i < p->n_samp; i++) {
@@ -2678,8 +2764,11 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
         if (sky_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, sky_pool_mem, NULL);
         if (sky_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, sky_pool, NULL);
         if (p->fb_white_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_white_view, NULL);
+        if (p->fb_cube_view != VK_NULL_HANDLE) vkDestroyImageView(dev, p->fb_cube_view, NULL);
         if (p->fb_white != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_white, NULL);
+        if (p->fb_cube != VK_NULL_HANDLE) vkDestroyImage(dev, p->fb_cube, NULL);
         if (p->fb_white_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_white_mem, NULL);
+        if (p->fb_cube_mem != VK_NULL_HANDLE) vkFreeMemory(dev, p->fb_cube_mem, NULL);
         if (p->fb_sampler != VK_NULL_HANDLE) vkDestroySampler(dev, p->fb_sampler, NULL);
         if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, pool, NULL);
         if (layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, layout, NULL);
@@ -2750,7 +2839,8 @@ int32_t eng_render_draw_sky(uint64_t swapchain, uint64_t pipeline,
     }
 
     // Resolve texture views + samplers (0 = the pipeline fallbacks),
-    // exactly like draw_mesh.
+    // exactly like draw_mesh — cube slots included (M1-T10: white cube
+    // fallback + cube/2D handle-kind validation).
     VkDescriptorImageInfo tinfo[ENG_RENDER_MAX_BINDINGS];
     VkDescriptorImageInfo sinfo[ENG_RENDER_MAX_BINDINGS];
     memset(tinfo, 0, sizeof(tinfo));
@@ -2758,7 +2848,8 @@ int32_t eng_render_draw_sky(uint64_t swapchain, uint64_t pipeline,
     for (int32_t i = 0; i < p->n_tex; i++) {
         uint64_t h = textures.data[i];
         if (h == 0) {
-            tinfo[i].imageView = p->fb_white_view;
+            tinfo[i].imageView = p->tex_cube[i] ? p->fb_cube_view
+                                                : p->fb_white_view;
         } else {
             EngRenderTexture* t = eng_render_find_tex(h);
             if (!t) {
@@ -2768,6 +2859,12 @@ int32_t eng_render_draw_sky(uint64_t swapchain, uint64_t pipeline,
             if (t->pending) {
                 eng__set_last_error("texture upload not waited "
                                     "(eng_render_texture_wait)");
+                return ENG_ERR_BAD_ARG;
+            }
+            if (t->is_cube != p->tex_cube[i]) {
+                eng__set_last_error(p->tex_cube[i]
+                    ? "binding expects a cubemap; handle is a 2D texture"
+                    : "binding expects a 2D texture; handle is a cubemap");
                 return ENG_ERR_BAD_ARG;
             }
             tinfo[i].imageView = t->view;
@@ -3285,6 +3382,13 @@ static int64_t eng_render_chain_bytes(int32_t w, int32_t h, int32_t mips) {
     return eng_render_chain_offset(w, h, mips);
 }
 
+// M1-T10: cubemap chain bytes — the 2D chain x 6 faces (levels still
+// concatenated, level 0 first; within a level the 6 faces in Vulkan
+// layer order +X, -X, +Y, -Y, +Z, -Z). Square faces only.
+static int64_t eng_render_cube_chain_bytes(int32_t size, int32_t mips) {
+    return 6 * eng_render_chain_bytes(size, size, mips);
+}
+
 static int32_t eng_render_wait_fence(VkDevice dev, VkFence fence) {
     VkResult r = vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
     if (r != VK_SUCCESS) {
@@ -3477,33 +3581,23 @@ void eng_render_staging_destroy(uint64_t device) {
     g_stage_cursor = 0;
 }
 
-uint64_t eng_render_texture_create(uint64_t device, int32_t width,
-                                   int32_t height, int32_t srgb,
-                                   int32_t mip_levels, EngU8Slice chain) {
+// M1-T10: the shared upload body — the 2D and cubemap paths differ
+// only in the image's flags/layers, the copy regions and the view's
+// type (every difference branches on `cube` below). Callers validate
+// their arguments first (extent, mip count, exact chain size, non-null
+// data — the wrappers below); `width == height` for a cube.
+static uint64_t eng_render_texture_create_impl(uint64_t device,
+                                               int32_t width, int32_t height,
+                                               int32_t cube, int32_t srgb,
+                                               int32_t mip_levels,
+                                               EngU8Slice chain) {
     VkDevice dev = eng_vk_raw_device(device);
     if (!dev) {
         eng__set_last_error("invalid device handle");
         return 0;
     }
-    if (width <= 0 || height <= 0) {
-        eng__set_last_error("texture extent must be positive");
-        return 0;
-    }
-    if (mip_levels < 1 || mip_levels > 32) {
-        eng__set_last_error("mip_levels must be 1..32");
-        return 0;
-    }
-    int64_t need = eng_render_chain_bytes(width, height, mip_levels);
-    if (chain.len != need) {
-        char msg[160];
-        snprintf(msg, sizeof(msg),
-                 "chain size %lld != %lld bytes for %dx%d x %d mip levels "
-                 "(levels concatenated, level 0 first)",
-                 (long long)chain.len, (long long)need, width, height,
-                 mip_levels);
-        eng__set_last_error(msg);
-        return 0;
-    }
+    int64_t need = cube ? eng_render_cube_chain_bytes(width, mip_levels)
+                        : eng_render_chain_bytes(width, height, mip_levels);
     int slot = -1;
     for (int i = 0; i < ENG_RENDER_MAX_TEX; i++) {
         if (!g_tex[i].used) { slot = i; break; }
@@ -3543,7 +3637,8 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
         ii.imageType = VK_IMAGE_TYPE_2D;
         ii.extent = (VkExtent3D){ (uint32_t)width, (uint32_t)height, 1 };
         ii.mipLevels = (uint32_t)mip_levels;
-        ii.arrayLayers = 1;
+        ii.arrayLayers = cube ? 6 : 1;
+        if (cube) ii.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         ii.format = format;
         ii.tiling = VK_IMAGE_TILING_OPTIMAL;
         ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
@@ -3649,27 +3744,43 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
     b.image = img;
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.subresourceRange.levelCount = (uint32_t)mip_levels;
-    b.subresourceRange.layerCount = 1;
+    b.subresourceRange.layerCount = cube ? 6 : 1;
     b.srcQueueFamilyIndex = fam;
     b.dstQueueFamilyIndex = fam;
     vkCmdPipelineBarrier(st->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                          0, NULL, 0, NULL, 1, &b);
 
+    // One copy region per (level[, face]): a cube's chain is level-
+    // major with the 6 faces of each level consecutive (Vulkan layer
+    // order +X, -X, +Y, -Y, +Z, -Z), so a face's buffer offset is the
+    // level offset plus face * lw*lh*4.
     for (int32_t lv = 0; lv < mip_levels; lv++) {
         int32_t lw, lh;
         eng_render_tex_dim(width, height, lv, &lw, &lh);
-        VkBufferImageCopy region;
-        memset(&region, 0, sizeof(region));
-        region.bufferOffset = (VkDeviceSize)eng_render_chain_offset(
-            width, height, lv);
-        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        region.imageSubresource.mipLevel = (uint32_t)lv;
-        region.imageSubresource.layerCount = 1;
-        region.imageExtent = (VkExtent3D){ (uint32_t)lw, (uint32_t)lh, 1 };
-        vkCmdCopyBufferToImage(st->cb, st->buf, img,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               1, &region);
+        // A cube chain is level-major with 6 faces per level, so its
+        // level offset is the 2D chain offset scaled by the face count
+        // (eng_render_chain_offset alone omits the faces).
+        // A cube chain is level-major with 6 faces per level, so its
+        // level offset is the 2D chain offset scaled by the face count
+        // (eng_render_chain_offset alone omits the faces).
+        int64_t level_off = (int64_t)(cube ? 6 : 1)
+                            * eng_render_chain_offset(width, height, lv);
+        int32_t n_faces = cube ? 6 : 1;
+        for (int32_t f = 0; f < n_faces; f++) {
+            VkBufferImageCopy region;
+            memset(&region, 0, sizeof(region));
+            region.bufferOffset =
+                (VkDeviceSize)(level_off + (int64_t)f * lw * lh * 4);
+            region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            region.imageSubresource.mipLevel = (uint32_t)lv;
+            region.imageSubresource.baseArrayLayer = cube ? (uint32_t)f : 0;
+            region.imageSubresource.layerCount = 1;
+            region.imageExtent = (VkExtent3D){ (uint32_t)lw, (uint32_t)lh, 1 };
+            vkCmdCopyBufferToImage(st->cb, st->buf, img,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   1, &region);
+        }
     }
 
     memset(&b, 0, sizeof(b));
@@ -3681,7 +3792,7 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
     b.image = img;
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.subresourceRange.levelCount = (uint32_t)mip_levels;
-    b.subresourceRange.layerCount = 1;
+    b.subresourceRange.layerCount = cube ? 6 : 1;
     b.srcQueueFamilyIndex = fam;
     b.dstQueueFamilyIndex = fam;
     vkCmdPipelineBarrier(st->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -3731,11 +3842,11 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
         memset(&vi, 0, sizeof(vi));
         vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vi.image = img;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
         vi.format = format;
         vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         vi.subresourceRange.levelCount = (uint32_t)mip_levels;
-        vi.subresourceRange.layerCount = 1;
+        vi.subresourceRange.layerCount = cube ? 6 : 1;
         r = vkCreateImageView(dev, &vi, NULL, &view);
     }
     if (r != VK_SUCCESS) {
@@ -3771,7 +3882,70 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
     t->height = height;
     t->mip_levels = mip_levels;
     t->srgb = srgb;
+    t->is_cube = cube;
     return (uint64_t)(slot + 1);
+}
+
+uint64_t eng_render_texture_create(uint64_t device, int32_t width,
+                                   int32_t height, int32_t srgb,
+                                   int32_t mip_levels, EngU8Slice chain) {
+    if (width <= 0 || height <= 0) {
+        eng__set_last_error("texture extent must be positive");
+        return 0;
+    }
+    if (mip_levels < 1 || mip_levels > 32) {
+        eng__set_last_error("mip_levels must be 1..32");
+        return 0;
+    }
+    int64_t need = eng_render_chain_bytes(width, height, mip_levels);
+    if (chain.len != need) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "chain size %lld != %lld bytes for %dx%d x %d mip levels "
+                 "(levels concatenated, level 0 first)",
+                 (long long)chain.len, (long long)need, width, height,
+                 mip_levels);
+        eng__set_last_error(msg);
+        return 0;
+    }
+    // Issue #2's defect class (a sized slice with a null data pointer):
+    // the upload memcpy below would read from NULL — reject up front.
+    if (need > 0 && !chain.data) {
+        eng__set_last_error("texture chain pointer is null");
+        return 0;
+    }
+    return eng_render_texture_create_impl(device, width, height, 0, srgb,
+                                          mip_levels, chain);
+}
+
+uint64_t eng_render_texture_create_cube(uint64_t device, int32_t size,
+                                        int32_t srgb, int32_t mip_levels,
+                                        EngU8Slice chain) {
+    if (size <= 0) {
+        eng__set_last_error("cubemap face size must be positive");
+        return 0;
+    }
+    if (mip_levels < 1 || mip_levels > 32) {
+        eng__set_last_error("mip_levels must be 1..32");
+        return 0;
+    }
+    int64_t need = eng_render_cube_chain_bytes(size, mip_levels);
+    if (chain.len != need) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "cube chain size %lld != %lld bytes (%d^2 x %d faces x %d "
+                 "mips, Vulkan face order)",
+                 (long long)chain.len, (long long)need, size, mip_levels,
+                 6);
+        eng__set_last_error(msg);
+        return 0;
+    }
+    if (need > 0 && !chain.data) {
+        eng__set_last_error("cubemap chain pointer is null");
+        return 0;
+    }
+    return eng_render_texture_create_impl(device, size, size, 1, srgb,
+                                          mip_levels, chain);
 }
 
 int32_t eng_render_texture_wait(uint64_t texture) {
@@ -3808,13 +3982,21 @@ int32_t eng_render_texture_readback(uint64_t texture, int32_t level,
     }
     int32_t lw, lh;
     eng_render_tex_dim(t->width, t->height, level, &lw, &lh);
-    int64_t need = (int64_t)lw * lh * 4;
+    // M1-T10: a cubemap returns all 6 faces of the level (Vulkan layer
+    // order +X, -X, +Y, -Y, +Z, -Z), one face after another.
+    int64_t need = (int64_t)lw * lh * 4 * (t->is_cube ? 6 : 1);
     if (out.len != need) {
         char msg[160];
         snprintf(msg, sizeof(msg),
                  "readback buffer %lld != %lld bytes for level %d",
                  (long long)out.len, (long long)need, level);
         eng__set_last_error(msg);
+        return ENG_ERR_BAD_ARG;
+    }
+    // Issue #2's defect class: a sized slice with a null data pointer —
+    // the copy-out memcpy below would write to NULL.
+    if (need > 0 && !out.data) {
+        eng__set_last_error("readback out pointer is null");
         return ENG_ERR_BAD_ARG;
     }
 
@@ -3923,7 +4105,7 @@ int32_t eng_render_texture_readback(uint64_t texture, int32_t level,
         b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         b.subresourceRange.baseMipLevel = (uint32_t)level;
         b.subresourceRange.levelCount = 1;
-        b.subresourceRange.layerCount = 1;
+        b.subresourceRange.layerCount = t->is_cube ? 6 : 1;
         b.srcQueueFamilyIndex = fam;
         b.dstQueueFamilyIndex = fam;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -3934,7 +4116,7 @@ int32_t eng_render_texture_readback(uint64_t texture, int32_t level,
         memset(&region, 0, sizeof(region));
         region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         region.imageSubresource.mipLevel = (uint32_t)level;
-        region.imageSubresource.layerCount = 1;
+        region.imageSubresource.layerCount = t->is_cube ? 6 : 1;
         region.imageExtent = (VkExtent3D){ (uint32_t)lw, (uint32_t)lh, 1 };
         vkCmdCopyImageToBuffer(cb, t->img,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -3950,7 +4132,7 @@ int32_t eng_render_texture_readback(uint64_t texture, int32_t level,
         b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         b.subresourceRange.baseMipLevel = (uint32_t)level;
         b.subresourceRange.levelCount = 1;
-        b.subresourceRange.layerCount = 1;
+        b.subresourceRange.layerCount = t->is_cube ? 6 : 1;
         b.srcQueueFamilyIndex = fam;
         b.dstQueueFamilyIndex = fam;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,

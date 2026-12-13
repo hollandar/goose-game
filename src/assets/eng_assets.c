@@ -11,6 +11,7 @@
 #include "eng_window.h" // eng__set_last_error (shared error slot)
 #include "stb_image.h"  // declarations only (implementation: stb_impl.c)
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -368,4 +369,195 @@ int64_t eng_image_mip_copy(uint64_t mips, int32_t level, EngU8Slice out) {
     if (out.len < n) n = out.len;
     if (n > 0 && out.data) memcpy(out.data, a->data + off, (size_t)n);
     return n;
+}
+
+// --- equirectangular -> cubemap (M1-T10, R-REN-4) --------------------------------
+
+// The engine's pinned equirect constants (skybox.slang pins the same
+// literals; the CPU twin must agree with the shader's convention).
+#define ENG_CUBE_INV_2PI 0.15915494309189535f // 1 / (2*pi)
+#define ENG_CUBE_INV_PI  0.3183098861837907f  // 1 / pi
+
+int64_t eng_image_cube_chain_bytes(int32_t face_size, int32_t mip_levels) {
+    if (face_size <= 0 || mip_levels < 1 || mip_levels > 32) return 0;
+    int64_t total = 0;
+    for (int32_t lv = 0; lv < mip_levels; lv++) {
+        int32_t lw = face_size >> lv;
+        if (lw < 1) lw = 1;
+        total += (int64_t)6 * lw * lw * 4;
+    }
+    return total;
+}
+
+// Byte offset of `level` within a cubemap chain: levels concatenated
+// (level 0 first), each level 6 faces of lw*lw*4 bytes.
+static int64_t eng_assets_cube_level_offset(int32_t face_size,
+                                            int32_t level) {
+    int64_t off = 0;
+    for (int32_t i = 0; i < level; i++) {
+        int32_t lw = face_size >> i;
+        if (lw < 1) lw = 1;
+        off += (int64_t)6 * lw * lw * 4;
+    }
+    return off;
+}
+
+// Face texel -> unit direction, the standard Vulkan cube-face table
+// (verified against the spec; Vulkan layer order == GL, no y-flip):
+// +X: d = (1, -tc, -sc);  -X: d = (-1, -tc, +sc);  +Y: d = (+sc, 1, +tc);
+// -Y: d = (+sc, -1, -tc); +Z: d = (+sc, -tc, 1);   -Z: d = (-sc, -tc, -1).
+// sc/tc are the face's [-1, 1] params from the texel center.
+static void eng_assets_cube_dir(int32_t face, float sc, float tc,
+                                float d[3]) {
+    switch (face) {
+    case 0:  d[0] =  1.0f; d[1] = -tc; d[2] = -sc; break; // +X
+    case 1:  d[0] = -1.0f; d[1] = -tc; d[2] =  sc; break; // -X
+    case 2:  d[0] =  sc;   d[1] =  1.0f; d[2] =  tc; break; // +Y
+    case 3:  d[0] =  sc;   d[1] = -1.0f; d[2] = -tc; break; // -Y
+    case 4:  d[0] =  sc;   d[1] = -tc; d[2] =  1.0f; break; // +Z
+    default: d[0] = -sc;   d[1] = -tc; d[2] = -1.0f; break; // -Z
+    }
+    float inv = 1.0f / sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    d[0] *= inv; d[1] *= inv; d[2] *= inv;
+}
+
+// Bilinear sample of the equirect source at direction d, in the pinned
+// convention (u = atan2(z, x)/(2*pi) + 0.5, v = acos(y)/pi) with the
+// GPU sampler's texel-center convention: u wraps (REPEAT), v clamps
+// (CLAMP_TO_EDGE), texel i covers [(i)/N, (i+1)/N) with its center at
+// (i + 0.5)/N. Linear interpolation in 0..255 with round-half-up.
+static void eng_assets_sample_equirect(const uint8_t* src, int32_t w,
+                                       int32_t h, const float d[3],
+                                       uint8_t out[4]) {
+    float u = atan2f(d[2], d[0]) * ENG_CUBE_INV_2PI + 0.5f;
+    float y = d[1] < -1.0f ? -1.0f : (d[1] > 1.0f ? 1.0f : d[1]);
+    float v = acosf(y) * ENG_CUBE_INV_PI;
+    if (u >= 1.0f) u -= 1.0f; // atan2(pi) edge; u < 0 impossible
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+
+    float fx = u * (float)w - 0.5f;
+    float fy = v * (float)h - 0.5f;
+    int32_t x0 = (int32_t)floorf(fx);
+    int32_t y0 = (int32_t)floorf(fy);
+    float sx = fx - (float)x0;
+    float sy = fy - (float)y0;
+    int32_t x0w = ((x0 % w) + w) % w;             // u wraps
+    int32_t x1w = ((x0 + 1) % w + w) % w;
+    int32_t y0c = y0 < 0 ? 0 : (y0 > h - 1 ? h - 1 : y0); // v clamps
+    int32_t y1c = (y0 + 1) < 0 ? 0
+                : ((y0 + 1) > h - 1 ? h - 1 : y0 + 1);
+    for (int c = 0; c < 4; c++) {
+        float p00 = (float)src[((int64_t)y0c * w + x0w) * 4 + c];
+        float p10 = (float)src[((int64_t)y0c * w + x1w) * 4 + c];
+        float p01 = (float)src[((int64_t)y1c * w + x0w) * 4 + c];
+        float p11 = (float)src[((int64_t)y1c * w + x1w) * 4 + c];
+        float top = p00 + (p10 - p00) * sx;
+        float bot = p01 + (p11 - p01) * sx;
+        float val = top + (bot - top) * sy;
+        int iv = (int)(val + 0.5f);
+        out[c] = (uint8_t)(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+    }
+}
+
+int32_t eng_image_cube_from_equirect(uint64_t image, int32_t face_size,
+                                     int32_t mip_levels, EngU8Slice out) {
+    EngAsset* src = eng_assets_find(image);
+    if (!src || src->kind != ENG_ASSET_IMG) {
+        eng__set_last_error("invalid equirect image handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (face_size <= 0) {
+        eng__set_last_error("cubemap face size must be positive");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (mip_levels < 1 || mip_levels > 32) {
+        eng__set_last_error("mip_levels must be 1..32");
+        return ENG_ERR_BAD_ARG;
+    }
+    int64_t need = eng_image_cube_chain_bytes(face_size, mip_levels);
+    if (out.len != need) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "cube out %lld != %lld bytes (%d^2 x %d faces x %d mips)",
+                 (long long)out.len, (long long)need, face_size, mip_levels,
+                 6);
+        eng__set_last_error(msg);
+        return ENG_ERR_BAD_ARG;
+    }
+    // Issue #2's defect class: a sized slice with a null data pointer.
+    if (!out.data) {
+        eng__set_last_error("cubemap out pointer is null");
+        return ENG_ERR_BAD_ARG;
+    }
+
+    // Build the whole chain in a private buffer, then hand it over:
+    // level 0 resamples the equirect source per face; levels 1+ are the
+    // engine's 2x2 box filter (truncated division, edges clamp — same
+    // semantics as eng_image_gen_mips) applied PER FACE. The filter
+    // does not cross face boundaries: coarse levels can show hairline
+    // seams where adjacent faces average different source regions
+    // (documented v1 limitation).
+    uint8_t* chain = (uint8_t*)malloc((size_t)need);
+    if (!chain) {
+        eng__set_last_error("cubemap chain allocation failed");
+        return ENG_ERR_CREATE;
+    }
+    for (int32_t lv = 0; lv < mip_levels; lv++) {
+        int32_t lw = face_size >> lv;
+        if (lw < 1) lw = 1;
+        int32_t pw = lv > 0 ? (face_size >> (lv - 1)) : face_size;
+        if (pw < 1) pw = 1;
+        uint8_t* cur = chain + eng_assets_cube_level_offset(face_size, lv);
+        if (lv == 0) {
+            // Resample: one texel per face direction.
+            for (int32_t f = 0; f < 6; f++) {
+                uint8_t* face = cur + (int64_t)f * lw * lw * 4;
+                for (int32_t y = 0; y < lw; y++) {
+                    float tc = 2.0f * ((float)y + 0.5f) / (float)lw - 1.0f;
+                    for (int32_t x = 0; x < lw; x++) {
+                        float sc =
+                            2.0f * ((float)x + 0.5f) / (float)lw - 1.0f;
+                        float d[3];
+                        eng_assets_cube_dir(f, sc, tc, d);
+                        eng_assets_sample_equirect(src->data, src->width,
+                                                   src->height, d,
+                                                   face + ((int64_t)y * lw + x) * 4);
+                    }
+                }
+            }
+        } else {
+            // Per-face 2x2 box filter of the level above.
+            for (int32_t f = 0; f < 6; f++) {
+                const uint8_t* prev =
+                    chain + eng_assets_cube_level_offset(face_size, lv - 1)
+                          + (int64_t)f * pw * pw * 4;
+                uint8_t* face = cur + (int64_t)f * lw * lw * 4;
+                for (int32_t y = 0; y < lw; y++) {
+                    int32_t sy0 = y * 2, sy1 = sy0 + 1;
+                    if (sy1 > pw - 1) sy1 = pw - 1;
+                    for (int32_t x = 0; x < lw; x++) {
+                        int32_t sx0 = x * 2, sx1 = sx0 + 1;
+                        if (sx1 > pw - 1) sx1 = pw - 1;
+                        int32_t cnt = (sx1 - sx0 + 1) * (sy1 - sy0 + 1);
+                        uint32_t sum[4] = { 0, 0, 0, 0 };
+                        for (int32_t yy = sy0; yy <= sy1; yy++) {
+                            for (int32_t xx = sx0; xx <= sx1; xx++) {
+                                const uint8_t* p =
+                                    prev + ((int64_t)yy * pw + xx) * 4;
+                                for (int c = 0; c < 4; c++)
+                                    sum[c] += p[c];
+                            }
+                        }
+                        uint8_t* dst = face + ((int64_t)y * lw + x) * 4;
+                        for (int c = 0; c < 4; c++)
+                            dst[c] = (uint8_t)(sum[c] / (uint32_t)cnt);
+                    }
+                }
+            }
+        }
+    }
+    memcpy(out.data, chain, (size_t)need);
+    free(chain);
+    return ENG_OK;
 }

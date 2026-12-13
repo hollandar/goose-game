@@ -108,8 +108,8 @@ fn main() {
     check("gpu-free: bad upload fails",
           assets::texture_upload(0, bad, true, true).handle == 0);
     check("gpu-free: invalid readback empty",
-          assets::texture_readback(assets::Texture { 0, 4, 4, 1 }, 0).len == 0);
-    check("gpu-free: invalid wait false", !assets::texture_wait(assets::Texture { 0, 4, 4, 1 }));
+          assets::texture_readback(assets::Texture { 0, 4, 4, 1, 0 }, 0).len == 0);
+    check("gpu-free: invalid wait false", !assets::texture_wait(assets::Texture { 0, 4, 4, 1, 0 }));
 
     // --- GPU upload (only where a device exists) ----------------------------
     var d = render::init(false, "");

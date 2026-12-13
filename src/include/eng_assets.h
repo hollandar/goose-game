@@ -82,4 +82,38 @@ int64_t eng_image_mip_total(uint64_t mips);
 // eng_image_copy). Invalid handle/level: 0 + eng_last_error.
 int64_t eng_image_mip_copy(uint64_t mips, int32_t level, EngU8Slice out);
 
+// --- equirectangular -> cubemap (M1-T10, R-REN-4) -------------------------------
+
+// Total bytes of the cubemap chain eng_image_cube_from_equirect writes:
+// 6 faces x sum over levels of lw*lw*4, lw = max(1, face_size >> level).
+// The same face_size/mip_levels bounds the conversion enforces.
+int64_t eng_image_cube_chain_bytes(int32_t face_size, int32_t mip_levels);
+
+// Resample an equirectangular environment `image` (an ENG_ASSET_IMG
+// handle, e.g. a 2:1 fixture) into a square-face cubemap mip chain in
+// `out`. The layout is exactly what eng_render_texture_create_cube
+// expects: levels concatenated (level 0 first), and within each level
+// the 6 faces in Vulkan layer order (+X, -X, +Y, -Y, +Z, -Z), each
+// face lw*lw*4 bytes. `out.len` must equal
+// eng_image_cube_chain_bytes(face_size, mip_levels) exactly and
+// out.data must be non-null.
+//
+// The equirect convention is the engine's pinned one (skybox.slang /
+// sky.goose / the 99_skybox reference): u = atan2(d.z, d.x)/(2*pi) +
+// 0.5, v = acos(d.y)/pi — row 0 = zenith; u wraps (REPEAT), v clamps
+// (CLAMP_TO_EDGE). Each face texel maps to its face direction (the
+// standard Vulkan cube table), normalizes, and bilinear-samples the
+// source at the GPU's texel-center convention. Levels 1+ are the
+// engine's 2x2 box filter (same truncated-division semantics as
+// eng_image_gen_mips) applied PER FACE — the filter does not cross
+// face boundaries, so coarse levels can show hairline seams where
+// adjacent faces average different source regions (documented v1
+// limitation; a spherical-filter prefilter arrives with the IBL
+// work's follow-up, not here).
+//
+// ENG_OK / ENG_ERR_BAD_ARG (bad handle/extent/level count/size/null
+// data) / ENG_ERR_CREATE (allocation failed); detail via eng_last_error.
+int32_t eng_image_cube_from_equirect(uint64_t image, int32_t face_size,
+                                     int32_t mip_levels, EngU8Slice out);
+
 #endif // ENG_ASSETS_H

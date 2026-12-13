@@ -413,4 +413,18 @@ if(ENGINE_BUILD_TESTS)
   target_compile_definitions(test_sky PRIVATE
     ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv")
   add_test(NAME sky COMMAND test_sky)
+
+  # Cubemap test (M1-T10): equirect -> cubemap CPU conversion (constant-
+  # color golden, byte-exact) + cubemap texture upload/readback + the
+  # cube/2D binding-kind validation on draw_sky/draw_mesh + the unbound-
+  # pbr_ibl identity golden (black cube fallback = zero IBL radiance).
+  # The CPU half runs everywhere; the GPU half skips gracefully without
+  # a runtime. Needs a device (lavapipe/llvmpipe) + mesh_pbr/skybox
+  # SPIR-V.
+  add_executable(test_cube test/native/test_cube.c)
+  target_link_libraries(test_cube PRIVATE engine_native)
+  target_compile_definitions(test_cube PRIVATE
+    ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv"
+    ENG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")
+  add_test(NAME cube COMMAND test_cube)
 endif()

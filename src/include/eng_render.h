@@ -76,6 +76,13 @@ void eng_render_pipeline_destroy(uint64_t pipeline);
 #define ENG_RENDER_BIND_UNIFORM 0 // uniform buffer; size = payload bytes
 #define ENG_RENDER_BIND_TEXTURE 1 // sampled image (shader Texture2D etc.)
 #define ENG_RENDER_BIND_SAMPLER 2 // sampler
+// M1-T10: cubemap sampled image (shader TextureCube). Same descriptor
+// type as BIND_TEXTURE (the image VIEW's type is what makes it a cube),
+// but the pipeline tracks it separately: draws validate that a nonzero
+// handle is a cubemap texture (eng_render_texture_create_cube), and an
+// unbound (0) slot gets the pipeline's 1x1 cube fallback instead of the
+// 2D one — a 2D view sampled as TextureCube is undefined behavior.
+#define ENG_RENDER_BIND_TEXTURE_CUBE 3
 
 #define ENG_RENDER_MAX_BINDINGS 16
 // Per-frame draw sets per mesh pipeline: each draw gets its own set +
@@ -99,8 +106,13 @@ void eng_render_pipeline_destroy(uint64_t pipeline);
 // texture slots and a 1x1 flat-normal (0.5, 0.5, 1) texture for
 // `normal_binding` — glTF-multiplication semantics make both
 // identities (ADR-06) — plus one default linear clamp sampler for
-// empty sampler slots. Returns a 1-based handle (0 = failure +
-// eng_last_error); destroy with eng_render_pipeline_destroy.
+// empty sampler slots. A pipeline with ENG_RENDER_BIND_TEXTURE_CUBE
+// bindings also gets a 1x1 BLACK cube fallback for empty cube slots:
+// the IBL terms it feeds are additive radiance, so zero is the exact
+// identity (an unbound IBL pipeline reproduces the no-IBL lighting
+// bit-for-bit — the 100_ibl test pins that). Returns a 1-based handle
+// (0 = failure + eng_last_error); destroy with
+// eng_render_pipeline_destroy.
 uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
                                   EngStr vert_spv, EngStr frag_spv,
                                   EngStr vert_entry, EngStr frag_entry,
@@ -127,12 +139,14 @@ void eng_render_pipeline_new_frame(uint64_t pipeline);
 //              binding's size/4.
 //   textures:  one handle per texture binding (binding order); 0 =
 //              the pipeline fallback. Nonzero handles must be waited.
+//              A BIND_TEXTURE_CUBE slot rejects a 2D handle (and a
+//              BIND_TEXTURE slot rejects a cubemap) — ENG_ERR_BAD_ARG.
 //   samplers:  one handle per sampler binding; 0 = default sampler.
 //   world:     push-constant floats (column-major mat4,
 //              ENG_RENDER_..._PUSH_SIZE/4); empty when push_size == 0.
 // ENG_OK / ENG_ERR_BAD_ARG (bad handles, wrong sizes, null handle-list
 // pointer, outside the frame window, draw-set budget exceeded, upload
-// not waited).
+// not waited, cube/2D kind mismatch).
 int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                              uint64_t mesh, EngF32Slice material,
                              EngF32Slice frame, EngU64Slice textures,
@@ -159,6 +173,10 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
 //
 // Fallbacks (ADR-06): a 1x1 white sRGB texture for empty texture slots
 // and one default linear clamp sampler for empty sampler slots.
+// ENG_RENDER_BIND_TEXTURE_CUBE slots (M1-T10) get a 1x1 WHITE cube
+// fallback — the same "blank canvas" the 2D fallback is for the
+// equirect path — and draws validate cube/2D handle kinds like
+// draw_mesh.
 //
 // eng_render_bind_pipeline / eng_render_bind_uniform / eng_render_draw
 // reject a sky pipeline ("use eng_render_draw_sky"), and draw_mesh
@@ -276,6 +294,21 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
                                    int32_t height, int32_t srgb,
                                    int32_t mip_levels, EngU8Slice chain);
 
+// M1-T10 (R-REN-4): create a CUBEMAP texture — square `size` x `size`
+// faces, VK_IMAGE_CREATE_CUBE_COMPATIBLE, sampled as TextureCube.
+// `chain` layout: levels concatenated (level 0 first, like the 2D
+// path), and within each level the 6 faces in Vulkan layer order
+// (+X, -X, +Y, -Y, +Z, -Z), each face lw*lh*4 bytes — exactly the
+// bytes eng_image_cube_from_equirect produces (eng_image_mip_total
+// x 6 for a full chain). Same async staging-ring upload + wait
+// contract as eng_render_texture_create; the texture record carries
+// is_cube, which the draw paths validate against ENG_RENDER_BIND_TEXTURE_CUBE
+// slots (and reject in BIND_TEXTURE slots). Returns a 1-based handle
+// (0 = failure + eng_last_error).
+uint64_t eng_render_texture_create_cube(uint64_t device, int32_t size,
+                                        int32_t srgb, int32_t mip_levels,
+                                        EngU8Slice chain);
+
 // Block until the texture's upload fence signals (idempotent; the ring
 // slot is reusable afterwards). ENG_OK / ENG_ERR_BAD_ARG.
 int32_t eng_render_texture_wait(uint64_t texture);
@@ -286,7 +319,8 @@ int32_t eng_render_texture_fence_done(uint64_t texture);
 
 // Copy one mip level (0 = full res) of `texture` back to the host: a
 // one-shot command buffer + staging buffer + fence, blocking. `out` must
-// hold exactly the level's w*h*4 bytes. The image returns to
+// hold exactly the level's w*h*4 bytes — for a cubemap, 6 * w*h*4 (the
+// level's faces in Vulkan layer order, +X first). The image returns to
 // SHADER_READ_ONLY_OPTIMAL afterwards (sampling unaffected). ENG_OK /
 // ENG_ERR_BAD_ARG / ENG_ERR_VK_CALL.
 int32_t eng_render_texture_readback(uint64_t texture, int32_t level,

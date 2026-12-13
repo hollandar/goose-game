@@ -118,9 +118,11 @@ PASSES = [
     },
     {
         "name": "mesh_pbr",
-        # M1-T7: the mesh PBR pass (R-REN-3). Both variants share the
-        # binding layout; pbr_no_normal is the PLAN's "normals on/off"
-        # specialization (flat +Z, no tangent frame).
+        # M1-T7: the mesh PBR pass (R-REN-3). pbr_no_normal is the PLAN's
+        # "normals on/off" specialization (flat +Z, no tangent frame);
+        # pbr_ibl (M1-T10, R-REN-4) adds the prefiltered-cubemap IBL
+        # bindings 12/13 (PBR_IBL) — default + IBL, uniform blocks
+        # unchanged so an unbound cube is the exact no-IBL identity.
         "source": "shaders/passes/mesh_pbr.slang",
         "variants": {
             "default": {"stages": {"vertex": "vertMain",
@@ -128,6 +130,10 @@ PASSES = [
             "pbr_no_normal": {
                 "stages": {"vertex": "vertMain", "fragment": "fragMain"},
                 "defines": ["PBR_NO_NORMAL"],
+            },
+            "pbr_ibl": {
+                "stages": {"vertex": "vertMain", "fragment": "fragMain"},
+                "defines": ["PBR_IBL"],
             },
         },
     },

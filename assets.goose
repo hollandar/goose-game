@@ -11,7 +11,10 @@
 // staging ring (R-ASSET-3/5) + per-node scene draws (ADR-04).
 // M1-T6: material assets — glTF metallic-roughness → Material (the
 // reflection-driven std140 block render_bindings reflects from
-// material.slang) + .mat sidecar I/O (R-ASSET-7, ADR-05).
+// material.slang) + .mat sidecar I/O (R-ASSET-7, ADR-05). M1-T10:
+// equirectangular → cubemap conversion (eng_image_cube_from_equirect)
+// + cubemap GPU upload (cube_upload) for the IBL/sky cubemap paths
+// (R-REN-4).
 namespace assets;
 
 import std;
@@ -50,6 +53,8 @@ extern fn eng_image_mip_height(mips: u64, level: i32) -> i32 = "eng_image_mip_he
 extern fn eng_image_mip_bytes(mips: u64, level: i32) -> i64 = "eng_image_mip_bytes";
 extern fn eng_image_mip_total(mips: u64) -> i64 = "eng_image_mip_total";
 extern fn eng_image_mip_copy(mips: u64, level: i32, out: u8[:]) -> i64 = "eng_image_mip_copy";
+extern fn eng_image_cube_chain_bytes(face_size: i32, mip_levels: i32) -> i64 = "eng_image_cube_chain_bytes";
+extern fn eng_image_cube_from_equirect(image: u64, face_size: i32, mip_levels: i32, out: u8[:]) -> i32 = "eng_image_cube_from_equirect";
 
 extern fn eng_last_error_into(out: u8[:]) -> i64 = "eng_last_error_into";
 
@@ -149,6 +154,7 @@ fn mip_copy(m: Mips, level: i32) -> u8[>..] {
 // render::init (the engine is single-device per process).
 
 extern fn eng_render_texture_create(device: u64, width: i32, height: i32, srgb: i32, mip_levels: i32, chain: u8[:]) -> u64 = "eng_render_texture_create";
+extern fn eng_render_texture_create_cube(device: u64, size: i32, srgb: i32, mip_levels: i32, chain: u8[:]) -> u64 = "eng_render_texture_create_cube";
 extern fn eng_render_texture_wait(texture: u64) -> i32 = "eng_render_texture_wait";
 extern fn eng_render_texture_fence_done(texture: u64) -> i32 = "eng_render_texture_fence_done";
 extern fn eng_render_texture_readback(texture: u64, level: i32, out: u8[:]) -> i32 = "eng_render_texture_readback";
@@ -167,12 +173,15 @@ const WRAP_CLAMP_TO_EDGE:   i32 = 2;
 
 /// An uploaded GPU texture (handle 0 = upload failed; last_error() has
 /// the reason). Carries its geometry so readback can size itself. Wait
-/// with texture_wait() before first use.
+/// with texture_wait() before first use. is_cube: created via
+/// cube_upload (M1-T10) — readback then returns 6 faces per level and
+/// draw paths validate it against BIND_TEXTURE_CUBE slots.
 struct Texture {
     handle:     u64,
     width:      i32,
     height:     i32,
     mip_levels: i32,
+    is_cube:    i32,
 }
 
 /// Decode → (optional) mip chain → GPU upload. `srgb` picks the SRGB
@@ -182,13 +191,13 @@ struct Texture {
 /// call texture_wait() before sampling/reading back/destroying.
 fn texture_upload(device: u64, img: Image, srgb: bool, want_mips: bool) -> Texture {
     if img.handle == 0 || img.width <= 0 || img.height <= 0 {
-        return Texture { 0, 0, 0, 0 };
+        return Texture { 0, 0, 0, 0, 0 };
     }
     var chain:  u8[>..] = [];
     var levels: i32     = 1;
     if want_mips {
         let m = image_mips(img);
-        if m.handle == 0 { return Texture { 0, 0, 0, 0 }; }
+        if m.handle == 0 { return Texture { 0, 0, 0, 0, 0 }; }
         levels = m.count;
         chain.resize(m.total, 0);
         var off: i64 = 0;
@@ -200,18 +209,69 @@ fn texture_upload(device: u64, img: Image, srgb: bool, want_mips: bool) -> Textu
             off += eng_image_mip_bytes(m.handle, lv);
         }
         mips_destroy(m);
-        if !ok { return Texture { 0, 0, 0, 0 }; }
+        if !ok { return Texture { 0, 0, 0, 0, 0 }; }
     } else {
         let nb = (img.width * img.height * 4) as i64;
         chain.resize(nb, 0);
         if eng_image_copy(img.handle, chain) != nb {
-            return Texture { 0, 0, 0, 0 };
+            return Texture { 0, 0, 0, 0, 0 };
         }
     }
     return Texture {
         eng_render_texture_create(device, img.width, img.height,
                                   if srgb { 1 } else { 0 }, levels, chain),
-        img.width, img.height, levels,
+        img.width, img.height, levels, 0,
+    };
+}
+
+/// Total bytes of a cubemap chain: 6 faces x sum over levels of
+/// (face >> level)^2 texels x 4 (RGBA8). 0 on invalid extents (face
+/// <= 0, mip_levels < 1 or > 32) — cube_from_equirect's output size and
+/// cube_upload's chain-length contract both derive from it.
+fn cube_chain_bytes(face_size: i32, mip_levels: i32) -> i64 {
+    return eng_image_cube_chain_bytes(face_size, mip_levels);
+}
+
+/// Convert an equirectangular environment image to a cubemap mip chain
+/// (M1-T10, R-REN-4): `face_size`-square faces, `mip_levels` levels
+/// (the full chain is floor(log2(face_size)) + 1), the engine's pinned
+/// equirect convention (skybox.slang / sky.goose). The returned bytes
+/// are exactly what cube_upload's chain must hold: levels concatenated
+/// (level 0 first), the 6 faces of each level in Vulkan order
+/// (+X, -X, +Y, -Y, +Z, -Z). Empty on failure (bad image/extent; the
+/// reason lands in last_error()).
+fn cube_from_equirect(img: Image, face_size: i32, mip_levels: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if img.handle == 0 { return out; }
+    let nb = eng_image_cube_chain_bytes(face_size, mip_levels);
+    if nb <= 0 { return out; }
+    out.resize(nb, 0);
+    if eng_image_cube_from_equirect(img.handle, face_size, mip_levels, out) != 0 {
+        out.resize(0, 0);
+    }
+    return out;
+}
+
+/// Upload a cubemap chain (cube_from_equirect's bytes, or any chain in
+/// the same layout) as a GPU texture. `srgb` picks the format like
+/// texture_upload's — environment radiance is LINEAR data (srgb false);
+/// the sky's cubemap path passes whatever its equirect fixture uses so
+/// both paths encode identically. The upload is async: texture_wait()
+/// before sampling. Handle 0 = failure (last_error() has the reason).
+fn cube_upload(device: u64, chain: u8[:], face_size: i32, mip_levels: i32,
+               srgb: bool) -> Texture {
+    if face_size <= 0 || mip_levels < 1 {
+        return Texture { 0, 0, 0, 0, 0 };
+    }
+    let nb = eng_image_cube_chain_bytes(face_size, mip_levels);
+    if nb <= 0 || chain.len != nb {
+        return Texture { 0, 0, 0, 0, 0 };
+    }
+    return Texture {
+        eng_render_texture_create_cube(device, face_size,
+                                       if srgb { 1 } else { 0 },
+                                       mip_levels, chain),
+        face_size, face_size, mip_levels, 1,
     };
 }
 
@@ -229,8 +289,9 @@ fn texture_fence_done(tex: Texture) -> bool {
 }
 
 /// Copy one mip level (0 = full res) back to the host: the level's
-/// w*h*4 bytes, empty on failure (bad handle/level or a Vulkan error).
-/// Blocking one-shot path — test/debug, not per-frame.
+/// w*h*4 bytes (6 faces' worth, Vulkan order, for a cubemap), empty on
+/// failure (bad handle/level or a Vulkan error). Blocking one-shot path
+/// — test/debug, not per-frame.
 fn texture_readback(tex: Texture, level: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if tex.handle == 0 || level < 0 || level >= tex.mip_levels {
@@ -240,7 +301,9 @@ fn texture_readback(tex: Texture, level: i32) -> u8[>..] {
     if lw < 1 { lw = 1; }
     var lh = tex.height >> level;
     if lh < 1 { lh = 1; }
-    let nb = (lw * lh * 4) as i64;
+    var faces = 1;
+    if tex.is_cube != 0 { faces = 6; }
+    let nb = lw * lh * 4 * faces;
     out.resize(nb, 0);
     if eng_render_texture_readback(tex.handle, level, out) != 0 {
         out.resize(0, 0);
@@ -1361,7 +1424,7 @@ fn registry_load(path: const u8[:]) -> bool {
         return false;
     }
     if g_registry.contains(key) {
-        g_registry.update(key, AssetRef { KIND_NONE, 0, Texture { 0, 0, 0, 0 }, 0, 0 }) {
+        g_registry.update(key, AssetRef { KIND_NONE, 0, Texture { 0, 0, 0, 0, 0 }, 0, 0 }) {
             it.refcount += 1;
         }
         return true;
@@ -1381,7 +1444,7 @@ fn registry_load(path: const u8[:]) -> bool {
             registry_log(engine::LOG_ERROR, msg);
             return false;
         }
-        g_registry.insert(key, AssetRef { KIND_GLTF, doc, Texture { 0, 0, 0, 0 }, 1, h });
+        g_registry.insert(key, AssetRef { KIND_GLTF, doc, Texture { 0, 0, 0, 0, 0 }, 1, h });
         return true;
     }
     if is_image_path(path) {
@@ -1392,7 +1455,7 @@ fn registry_load(path: const u8[:]) -> bool {
             registry_log(engine::LOG_ERROR, msg);
             return false;
         }
-        g_registry.insert(key, AssetRef { KIND_TEXTURE, ih, Texture { 0, 0, 0, 0 }, 1, h });
+        g_registry.insert(key, AssetRef { KIND_TEXTURE, ih, Texture { 0, 0, 0, 0, 0 }, 1, h });
         return true;
     }
     var msg: u8[>..] = [];
@@ -1416,8 +1479,8 @@ fn registry_unload(path: const u8[:]) -> bool {
     var rc:   i32     = 0;
     var kind: i32     = KIND_NONE;
     var h:    u64     = 0;
-    var tex:  Texture = Texture { 0, 0, 0, 0 };
-    g_registry.update(key, AssetRef { KIND_NONE, 0, Texture { 0, 0, 0, 0 }, 0, 0 }) {
+    var tex:  Texture = Texture { 0, 0, 0, 0, 0 };
+    g_registry.update(key, AssetRef { KIND_NONE, 0, Texture { 0, 0, 0, 0, 0 }, 0, 0 }) {
         if it.refcount > 0 { it.refcount -= 1; }
         rc = it.refcount;
         kind = it.kind;
@@ -1487,10 +1550,10 @@ fn registry_image(path: const u8[:]) -> Image {
 /// The entry's GPU texture slot (handle 0 = not uploaded).
 fn registry_texture(path: const u8[:]) -> Texture {
     var key = registry_key(path);
-    if key.len == 0 { return Texture { 0, 0, 0, 0 }; }
+    if key.len == 0 { return Texture { 0, 0, 0, 0, 0 }; }
     let r = g_registry.get(key);
     if r != null { return r.tex; }
-    return Texture { 0, 0, 0, 0 };
+    return Texture { 0, 0, 0, 0, 0 };
 }
 
 /// Upload the entry's image through `device` (R-ASSET-3) and own the
@@ -1504,19 +1567,19 @@ fn registry_upload(path: const u8[:], device: u64, srgb: bool, want_mips: bool) 
         var msg: u8[>..] = [];
         format(msg, "upload: asset not loaded: ", path);
         registry_log(engine::LOG_ERROR, msg);
-        return Texture { 0, 0, 0, 0 };
+        return Texture { 0, 0, 0, 0, 0 };
     }
     let have = g_registry.get(key);
     if have != null && have.kind != KIND_TEXTURE {
         var msg: u8[>..] = [];
         format(msg, "upload: asset is not a texture: ", path);
         registry_log(engine::LOG_ERROR, msg);
-        return Texture { 0, 0, 0, 0 };
+        return Texture { 0, 0, 0, 0, 0 };
     }
     if have != null && have.tex.handle != 0 { return have.tex; }
     let tex = texture_upload(device, registry_image(path), srgb, want_mips);
     if tex.handle != 0 {
-        g_registry.update(key, AssetRef { KIND_NONE, 0, Texture { 0, 0, 0, 0 }, 0, 0 }) {
+        g_registry.update(key, AssetRef { KIND_NONE, 0, Texture { 0, 0, 0, 0, 0 }, 0, 0 }) {
             it.tex = tex;
         }
     } else {

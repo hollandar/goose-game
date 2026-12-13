@@ -460,6 +460,60 @@ Milestone overview:
 - **Test:** Golden: rough-metal sphere reflection matches reference;
   monotonicity check: roughness 0→1 reflection sharpness decreases
   (readback variance); memory: mip set ≤ budget.
+- **State (2026-12-13 — done, lavapipe host):** v1 ships the prefiltered
+  cubemap + approximate BRDF integration (Lagarde/Filament env-BRDF fit,
+  no LUT). `mesh_pbr.slang` grew the `pbr_ibl` variant (`-D PBR_IBL`):
+  bindings 12/13 (`TextureCube env_cube` + sampler) inside the ifdef,
+  frame block unchanged (192 B); specular samples the chain at
+  `roughness · log2(env_w)` (GetDimensions — no separate LOD uniform),
+  diffuse at the coarsest mip × albedo × (1−metallic), added before
+  `color·occlusion + emissive`. Unbound slots bind the pipeline's 1×1
+  BLACK cube fallback (mesh — exact identity) / white cube (sky);
+  `ENG_RENDER_BIND_TEXTURE_CUBE` (kind 3) + cube/2D handle-kind
+  validation on both draw paths. C: `eng_render_texture_create_cube`
+  (chain level-major, 6 faces per level in Vulkan order
+  +X,−X,+Y,−Y,+Z,−Z) + `is_cube` + cube-aware readback (6·lw·lh·4,
+  layerCount 6) + null-slice guards (issue #2's class) on the
+  create/readback paths. CPU conversion `eng_image_cube_from_equirect`
+  (the pinned equirect convention = skybox's; bilinear at GPU
+  texel-center; level-0 resample + per-face 2×2 box filter, truncated
+  — coarse-level seams a documented v1 limitation) +
+  `eng_image_cube_chain_bytes`. Goose: `mesh_pipeline(d, rp, no_normal,
+  ibl)` (flags mutually exclusive), `mesh_pbr_ibl_bindings()`, skybox
+  cube slot → BIND_TEXTURE_CUBE, `Texture.is_cube`, assets
+  `cube_chain_bytes` / `cube_from_equirect` / `cube_upload` +
+  cube-aware `texture_readback`. Tests: `test/native/test_cube.c`
+  (CPU conversion golden — constant source byte-exact, validation
+  contract, GPU upload/readback round-trips, cube/2D kind rejection on
+  both draw paths, unbound-`pbr_ibl` identity golden) +
+  `test/unit/100_ibl` (8 frames at 128×128: identity golden — unbound
+  `pbr_ibl` == default byte-exact; brightening — constant-white cube,
+  quad mean 79 → 215, never darkens; monotonicity — checker cube
+  (32-face, 6-level chain built in-test) + metallic-white material at
+  roughness 0.1/0.5/1.0, gated-interior variance 8736 > 623 > 0, on a
+  light-free frame block because the direct GGX peak saturates at mid
+  roughness; sky cubemap-vs-equirect — the SAME fixture through the
+  sky pass's two paths, max diff 1 ≤ 16 / mean 0.13 ≤ 4 (R-SKY-1
+  matching, sky-and-IBL-share-one-source); mip budget + byte-exact
+  content round-trip per level; CPU preflight runs everywhere: chain
+  math, constant golden, orientation golden on the ramp fixture,
+  guards, reflected layout 12/13 + 192 B). The PLAN's rough-metal-
+  sphere golden is replaced by the identity + brightening + sky-match
+  checks (no reference renderer exists on lavapipe; the tolerance-based
+  checks pin the same behaviors). Two real bugs the new goldens caught
+  during development, both fixed: the cube upload's level offset missed
+  the ×6 face factor (levels ≥ 1 uploaded from inside level 0's data —
+  invisible to a constant chain; now pinned by the level-distinct
+  readback content, mutation-verified), and the conversion's −Z face
+  direction was (−sc,−tc,+1) instead of (−sc,−tc,−1) (invisible to a
+  constant source; the sky compare showed max diff 162, now pinned by
+  the CPU orientation golden + the sky-match check). Also fixed the
+  stale `test_pbr_mesh.c` (frame block 176 → 192 B — pre-fog spec; it
+  passed only via lavapipe reading zeroed padding). Suite: ctest 11/11
+  + Goose 19/19 green on lavapipe. Notes: roughness→mip uses user
+  samplers (VK_LOD_CLAMP_NONE — the pipeline fallback sampler's maxLod
+  1.0 would starve the mapping); the sky cube path keeps implicit LOD
+  (single-level cube → lod 0).
 
 #### M1-T11 · Scene container v0 + save/load
 - **Deps:** M1-T5 · **Covers:** R-ENT-1/3 (min), R-ENT-4 (v1 subset)

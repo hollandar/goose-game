@@ -381,7 +381,7 @@ fn main() {
     // write off; the mesh path keeps its depth test + write (LESS).
     var rp = render::render_pass_create(d, fmt, 126);
     check("render pass", rp.handle != 0);
-    var mpipe = render::mesh_pipeline(d, rp, false);
+    var mpipe = render::mesh_pipeline(d, rp, false, false);
     check("mesh pipeline", mpipe.handle != 0);
     var spipe = render::sky_pipeline(d, rp);
     check("sky pipeline", spipe.handle != 0);

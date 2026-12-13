@@ -110,11 +110,12 @@ int main(void) {
     EngStr vert = { (char*)vert_spv, vert_len };
     EngStr frag = { (char*)frag_spv, frag_len };
     // mesh_pbr's reflected layout (render_bindings.goose): material UB@0
-    // (64 B), frame UB@1 (176 B), (texture, sampler) pairs @2..11, world
-    // push constant (64 B), normal texture at binding 6.
+    // (64 B), frame UB@1 (192 B — view/proj + light + cam_pos + the
+    // M1-T9 fog vec4), (texture, sampler) pairs @2..11, world push
+    // constant (64 B), normal texture at binding 6.
     int64_t bindings[] = {
         0, ENG_RENDER_BIND_UNIFORM, 64,
-        1, ENG_RENDER_BIND_UNIFORM, 176,
+        1, ENG_RENDER_BIND_UNIFORM, 192,
         2, ENG_RENDER_BIND_TEXTURE, 0,   3, ENG_RENDER_BIND_SAMPLER, 0,
         4, ENG_RENDER_BIND_TEXTURE, 0,   5, ENG_RENDER_BIND_SAMPLER, 0,
         6, ENG_RENDER_BIND_TEXTURE, 0,   7, ENG_RENDER_BIND_SAMPLER, 0,
@@ -172,7 +173,8 @@ int main(void) {
                           1.0f, 1.0f, 0.0f, 0.0f };
     // Frame: view@0..15 (camera (0,0,3) -> origin), proj@16..31
     // (fov 50°, aspect 1, 0.1..100), light_dir@32..34, light_color@36..38,
-    // cam_pos@40..42 (176 B block; vec3s pad to 16).
+    // cam_pos@40..42, fog@44..47 (rgb 0, density 0 = fog off; the 192 B
+    // block's vec3s pad to 16).
     const double PI = 3.14159265358979323846;
     const double f = 1.0 / tan(50.0 * (PI / 180.0) * 0.5);
     float frame[] = {
@@ -182,15 +184,16 @@ int main(void) {
         0, 0, 1, 0,                                             // light_dir
         PI, PI, PI, 0,                                          // light_color
         0, 0, 3, 0,                                             // cam_pos
+        0, 0, 0, 0,                                             // fog (off)
     };
-    CHECK(sizeof(frame) == 176);
+    CHECK(sizeof(frame) == 192);
     // World: translate * scale (column-major flat).
     float world_gold[] = { 0.7f, 0, 0, 0,  0, 0.7f, 0, 0,  0, 0, 0.7f, 0,
                            -0.9f, 0, 0, 1 };
     float world_white[] = { 0.7f, 0, 0, 0,  0, 0.7f, 0, 0,  0, 0, 0.7f, 0,
                             0.9f, 0, 0, 1 };
     EngF32Slice mg = { mat_gold, 16 }, mw = { mat_white, 16 };
-    EngF32Slice fr = { frame, 44 };
+    EngF32Slice fr = { frame, 48 };
     EngF32Slice wg = { world_gold, 16 }, ww = { world_white, 16 };
     uint64_t tex0[] = { 0, 0, 0, 0, 0 };
     uint64_t samp0[] = { 0, 0, 0, 0, 0 };
