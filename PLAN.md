@@ -524,6 +524,44 @@ Milestone overview:
 - **Test:** Unit: 3-deep hierarchy matrix correctness after reparent +
   dirty cascade; stale entity handle detected; save→load→save golden
   hash equality; version mismatch → clear error.
+- **State (2026-12-13 — done):** `scene.goose` filled in (pure Goose, no
+  native side): generation-checked entity arena — `(index:22 |
+  generation:10)` u32 handles over slot-indexed parallel arrays, live
+  generations 1..1023 so the packed 0 (`ENTITY_NONE`) can never name a
+  live entity, and delete bumps the generation so stale handles fail
+  `entity_valid` everywhere (R-ENT-1). Components v0: `Transform`
+  (pos/rot/scale + parent handle + dirty flag), cached `WorldTransform`,
+  `MeshRenderer` (1-based asset-table indices, 0 = none), slot-indexed
+  per-type with a per-slot component bitmask (DESIGN §10.2; Light lands
+  with M2-T1). Hierarchy = parent handle + child/sibling links; every
+  world-changing write (set/reparent/remove/delete) marks the subtree
+  dirty and reads (`world_transform_get` lazy, `world_update` full pass)
+  recompute top-down from the first clean ancestor — explicit stacks
+  only, no recursion (R-ENT-3); `transform_set` validates the parent
+  (live, has Transform, no cycle/self), so the graph is always a forest.
+  Scene files v1: versioned little-endian binary (std `binary` module) —
+  magic "BSCN" + version, environment record, path+hash asset table
+  (R-ENT-4; the scene never touches files — the game supplies
+  `assets::registry_hash` when building), entity records in ascending
+  slot order with explicit slot+generation restore; runtime state
+  (dirty/valid flags, cached worlds, links) is never stored, so
+  save→load→save is byte-identical (f64/f32 bits exact). `load` is
+  strict: version ≠ 1 → `ERR_VERSION`; bad magic, truncation, trailing
+  bytes, unknown component bits, dangling or cyclic parents,
+  out-of-range slots/asset indices → `ERR_FORMAT`, the reason logged to
+  stderr via `engine::log`, and a failed load leaves the scene empty.
+  Tests: `test/unit/110_scene` — stale-handle detection incl. error
+  codes on stale handles and slot-reuse generation bump; golden
+  hand-computed 3-deep matrices (root T·Ry(90°) → child → scaled grand,
+  with the +x→−z convention pinned separately); the stale-descendant
+  regression (move root, query the deepest entity FIRST); reparent +
+  cycle rejection + reparent-back; delete-orphaning children;
+  save→load→verify-all→save FNV-1a-64 hash equality with an arena hole
+  preserved; five hand-built bad-file error paths. Suite 20/20 green
+  (ctest unchanged). Notes: linear-scan slot alloc and a free list at
+  M5-T1; the cascade is O(subtree) via sibling links; no file I/O in
+  scene (callers wire `os::read_file`/`write_file`); the v0 format is
+  strict — typed loader diagnostics are M5-T3.
 
 #### M1-T12 · M1 demo: `examples/01_scene`
 - **Deps:** M1-T7..T11 · **Covers:** milestone exit

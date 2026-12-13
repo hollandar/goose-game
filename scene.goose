@@ -1,10 +1,926 @@
-// scene — entity arena (generation-checked ids), built-in components
-// (Transform, MeshRenderer, Light, Camera, RigidBody, ...), transform
-// hierarchy & world-transform system, scene serialization, prefab
-// instantiation, event bus.
-// REQUIREMENTS R-ENT-*, R-LOOP-3; DESIGN.md §3/§10. Stubs at M0-T2;
-// substance from M1-T11.
+// scene — the entity arena, the built-in components, the transform
+// hierarchy and scene serialization (M1-T11; R-ENT-1/3 and R-ENT-4's v0
+// subset, DESIGN §10).
+//
+// Pure Goose (DESIGN §3's module table: scene has no native side). The
+// shape follows DESIGN §10 exactly:
+// - Entities are generation-checked u32 ids over a slot arena (§10.1):
+//   (index:22 | generation:10), generation 1..1023, so the packed value
+//   0 (ENTITY_NONE) can never name a live entity and a stale handle is a
+//   detectable error, never aliasing (R-ENT-1).
+// - Components are plain fixed-size structs in slot-indexed parallel
+//   arrays — contiguous per component type (§10.2). v0 ships Transform,
+//   WorldTransform and MeshRenderer; Light lands with M2-T1, Camera stays
+//   in the camera module until the render views read it, and game-owned
+//   components are the M5-T2 story (DESIGN §10.3). A deleted entity
+//   leaves a hole, not a compaction — M5-T1 may compact.
+// - The hierarchy is Transform.parent plus child/sibling links, with a
+//   dirty-flag world-transform cascade (§10.2's "world-transform
+//   cascade"): any write that changes a world marks the whole subtree
+//   dirty, and the recompute half walks each dirty entity up to the
+//   first clean ancestor, then down. R-ENT-3.
+// - Scenes save as a versioned little-endian binary (§10.5, std binary
+//   module): header, environment record, asset path table (path +
+//   content hash — never handles, R-ENT-4), entity records with a
+//   component bitmask and hierarchy. Runtime state (dirty/valid flags,
+//   cached worlds, child links) is never stored — it is recomputed on
+//   load, which is what makes save -> load -> save byte-identical
+//   (pinned by test/unit/110_scene's round-trip hash check).
+//
+// Conventions (pinned by test/unit/110_scene against hand-computed values):
+// - Transform local = compose(pos, rot, scale) (quat::compose: scale,
+//   then rotate, then translate); world = parent_world * local, roots
+//   having identity as the parent. Column-major mat4, right-handed y-up
+//   (the geometry/render convention).
+// - Asset references are 1-based scene asset-table indices (asset_add);
+//   0 means none everywhere (the repo's invalid-handle convention).
+// - Errors are negative codes (ERR_*); load() also logs the detailed
+//   reason to stderr via engine::log. On any failure load leaves the
+//   scene empty.
+// - Floats keep their bits exactly in the file (binary's f64 reads/
+//   writes go through the bit casts), so a round-trip is exact, not
+//   merely tolerant.
 namespace scene;
+
+import std;
+import vec;    // vec3/vec4 (bare, like geometry/camera)
+import mat;    // mul (bare)
+import quat;   // compose, angle_axis (bare)
+import binary; // scene file reads/writes — namespaced: binary::reader etc.
+import engine; // log facade for load diagnostics (assets' pattern)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "scene" }
+
+// === Error codes ==============================================================
+
+/// Success is 0; failures are negative (the repo convention — see
+/// project.md). Every failing entry point names its code; load() logs
+/// the detailed reason too.
+const ERR_NO_ENTITY:    i32 = -1; // stale or unknown entity handle
+const ERR_NO_COMPONENT: i32 = -2; // entity exists; the component does not
+const ERR_BAD_ARG:      i32 = -3; // bad argument (cycle, bad index, bad path)
+const ERR_VERSION:      i32 = -4; // scene file version not understood
+const ERR_FORMAT:       i32 = -5; // scene file corrupt/truncated/unknown bits
+const ERR_CAPACITY:     i32 = -6; // arena full (ENTITY_MAX_SLOTS reached)
+const ERR_NO_ASSET:     i32 = -7; // asset index out of range
+
+/// A short static description of a code, for logs and UIs (load() logs
+/// the detailed reason itself).
+/// Example:
+///     print(scene::error_string(scene::ERR_VERSION));
+fn error_string(code: i32) -> u8[:] {
+    if code == 0 { return "ok"; }
+    if code == ERR_NO_ENTITY { return "no such entity (stale handle?)"; }
+    if code == ERR_NO_COMPONENT { return "entity has no such component"; }
+    if code == ERR_BAD_ARG { return "bad argument"; }
+    if code == ERR_VERSION { return "scene file version not supported"; }
+    if code == ERR_FORMAT { return "scene file is corrupt or truncated"; }
+    if code == ERR_CAPACITY { return "entity arena full"; }
+    if code == ERR_NO_ASSET { return "asset index out of range"; }
+    return "unknown error";
+}
+
+// === Entity arena (R-ENT-1, DESIGN §10.1) ======================================
+
+/// Entity handle layout: (index:22 | generation:10). Live generations run
+/// 1..1023 (generation 0 never names a live entity), so ENTITY_NONE — the
+/// packed 0 — is the universal invalid handle, and entity 0's first use
+/// packs to 1 << 22, never 0.
+const ENTITY_NONE:           u32 = 0;
+const ENTITY_GEN_SHIFT:      u32 = 22;
+const ENTITY_INDEX_MASK:     u32 = 0x003FFFFF;  // (1 << 22) - 1
+const ENTITY_MAX_GENERATION: u32 = 1023;        // (1 << 10) - 1
+const ENTITY_MAX_SLOTS:      u32 = 4194304;     // 1 << 22
+
+/// Pack a slot index + generation into a handle.
+/// Example:
+///     let e = scene::entity_pack(3, 1);
+fn entity_pack(index: u32, generation: u32) -> u32 {
+    return index | (generation << ENTITY_GEN_SHIFT);
+}
+
+/// The slot index a handle names (meaningless unless entity_valid).
+fn entity_index(e: u32) -> u32 { return e & ENTITY_INDEX_MASK; }
+
+/// The generation a handle carries (meaningless unless entity_valid).
+fn entity_generation(e: u32) -> u32 { return e >> ENTITY_GEN_SHIFT; }
+
+/// True when `e` names a live entity: the slot is used and the handle's
+/// generation matches the slot's current one. Every stale handle — a
+/// deleted entity, a never-created one, ENTITY_NONE — fails here (R-ENT-1).
+/// Example:
+///     if scene::entity_valid(e) { ... }
+fn entity_valid(e: u32) -> bool {
+    if e == ENTITY_NONE { return false; }
+    let i = entity_index(e) as i64;
+    if i >= g_slot_used.len { return false; }
+    return g_slot_used[i] && g_slot_gen[i] == entity_generation(e);
+}
+
+// Arena state: the slot-indexed parallel arrays (DESIGN §10.2's dense
+// per-component-type storage). Declared after the component structs below.
+
+// === Components (R-ENT-2, DESIGN §10.2) =========================================
+
+/// Component-bitmask bits — an entity record's `mask` field and
+/// component_mask()'s bits.
+const COMP_TRANSFORM:     u32 = 1;
+const COMP_MESH_RENDERER: u32 = 2;
+/// Every bit v0 knows how to store and load. A scene file with other
+/// bits set is ERR_FORMAT (strict v0; typed forward-compat diagnostics
+/// are M5-T3).
+const COMP_ALL: u32 = COMP_TRANSFORM | COMP_MESH_RENDERER;
+
+/// Local transform + hierarchy link + dirty flag (DESIGN §10.2's
+/// Transform row). `parent` is an entity handle (ENTITY_NONE = root);
+/// transform_set is the only way to change it — the child/sibling link
+/// bookkeeping and the cycle guard live there. `dirty` is cascade state:
+/// true means the cached WorldTransform is stale (or never computed);
+/// never set it by hand.
+struct Transform {
+    pos:    vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 },
+    rot:    quat<f64> = quat<f64> { 0.0, 0.0, 0.0, 1.0 },
+    scale:  vec3<f64> = vec3<f64> { 1.0, 1.0, 1.0 },
+    parent: u32       = ENTITY_NONE,
+    dirty:  bool      = true,
+}
+
+/// The cached world matrix (column-major, the mat layout) + validity.
+/// Owned by the cascade: read it through world_transform_get, never
+/// write it.
+struct WorldTransform {
+    matrix: vec4<f64>[4] = [
+        vec4<f64> { 1.0, 0.0, 0.0, 0.0 },
+        vec4<f64> { 0.0, 1.0, 0.0, 0.0 },
+        vec4<f64> { 0.0, 0.0, 1.0, 0.0 },
+        vec4<f64> { 0.0, 0.0, 0.0, 1.0 },
+    ],
+    valid: bool = false,
+}
+
+/// Mesh draw reference. mesh/material are scene asset-table indices
+/// (asset_add; 0 = none) — never GPU handles, never raw pointers
+/// (R-ENT-4: assets by path + hash). flags: bit0 cast-shadows /
+/// bit1 receive-shadows are read by the renderer from M2-T3 on; v0
+/// stores them only. Bounds are not stored — the mesh's own bounds
+/// (assets) transformed by the world matrix answer that.
+struct MeshRenderer {
+    mesh:     u32 = 0,
+    material: u32 = 0,
+    flags:    i32 = 0,
+}
+
+/// The scene's environment record (DESIGN §10.4/§10.5): the sky
+/// parameters plus the environment texture as an asset-table index.
+/// The runtime sky singleton is sky::Environment (GPU handles); the
+/// game bridges the two — resolve `tex` through the assets registry and
+/// copy the rest into sky::set_environment.
+struct Environment {
+    tex:       u32  = 0,   // asset index (0 = none)
+    yaw:       f32  = 0.0, // Euler rotation, radians
+    pitch:     f32  = 0.0,
+    roll:      f32  = 0.0,
+    intensity: f32  = 1.0, // radiance multiplier / exposure
+    cubemap:   bool = false,
+}
+
+/// One asset-table entry: path + content hash (the FNV-1a over the file
+/// bytes the assets registry records — R-ENT-4's "path + stable id").
+/// Indices are 1-based: asset_add returns 1..count; 0 is none/invalid.
+struct AssetEntry {
+    path: u8[..256] = "",
+    hash: u64       = 0,
+}
+
+// The arena + component state (slot-indexed; see the header). Globals
+// initialize in declaration order, so every struct they name is above.
+var g_slot_used:    bool[>..]           = [];
+var g_slot_gen:     u32[>..]            = [];
+var g_comp_mask:    u32[>..]            = [];
+var g_transforms:   Transform[>..]      = [];
+var g_worlds:       WorldTransform[>..] = [];
+var g_meshes:       MeshRenderer[>..]   = [];
+var g_child_head:   u32[>..]            = []; // first child's handle (NONE = none)
+var g_next_sibling: u32[>..]            = []; // next sibling's handle (NONE = last)
+var g_assets:       AssetEntry[>..]     = [];
+var g_env:          Environment         = Environment { .. };
+
+// === Arena internals ============================================================
+
+/// Grow every slot-indexed array so slot `i` exists.
+fn slot_ensure(i: i64) {
+    while g_slot_used.len <= i {
+        g_slot_used.push(false);
+        g_slot_gen.push(0);
+        g_comp_mask.push(0);
+        g_transforms.push(Transform { .. });
+        g_worlds.push(WorldTransform { .. });
+        g_meshes.push(MeshRenderer { .. });
+        g_child_head.push(ENTITY_NONE);
+        g_next_sibling.push(ENTITY_NONE);
+    }
+}
+
+/// Take slot `i` with generation `gen`, clearing every component and
+/// link (the loader's assignment path and entity_new's tail).
+fn slot_assign(i: i64, gen: u32) {
+    slot_ensure(i);
+    g_slot_used[i] = true;
+    g_slot_gen[i] = gen;
+    g_comp_mask[i] = 0;
+    g_transforms[i] = Transform { .. };
+    g_worlds[i] = WorldTransform { .. };
+    g_meshes[i] = MeshRenderer { .. };
+    g_child_head[i] = ENTITY_NONE;
+    g_next_sibling[i] = ENTITY_NONE;
+}
+
+/// Create an entity: the lowest free slot, generation 1 on first use
+/// (entity_delete bumps it past any previous occupant on reuse).
+/// ENTITY_NONE when the arena is full (logged). The slot scan is linear
+/// — v0 simplicity; a free list is M5-T1 territory.
+/// Example:
+///     let e = scene::entity_new();
+fn entity_new() -> u32 {
+    var i: i64 = 0;
+    while i < g_slot_used.len && g_slot_used[i] { i += 1; }
+    if i >= g_slot_used.len {
+        if i >= ENTITY_MAX_SLOTS {
+            engine::log("entity arena full", engine::LOG_ERROR, "scene");
+            return ENTITY_NONE;
+        }
+        slot_ensure(i);
+    }
+    let gen = if g_slot_gen[i] == 0 { 1 } else { g_slot_gen[i] };
+    slot_assign(i, gen);
+    return entity_pack(i as u32, gen);
+}
+
+/// Delete an entity (R-ENT-7's v0 subset): the handle dies — the slot's
+/// generation bumps, so every stale handle fails entity_valid and can
+/// never alias a new entity — all components are cleared, and any
+/// children become roots (their worlds change, so they are marked dirty).
+/// False for an invalid handle.
+/// Example:
+///     scene::entity_delete(e);
+fn entity_delete(e: u32) -> bool {
+    if !entity_valid(e) { return false; }
+    let i = entity_index(e) as i64;
+    detach_children(e);
+    g_comp_mask[i] = 0;
+    g_transforms[i] = Transform { .. };
+    g_worlds[i] = WorldTransform { .. };
+    g_meshes[i] = MeshRenderer { .. };
+    g_child_head[i] = ENTITY_NONE;
+    g_next_sibling[i] = ENTITY_NONE;
+    g_slot_used[i] = false;
+    let gen = g_slot_gen[i];
+    g_slot_gen[i] = if gen >= ENTITY_MAX_GENERATION { 1 } else { gen + 1 };
+    return true;
+}
+
+// === Child links (the cascade's bookkeeping) =====================================
+
+/// Push `child` onto `parent`'s child list (front insertion; the order
+/// only walks the dirty cascade, never semantics).
+fn link_child_front(parent: u32, child: u32) {
+    let pi = entity_index(parent) as i64;
+    let ci = entity_index(child) as i64;
+    g_next_sibling[ci] = g_child_head[pi];
+    g_child_head[pi] = child;
+}
+
+/// Remove `child` from `parent`'s child list (a no-op when absent).
+fn unlink_child(parent: u32, child: u32) {
+    let pi = entity_index(parent) as i64;
+    var prev = ENTITY_NONE;
+    var cur = g_child_head[pi];
+    while cur != ENTITY_NONE {
+        let curi = entity_index(cur) as i64;
+        if cur == child {
+            let next = g_next_sibling[curi];
+            if prev == ENTITY_NONE { g_child_head[pi] = next; }
+            else { g_next_sibling[entity_index(prev) as i64] = next; }
+            g_next_sibling[curi] = ENTITY_NONE;
+            return;
+        }
+        prev = cur;
+        cur = g_next_sibling[curi];
+    }
+}
+
+/// Every child of `e` becomes a root (parent NONE, sibling list cleared)
+/// and is marked dirty — its world just changed. `e`'s own child list is
+/// dropped. Used by entity_delete and transform_remove.
+fn detach_children(e: u32) {
+    let i = entity_index(e) as i64;
+    var c = g_child_head[i];
+    while c != ENTITY_NONE {
+        let ci = entity_index(c) as i64;
+        let next = g_next_sibling[ci];
+        g_transforms[ci].parent = ENTITY_NONE;
+        g_next_sibling[ci] = ENTITY_NONE;
+        mark_subtree_dirty(c);
+        c = next;
+    }
+    g_child_head[i] = ENTITY_NONE;
+}
+
+/// The cascade's mark half: Transform.dirty on `e` and its whole subtree.
+/// Any write that changes a world must dirty the subtree — that is what
+/// keeps "clean means consistent with all ancestors" true, the invariant
+/// world_ensure's up-walk relies on. Explicit stack (DESIGN §11: no deep
+/// recursion on data-driven trees).
+fn mark_subtree_dirty(e: u32) {
+    var stack: u32[>..] = [e];
+    while stack.len > 0 {
+        let x = stack.pop();
+        let xi = entity_index(x) as i64;
+        g_transforms[xi].dirty = true;
+        var c = g_child_head[xi];
+        while c != ENTITY_NONE {
+            stack.push(c);
+            c = g_next_sibling[entity_index(c) as i64];
+        }
+    }
+}
+
+/// The cascade's recompute half: bring `e`'s cached world up to date.
+/// Walk up to the first clean+valid entity (the anchor — its world is
+/// current) or the root, collecting the dirty chain; then recompute the
+/// chain top-down, world = parent_world * local. False for an invalid
+/// handle or a missing Transform. A parent that no longer resolves
+/// (deleted entity, no Transform) is treated as root — the write paths
+/// never leave one behind, this is the defensive branch. The up-walk is
+/// step-capped at ENTITY_MAX_SLOTS as a belt-and-braces cycle guard
+/// (cycles are rejected at every write and by load).
+fn world_ensure(e: u32) -> bool {
+    if !entity_valid(e) { return false; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_TRANSFORM) == 0 { return false; }
+    var chain: u32[>..] = [];
+    var anchor = ENTITY_NONE;
+    var cur = e;
+    var steps: i64 = 0;
+    while true {
+        let ci = entity_index(cur) as i64;
+        let t = g_transforms[ci];
+        if g_worlds[ci].valid && !t.dirty { anchor = cur; break; }
+        chain.push(cur);
+        steps += 1;
+        if steps > ENTITY_MAX_SLOTS { break; } // defensive cycle guard
+        if t.parent == ENTITY_NONE { break; }
+        if !entity_valid(t.parent) { break; } // stale parent -> root
+        if (g_comp_mask[entity_index(t.parent) as i64] & COMP_TRANSFORM) == 0 { break; }
+        cur = t.parent;
+    }
+    var k = chain.len;
+    while k > 0 {
+        k -= 1;
+        let x = chain[k];
+        let xi = entity_index(x) as i64;
+        let t = g_transforms[xi];
+        let local = compose(t.pos, t.rot, t.scale);
+        var m: vec4<f64>[4];
+        if k == chain.len - 1 {
+            if anchor != ENTITY_NONE {
+                m = mul(g_worlds[entity_index(anchor) as i64].matrix, local);
+            } else {
+                m = local;
+            }
+        } else {
+            m = mul(g_worlds[entity_index(chain[k + 1]) as i64].matrix, local);
+        }
+        g_worlds[xi].matrix = m;
+        g_worlds[xi].valid = true;
+        g_transforms[xi].dirty = false;
+    }
+    return true;
+}
+
+// === Entity & component queries ==================================================
+
+/// The number of live entities.
+fn entity_count() -> u32 {
+    var n: i64 = 0;
+    for i in 0..g_slot_used.len {
+        if g_slot_used[i] { n += 1; }
+    }
+    return n as u32;
+}
+
+/// The handle at occupied-slot rank `i` (ascending slot order), or
+/// ENTITY_NONE past the end — the iteration order save() uses, so a
+/// game can walk the scene deterministically.
+/// Example:
+///     for i in 0..scene::entity_count() { let e = scene::entity_at(i); ... }
+fn entity_at(i: u32) -> u32 {
+    var seen: i64 = 0;
+    for s in 0..g_slot_used.len {
+        if g_slot_used[s] {
+            if seen == i { return entity_pack(s as u32, g_slot_gen[s]); }
+            seen += 1;
+        }
+    }
+    return ENTITY_NONE;
+}
+
+/// The entity's component bitmask (0 for a stale handle).
+fn component_mask(e: u32) -> u32 {
+    if !entity_valid(e) { return 0; }
+    return g_comp_mask[entity_index(e) as i64];
+}
+
+/// Whether `e` carries the component `bit` (a COMP_* constant).
+fn has_component(e: u32, bit: u32) -> bool {
+    return (component_mask(e) & bit) != 0;
+}
+
+// === Transform component =========================================================
+
+/// The entity's Transform (a copy). False = no entity or no such
+/// component (the error codes distinguish them on the write paths).
+/// Example:
+///     let t, ok = scene::transform_get(e);
+fn transform_get(e: u32) -> Transform, bool {
+    if !entity_valid(e) { return Transform { .. }, false; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_TRANSFORM) == 0 { return Transform { .. }, false; }
+    return g_transforms[i], true;
+}
+
+/// Add or replace `e`'s Transform. The `parent` field is authoritative:
+/// changing it unlinks/relinks the child/sibling lists (ENTITY_NONE
+/// detaches to a root). Rejected: an invalid entity (ERR_NO_ENTITY), a
+/// parent that is not a live entity (ERR_NO_ENTITY) or has no Transform
+/// (ERR_BAD_ARG), and any cycle the new parent would close — walking up
+/// from the new parent must not reach `e` (ERR_BAD_ARG). A successful
+/// set marks `e`'s subtree dirty; the world cascade recomputes it on the
+/// next world_transform_get/world_update.
+/// Example:
+///     var t = scene::Transform { .. };
+///     t.pos = vec3<f64> { 1.0, 2.0, 3.0 };
+///     t.parent = root;
+///     scene::transform_set(e, t);
+fn transform_set(e: u32, t: Transform) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    if t.parent != ENTITY_NONE {
+        if !entity_valid(t.parent) { return ERR_NO_ENTITY; }
+        if t.parent == e { return ERR_BAD_ARG; }
+        if (g_comp_mask[entity_index(t.parent) as i64] & COMP_TRANSFORM) == 0 {
+            return ERR_BAD_ARG;
+        }
+        var cur = t.parent;
+        var steps: i64 = 0;
+        while cur != ENTITY_NONE {
+            if cur == e { return ERR_BAD_ARG; } // the new parent would close a cycle
+            steps += 1;
+            if steps > ENTITY_MAX_SLOTS { return ERR_BAD_ARG; }
+            cur = g_transforms[entity_index(cur) as i64].parent;
+        }
+    }
+    let i = entity_index(e) as i64;
+    let had = (g_comp_mask[i] & COMP_TRANSFORM) != 0;
+    if had {
+        let old_parent = g_transforms[i].parent;
+        if old_parent != t.parent {
+            if old_parent != ENTITY_NONE { unlink_child(old_parent, e); }
+            if t.parent != ENTITY_NONE { link_child_front(t.parent, e); }
+        }
+    } else if t.parent != ENTITY_NONE {
+        link_child_front(t.parent, e);
+    }
+    t.dirty = true;
+    g_transforms[i] = t;
+    g_comp_mask[i] |= COMP_TRANSFORM;
+    if !had { g_worlds[i] = WorldTransform { .. }; }
+    mark_subtree_dirty(e);
+    return 0;
+}
+
+/// Remove the Transform: the entity detaches from its parent, its
+/// children become roots (dirty), and the cached world goes with it.
+/// ERR_NO_ENTITY / ERR_NO_COMPONENT on a stale handle / missing
+/// component.
+fn transform_remove(e: u32) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_TRANSFORM) == 0 { return ERR_NO_COMPONENT; }
+    let parent = g_transforms[i].parent;
+    if parent != ENTITY_NONE { unlink_child(parent, e); }
+    detach_children(e);
+    if (g_comp_mask[i] & COMP_TRANSFORM) != 0 { g_comp_mask[i] -= COMP_TRANSFORM; }
+    g_transforms[i] = Transform { .. };
+    g_worlds[i] = WorldTransform { .. };
+    return 0;
+}
+
+// === WorldTransform (the cascade's read side) ====================================
+
+/// The cached world matrix, brought up to date first (the lazy cascade:
+/// this is the only way to read a world, so the cache is never observed
+/// stale). False for a stale handle or a missing Transform.
+/// Example:
+///     let w, ok = scene::world_transform_get(e);
+///     if ok { let m = w.matrix; }
+fn world_transform_get(e: u32) -> WorldTransform, bool {
+    if !world_ensure(e) { return WorldTransform { .. }, false; }
+    let i = entity_index(e) as i64;
+    return g_worlds[i], true;
+}
+
+/// Bring every entity's world up to date — the frame-loop entry: games
+/// call this once per frame before rendering (world_transform_get also
+/// works lazily per entity, so this is an optimization, not a
+/// requirement).
+/// Example:
+///     scene::world_update();
+fn world_update() {
+    for i in 0..g_slot_used.len {
+        if g_slot_used[i] && (g_comp_mask[i] & COMP_TRANSFORM) != 0 {
+            world_ensure(entity_pack(i as u32, g_slot_gen[i]));
+        }
+    }
+}
+
+// === MeshRenderer component =======================================================
+
+/// The entity's MeshRenderer (a copy). False = no entity or no such
+/// component.
+/// Example:
+///     let mr, ok = scene::mesh_renderer_get(e);
+fn mesh_renderer_get(e: u32) -> MeshRenderer, bool {
+    if !entity_valid(e) { return MeshRenderer { .. }, false; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_MESH_RENDERER) == 0 { return MeshRenderer { .. }, false; }
+    return g_meshes[i], true;
+}
+
+/// Add or replace `e`'s MeshRenderer. mesh/material must be 0 (none) or
+/// a live asset-table index — add the assets before wiring components
+/// (ERR_NO_ASSET otherwise; ERR_NO_ENTITY on a stale handle).
+/// Example:
+///     scene::mesh_renderer_set(e, scene::MeshRenderer { mesh: 1, material: 2 });
+fn mesh_renderer_set(e: u32, mr: MeshRenderer) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let count = g_assets.len as u32;
+    if (mr.mesh != 0 && mr.mesh > count) || (mr.material != 0 && mr.material > count) {
+        return ERR_NO_ASSET;
+    }
+    let i = entity_index(e) as i64;
+    g_meshes[i] = mr;
+    g_comp_mask[i] |= COMP_MESH_RENDERER;
+    return 0;
+}
+
+/// Remove the MeshRenderer. ERR_NO_ENTITY / ERR_NO_COMPONENT on a stale
+/// handle / missing component.
+fn mesh_renderer_remove(e: u32) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_MESH_RENDERER) == 0 { return ERR_NO_COMPONENT; }
+    if (g_comp_mask[i] & COMP_MESH_RENDERER) != 0 { g_comp_mask[i] -= COMP_MESH_RENDERER; }
+    g_meshes[i] = MeshRenderer { .. };
+    return 0;
+}
+
+// === Asset table (R-ENT-4: assets by path + hash) =================================
+
+/// Longest stored path (bytes) — the registry's rule: u8[..256] holds
+/// 255 bytes + NUL headroom.
+const ASSET_PATH_MAX: i64 = 255;
+
+/// Add (or find) an asset: `path` (1..255 bytes) + `hash` (the FNV-1a
+/// over the file bytes — assets::registry_hash when the asset is loaded,
+/// 0 when unknown). Returns the 1-based index; a path already present
+/// returns its existing index (its hash is not overwritten); 0 on an
+/// invalid path (logged).
+/// Example:
+///     let idx = scene::asset_add("models/prop.glb", assets::registry_hash("models/prop.glb"));
+fn asset_add(path: const u8[:], hash: u64) -> u32 {
+    if path.len == 0 || path.len > ASSET_PATH_MAX {
+        engine::log("scene asset path empty or longer than 255 bytes",
+                    engine::LOG_ERROR, "scene");
+        return 0;
+    }
+    for i in 0..g_assets.len {
+        if g_assets[i].path == path { return (i + 1) as u32; }
+    }
+    g_assets.push(AssetEntry { path: path, hash: hash });
+    return g_assets.len as u32;
+}
+
+/// The number of assets in the table.
+fn asset_count() -> u32 { return g_assets.len as u32; }
+
+/// The index of `path`, or 0 when absent (asset_add's find half).
+fn asset_find(path: const u8[:]) -> u32 {
+    for i in 0..g_assets.len {
+        if g_assets[i].path == path { return (i + 1) as u32; }
+    }
+    return 0;
+}
+
+/// The path at `idx` (1-based; "" out of range).
+fn asset_path(idx: u32) -> u8[..256] {
+    if idx == 0 || idx > g_assets.len as u32 { return ""; }
+    return g_assets[(idx - 1) as i64].path;
+}
+
+/// The content hash at `idx` (1-based; 0 out of range or unknown).
+fn asset_hash(idx: u32) -> u64 {
+    if idx == 0 || idx > g_assets.len as u32 { return 0; }
+    return g_assets[(idx - 1) as i64].hash;
+}
+
+// === Environment record ===========================================================
+
+/// The scene's environment record (a copy — mutate via environment_set).
+fn environment_get() -> Environment { return g_env; }
+
+/// Replace the environment record. The tex index must be 0 (none) or a
+/// live asset-table index (ERR_NO_ASSET otherwise).
+/// Example:
+///     var env = scene::environment_get();
+///     env.yaw = 1.57;
+///     scene::environment_set(env);
+fn environment_set(env: Environment) -> i32 {
+    if env.tex != 0 && env.tex > g_assets.len as u32 { return ERR_NO_ASSET; }
+    g_env = env;
+    return 0;
+}
+
+// === Scene file format v1 (DESIGN §10.5) ==========================================
+//
+// Versioned little-endian binary (the std binary module; floats keep
+// their bits exactly):
+//
+//   header    magic "BSCN" (u32), version (u32, = 1)
+//   env       tex (u32 asset idx), yaw/pitch/roll/intensity (f32), cubemap (u8)
+//   assets    count (u32); per entry: path len (u32), path bytes, hash (u64)
+//   entities  count (u32); per record, ascending slot order:
+//             slot (u32), generation (u32), component mask (u32),
+//             parent handle (u32, NONE = root), then each present
+//             component's payload in COMP_* bit order:
+//               Transform:    pos 3xf64, rot quat 4xf64 (x,y,z,w), scale 3xf64
+//               MeshRenderer: mesh (u32), material (u32), flags (i32)
+//
+// Runtime state (dirty/valid flags, cached worlds, child links) is never
+// stored — it is recomputed on load, which is what makes save -> load ->
+// save byte-identical. Unknown component bits, dangling or cyclic
+// parents, out-of-range slots/generations and trailing bytes are
+// ERR_FORMAT (strict v0; typed loader diagnostics are M5-T3).
+
+const SCENE_MAGIC:   u32 = 0x4E435342; // "BSCN"
+const SCENE_VERSION: u32 = 1;
+
+/// Serialize the scene to a scene-file image. Cannot fail: every field
+/// has a bounded representation (paths <= 255 bytes, slots < 2^22).
+/// The file is written by the caller — the demo/editor pattern is
+/// os::write_file(path, scene::save()).
+/// Example:
+///     var bytes = scene::save();
+fn save() -> u8[>..] {
+    var out: u8[>..] = [];
+    binary::write_u32le(out, SCENE_MAGIC);
+    binary::write_u32le(out, SCENE_VERSION);
+    // Environment.
+    binary::write_u32le(out, g_env.tex);
+    binary::write_f32le(out, g_env.yaw);
+    binary::write_f32le(out, g_env.pitch);
+    binary::write_f32le(out, g_env.roll);
+    binary::write_f32le(out, g_env.intensity);
+    binary::write_u8(out, if g_env.cubemap { 1 } else { 0 });
+    // Asset table, insertion order.
+    binary::write_u32le(out, g_assets.len as u32);
+    for a in 0..g_assets.len {
+        let p = g_assets[a].path;
+        binary::write_u32le(out, p.len as u32);
+        for b in 0..p.len { out.push(p[b]); }
+        binary::write_u64le(out, g_assets[a].hash);
+    }
+    // Entity records, ascending slot order.
+    var n: i64 = 0;
+    for i in 0..g_slot_used.len {
+        if g_slot_used[i] { n += 1; }
+    }
+    binary::write_u32le(out, n as u32);
+    for i in 0..g_slot_used.len {
+        if !g_slot_used[i] { continue; }
+        let mask = g_comp_mask[i];
+        let has_t = (mask & COMP_TRANSFORM) != 0;
+        binary::write_u32le(out, i as u32);
+        binary::write_u32le(out, g_slot_gen[i]);
+        binary::write_u32le(out, mask);
+        binary::write_u32le(out, if has_t { g_transforms[i].parent } else { ENTITY_NONE });
+        if has_t {
+            let t = g_transforms[i];
+            binary::write_f64le(out, t.pos.x);
+            binary::write_f64le(out, t.pos.y);
+            binary::write_f64le(out, t.pos.z);
+            binary::write_f64le(out, t.rot.x);
+            binary::write_f64le(out, t.rot.y);
+            binary::write_f64le(out, t.rot.z);
+            binary::write_f64le(out, t.rot.w);
+            binary::write_f64le(out, t.scale.x);
+            binary::write_f64le(out, t.scale.y);
+            binary::write_f64le(out, t.scale.z);
+        }
+        if (mask & COMP_MESH_RENDERER) != 0 {
+            binary::write_u32le(out, g_meshes[i].mesh);
+            binary::write_u32le(out, g_meshes[i].material);
+            binary::write_i32le(out, g_meshes[i].flags);
+        }
+    }
+    return out;
+}
+
+/// Log `msg` at ERROR, wipe the scene, return `code` — every load
+/// failure funnels through here, so a failed load never leaves a half
+/// -loaded scene behind.
+fn load_fail(code: i32, msg: const u8[:]) -> i32 {
+    engine::log(msg, engine::LOG_ERROR, "scene");
+    clear();
+    return code;
+}
+
+/// Load a scene-file image, replacing the current scene (the scene is
+/// cleared first; on any failure it is left empty and the reason is
+/// logged). Codes: 0 = ok, ERR_VERSION (version is not 1), ERR_FORMAT
+/// (bad magic, truncation, unknown component bits, dangling or cyclic
+/// parents, out-of-range slots/generations/asset indices, trailing
+/// bytes). The file is read by the caller — os::read_file into a
+/// u8[>..], then scene::load(buf).
+/// Example:
+///     var buf: u8[>..] = [];
+///     if os::read_file("level.scene", buf) { scene::load(buf); }
+fn load(data: const u8[:]) -> i32 {
+    clear();
+    var r = binary::reader(data);
+    let magic, ok1 = binary::read_u32le(r);
+    if !ok1 || magic != SCENE_MAGIC {
+        return load_fail(ERR_FORMAT, "scene file: bad magic or truncated header");
+    }
+    let version, ok2 = binary::read_u32le(r);
+    if !ok2 { return load_fail(ERR_FORMAT, "scene file: truncated header"); }
+    if version != SCENE_VERSION {
+        var msg: u8[>..] = [];
+        format(msg, "scene file version ", version, " not supported (this engine reads ",
+               SCENE_VERSION, ")");
+        return load_fail(ERR_VERSION, msg);
+    }
+    // Environment (the tex index is validated after the asset table).
+    let tex, e1 = binary::read_u32le(r);
+    let yaw, e2 = binary::read_f32le(r);
+    let pitch, e3 = binary::read_f32le(r);
+    let roll, e4 = binary::read_f32le(r);
+    let intensity, e5 = binary::read_f32le(r);
+    let cub, e6 = binary::read_u8(r);
+    if !(e1 && e2 && e3 && e4 && e5 && e6) {
+        return load_fail(ERR_FORMAT, "scene file: truncated environment record");
+    }
+    if cub > 1 { return load_fail(ERR_FORMAT, "scene file: environment cubemap flag not 0/1"); }
+    // Asset table.
+    let asset_count_f, a1 = binary::read_u32le(r);
+    if !a1 { return load_fail(ERR_FORMAT, "scene file: truncated asset count"); }
+    for k in 0..asset_count_f as i64 {
+        let plen, p1 = binary::read_u32le(r);
+        if !p1 || plen == 0 || plen > ASSET_PATH_MAX {
+            return load_fail(ERR_FORMAT, "scene file: bad asset path length");
+        }
+        let pbytes, p2 = binary::read_bytes(r, plen);
+        let hash, p3 = binary::read_u64le(r);
+        if !(p2 && p3) { return load_fail(ERR_FORMAT, "scene file: truncated asset entry"); }
+        g_assets.push(AssetEntry { path: pbytes, hash: hash });
+    }
+    if tex != 0 && tex > g_assets.len as u32 {
+        return load_fail(ERR_FORMAT, "scene file: environment texture index out of range");
+    }
+    // Entity records.
+    let n, n1 = binary::read_u32le(r);
+    if !n1 { return load_fail(ERR_FORMAT, "scene file: truncated entity count"); }
+    if n > ENTITY_MAX_SLOTS {
+        return load_fail(ERR_FORMAT, "scene file: entity count overflows the arena");
+    }
+    for k in 0..n as i64 {
+        let slot, s1 = binary::read_u32le(r);
+        let gen, s2 = binary::read_u32le(r);
+        let mask, s3 = binary::read_u32le(r);
+        let parent, s4 = binary::read_u32le(r);
+        if !(s1 && s2 && s3 && s4) {
+            return load_fail(ERR_FORMAT, "scene file: truncated entity record");
+        }
+        if slot >= ENTITY_MAX_SLOTS {
+            return load_fail(ERR_FORMAT, "scene file: entity slot overflows 22 bits");
+        }
+        if gen == 0 || gen > ENTITY_MAX_GENERATION {
+            return load_fail(ERR_FORMAT, "scene file: entity generation out of range");
+        }
+        if mask != 0 && (mask & COMP_ALL) != mask {
+            return load_fail(ERR_FORMAT, "scene file: unknown component bits in entity record");
+        }
+        if slot < g_slot_used.len && g_slot_used[slot] {
+            return load_fail(ERR_FORMAT, "scene file: duplicate entity slot");
+        }
+        var t = Transform { .. };
+        if (mask & COMP_TRANSFORM) != 0 {
+            let px, f1 = binary::read_f64le(r);
+            let py, f2 = binary::read_f64le(r);
+            let pz, f3 = binary::read_f64le(r);
+            let rx, f4 = binary::read_f64le(r);
+            let ry, f5 = binary::read_f64le(r);
+            let rz, f6 = binary::read_f64le(r);
+            let rw, f7 = binary::read_f64le(r);
+            let sx, f8 = binary::read_f64le(r);
+            let sy, f9 = binary::read_f64le(r);
+            let sz, f10 = binary::read_f64le(r);
+            if !(f1 && f2 && f3 && f4 && f5 && f6 && f7 && f8 && f9 && f10) {
+                return load_fail(ERR_FORMAT, "scene file: truncated Transform payload");
+            }
+            t.pos = vec3<f64> { px, py, pz };
+            t.rot = quat<f64> { rx, ry, rz, rw };
+            t.scale = vec3<f64> { sx, sy, sz };
+            t.parent = parent;
+            t.dirty = true; // the cascade recomputes every world on first read
+        }
+        var mr = MeshRenderer { .. };
+        if (mask & COMP_MESH_RENDERER) != 0 {
+            let mesh, m1 = binary::read_u32le(r);
+            let material, m2 = binary::read_u32le(r);
+            let flags, m3 = binary::read_i32le(r);
+            if !(m1 && m2 && m3) {
+                return load_fail(ERR_FORMAT, "scene file: truncated MeshRenderer payload");
+            }
+            if (mesh != 0 && mesh > g_assets.len as u32) ||
+               (material != 0 && material > g_assets.len as u32) {
+                return load_fail(ERR_FORMAT, "scene file: MeshRenderer asset index out of range");
+            }
+            mr.mesh = mesh;
+            mr.material = material;
+            mr.flags = flags;
+        }
+        slot_assign(slot, gen);
+        g_comp_mask[slot] = mask;
+        if (mask & COMP_TRANSFORM) != 0 { g_transforms[slot] = t; }
+        if (mask & COMP_MESH_RENDERER) != 0 { g_meshes[slot] = mr; }
+    }
+    // Parents must resolve to a loaded entity with a Transform, and the
+    // hierarchy must be acyclic (a cycle would spin world_ensure's
+    // up-walk; the step cap is the backstop, this is the diagnostic).
+    for i in 0..g_slot_used.len {
+        if !g_slot_used[i] || (g_comp_mask[i] & COMP_TRANSFORM) == 0 { continue; }
+        let e = entity_pack(i as u32, g_slot_gen[i]);
+        let parent = g_transforms[i].parent;
+        if parent == ENTITY_NONE { continue; }
+        if !entity_valid(parent) ||
+           (g_comp_mask[entity_index(parent) as i64] & COMP_TRANSFORM) == 0 {
+            return load_fail(ERR_FORMAT,
+                             "scene file: entity parent does not resolve to a Transform");
+        }
+        var cur = parent;
+        var steps: i64 = 0;
+        while cur != ENTITY_NONE {
+            if cur == e { return load_fail(ERR_FORMAT, "scene file: parent cycle"); }
+            steps += 1;
+            if steps > n {
+                return load_fail(ERR_FORMAT, "scene file: parent chain longer than the entity count");
+            }
+            cur = g_transforms[entity_index(cur) as i64].parent;
+        }
+    }
+    // Rebuild the child links (slot order; front insertion — the order
+    // only walks the dirty cascade, never semantics).
+    for i in 0..g_slot_used.len {
+        if !g_slot_used[i] || (g_comp_mask[i] & COMP_TRANSFORM) == 0 { continue; }
+        let e = entity_pack(i as u32, g_slot_gen[i]);
+        let parent = g_transforms[i].parent;
+        if parent != ENTITY_NONE { link_child_front(parent, e); }
+    }
+    if r.pos != data.len {
+        return load_fail(ERR_FORMAT, "scene file: trailing bytes after the last record");
+    }
+    g_env = Environment {
+        tex:     tex, yaw: yaw, pitch: pitch, roll: roll, intensity: intensity,
+        cubemap: cub == 1,
+    };
+    return 0;
+}
+
+/// Wipe all scene state — entities, components, links, assets,
+/// environment — back to a fresh module. Games call it at shutdown;
+/// load() starts from it.
+/// Example:
+///     scene::clear();
+fn clear() {
+    g_slot_used = [];
+    g_slot_gen = [];
+    g_comp_mask = [];
+    g_transforms = [];
+    g_worlds = [];
+    g_meshes = [];
+    g_child_head = [];
+    g_next_sibling = [];
+    g_assets = [];
+    g_env = Environment { .. };
+}
