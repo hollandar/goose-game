@@ -613,9 +613,32 @@ Milestone overview:
   slightly above center; that is correct for this convention and the
   verifier's region gates state it. Suite 20/20 green; headless ~180 fps
   (informational). The manual 60 s walk + reference-GPU fps are user
-  sign-off on a windowed machine (this host is display-less). Notes:
-  floor/wall shading is the v1 IBL path (no shadows until M2); room.scene
-  is regenerated each run, not committed.
+  sign-off on a windowed machine — DONE 2026-12-13 on the Windows RX
+  7800 XT host (record below). Notes: floor/wall shading is the v1 IBL
+  path (no shadows until M2); room.scene is regenerated each run, not
+  committed.
+- **Sign-off record — Windows host (2026-12-13):** the manual half ran
+  on the AMD RX 7800 XT machine (driver 26.11.2) at `b379362`; the
+  lavapipe host that built the demo has no display session. `goose run`
+  (cl.exe x64) ran the demo windowed: swapchain 1280x720 · 2 images ·
+  fmt 64 — the 10-bit surface the M0-T11 readback decode fix covers —
+  scene built from the glTF (8 entities · 7 meshes, TRS round-trip
+  deviation 2.78e-16), saved and reloaded from `room.scene` (1014
+  bytes), render off the loaded copy. Operator walked the room 96.9 s
+  (13 910 frames, over the 60 s requirement) on the fly/no-clip FP
+  controller and attested a clean walk: no artifacts/flicker/z-fighting,
+  floor/walls/crates/pillar/placard solid from every angle, no floor
+  penetration. On exit: **avg fps 143.5** on the reference GPU
+  (informational; the headless lavapipe reference is ~180), clean
+  `bye`. `verify_scene_golden.py` on the walked last-frame golden: all
+  `ok` — 2038 distinct colors, mean luminance 117.6; sky band 100% at
+  B≈128 with the 53-wide azimuth G ramp; 6269 warm placard pixels;
+  77718 green north-wall pixels (the structural regions hold from a
+  non-golden camera pose, as the verifier intends). Same run's gates:
+  shader drift `--check` no drift; ctest 12/12 (MSVC Release); Goose
+  suite 17 pass / 3 skip (no headless surface) / 0 fail, incl.
+  `110_scene`. Signed off by: Adrian (operator — walk + attestation) +
+  OpenCode agent run (build, gates, record).
 
 ---
 
