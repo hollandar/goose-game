@@ -376,12 +376,21 @@ Milestone overview:
     first; ctest swapchain's validation gate). After the fixes:
     ctest 9/9 + run_tests.py green, validation layer clean on the
     upload → destroy cycle.
-  - Remaining (sign-off, not blocking M1): the real-GPU machine per
-    `docs/checklists/m0-t11-real-gpu.md`. The Windows host still
-    cannot run the headless path (AMD driver, like Intel's before,
-    does not expose VK_EXT_headless_surface); lavapipe/CI coverage is
-    the M1 gate, so this only adds real-driver confirmation when such
-    a machine is available.
+  - Real-GPU sign-off DONE (2026-12-13 — AMD RX 7800 XT host, driver
+    26.11.2; record + notes in `docs/checklists/m0-t11-real-gpu.md`):
+    demo built with cl.exe x64 + ran windowed (fmt 64), `verify_golden`
+    all ok, ctest 12/12 (swapchain windowed validation delta 0), Goose
+    suite 16 pass / 3 skip (no headless surface). Two bugs found +
+    fixed on the way: (1) M1-T10's `eng_render_make_fallback` did
+    `void*` arithmetic — an MSVC-only build break (C2036) on main
+    since `bdaf481` (CI is gcc-only); (2) the first real 10-bit
+    swapchain — AMD offers the preference list's preferred
+    A2B10G10R10_UNORM (fmt 64) and the readback copied raw packed
+    texels that `save_ppm`/`readback_read` interpreted as RGBA8
+    (golden.ppm went green); the readback is now format-aware (decode
+    to RGBA8 + create refuses unsupported formats), pinned by the new
+    CPU-only `readback` ctest. The headless path still needs a
+    lavapipe-class driver; that coverage stays CI's job.
 
 #### M1-T8 · First-person camera (fly fallback)
 - **Deps:** M1-T5, M0-T5 · **Covers:** R-CAM-1/2 (fly mode), R-INP-5

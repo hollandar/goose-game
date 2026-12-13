@@ -207,3 +207,70 @@ the fixes: ctest 5/5 (swapchain validation delta 0), demo runs windowed,
 
 **On failure:** attach `golden.ppm` + the full console output. M0-T11
 stays open until the failure is resolved and this checklist passes.
+
+---
+
+## Sign-off record — AMD RX 7800 XT host (2026-12-13)
+
+Second sign-off run, on the machine PLAN.md tracks as the Windows host
+(formerly Intel UHD 620). Reference commit: `bdaf481` (M1-T10) + the
+two fixes found by this run (see notes).
+
+| Field | Value |
+|---|---|
+| Date | 2026-12-13 |
+| OS build | Windows build 26200.9278 (registry ProductName: "Windows 10 Pro") |
+| GPU / driver version | AMD Radeon RX 7800 XT (discrete) + Radeon Graphics (iGPU) — driver 26.11.2, Vulkan 1.4.359 / 1.4.315; Vulkan SDK 1.3.296 (loader + Khronos validation layer) |
+| Goose version | v2026.6 (runtime 7dae532b125a) |
+| MSVC (`cl.exe`) / CMake version | cl.exe 19.52.37029 (VS 18 Community, MSVC toolset 14.52.37025, x64) / CMake 4.4.0 |
+| Steps 3–5 result | PASS (after two fixes — see notes): shaders rebuilt byte-identical (slangc pin is now v2026.24, not 2026.23.1 as step 2's text says); `goose run` built with `cl.exe` x64 and ran windowed (no headless-surface line): 120 frames, swapchain 1280x720 x2 **fmt 64** (A2B10G10R10 — the preferred 10-bit format; first real GPU here to offer it), clean `bye`. Step 4 visual check: operator confirmed the dark-blue background on the windowed run (no flicker/corruption reported); `verify_golden.py golden.ppm` printed `ok` on every line — red-dominant center (255,0,0), clear (13,13,38) (the same 8-bit values the lavapipe RGBA8 path stores), coverage 50.0%/50.0%, upright 1:3, no stray pixels. |
+| Step 6 result | 12/12 PASS — `core`, `vk`, `vk_no_icd` genuinely pass (physical device present); `swapchain` windowed variant ran on the real display (640x480 x2 fmt=64 mode=2 FIFO) with **0 validation errors (lifecycle delta 0)**; headless variant skipped (driver does not expose `VK_EXT_headless_surface`); `render`/`pbr_mesh`/`sky` skip gracefully (same reason); `cube` CPU half + `assets` + `gltf` + `mesh` pass; `readback` (new — the decode fix below) passes. Goose suite (`tools/run_tests.py`): 16 pass / 3 skip (`97`/`99`/`100` — SKIP no headless surface) / 0 fail. |
+| Notes | Two real bugs found + fixed by this run (notes below); the checklist's step-2 slangc version text is stale (pin moved to v2026.24 in M1-T7-R) |
+| Signed off by | Adrian (operator) + agent run |
+
+### Sign-off notes (2026-12-13, AMD host)
+
+**Bug 1 — MSVC build break on main (C2036, latent since M1-T10):**
+`eng_render_make_fallback` (M1-T10's 1×1 fallback texture/cubemap
+builder) did `void*` arithmetic (`bmap + f * 4`) — a GNU extension
+`cl.exe` rejects, and the shims build `/W4 /WX`. Same class as the
+`draw_mesh` fix in M1-T7-R step 1, but this code landed in `bdaf481`
+*after* the Intel sign-off, so main's MSVC build had been broken since
+M1-T10 (CI is gcc-only and never saw it). Fixed with the repo's
+`(uint8_t*)` cast convention.
+
+**Bug 2 — 10-bit swapchain readback (the real-GPU find):** AMD's driver
+offers the format preference's first entry, `VK_FORMAT_A2B10G10R10_
+UNORM_PACK32` (fmt 64) — lavapipe and the Intel host only ever offered
+8-bit formats, so this path had never run. `vkCmdCopyImageToBuffer`
+copies RAW texels, and `save_ppm`/`readback_read` interpreted the
+staging as RGBA8: the (0.05,0.05,0.15) clear color packs to bytes
+`33 CC 90 C9` and was saved as **(51,204,144) green** in `golden.ppm`.
+The windowed display was correct (operator saw blue) — the bug was
+purely in the readback path. Fix: the readback captures the swapchain
+format at create (`eng_vk_swapchain_info`) and decodes per pixel
+(`eng_render_decode_pixel`: RGBA8 pass-through / BGRA8 R-B swap /
+A2B10G10R10 10-bit unpack round-to-nearest, A2 ×85); create refuses
+formats outside the decode set with a clear error instead of yielding
+garbage; the Goose-side contract is now "always RGBA8" regardless of
+swapchain format (docs updated in `eng_render.h` + `render.goose`).
+Pinned by the new CPU-only native test `readback`
+(`test/native/test_readback.c`: decode set + goldens for all three
+formats, including the exact bug pixel — runs everywhere, no device
+needed; it immediately earned its keep by catching a wrong pack in its
+own first draft). After the fix: `verify_golden.py` all `ok` with clear
+(13,13,38), ctest 12/12, Goose suite green (3 skips = no headless
+surface, as documented for this driver).
+
+**Environment note for the next runner:** the Goose native build follows
+the dev shell's toolchain — the default `Enter-VsDevShell` is **x86**,
+which fails against the x64 `vulkan-1.lib` (LNK4272 + 85 unresolved
+externals). Use `Enter-VsDevShell -Arch amd64` (or the x64 Native Tools
+prompt). Not an engine bug; cost an iteration here.
+
+**Local state after the fixes:** ctest 12/12 (swapchain validation delta
+0 on the fmt-64 windowed path), demo runs windowed with all-`ok`
+golden, `goose format`/`check` clean, Goose suite 16/16-runnable green.
+CI (lavapipe, gcc) should re-run to confirm the readback decode is a
+no-op on the fmt-37 path (it is by construction — pass-through — and
+the `readback` test pins it).

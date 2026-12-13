@@ -226,14 +226,29 @@ void eng_render_framebuffer_destroy(uint64_t framebuffer);
 // buffer, so they share the frame's submit: call eng_render_readback_record
 // after the render pass and BEFORE eng_vk_swapchain_end_frame. After
 // end_frame + eng_vk_swapchain_wait_idle, eng_render_readback_save_ppm
-// maps the staging and writes a P6 PPM (RGBA8 source, alpha dropped).
-// Assumes an RGBA8 swapchain (the M0 format preference); the extent is the
-// one given at create.
+// maps the staging and writes a P6 PPM (alpha dropped). The swapchain
+// format need not be 8-bit: save_ppm/read decode every format the
+// preference list can pick (eng_render_decode_pixel) to RGBA8; the extent
+// is the one given at create.
+
+// Decode one swapchain texel (4 bytes, little-endian host) to RGBA8.
+// `fmt` is a VkFormat value from the swapchain preference set:
+// R8G8B8A8_UNORM (37) passes through, B8G8R8A8_UNORM (44) swaps R/B,
+// A2B10G10R10_UNORM_PACK32 (64) unpacks 10-bit channels round-to-nearest
+// (2-bit alpha scales x85). All three are 32 bits/texel, so the staging
+// buffer is format-independent. eng_render_rb_fmt_supported reports the
+// decode set; readback create refuses anything else. Exposed for the
+// CPU-only decode test (test/native/test_readback.c).
+int eng_render_rb_fmt_supported(uint32_t fmt);
+void eng_render_decode_pixel(uint32_t fmt, const uint8_t src[4],
+                             uint8_t out_rgba[4]);
 
 // Create a readback target: a host-visible staging buffer of
 // width*height*4 bytes. `device` is the eng_vk u64 handle. Returns a
 // 1-based handle (0 = failure + eng_last_error). The graphics queue family
-// is captured here for the record barriers.
+// and the swapchain format (for the per-pixel decode) are captured here;
+// a swapchain format outside the decode set fails create with a clear
+// error.
 uint64_t eng_render_readback_create(uint64_t device, uint64_t swapchain,
                                     int32_t width, int32_t height);
 
@@ -246,15 +261,17 @@ int32_t eng_render_readback_record(uint64_t readback, uint64_t swapchain,
                                    int32_t image_index);
 
 // After end_frame + wait_idle: write the staging buffer (persistently
-// mapped since create) as a P6 PPM (width*height from create, RGB per
+// mapped since create; decoded to RGBA8 per pixel — the swapchain format
+// may be 10-bit packed) as a P6 PPM (width*height from create, RGB per
 // pixel, alpha dropped) to `path`. ENG_OK / ENG_ERR_BAD_ARG (bad
 // handle/path) / ENG_ERR_CREATE (file open/write failed).
 int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path);
 
-// Copy the staging buffer into `out` (at most out.len bytes; returns
-// the count copied) — pixel access for in-Goose golden comparisons
-// (M1-T7), same RGBA8-byte-order assumption as save_ppm. Call after
-// end_frame + wait_idle, like save_ppm.
+// Copy the staging buffer into `out` as RGBA8 (decoded per pixel like
+// save_ppm — the swapchain format may be 10-bit packed; out.len truncates
+// to whole pixels and the return is the count written) — pixel access for
+// in-Goose golden comparisons (M1-T7). Call after end_frame + wait_idle,
+// like save_ppm.
 int32_t eng_render_readback_read(uint64_t readback, EngU8Slice out);
 
 // Destroy the readback target (unmap + free); double-destroy is safe.

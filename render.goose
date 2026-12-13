@@ -972,7 +972,9 @@ struct Readback {
 
 /// Create a readback target: a host-visible staging buffer of
 /// width*height*4 bytes for `sc`'s images. handle == 0 on failure: error
-/// set + logged.
+/// set + logged. Create refuses swapchain formats outside the decode set
+/// (RGBA8 / BGRA8 / A2B10G10R10 — save_ppm/readback_read decode those to
+/// RGBA8 regardless of the swapchain format).
 /// Example:
 ///     var rb = render::readback_create(d, sc, sc.width, sc.height);
 fn readback_create(d: VkDevice&, sc: Swapchain&, width: i32, height: i32) -> Readback {
@@ -1010,9 +1012,10 @@ fn readback_save_ppm(rb: Readback&, path: const u8[:]) -> i32 {
     return eng_render_readback_save_ppm(rb.handle, path);
 }
 
-/// After wait_idle(): copy the staging buffer into `out` (at most
-/// out.len bytes; returns the count copied — raw RGBA8 byte order, the
-/// same assumption as save_ppm) for in-Goose golden comparisons.
+/// After wait_idle(): copy the staging buffer into `out` as RGBA8
+/// (decoded per pixel regardless of the swapchain format; out.len
+/// truncates to whole pixels, the return is the count written) for
+/// in-Goose golden comparisons.
 /// Negative return = error code (reason in last_error).
 /// Example:
 ///     render::readback_read(rb, pixels);
