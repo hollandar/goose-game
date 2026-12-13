@@ -178,9 +178,10 @@ typedef struct EngRenderReadback {
     VkBuffer buf;
     VkDeviceMemory mem;
     void* mapped;          // persistent host mapping (save_ppm reads it)
-    VkDeviceSize size;     // width*height*4 (RGBA8 source)
+    VkDeviceSize size;     // width*height*4 (every decodable format is 32 b/texel)
     int32_t width, height;
     uint32_t family;       // graphics queue family (readback barriers)
+    VkFormat fmt;          // swapchain format (save_ppm/read decode per pixel)
 #endif
 } EngRenderReadback;
 
@@ -260,6 +261,70 @@ static EngRenderSampler     g_samp[ENG_RENDER_MAX_SAMPLERS];
 static EngRenderMesh        g_mesh[ENG_RENDER_MAX_MESHES];
 // M1-T2: staging-ring round-robin cursor (next slot to hand out).
 static int32_t g_stage_cursor = 0;
+
+// --- Swapchain pixel decode (real-GPU sign-off, M0-T11) -------------------------
+//
+// The swapchain format preference (eng_vk.c) does not always hand the
+// readback an 8-bit surface: AMD's driver offers the preferred
+// VK_FORMAT_A2B10G10R10_UNORM_PACK32 (fmt 64), which lavapipe/Intel never
+// did — and vkCmdCopyImageToBuffer copies RAW texels, so save_ppm/read
+// interpreting the staging as RGBA8 turned the (0.05,0.05,0.15) clear
+// color into (51,204,144) green in golden.ppm. All three preference
+// formats are 32 bits/texel (the staging buffer stays w*h*4); only the
+// byte interpretation differs, so save_ppm/readback_read decode per pixel
+// here. VkFormat values are spec-ABI-stable; the static asserts keep the
+// numbers honest wherever vulkan.h is in the build.
+#define ENG_RB_FMT_RGBA8       37u // VK_FORMAT_R8G8B8A8_UNORM
+#define ENG_RB_FMT_BGRA8       44u // VK_FORMAT_B8G8R8A8_UNORM
+#define ENG_RB_FMT_A2B10G10R10 64u // VK_FORMAT_A2B10G10R10_UNORM_PACK32
+
+#ifdef ENGINE_HAS_VULKAN
+_Static_assert(VK_FORMAT_R8G8B8A8_UNORM == ENG_RB_FMT_RGBA8,
+               "VkFormat enum moved — update ENG_RB_FMT_RGBA8");
+_Static_assert(VK_FORMAT_B8G8R8A8_UNORM == ENG_RB_FMT_BGRA8,
+               "VkFormat enum moved — update ENG_RB_FMT_BGRA8");
+_Static_assert(VK_FORMAT_A2B10G10R10_UNORM_PACK32 == ENG_RB_FMT_A2B10G10R10,
+               "VkFormat enum moved — update ENG_RB_FMT_A2B10G10R10");
+#endif
+
+int eng_render_rb_fmt_supported(uint32_t fmt) {
+    return fmt == ENG_RB_FMT_RGBA8 || fmt == ENG_RB_FMT_BGRA8 ||
+           fmt == ENG_RB_FMT_A2B10G10R10;
+}
+
+void eng_render_decode_pixel(uint32_t fmt, const uint8_t src[4],
+                             uint8_t out_rgba[4]) {
+    switch (fmt) {
+    case ENG_RB_FMT_BGRA8:
+        out_rgba[0] = src[2];
+        out_rgba[1] = src[1];
+        out_rgba[2] = src[0];
+        out_rgba[3] = src[3];
+        break;
+    case ENG_RB_FMT_A2B10G10R10: {
+        // Packed little-endian (every Vulkan host in practice): R in
+        // bits 0-9, G 10-19, B 20-29, A 30-31. 10-bit -> 8-bit is
+        // round-to-nearest; the 2-bit alpha scales x85 (0/85/170/255).
+        uint32_t v = (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
+                     ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+        uint32_t r = v & 0x3FFu;
+        uint32_t g = (v >> 10) & 0x3FFu;
+        uint32_t b = (v >> 20) & 0x3FFu;
+        out_rgba[0] = (uint8_t)((r * 255u + 511u) / 1023u);
+        out_rgba[1] = (uint8_t)((g * 255u + 511u) / 1023u);
+        out_rgba[2] = (uint8_t)((b * 255u + 511u) / 1023u);
+        out_rgba[3] = (uint8_t)((v >> 30) * 85u);
+        break;
+    }
+    default: // ENG_RB_FMT_RGBA8 — byte-identical pass-through (create
+             // rejects anything outside the supported set)
+        out_rgba[0] = src[0];
+        out_rgba[1] = src[1];
+        out_rgba[2] = src[2];
+        out_rgba[3] = src[3];
+        break;
+    }
+}
 
 #ifndef ENGINE_HAS_VULKAN
 
@@ -1432,7 +1497,8 @@ static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
     if (r != VK_SUCCESS) goto fail;
     r = eng_render_alloc_uniform_mem(device, dev, buf, bci.size, &bmem, &bmap);
     if (r != VK_SUCCESS) goto fail;
-    for (int32_t f = 0; f < (cube ? 6 : 1); f++) memcpy(bmap + f * 4, rgba, 4);
+    // (uint8_t*) cast: void* arithmetic is a GNU extension MSVC rejects.
+    for (int32_t f = 0; f < (cube ? 6 : 1); f++) memcpy((uint8_t*)bmap + f * 4, rgba, 4);
 
     VkCommandPoolCreateInfo cpi;
     memset(&cpi, 0, sizeof(cpi));
@@ -3126,6 +3192,22 @@ uint64_t eng_render_readback_create(uint64_t device, uint64_t swapchain,
         eng__set_last_error("invalid swapchain handle");
         return 0;
     }
+    // The swapchain format decides how save_ppm/read decode the raw texel
+    // copy (eng_render_decode_pixel); a format outside the decode set
+    // would yield garbage, so refuse it up front instead.
+    EngVkSwapchainInfo sinfo;
+    if (eng_vk_swapchain_info(swapchain, &sinfo) != ENG_OK) {
+        eng__set_last_error("readback: swapchain info query failed");
+        return 0;
+    }
+    if (!eng_render_rb_fmt_supported(sinfo.format)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "readback: unsupported swapchain format %u (decode set: "
+                 "RGBA8 / BGRA8 / A2B10G10R10)", sinfo.format);
+        eng__set_last_error(msg);
+        return 0;
+    }
     if (width <= 0 || height <= 0) {
         eng__set_last_error("readback extent must be positive");
         return 0;
@@ -3193,6 +3275,7 @@ uint64_t eng_render_readback_create(uint64_t device, uint64_t swapchain,
     p->width = width;
     p->height = height;
     p->family = (uint32_t)fam;
+    p->fmt = (VkFormat)sinfo.format;
     return (uint64_t)(slot + 1);
 }
 
@@ -3280,8 +3363,9 @@ int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path) {
     memcpy(path_buf, path.data, (size_t)path.len);
     path_buf[path.len] = '\0';
 
-    // P6 PPM: the staging buffer is RGBA8 (the M0 swapchain format
-    // preference); alpha is dropped. The mapping has been live since
+    // P6 PPM: the staging buffer holds RAW swapchain texels (32 bits each
+    // for every decodable format); eng_render_decode_pixel turns them into
+    // RGBA8 here and the alpha is dropped. The mapping has been live since
     // create — the caller guarantees the recorded copy completed
     // (eng_vk_swapchain_wait_idle) before reading it here.
     FILE* f = fopen(path_buf, "wb");
@@ -3309,9 +3393,12 @@ int32_t eng_render_readback_save_ppm(uint64_t readback, EngStr path) {
     for (int32_t y = 0; y < p->height; y++) {
         const uint8_t* src = px + (size_t)y * (size_t)p->width * 4;
         for (int32_t x = 0; x < p->width; x++) {
-            row[(size_t)x * 3 + 0] = src[(size_t)x * 4 + 0];
-            row[(size_t)x * 3 + 1] = src[(size_t)x * 4 + 1];
-            row[(size_t)x * 3 + 2] = src[(size_t)x * 4 + 2];
+            uint8_t rgba[4];
+            eng_render_decode_pixel((uint32_t)p->fmt, src + (size_t)x * 4,
+                                    rgba);
+            row[(size_t)x * 3 + 0] = rgba[0];
+            row[(size_t)x * 3 + 1] = rgba[1];
+            row[(size_t)x * 3 + 2] = rgba[2];
         }
         if (fwrite(row, 1, row_bytes, f) != row_bytes) {
             free(row);
@@ -3341,10 +3428,17 @@ int32_t eng_render_readback_read(uint64_t readback, EngU8Slice out) {
         eng__set_last_error("output slice must be non-empty");
         return ENG_ERR_BAD_ARG;
     }
-    size_t n = (size_t)out.len < (size_t)p->size
-                   ? (size_t)out.len : (size_t)p->size;
-    memcpy(out.data, p->mapped, n);
-    return (int32_t)n;
+    // Pixel-granular decode to RGBA8 (the swapchain format may be 10-bit
+    // packed — eng_render_decode_pixel); out.len truncates to whole pixels.
+    size_t px = (size_t)p->size / 4;
+    size_t out_px = (size_t)out.len / 4;
+    size_t npx = out_px < px ? out_px : px;
+    const uint8_t* src = (const uint8_t*)p->mapped;
+    for (size_t i = 0; i < npx; i++) {
+        eng_render_decode_pixel((uint32_t)p->fmt, src + i * 4,
+                                out.data + i * 4);
+    }
+    return (int32_t)(npx * 4);
 }
 
 void eng_render_readback_destroy(uint64_t readback) {

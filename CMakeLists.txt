@@ -427,4 +427,13 @@ if(ENGINE_BUILD_TESTS)
     ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv"
     ENG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures")
   add_test(NAME cube COMMAND test_cube)
+
+  # Readback pixel-decode test (real-GPU sign-off): the swapchain readback
+  # decodes the format-preference set (RGBA8 / BGRA8 / A2B10G10R10 packed
+  # 10-bit) to RGBA8 — the AMD driver's preferred surface format made
+  # save_ppm read packed bytes as 8-bit channels (golden.ppm went green).
+  # Pure CPU, runs everywhere.
+  add_executable(test_readback test/native/test_readback.c)
+  target_link_libraries(test_readback PRIVATE engine_native)
+  add_test(NAME readback COMMAND test_readback)
 endif()
