@@ -134,6 +134,25 @@ jobs:
           path: golden.ppm
           if-no-files-found: error
 
+      - name: M1 demo — headless scene render + golden verify (01_scene)
+        # M1-T12 exit criterion: CI builds + runs the walkable-room demo and
+        # structurally verifies its golden. Same windowless branch as the M0
+        # demo above (no xvfb-run: glfwInit fails -> engine::init falls back to
+        # VK_EXT_headless_surface, so the demo caps at FRAME_CAP frames and
+        # saves golden.ppm). The scene golden is a structural smoke test
+        # (tools/verify_scene_golden.py), not pixel-exact — IBL mips + GGX
+        # shading vary across Vulkan devices.
+        run: |
+          goose run examples/01_scene/game.goose
+          python3 tools/verify_scene_golden.py golden.ppm --width 1280 --height 720
+
+      - name: Upload scene golden screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: scene-golden
+          path: golden.ppm
+          if-no-files-found: error
+
       - name: Upload test results
         if: failure()
         uses: actions/upload-artifact@v4

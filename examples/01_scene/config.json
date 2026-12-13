@@ -1,0 +1,8 @@
+{
+  "window": {
+    "title": "01_scene",
+    "width": 1280,
+    "height": 720
+  },
+  "scene": "examples/01_scene/room.scene"
+}

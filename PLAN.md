@@ -581,6 +581,42 @@ Milestone overview:
 - **Test:** CI headless variant renders golden screenshot; manual:
   walk the room 60s without falling through floor (later automated by
   M4 physics); FPS on reference GPU recorded (informational).
+- **State (2026-12-13 — done, lavapipe host):** `examples/01_scene`
+  (game.goose + config.json) is the milestone-exit demo: a walkable
+  fixture room under an FP camera with skybox + IBL. `tools/
+  gen_room_fixture.py` emits the room glTF — 8 nodes / 4 meshes / 5
+  materials (floor, four 3 m walls, three yawed crates, a pillar, and a
+  textured checker placard, the brief's one textured model) — into
+  `test/fixtures/gltf/room.{gltf,bin}` + `room_tex.png`. The demo builds
+  the scene straight from the glTF: one entity per node with the node
+  hierarchy mirrored (depth-capped 64), local TRS decomposed by column
+  norms + `quat_cast` (round-trip self-check deviation ~3e-16), then
+  exercises the full scene-file path — `scene::save` → `write_file` →
+  `read_file` → `scene::load` → render from the loaded scene
+  (`room.scene`, gitignored, rebuilt deterministically each run). Render:
+  `mesh_pipeline` (PBR_IBL) + `sky_pipeline`; env cube via
+  `cube_from_equirect` uploaded UNORM (srgb off); asset table (room.gltf,
+  room_tex.png, sky_equirect.png) loaded through `registry_load` first;
+  the k-th mesh-renderer entity binds the k-th primitive of the pre-order
+  `gltf_scene_draws` walk; one directional light (toward
+  normalize(0.25,0.8,0.55), color 2.0). `engine.goose` grew `window()` +
+  `headless()` accessors — headless (CI) caps at FRAME_CAP frames and
+  saves golden.ppm, windowed runs uncapped for the manual walk. Golden
+  gate `tools/verify_scene_golden.py` is structural (valid P6 1280x720;
+  ≥64 distinct colors + mean luminance; bottom sky band at the fixture's
+  B≈128 with its azimuth G ramp; warm placard checker; green north-wall
+  band) and is wired into CI after the M0 triangle golden (separate
+  `scene-golden` artifact). Orientation note (do not re-litigate): the
+  render follows the engine's pinned Vulkan NDC convention — ndc.y=-1 is
+  the framebuffer top, so the top of the screen looks BELOW the camera
+  axis (verify_golden.py, 99_skybox) — hence the open-ceiling sky sits
+  along the bottom edge and the placard (below the 1.7 m eye axis) lands
+  slightly above center; that is correct for this convention and the
+  verifier's region gates state it. Suite 20/20 green; headless ~180 fps
+  (informational). The manual 60 s walk + reference-GPU fps are user
+  sign-off on a windowed machine (this host is display-less). Notes:
+  floor/wall shading is the v1 IBL path (no shadows until M2); room.scene
+  is regenerated each run, not committed.
 
 ---
 

@@ -10,6 +10,10 @@ examples/*/game
 # as an artifact). The native reference golden is test/native/golden/ (tracked).
 /golden.ppm
 
+# Scene file written by examples/01_scene (rebuilt byte-identically every
+# run from the glTF fixture; not a reviewed artifact yet).
+examples/01_scene/room.scene
+
 # Generated shader artifacts (regenerate: python3 tools/build_shaders.py)
 shaders/spv/
 shaders/reflection.json

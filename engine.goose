@@ -103,6 +103,7 @@ fn init(cfg: Config) -> bool {
         // engine rendering offscreen (R-LOOP-6) instead of window-only.
         g_surface = render::headless_surface(g_device);
         if g_surface != 0 {
+            g_headless = true;
             log("headless surface — offscreen rendering (no window surface)");
         }
     }
@@ -149,6 +150,7 @@ fn shutdown() {
     };
     g_frame_count = 0;
     g_frame_index = -1;
+    g_headless = false;
     g_time_scale = 1.0;
     g_paused = false;
     g_fixed = acc_new(DEFAULT_FIXED_STEP_HZ);
@@ -822,7 +824,8 @@ var g_device: render::VkDevice = render::VkDevice {
     compute_family: -1, queue_family_count: 0, name_len: -1,
     name:           [0; 256], error: [],
 };
-var g_surface: u64 = 0; // 0 = no surface (window-only mode)
+var g_surface:  u64  = 0; // 0 = no surface (window-only mode)
+var g_headless: bool = false; // true: rendering via VK_EXT_headless_surface
 var g_swapchain: render::Swapchain = render::Swapchain {
     surface: 0, handle: 0, width: 0, height: 0, image_count: 0,
     format:  0, color_space: 0, present_mode: 0, error: [],
@@ -904,6 +907,27 @@ fn device() -> render::VkDevice& { return g_device; }
 /// Example:
 ///     let idx = engine::frame_image_index();
 fn frame_image_index() -> i64 { g_frame_index }
+
+/// The live window (reference). The frame loop pumps it once per frame
+/// BEFORE the run() block, so inside the block `engine::window().events`
+/// is this frame's input snapshot (keys, mouse, cursor, close/resize) —
+/// the game's per-frame input source (M1-T12's demo fills camera's
+/// FrameInput from it; the M5 action layer will own the mapping).
+/// handle == 0: no window at all (engine::init failed past the
+/// window-only branch).
+/// Example:
+///     for ev in engine::window().events { ... }
+fn window() -> Window& { return g_window; }
+
+/// True when init fell back to VK_EXT_headless_surface (offscreen:
+/// display-less machine, the headless window stub, or no window at all)
+/// instead of a window surface. Set once by engine::init, stable for the
+/// run. Programs use it to pick a bounded offscreen run (CI golden
+/// frames) over an uncapped windowed one (close the window to exit) —
+/// window().handle can't tell: the headless stub hands out real tokens.
+/// Example:
+///     if engine::headless() && engine::frame_count() >= 120 { engine::request_close(); }
+fn headless() -> bool { return g_headless; }
 
 // === The frame loop (M0-T8; DESIGN §4/§5.1) =====================================
 //
