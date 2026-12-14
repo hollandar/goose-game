@@ -35,6 +35,11 @@
 //   order — into the shader's storage-buffer block, dropping (and
 //   warning about) anything past the budget. The block layout mirrors
 //   mesh_pbr.slang's LightBlock; render.goose's draw_mesh carries it.
+//   The culling/ordering walk lives in light_picks alone, shared with
+//   spot_shadow_pack (M2-T4, R-REN-6, ADR-12): the block's records and
+//   the SHADOWS frame block's spot slots come from ONE walk, so a
+//   light's slot index (the record's spot_dir.w) always matches the
+//   tile spot_shadow_pack fitted for it.
 //
 // Conventions (pinned by test/unit/110_scene against hand-computed values):
 // - Transform local = compose(pos, rot, scale) (quat::compose: scale,
@@ -720,12 +725,18 @@ fn world_axis_z(m: vec4<f64>[4]) -> vec3<f64> {
 /// (pos_dir, color, params, spot_dir) — onto the block. The scene
 /// stores f64; the block is the shader's f32 storage, so the casts
 /// happen here (120_lights' CPU reference packs identically). `shadows`
-/// packs into pos_dir.w — the directional shadow flag (M2-T3a); punctual
-/// lights pass false (v1: one shadow-casting sun).
+/// packs into pos_dir.w — the shadow flag (M2-T3a's directional path,
+/// M2-T4's spot path; point lights ignore it, ADR-12). `shadow_slot`
+/// packs into spot_dir.w (M2-T4, the record's formerly-unused word):
+/// the spot's compact slot index in the SHADOWS frame block's spot
+/// arrays (spot_shadow_pack fits them), -1 = none (hard-cap overrun);
+/// every light without the flag passes 0, so records are byte-identical
+/// to M2-T3a's for shadow-free scenes (120/130's pinned bytes).
 fn light_pack_rec(out: f32[>..]&, pos_dir: vec3<f64>, shadows: bool,
                   color:     vec3<f64>,
                   intensity: f64, range: f64, kind: f64,
-                  cos_outer: f64, cos_inner: f64, spot_dir: vec3<f64>) {
+                  cos_outer: f64, cos_inner: f64, spot_dir: vec3<f64>,
+                  shadow_slot: f64) {
     out.push(pos_dir.x as f32);
     out.push(pos_dir.y as f32);
     out.push(pos_dir.z as f32);
@@ -741,34 +752,41 @@ fn light_pack_rec(out: f32[>..]&, pos_dir: vec3<f64>, shadows: bool,
     out.push(spot_dir.x as f32);
     out.push(spot_dir.y as f32);
     out.push(spot_dir.z as f32);
-    out.push(0.0); // spot_dir.w unused
+    out.push(shadow_slot as f32); // spot_dir.w: the spot-shadow slot (M2-T4)
 }
 
-/// Build the per-view light-list block (the shader's storage-buffer
-/// payload — see the section comment for the culling rule, ordering and
-/// budget). `vp` is the view-projection matrix (camera::view_projection
-/// 's ZO-depth output); `budget` must match the shader permutation's
-/// PBR_LIGHT_BUDGET. Returns exactly (32 + 64 * budget) / 4 floats —
-/// the reflected block layout — zero-filled past the last record, so
-/// draw_mesh's size check passes for a matching pipeline. Entities with
-/// a Light but no Transform are skipped (unplaceable).
-/// Example:
-///     let vp = camera::view_projection(cam, aspect);
-///     var block = scene::light_list_build(vp, 8);
-///     render::draw_mesh(sc, pipe, mesh, mat, frame, tex, samp, world, block);
-fn light_list_build(vp: vec4<f64>[4], budget: i64) -> f32[>..] {
-    var out: f32[>..] = [];
-    // Block header: count at float 0 (filled below), then the std430
-    // pad up to the records' reflected offset — zeroed (the shader
-    // never reads it; zero keeps the block byte-deterministic).
-    out.push(0.0);
-    let rec_off =
-        render_bindings::MESH_PBR_PBR_LIGHTS_LIGHT_LIST_LIGHTS_OFFSET / 4;
-    while out.len < rec_off { out.push(0.0); }
+/// One surviving light from light_picks' walk, in block order:
+/// everything light_list_build packs into a record and
+/// spot_shadow_pack needs to fit a shadow slot. Both consumers walk
+/// THIS list, so the block's record order and the frame block's spot
+/// slot order can never drift (test 120 pins the block bytes).
+struct LightPick {
+    kind:      i32       = LIGHT_DIRECTIONAL,
+    shadows:   bool      = false,
+    pos:       vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 }, // point/spot: the world translation
+    toward:    vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 }, // directional: toward the light
+    spot_dir:  vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 }, // spot: the direction it points
+    color:     vec3<f64> = vec3<f64> { 1.0, 1.0, 1.0 },
+    intensity: f64       = 1.0,
+    range:     f64       = 0.0,     // punctual (clamped > 0 by the walk)
+    inner_deg: f64       = 0.0,     // spot cone half-angles (deg)
+    outer_deg: f64       = 0.0,
+}
+
+/// The scene's Light components -> the lights light_list_build keeps,
+/// in block order (directional first, then point/spot, each group in
+/// ascending slot order), with everything the block packer and the
+/// spot-shadow slot fitter need. The frustum + budget culling rules
+/// live HERE and only here. Returns (picks, dropped): `dropped` counts
+/// the lights the budget truncated (the warning light_list_build
+/// logs); frustum-culled punctual lights are not dropped — they never
+/// had a slot to lose. Entities with a Light but no Transform are
+/// skipped (unplaceable).
+fn light_picks(vp: vec4<f64>[4], budget: i64) -> LightPick[>..], i64 {
+    var picks: LightPick[>..] = [];
     var bud = budget;
     if bud < 0 { bud = 0; }
     let f = geometry::frustum_from_view_projection(vp);
-    var kept:    i64 = 0;
     var dropped: i64 = 0;
     // Pass 1 — directional lights: never culled, slot order, ahead of
     // every punctual light (a budget overrun drops punctual first).
@@ -777,13 +795,16 @@ fn light_list_build(vp: vec4<f64>[4], budget: i64) -> f32[>..] {
         if (g_comp_mask[s] & COMP_TRANSFORM) == 0 { continue; }
         let lt = g_lights[s];
         if lt.kind != LIGHT_DIRECTIONAL { continue; }
-        if kept >= bud { dropped += 1; continue; }
+        if picks.len >= bud { dropped += 1; continue; }
         let w, wok = world_transform_get(entity_pack(s as u32, g_slot_gen[s]));
         if !wok { continue; }
-        let toward = world_axis_z(w.matrix);
-        light_pack_rec(out, toward, lt.shadows, lt.color, lt.intensity,
-                       0.0, 0.0, 0.0, 0.0, vec3<f64> { 0.0, 0.0, 0.0 });
-        kept += 1;
+        var p = LightPick { .. };
+        p.kind = lt.kind;
+        p.shadows = lt.shadows;
+        p.toward = world_axis_z(w.matrix);
+        p.color = lt.color;
+        p.intensity = lt.intensity;
+        picks.push(p);
     }
     // Pass 2 — point/spot lights: culled when the range sphere misses
     // the frustum, slot order.
@@ -801,20 +822,85 @@ fn light_list_build(vp: vec4<f64>[4], budget: i64) -> f32[>..] {
         if !geometry::frustum_sphere_overlap(f, geometry::sphere_new(pos, rng)) {
             continue;
         }
-        if kept >= bud { dropped += 1; continue; }
-        var cos_o = 0.0;
-        var cos_i = 0.0;
-        var spot = vec3<f64> { 0.0, 0.0, 0.0 };
+        if picks.len >= bud { dropped += 1; continue; }
+        var p = LightPick { .. };
+        p.kind = lt.kind;
+        p.shadows = lt.shadows;
+        p.pos = pos;
+        p.color = lt.color;
+        p.intensity = lt.intensity;
+        p.range = rng;
         if lt.kind == LIGHT_SPOT {
-            cos_o = cos(radians(lt.outer_deg));
-            cos_i = cos(radians(lt.inner_deg));
+            p.inner_deg = lt.inner_deg;
+            p.outer_deg = lt.outer_deg;
             // The spot points along the entity's world -Z (the forward
             // convention): the negated +Z axis.
             let zaxis = world_axis_z(w.matrix);
-            spot = vec3<f64> { -zaxis.x, -zaxis.y, -zaxis.z };
+            p.spot_dir = vec3<f64> { -zaxis.x, -zaxis.y, -zaxis.z };
         }
-        light_pack_rec(out, pos, false, lt.color, lt.intensity, rng,
-                       lt.kind, cos_o, cos_i, spot);
+        picks.push(p);
+    }
+    return picks, dropped;
+}
+
+/// Build the per-view light-list block (the shader's storage-buffer
+/// payload — see the section comment for the culling rule, ordering and
+/// budget). `vp` is the view-projection matrix (camera::view_projection
+/// 's ZO-depth output); `budget` must match the shader permutation's
+/// PBR_LIGHT_BUDGET. Returns exactly (32 + 64 * budget) / 4 floats —
+/// the reflected block layout — zero-filled past the last record, so
+/// draw_mesh's size check passes for a matching pipeline. Entities with
+/// a Light but no Transform are skipped (unplaceable).
+///
+/// M2-T4 (ADR-12): a shadow-casting SPOT claims the next compact slot
+/// index, packed into the record's spot_dir.w (the shader's guard;
+/// spot_shadow_pack fits the same slots' tiles); past the shader's
+/// hard cap (SPOT_SHADOW_SLOTS) the slot is -1 and the light renders
+/// lit. Point lights never claim a slot in v1. Every other record is
+/// byte-identical to M2-T3a's output (120/130's pinned bytes).
+/// Example:
+///     let vp = camera::view_projection(cam, aspect);
+///     var block = scene::light_list_build(vp, 8);
+///     render::draw_mesh(sc, pipe, mesh, mat, frame, tex, samp, world, block);
+fn light_list_build(vp: vec4<f64>[4], budget: i64) -> f32[>..] {
+    var out: f32[>..] = [];
+    // Block header: count at float 0 (filled below), then the std430
+    // pad up to the records' reflected offset — zeroed (the shader
+    // never reads it; zero keeps the block byte-deterministic).
+    out.push(0.0);
+    let rec_off =
+        render_bindings::MESH_PBR_PBR_LIGHTS_LIGHT_LIST_LIGHTS_OFFSET / 4;
+    while out.len < rec_off { out.push(0.0); }
+    var bud = budget;
+    if bud < 0 { bud = 0; }
+    let picks, dropped = light_picks(vp, budget);
+    var kept:    i64 = 0;
+    var nshadow: i64 = 0;
+    for i in 0..picks.len {
+        let p = picks[i];
+        if p.kind == LIGHT_DIRECTIONAL {
+            light_pack_rec(out, p.toward, p.shadows, p.color, p.intensity,
+                           0.0, 0.0, 0.0, 0.0, vec3<f64> { 0.0, 0.0, 0.0 },
+                           0.0);
+        } else {
+            var slot = 0.0;
+            if p.shadows && p.kind == LIGHT_SPOT {
+                if nshadow < SPOT_SHADOW_SLOTS {
+                    slot = nshadow;
+                } else {
+                    slot = -1.0; // past the shader's hard cap — lit
+                }
+                nshadow += 1;
+            }
+            var cos_o = 0.0;
+            var cos_i = 0.0;
+            if p.kind == LIGHT_SPOT {
+                cos_o = cos(radians(p.outer_deg));
+                cos_i = cos(radians(p.inner_deg));
+            }
+            light_pack_rec(out, p.pos, p.shadows, p.color, p.intensity,
+                           p.range, p.kind, cos_o, cos_i, p.spot_dir, slot);
+        }
         kept += 1;
     }
     // The block is always the full permutation size — zero-filled past
@@ -1086,6 +1172,131 @@ fn cascade_fit(view: vec4<f64>[4], proj: vec4<f64>[4], toward: vec3<f64>,
         out.params[c * 4 + 3] = (1.0 / (far - near)) as f32;
     }
     return out;
+}
+
+// === Spot shadow fit (M2-T4, R-REN-6, ADR-12) =====================================
+//
+// spot_shadow_pack fits one perspective cone frustum per shadow-casting
+// spot light and packs the SHADOWS frame block's spot region: the vp +
+// params the depth pass renders each light's atlas tile with, and the
+// uv origin/edge the shader samples the tile with. ONE fit feeds BOTH
+// passes (cascade_fit's section's rule) — the pass that writes a tile
+// and the pass that samples it can never disagree. Point lights never
+// cast in v1 (ADR-12 defers the omni maps): they are not candidates.
+
+/// The spot-shadow slot count — mesh_pbr.slang's SPOT_SHADOW_SLOTS
+/// (the frame block's spot arrays' bound; the pack call's budget is
+/// clamped to it, and light_list_build caps the record's slot index at
+/// it). Keep the two in sync (test 143 pins the shader's value via the
+/// reflected block size).
+const SPOT_SHADOW_SLOTS: i64 = 4;
+
+/// The cone fit's near plane (world meters): casters closer than this
+/// to a spot light do not cast (v1: fixed — a fit-to-caster near plane
+/// would need the caster list, which the scene layer does not expose).
+const SPOT_NEAR: f64 = 0.05;
+
+// The fovy clamp (radians): 1 deg .. 178 deg. light_set admits outer_deg
+// up to 90 (a 180-deg projection degenerates); a zero-width cone would
+// collapse to a ray. Both ends stay finite and valid.
+const SPOT_FOVY_MIN: f64 = 0.0174532925;
+const SPOT_FOVY_MAX: f64 = 3.10669454;
+
+/// Fit the shadow-casting spots' cone frustums and pack the SHADOWS
+/// frame block's spot region. `vp`/`budget` MUST be the same pair the
+/// caller's light_list_build used (the slot order IS the light list's);
+/// `spot_budget` is the configurable casting-light budget (clamped to
+/// SPOT_SHADOW_SLOTS; overrun -> the lowest-priority candidates — later
+/// in light-list order — keep their light but render lit, and the count
+/// is returned + warned, the light-list over-budget warning's pattern);
+/// `map_size` the spot atlas's square edge, `tiles` the square tile
+/// grid (2 -> four tiles of (map_size/tiles)^2; map_size must divide by
+/// tiles); const_bias/slope_scale the shader's bias terms (world
+/// meters / tan-slope multiplier, cascade_fit's conventions).
+///
+/// Returns (slots, dropped): `slots` is exactly the frame block's
+/// 96-float spot region — spot_vp[4] (16 floats per slot, the
+/// mat4_f32 column order), spot_params[4] (the cascade quad's layout:
+/// [1/tile_edge, slope scale, const bias m, 1/(far - near)]),
+/// spot_tile[4] ([u0, v0, the tile's atlas-uv edge, 0]; edge 0 =
+/// inactive = lit) — splice it at float 132 of the 228-float SHADOWS
+/// frame block (the depth pass's per-slot ShadowFrame is the slot's
+/// vp + params pair). `dropped` counts the candidates that got no tile
+/// (budget overrun, degenerate range, invalid tile grid). A candidate
+/// whose slot is consumed but whose fit degenerated keeps its slot
+/// index with an inactive tile — light_list_build's slot assignment and
+/// this pack's never shift apart.
+/// Example:
+///     let slots, dropped = scene::spot_shadow_pack(vp, 8, 4, 1024, 2,
+///                                                   0.02, 0.05);
+fn spot_shadow_pack(vp: vec4<f64>[4], budget: i64, spot_budget: i64,
+                    map_size: i64, tiles: i64, const_bias: f64,
+                    slope_scale: f64) -> f32[>..], i64 {
+    var out: f32[>..] = [];
+    var i:   i64      = 0;
+    while i < 96 { out.push(0.0); i += 1; }
+    var sbud = spot_budget;
+    if sbud > SPOT_SHADOW_SLOTS { sbud = SPOT_SHADOW_SLOTS; }
+    if sbud < 0 { sbud = 0; }
+    let layout_ok = tiles >= 1 && map_size >= tiles && map_size % tiles == 0;
+    let picks, _ = light_picks(vp, budget);
+    let tile_edge = map_size / tiles;
+    let frac = (tile_edge as f64) / map_size;
+    var assigned: i64 = 0;
+    var dropped:  i64 = 0;
+    for pi in 0..picks.len {
+        let p = picks[pi];
+        if p.kind != LIGHT_SPOT || !p.shadows { continue; }
+        if assigned >= sbud { dropped += 1; continue; }
+        // The slot index IS the compact assignment order — the same
+        // order light_list_build packed the record's spot_dir.w with.
+        let k = assigned;
+        assigned += 1;
+        if !layout_ok || p.range <= SPOT_NEAR {
+            // No valid tile grid (or a range inside the near plane):
+            // the slot stays zeroed — inactive, the light renders lit.
+            dropped += 1;
+            continue;
+        }
+        // The cone frustum: eye at the light, looking along spot_dir;
+        // fovy = the FULL outer cone angle (mat::perspective is ZO —
+        // the sampler's convention); near SPOT_NEAR, far the range.
+        let dir = normalize(p.spot_dir);
+        let up = if abs(dir.y) < 0.99 { vec3<f64> { 0.0, 1.0, 0.0 } }
+                 else { vec3<f64> { 0.0, 0.0, 1.0 } };
+        let lv = look_at(p.pos, p.pos + dir, up);
+        let fovy = clamp(radians(2.0 * p.outer_deg),
+                         SPOT_FOVY_MIN, SPOT_FOVY_MAX);
+        let fvp = mul(perspective(fovy, 1.0, SPOT_NEAR, p.range), lv);
+        // Tile grid: slot k at column k % tiles, row k / tiles.
+        let col = k % tiles;
+        let row = k / tiles;
+        // vp: the region's spot_vp block (floats 0..64).
+        for r in 0..4 {
+            let c4 = fvp[r];
+            out[k * 16 + r * 4 + 0] = c4.x as f32;
+            out[k * 16 + r * 4 + 1] = c4.y as f32;
+            out[k * 16 + r * 4 + 2] = c4.z as f32;
+            out[k * 16 + r * 4 + 3] = c4.w as f32;
+        }
+        // params: the region's spot_params block (floats 64..80).
+        out[64 + k * 4 + 0] = (1.0 / tile_edge) as f32;
+        out[64 + k * 4 + 1] = slope_scale as f32;
+        out[64 + k * 4 + 2] = const_bias as f32;
+        out[64 + k * 4 + 3] = (1.0 / (p.range - SPOT_NEAR)) as f32;
+        // tile: the region's spot_tile block (floats 80..96).
+        out[80 + k * 4 + 0] = (col * frac) as f32;
+        out[80 + k * 4 + 1] = (row * frac) as f32;
+        out[80 + k * 4 + 2] = frac as f32;
+        out[80 + k * 4 + 3] = 0.0;
+    }
+    if dropped > 0 {
+        var msg: u8[>..] = [];
+        format(msg, "spot shadow budget (", sbud,
+               "): dropped ", dropped, " spot light(s)");
+        engine::log(msg, engine::LOG_WARN, "scene");
+    }
+    return out, dropped;
 }
 
 // === Asset table (R-ENT-4: assets by path + hash) =================================

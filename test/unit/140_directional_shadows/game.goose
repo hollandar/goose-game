@@ -470,37 +470,40 @@ fn main() {
     let lights = scene::light_list_build(vp, BUDGET);
     check("light block built", lights[0] == 1.0);
 
-    // The SHADOWS variant's frame block (M2-T3b's cascade layout): the
-    // standard 48 floats + shadow_vp[4] (64) + shadow_params[4] (16) +
-    // shadow_splits (4) = 132 floats / 528 bytes. This test is the
+    // The SHADOWS variant's frame block (M2-T4's layout): the standard
+    // 48 floats + shadow_vp[4] (64) + shadow_params[4] (16) +
+    // shadow_splits (4) + spot_vp[4] (64) + spot_params[4] (16) +
+    // spot_tile[4] (16) = 228 floats / 912 bytes. This test is the
     // single-cascade regression: cascade 0 carries shadow_fit's bytes,
     // the unused cascades keep identity/zero, and the splits sit at
-    // +inf — the shader always selects cascade 0 and never blends.
-    var frame132: f32[132] = [0.0; 132];
+    // +inf — the shader always selects cascade 0 and never blends. The
+    // M2-T4 spot region stays zero (no spot lights: every slot inactive
+    // = lit, the render is M2-T3b's exactly).
+    var frame228: f32[228] = [0.0; 228];
     var k:        i64      = 0;
-    while k < 16 { frame132[k] = vf[k]; frame132[k + 16] = pf[k]; k += 1; }
-    frame132[40] = 0.0; frame132[41] = 0.0; frame132[42] = 3.0; // cam_pos
+    while k < 16 { frame228[k] = vf[k]; frame228[k + 16] = pf[k]; k += 1; }
+    frame228[40] = 0.0; frame228[41] = 0.0; frame228[42] = 3.0; // cam_pos
     let svp = mat4_f32(sv.vp);
     k = 0;
-    while k < 16 { frame132[48 + k] = svp[k]; k += 1; }
+    while k < 16 { frame228[48 + k] = svp[k]; k += 1; }
     // Cascades 1-3: identity vp (never sampled — the splits exclude
     // them), zero params.
     let ident16: f32[16] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     k = 0;
     while k < 16 {
-        frame132[64 + k] = ident16[k];
-        frame132[80 + k] = ident16[k];
-        frame132[96 + k] = ident16[k];
+        frame228[64 + k] = ident16[k];
+        frame228[80 + k] = ident16[k];
+        frame228[96 + k] = ident16[k];
         k += 1;
     }
-    frame132[112] = sv.params[0];
-    frame132[113] = sv.params[1];
-    frame132[114] = sv.params[2];
-    frame132[115] = sv.params[3];
-    frame132[128] = 1e30;
-    frame132[129] = 1e30;
-    frame132[130] = 1e30;
-    frame132[131] = 0.15; // the blend fraction (unused: no blending)
+    frame228[112] = sv.params[0];
+    frame228[113] = sv.params[1];
+    frame228[114] = sv.params[2];
+    frame228[115] = sv.params[3];
+    frame228[128] = 1e30;
+    frame228[129] = 1e30;
+    frame228[130] = 1e30;
+    frame228[131] = 0.15; // the blend fraction (unused: no blending)
 
     // The shadow pass's frame block: cascade 0's bytes, standalone
     // (80 B — the ShadowFrame is per-cascade).
@@ -521,9 +524,11 @@ fn main() {
                               1.0, 1.0, 0.0, 0.0];
     // Texture/sampler lists in the variant's binding order: the five
     // base pairs stay on fallbacks (handle 0); the sun's map + nearest
-    // sampler ride the last pair (bindings 15/16).
-    var tex6:   u64[>..] = [0, 0, 0, 0, 0, map];
-    var samp6:  u64[>..] = [0, 0, 0, 0, 0, samp_shadow];
+    // sampler ride bindings 15/16; the M2-T4 spot atlas pair (17/18)
+    // stays on fallbacks (no spot lights — never sampled; the sampler
+    // slot would reuse samp_shadow's handle, the state is identical).
+    var tex7:   u64[>..] = [0, 0, 0, 0, 0, map, 0];
+    var samp7:  u64[>..] = [0, 0, 0, 0, 0, samp_shadow, samp_shadow];
     var none64: u64[>..] = [];
     var noneF:  f32[>..] = [];
 
@@ -571,12 +576,12 @@ fn main() {
     render::pipeline_new_frame(pipe);
     let w_ident: f32[16] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     check("plane draw", render::draw_mesh(sc, pipe, plane_mesh.handle,
-                  mat_white, frame132, tex6, samp6, w_ident, lights) == 0);
+                  mat_white, frame228, tex7, samp7, w_ident, lights) == 0);
     // The cube's world: translate (0.6, 0.6, 0.5), identity rotation.
     var w_cube: f32[16] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
                            0.6, 0.6, 0.5, 1];
     check("cube draw", render::draw_mesh(sc, pipe, cube_mesh.handle,
-                  mat_white, frame132, tex6, samp6, w_cube, lights) == 0);
+                  mat_white, frame228, tex7, samp7, w_cube, lights) == 0);
     render::end_pass(sc);
 
     render::readback_record(rb, sc, fidx as i32);

@@ -873,12 +873,13 @@ fn mesh_pipeline_lights_ibl(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 /// The 'pbr_lights_shadows' variant's binding spec (M2-T3a/b, R-REN-6):
 /// the same base as mesh_pbr_bindings() (material + frame uniform
 /// buffers, the five texture/sampler pairs), plus the light-list storage
-/// buffer (14) and the sun's shadow map + sampler (15/16) — but built
-/// from the SHADOWS variant's reflected tables, because the frame block
-/// grows the cascade data there: 528 bytes (shadow_vp[4] +
-/// shadow_params[4] + shadow_splits), not the 192 every other variant
-/// (and mesh_pbr_bindings()) carries. Flat (binding, kind, size) i64
-/// triples.
+/// buffer (14), the sun's shadow map + sampler (15/16) and the spot
+/// atlas tex/sampler (17/18, M2-T4/ADR-12) — but built from the SHADOWS
+/// variant's reflected tables, because the frame block grows the cascade
+/// + spot data there: 912 bytes (shadow_vp[4] + shadow_params[4] +
+/// shadow_splits + spot_vp[4] + spot_params[4] + spot_tile[4]), not the
+/// 192 every other variant (and mesh_pbr_bindings()) carries. Flat
+/// (binding, kind, size) i64 triples.
 fn mesh_pbr_lights_shadows_bindings() -> i64[>..] {
     var b: i64[>..] = [];
     b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_UNIFORMS_BINDING);
@@ -921,8 +922,11 @@ fn mesh_pbr_lights_shadows_bindings() -> i64[>..] {
     b.push(BIND_SAMPLER);
     b.push(0);
     // The light list (binding 14) + the sun's shadow map/sampler
-    // (15/16) — the unbound map slot samples the pipeline's white 1x1
-    // fallback (depth 1.0 = fully lit, the sane no-shadow identity).
+    // (15/16) + the spot atlas tex/sampler (17/18, M2-T4/ADR-12 — the
+    // engine pairs every texture binding with a sampler binding; the
+    // state matches 16's) — the unbound map slots sample the pipeline's
+    // white 1x1 fallback (depth 1.0 = fully lit, the sane no-shadow
+    // identity).
     b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_BINDING);
     b.push(BIND_STORAGE_BUFFER);
     b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_SIZE);
@@ -930,6 +934,12 @@ fn mesh_pbr_lights_shadows_bindings() -> i64[>..] {
     b.push(BIND_TEXTURE);
     b.push(0);
     b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_SHADOW_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_SPOT_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_SPOT_SAMP_BINDING);
     b.push(BIND_SAMPLER);
     b.push(0);
     return b;
@@ -940,11 +950,15 @@ fn mesh_pbr_lights_shadows_bindings() -> i64[>..] {
 /// The light list drives the direct term and the sun's cascaded shadow
 /// atlas (bindings 15/16, written by shadow_depth_pipeline's pass)
 /// darkens the directional lights carrying the shadow flag
-/// (pos_dir.w). The frame block grows the cascade data: draw_mesh's
-/// `frame` slice is this variant's reflected 528 bytes (132 floats) —
-/// the standard 48 + shadow_vp[4] + shadow_params[4] + shadow_splits,
-/// from the SAME scene::cascade_fit result the shadow pass renders with
-/// (per cascade). Handle 0 on failure: error set + logged.
+/// (pos_dir.w); M2-T4 (ADR-12) adds the spot lights' shared atlas
+/// (binding 17, scene::spot_shadow_pack) for the spots carrying the
+/// flag + a slot index (spot_dir.w). The frame block grows the cascade
+/// + spot data: draw_mesh's `frame` slice is this variant's reflected
+/// 912 bytes (228 floats) — the standard 48 + shadow_vp[4] +
+/// shadow_params[4] + shadow_splits + spot_vp[4] + spot_params[4] +
+/// spot_tile[4], from the SAME scene::cascade_fit / spot_shadow_pack
+/// results the shadow passes render with. Handle 0 on failure: error
+/// set + logged.
 /// Example:
 ///     var p = render::mesh_pipeline_lights_shadows(d, rp);
 fn mesh_pipeline_lights_shadows(d: VkDevice&, rp: RenderPass&) -> Pipeline {

@@ -859,6 +859,56 @@ Milestone overview:
 - **Test:** Golden: spot light casts cone shadow; budget exceeded →
   lowest-priority lights lose shadows + warning log; frame time
   within M2 budget on reference GPU.
+- **State (2026-12-15 — done, lavapipe host):** Spot & point shadows
+  (R-REN-6, ADR-12) — spots cast through tiles of a shared 2D D32 atlas
+  (one perspective cone-fit per light, written through the proven
+  per-tile `set_viewport_scissor` pinning); point shadows deferred to
+  v1.1 (R-REN-6 marks them optional; cube maps cost six passes/light —
+  ADR-12 decision 3). `scene.goose`: the cull/order walk is factored
+  into a shared `light_picks(vp, budget)` (the block records and the
+  shadow slots come from ONE walk, so they can never drift);
+  `light_pack_rec` grows a `shadow_slot` param — the compact slot index
+  rides the record's formerly-unused `spot_dir.w`, every shadow-free
+  light packs 0, so 120/130's pinned bytes are unchanged; new
+  `spot_shadow_pack(vp, budget, spot_budget, map_size, tiles,
+  const_bias, slope_scale)` fits each shadow-casting spot's cone
+  frustum (`look_at` + ZO `mat::perspective`, fovy = the full outer
+  angle clamped to [1°, 178°], near 0.05 m, far = range) and returns
+  the frame block's 96-float spot region + the dropped count (budget
+  overrun → the lowest-priority candidates keep their light but render
+  lit, and a WARN goes out via `engine::log` — the light-list
+  warning's exact pattern). The `SHADOWS` frame block grows 528 → 912 B
+  / 228 floats (base 48 + the 84-float cascade region + `spot_vp[4]`
+  @528 + `spot_params[4]` @784 + `spot_tile[4]` @848; every other
+  variant stays 192 B — the goldens' pinned layout). `mesh_pbr.slang`:
+  bindings 17/18 (`spot_tex` + `spot_samp` — the engine validates equal
+  texture/sampler binding counts, so the atlas carries its own sampler
+  rather than reusing 16), `SPOT_SHADOW_SLOTS = 4`, and
+  `shadow_visibility_spot(si, …)` — the cascade path's conventions
+  verbatim (ZO, no y flip, slope-scaled bias, 3×3 PCF, taps ×tile.z in
+  atlas uv, local uv clamped a texel inside the tile) plus an
+  inactive-slot (`tile.z == 0` → lit) and behind-the-near-plane (clip
+  w ≤ 0 → lit) guard; the punctual branch gates on `params.y > 1.5 &&
+  pos_dir.w > 0.5 && 0 ≤ si < SPOT_SHADOW_SLOTS`. No C changes (the
+  depth-only pass, atlas texture, viewport pinning and barrier are
+  reused as-is; the frame block's growth is reflection-driven). Tests:
+  140/141 repacked to the 228-float frame + 7-entry texture/sampler
+  lists (goldens byte-identical — no spot lights, every spot slot
+  inactive = lit); new `test/unit/142_spot_shadows` — a GPU golden: the
+  spot machinery on a punctual light (512² atlas, 2×2 tiles), 141's
+  analytic twin adapted with a penumbra class, the shadow sweeping
+  toward the camera (the light sits on the far −z side so the cube does
+  not occlude it); new `test/unit/143_spot_budget` — CPU-only: five
+  shadow spots + a shadow-flagged point light, budget 4 → the fifth
+  loses its slot (renders lit) and a WARN lands in the log file, the
+  pack's budget clamps to the hard cap, and the fitted cone vp is sane
+  (on-axis centered, past-range beyond far, behind-light clips). Suite
+  26/26, ctest 13/13, drift `--check` clean. Development note: 142's
+  first failing run was scene geometry, not rendering — the spot started
+  on the camera's side, so the cube's shadow fell behind it (occluded);
+  moving the light to the far −z side (141's trick) and rendering at
+  256² (the short, grazing-angle shadow needs the pixels to survive the
+  R = 3 margins) fixed it.
 
 #### M2-T5 · HDR post chain
 - **Deps:** M1-T7 · **Covers:** R-REN-7
@@ -1397,10 +1447,11 @@ Milestone overview:
 | ADR-02 | M0-T9 | SPIR-V version & Vulkan memory model |
 | ADR-03 | M1-T3 | cgltf shim vs Goose glTF port |
 | ADR-04 | M1-T5 | glTF node → draw strategy (bake vs per-node) |
-| ADR-05 | M2-T4 | Shadow atlas vs per-light targets |
+| ADR-05 | M1-T6 | Material data layout & the .mat sidecar schema |
 | ADR-06 | M4-T2 | JoltC vs custom Jolt C shim |
 | ADR-07 | M5-T2 | Generic per-type component stores vs side tables |
 | ADR-08 | M5-T10 | Game reload workflow feasibility |
 | ADR-09 | M6-T1 | cimgui vs hand-rolled ImGui shim |
 | ADR-10 | M6-T14 | Slang runtime hot-reload ship/no-ship |
 | ADR-11 | M6-T16 | Editor native exclusion mechanism verification |
+| ADR-12 | M2-T4 | Spot & point shadow strategy — spot = shared 2D atlas tiles (per-light targets / cube maps rejected); point shadows deferred to v1.1 |

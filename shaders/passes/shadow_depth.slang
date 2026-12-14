@@ -7,6 +7,11 @@
 // — the CPU pins each cascade's atlas tile with
 // eng_render_set_viewport_scissor between draw groups and draws each
 // group with that cascade's ShadowFrame bytes (scene::cascade_fit).
+// M2-T4 (ADR-12) reuses this pass unchanged for the spot atlas: the
+// same depth-only pass shape over a second D32 texture, one draw group
+// per spot light's tile with that light's cone-fit ShadowFrame
+// (scene::spot_shadow_pack) — the pass is projection-agnostic (the
+// ShadowFrame carries any vp; the spot's is a perspective cone fit).
 // No color attachment, no fragment output: the pipeline's depth test +
 // write (LESS, eng_render_pipeline_mesh's depth state keyed off the
 // pass's depth_format) does all the work.

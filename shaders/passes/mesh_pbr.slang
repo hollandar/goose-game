@@ -77,6 +77,7 @@
 //       12/13 env cube tex/sampler    (PBR_IBL variants — M1-T10)
 //       14    light list SSBO         (PBR_LIGHTS variants — M2-T1)
 //       15/16 shadow map tex/sampler  (SHADOWS variants — M2-T3a)
+//       17/18 spot shadow atlas tex/sampler (SHADOWS variants — M2-T4)
 //     Push constant: world matrix (64 B, both stages).
 //
 // Variants (build_shaders.py):
@@ -104,9 +105,21 @@
 //   pbr_lights_shadows pbr_lights + SHADOWS (M2-T3a/b, R-REN-6): the
 //                      sun's cascaded shadow atlas (bindings 15/16)
 //                      darkens the directional lights that carry the
-//                      shadow flag; the frame block grows
+//                      shadow flag, and (M2-T4, ADR-12) the spot
+//                      lights' atlas tiles (binding 17) do the same
+//                      for spots — the frame block grows
 //                      shadow_vp[4] + shadow_params[4] + shadow_splits
-//                      (528 bytes — the other variants keep 192).
+//                      + spot_vp[4] + spot_params[4] + spot_tile[4]
+//                      (912 bytes — the other variants keep 192).
+
+// M2-T4 (R-REN-6, ADR-12): the spot-shadow slot count — the frame
+// block's spot arrays and scene.goose's spot_shadow_pack agree on it
+// (the shader's guard is the array bound; the CPU never assigns a slot
+// past it). Overridable with -D like PBR_LIGHT_BUDGET, but the frame
+// block's reflected layout pins it per permutation.
+#ifndef SPOT_SHADOW_SLOTS
+#define SPOT_SHADOW_SLOTS 4
+#endif
 
 struct PbrUniforms {
     float4 base_color;  // linear albedo tint (glTF baseColorFactor)
@@ -145,6 +158,28 @@ struct FrameUniforms {
                                // cascade past that split is used),
                                // w: the blend band half-width as a
                                // fraction of the split distance
+    // M2-T4 (R-REN-6, ADR-12): the spot-light shadow slots, indexed by
+    // the light record's spot_dir.w slot index (0..SPOT_SHADOW_SLOTS-1;
+    // an unassigned slot stays zero — spot_tile.z == 0 — and samples as
+    // lit). scene.goose's spot_shadow_pack fills these from the same
+    // per-light cone fits the depth pass renders with, and the light
+    // block's spot_dir.w carries each spot's slot index (-1 = none).
+    float4x4 spot_vp[SPOT_SHADOW_SLOTS];     // world -> spot slot k's
+                                             // clip space (the cone
+                                             // frustum fit: perspective,
+                                             // ZO depth)
+    float4   spot_params[SPOT_SHADOW_SLOTS]; // per slot: x: texel size
+                                             // (1/tile_edge), y: slope
+                                             // scale, z: constant bias
+                                             // (world m), w: depth per
+                                             // world unit (1/(far -
+                                             // near) of the cone fit)
+    float4   spot_tile[SPOT_SHADOW_SLOTS];   // per slot: xy: the tile's
+                                             // atlas-uv origin, z: the
+                                             // tile's atlas-uv edge
+                                             // (1/tiles per axis), w
+                                             // unused; z == 0 = inactive
+                                             // (the light renders lit)
 #endif
 };
 
@@ -231,6 +266,15 @@ struct LightBlock {
 // identity.
 [[vk::binding(15, 0)]] Texture2D shadow_tex;
 [[vk::binding(16, 0)]] SamplerState shadow_samp;
+// M2-T4 (R-REN-6, ADR-12): the spot lights' shared atlas — one D32
+// tile per shadow-casting spot (the depth pass pins each tile's
+// viewport; spot_shadow_pack packs the uv origin/edge) + its sampler
+// (the engine pairs every texture binding with a sampler binding; the
+// state matches binding 16's — NEAREST + CLAMP, PCF taps offset
+// manually). Unbound slots -> the pipeline's 1x1 white fallback (depth
+// 1.0 = fully lit).
+[[vk::binding(17, 0)]] Texture2D spot_tex;
+[[vk::binding(18, 0)]] SamplerState spot_samp;
 #endif
 
 struct WorldPush {
@@ -398,6 +442,59 @@ float shadow_visibility(float3 p_world, float NoL) {
     }
     return vis;
 }
+
+// --- Spot-light shadow (M2-T4, R-REN-6, ADR-12) --------------------------------
+//
+// One spot light's cone shadow: its tile of the shared spot atlas
+// (spot_shadow_pack's per-slot cone fit — perspective, ZO — rendered
+// by the depth pass through the per-tile viewport). The conventions
+// are the cascade path's verbatim: ZO depth (d = ndc.z straight from
+// the clip w-divide), Vulkan's y-down framebuffer (no y flip in the
+// uv), slope-scaled bias, 3x3 PCF a texel apart, local uv clamped a
+// texel inside the tile so a tap never reaches a neighboring light's
+// tile. Guards, all -> lit (1.0): an inactive slot (budget overrun —
+// tile.z == 0), a fragment behind the light's near plane (clip w <= 0;
+// the guard also keeps the w-divide's NaN out of the comparisons,
+// which a NaN would slip past), and anything outside the cone
+// frustum's box or depth range.
+float shadow_visibility_spot(int si, float3 p_world, float NoL) {
+    float4 tile = frame.spot_tile[si];
+    if (tile.z <= 0.0) {
+        return 1.0; // no tile assigned for this slot — lit
+    }
+    float4x4 svp = frame.spot_vp[si];
+    float4 prm = frame.spot_params[si];
+    float4 sc = mul(svp, float4(p_world, 1.0));
+    if (sc.w <= 0.0) {
+        return 1.0; // behind the light (near-plane clip)
+    }
+    float3 ndc = sc.xyz / sc.w;
+    float d = ndc.z;
+    float2 lu = float2(ndc.x * 0.5 + 0.5, ndc.y * 0.5 + 0.5);
+    if (d > 1.0 || d < 0.0 || lu.x < 0.0 || lu.x > 1.0
+        || lu.y < 0.0 || lu.y > 1.0) {
+        return 1.0; // outside this spot's cone frustum — lit
+    }
+    // Same bias as the cascade path (world units -> map depth units
+    // via prm.w; the 0.04 NoL floor caps the grazing blow-up).
+    float tan_slope = sqrt(max(1.0 - NoL * NoL, 0.0)) / max(NoL, 0.04);
+    float bias = (prm.z + prm.y * tan_slope) * prm.w;
+    // 3x3 PCF, one tile texel apart: prm.x is 1/tile_edge (local), so
+    // a tap's atlas-uv step is texel * tile.z; the local uv is clamped
+    // a texel inside the tile edge.
+    float texel = prm.x;
+    float2 luc = clamp(lu, float2(texel), float2(1.0) - float2(texel));
+    float2 uv = tile.xy + luc * tile.z;
+    float vis = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float dmap = spot_tex.Sample(spot_samp,
+                                uv + float2(dx, dy) * texel * tile.z).r;
+            vis += step(d - bias, dmap);
+        }
+    }
+    return vis / 9.0;
+}
 #endif
 
 V2F vertMain(
@@ -493,9 +590,10 @@ float4 fragMain(V2F i) : SV_Target {
             L = normalize(ld.pos_dir.xyz);
 #ifdef SHADOWS
             // M2-T3a (R-REN-6): the shadow flag rides pos_dir.w (packed
-            // by scene.goose's light_pack_rec). Only directional lights
-            // cast — v1 is one sun, one fit-to-view map; punctual lights
-            // ignore the flag (no per-light shadow slots yet).
+            // by scene.goose's light_pack_rec). Directional lights cast
+            // through the cascaded atlas; spots cast through the spot
+            // atlas in the punctual branch below (M2-T4); point lights
+            // ignore the flag (ADR-12 defers omni maps).
             if (ld.pos_dir.w > 0.5) {
                 atten *= shadow_visibility(P, clamp(dot(N, L), 0.0, 1.0));
             }
@@ -523,6 +621,22 @@ float4 fragMain(V2F i) : SV_Target {
                                        : (cd >= co ? 1.0 : 0.0);
                 atten *= spot;
             }
+#ifdef SHADOWS
+            // M2-T4 (R-REN-6, ADR-12): spot shadows — the slot index
+            // rides spot_dir.w (the record's formerly-unused word;
+            // scene.goose packs it), the shadow flag rides pos_dir.w
+            // like the directional path. The kind gate is spot-only:
+            // point lights never cast in v1 (ADR-12 defers the omni
+            // maps). si out of range = unassigned (hard cap / budget
+            // overrun) -> the light renders lit; shadow_visibility_spot
+            // guards the inactive-slot case too.
+            int si = int(ld.spot_dir.w);
+            if (ld.params.y > 1.5 && ld.pos_dir.w > 0.5
+                && si >= 0 && si < SPOT_SHADOW_SLOTS) {
+                atten *= shadow_visibility_spot(si, P,
+                                 clamp(dot(N, L), 0.0, 1.0));
+            }
+#endif
         }
         float3 H = normalize(V + L);
         float NoL = clamp(dot(N, L), 0.0, 1.0);

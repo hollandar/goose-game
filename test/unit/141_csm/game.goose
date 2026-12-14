@@ -489,35 +489,38 @@ fn main() {
     let lights = scene::light_list_build(vp, BUDGET);
     check("light block built", lights[0] == 1.0);
 
-    // The SHADOWS variant's frame block (M2-T3b's cascade layout): the
-    // standard 48 floats + shadow_vp[4] (64) + shadow_params[4] (16) +
-    // shadow_splits (4) = 132 floats / 528 bytes, all from cv.
-    var frame132: f32[132] = [0.0; 132];
+    // The SHADOWS variant's frame block (M2-T4's layout): the standard
+    // 48 floats + shadow_vp[4] (64) + shadow_params[4] (16) +
+    // shadow_splits (4) + spot_vp[4] (64) + spot_params[4] (16) +
+    // spot_tile[4] (16) = 228 floats / 912 bytes; the cascade region is
+    // all from cv, the M2-T4 spot region stays zero (no spot lights:
+    // every slot inactive = lit, the render is M2-T3b's exactly).
+    var frame228: f32[228] = [0.0; 228];
     var k:        i64      = 0;
-    while k < 16 { frame132[k] = vf[k]; frame132[k + 16] = pf[k]; k += 1; }
-    frame132[40] = 0.0; frame132[41] = 1.6; frame132[42] = 4.5; // cam_pos
+    while k < 16 { frame228[k] = vf[k]; frame228[k + 16] = pf[k]; k += 1; }
+    frame228[40] = 0.0; frame228[41] = 1.6; frame228[42] = 4.5; // cam_pos
     var c: i64 = 0;
     while c < 4 {
         var r: i64 = 0;
         while r < 4 {
             let col4 = cv.vps[c * 4 + r];
             let o = 48 + c * 16 + r * 4;
-            frame132[o] = col4.x as f32;
-            frame132[o + 1] = col4.y as f32;
-            frame132[o + 2] = col4.z as f32;
-            frame132[o + 3] = col4.w as f32;
+            frame228[o] = col4.x as f32;
+            frame228[o + 1] = col4.y as f32;
+            frame228[o + 2] = col4.z as f32;
+            frame228[o + 3] = col4.w as f32;
             r += 1;
         }
-        frame132[112 + c * 4 + 0] = cv.params[c * 4 + 0];
-        frame132[112 + c * 4 + 1] = cv.params[c * 4 + 1];
-        frame132[112 + c * 4 + 2] = cv.params[c * 4 + 2];
-        frame132[112 + c * 4 + 3] = cv.params[c * 4 + 3];
+        frame228[112 + c * 4 + 0] = cv.params[c * 4 + 0];
+        frame228[112 + c * 4 + 1] = cv.params[c * 4 + 1];
+        frame228[112 + c * 4 + 2] = cv.params[c * 4 + 2];
+        frame228[112 + c * 4 + 3] = cv.params[c * 4 + 3];
         c += 1;
     }
-    frame132[128] = cv.splits[0];
-    frame132[129] = cv.splits[1];
-    frame132[130] = cv.splits[2];
-    frame132[131] = cv.splits[3];
+    frame228[128] = cv.splits[0];
+    frame228[129] = cv.splits[1];
+    frame228[130] = cv.splits[2];
+    frame228[131] = cv.splits[3];
 
     // The stub material block (16 B — the 2-UB contract's lower slot).
     var stub4: f32[4] = [0.0, 0.0, 0.0, 0.0];
@@ -528,9 +531,11 @@ fn main() {
                               1.0, 1.0, 0.0, 0.0];
     // Texture/sampler lists in the variant's binding order: the five
     // base pairs stay on fallbacks (handle 0); the sun's atlas + nearest
-    // sampler ride the last pair (bindings 15/16).
-    var tex6:   u64[>..] = [0, 0, 0, 0, 0, map];
-    var samp6:  u64[>..] = [0, 0, 0, 0, 0, samp_shadow];
+    // sampler ride bindings 15/16; the M2-T4 spot atlas pair (17/18)
+    // stays on fallbacks (no spot lights — never sampled; the sampler
+    // slot would reuse samp_shadow's handle, the state is identical).
+    var tex7:   u64[>..] = [0, 0, 0, 0, 0, map, 0];
+    var samp7:  u64[>..] = [0, 0, 0, 0, 0, samp_shadow, samp_shadow];
     var none64: u64[>..] = [];
     var noneF:  f32[>..] = [];
 
@@ -602,12 +607,12 @@ fn main() {
     render::pipeline_new_frame(pipe);
     let w_ident: f32[16] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     check("ground draw", render::draw_mesh(sc, pipe, ground_mesh.handle,
-                  mat_white, frame132, tex6, samp6, w_ident, lights) == 0);
+                  mat_white, frame228, tex7, samp7, w_ident, lights) == 0);
     // The cube's world: translate (0, 0.5, -1.5), identity rotation.
     var w_cube: f32[16] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
                            0.0, 0.5, -1.5, 1];
     check("cube draw", render::draw_mesh(sc, pipe, cube_mesh.handle,
-                  mat_white, frame132, tex6, samp6, w_cube, lights) == 0);
+                  mat_white, frame228, tex7, samp7, w_cube, lights) == 0);
     render::end_pass(sc);
 
     render::readback_record(rb, sc, fidx as i32);

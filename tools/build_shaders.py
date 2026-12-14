@@ -153,9 +153,10 @@ PASSES = [
             },
             "pbr_lights_shadows": {
                 # M2-T3a (R-REN-6): the light list + the sun's shadow map
-                # (PBR_LIGHTS, binding 14 + SHADOWS, bindings 15/16). The
-                # frame block grows shadow_vp + shadow_params (272 bytes;
-                # every other variant keeps 192).
+                # (PBR_LIGHTS, binding 14 + SHADOWS, bindings 15/16);
+                # M2-T3b grows the cascade data, M2-T4 (ADR-12) the spot
+                # atlas (bindings 17/18) — the frame block is 912 bytes
+                # (every other variant keeps 192).
                 "stages": {"vertex": "vertMain", "fragment": "fragMain"},
                 "defines": ["PBR_LIGHTS", "SHADOWS"],
             },
