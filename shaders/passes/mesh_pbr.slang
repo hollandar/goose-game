@@ -37,6 +37,14 @@
 // single-light result when the list carries exactly that one light
 // (test/unit/120_lights pins the equivalence).
 //
+// M2-T2 (R-REN-5) adds the combined 'pbr_lights_ibl' variant: both
+// defines compose — the light list replaces the frame block's single
+// directional light (PBR_LIGHTS) and the split-sum IBL terms add onto
+// the direct-lighting result (PBR_IBL). M2-T1's attenuation curve
+// (inverse-square x the smooth range window q^2, spot smoothstep cone)
+// is the shipping curve; test/unit/130_light_types pins the per-light-
+// type goldens and the energy law (2x distance ≈ 1/4 intensity).
+//
 // Conventions:
 //   * All shading math is LINEAR. The swapchain format decides whether
 //     sRGB encoding happens on store (sRGB-correct output, R-REN-3);
@@ -50,8 +58,8 @@
 //       2/3   albedo  tex/sampler     4/5  metal-rough tex/sampler
 //       6/7   normal  tex/sampler     8/9  occlusion tex/sampler
 //       10/11 emissive tex/sampler
-//       12/13 env cube tex/sampler    (PBR_IBL variant only — M1-T10)
-//       14    light list SSBO         (PBR_LIGHTS variant only — M2-T1)
+//       12/13 env cube tex/sampler    (PBR_IBL variants — M1-T10)
+//       14    light list SSBO         (PBR_LIGHTS variants — M2-T1)
 //     Push constant: world matrix (64 B, both stages).
 //
 // Variants (build_shaders.py):
@@ -71,8 +79,11 @@
 //                      (per-permutation, overridable with -D); the
 //                      builder orders directional lights first, so a
 //                      budget overrun drops punctual lights before the
-//                      sun. PBR_LIGHTS + PBR_IBL together is not a
-//                      variant yet (M2-T2 combines them).
+//                      sun.
+//   pbr_lights_ibl     pbr_lights + PBR_IBL (M2-T2, R-REN-5): the light
+//                      list drives the direct term and the prefiltered
+//                      cube adds the ambient/split-sum terms on top
+//                      (bindings 12/13 + 14, normals on).
 
 struct PbrUniforms {
     float4 base_color;  // linear albedo tint (glTF baseColorFactor)

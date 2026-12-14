@@ -472,6 +472,10 @@ let MESH_PBR_LIGHTS_VERTEX_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_lights.vertex.spv");
 let MESH_PBR_LIGHTS_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_lights.fragment.spv");
+let MESH_PBR_LIGHTS_IBL_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_lights_ibl.vertex.spv");
+let MESH_PBR_LIGHTS_IBL_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_lights_ibl.fragment.spv");
 
 // Skybox pass SPIR-V (shaders/passes/skybox.slang, M1-T9): the
 // background pass — full-screen triangle, depth test + write off.
@@ -696,6 +700,20 @@ fn mesh_pbr_lights_bindings() -> i64[>..] {
     return b;
 }
 
+/// The 'pbr_lights_ibl' variant's binding spec (M2-T2): the IBL spec
+/// (mesh_pbr_bindings() + the env cube/sampler pair 12/13) plus the
+/// light-list storage buffer (14) — ascending binding order, one
+/// storage buffer. draw_mesh's `lights` slice carries the block and the
+/// tex/samp lists grow by the cube pair (100_ibl's shape). Flat
+/// (binding, kind, size) i64 triples.
+fn mesh_pbr_lights_ibl_bindings() -> i64[>..] {
+    var b = mesh_pbr_ibl_bindings();
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_LIGHT_LIST_BINDING);
+    b.push(BIND_STORAGE_BUFFER);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_LIGHT_LIST_SIZE);
+    return b;
+}
+
 /// Create the mesh PBR pipeline (mesh_pbr pass). `no_normal` picks the
 /// 'pbr_no_normal' variant (flat +Z, no tangent frame); `ibl` picks
 /// 'pbr_ibl' (default + the M1-T10 IBL bindings 12/13); false/false =
@@ -753,9 +771,9 @@ fn mesh_pipeline(d: VkDevice&, rp: RenderPass&, no_normal: bool,
 /// (budget = the PBR_LIGHT_BUDGET permutation constant). The frame and
 /// material blocks are unchanged; draw_mesh's `lights` slice carries
 /// the block (scene.goose's light_list_build output,
-/// MESH_PBR_PBR_LIGHTS_LIGHT_LIST_SIZE/4 floats). PBR_LIGHTS + PBR_IBL
-/// is not a variant yet (M2-T2 combines them) — this is the lights-
-/// only permutation, normals on.
+/// MESH_PBR_PBR_LIGHTS_LIGHT_LIST_SIZE/4 floats). The IBL combination
+/// is mesh_pipeline_lights_ibl (M2-T2) — this is the lights-only
+/// permutation, normals on.
 /// Example:
 ///     var p = render::mesh_pipeline_lights(d, rp);
 fn mesh_pipeline_lights(d: VkDevice&, rp: RenderPass&) -> Pipeline {
@@ -766,6 +784,36 @@ fn mesh_pipeline_lights(d: VkDevice&, rp: RenderPass&) -> Pipeline {
         MESH_PBR_LIGHTS_VERTEX_SPV, MESH_PBR_LIGHTS_FRAGMENT_SPV,
         render_bindings::MESH_PBR_PBR_LIGHTS_VERTEX_ENTRY,
         render_bindings::MESH_PBR_PBR_LIGHTS_FRAGMENT_ENTRY,
+        b, // (binding, kind, size) i64 triples; C reads len / 3
+        render_bindings::MESH_PBR_DEFAULT_WORLD_PUSH_SIZE,
+        1, // engine mesh vertex input
+        render_bindings::MESH_PBR_DEFAULT_NORMAL_TEX_BINDING);
+    if p.handle == 0 {
+        p.error = last_error();
+        log("mesh pipeline creation failed", p.error);
+    }
+    return p;
+}
+
+/// Create the mesh PBR pipeline combining the per-view light list with
+/// IBL (M2-T2, R-REN-5): the 'pbr_lights_ibl' variant — PBR_LIGHTS +
+/// PBR_IBL, normals on. The light list drives the direct term (binding
+/// 14 storage buffer, scene.goose's light_list_build output) and the
+/// split-sum IBL terms add on top (bindings 12/13, the prefiltered
+/// env cube + sampler). draw_mesh takes the same `lights` slice as
+/// mesh_pipeline_lights; the tex/samp lists carry the cube pair after
+/// the five 2D slots (100_ibl's shape). Handle 0 on failure: error set
+/// + logged.
+/// Example:
+///     var p = render::mesh_pipeline_lights_ibl(d, rp);
+fn mesh_pipeline_lights_ibl(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var b = mesh_pbr_lights_ibl_bindings();
+    p.handle = eng_render_pipeline_mesh(
+        d.handle, rp.handle,
+        MESH_PBR_LIGHTS_IBL_VERTEX_SPV, MESH_PBR_LIGHTS_IBL_FRAGMENT_SPV,
+        render_bindings::MESH_PBR_PBR_LIGHTS_IBL_VERTEX_ENTRY,
+        render_bindings::MESH_PBR_PBR_LIGHTS_IBL_FRAGMENT_ENTRY,
         b, // (binding, kind, size) i64 triples; C reads len / 3
         render_bindings::MESH_PBR_DEFAULT_WORLD_PUSH_SIZE,
         1, // engine mesh vertex input

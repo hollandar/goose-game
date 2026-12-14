@@ -708,6 +708,33 @@ Milestone overview:
 - **Test:** Golden images per light type against reference; energy
   sanity: point light at 2× distance ≈ 1/4 intensity (readback
   luminance ratio within tolerance).
+- **State (2026-12-14 — done, lavapipe host):** Point & spot lighting
+  in PBR (R-REN-5). M2-T1's shader curve is the shipping curve —
+  inverse-square × the smooth range window q², spot smoothstep cone
+  (hard-edge fallback when inner ≤ outer), per-light color × intensity
+  — now pinned per light type instead of only equivalence-checked.
+  New `mesh_pbr` variant `pbr_lights_ibl` (`PBR_LIGHTS` + `PBR_IBL`):
+  the light list drives the direct term (binding 14) and the split-sum
+  IBL terms add on top (env cube 12/13, normals on) — 14 SPIR-V
+  modules; `render.goose` grew the `MESH_PBR_LIGHTS_IBL_*` embeds,
+  `mesh_pbr_lights_ibl_bindings()` and `mesh_pipeline_lights_ibl()`.
+  The default/ibl permutations are untouched, so the existing goldens
+  stay byte-identical (drift `--check` clean). Tests:
+  `test/unit/130_light_types` — six 128² golden frames over one white
+  quad, each against the CPU twin (ray-plane + the same GGX/
+  attenuation model; 120's tolerances, max ≤ 6 / mean ≤ 1.5): a
+  directional tilted −0.7 rad about X (NoL ≈ 0.76 — a −Z mixup blacks
+  the quad), the native test_pbr_lights point setup, a 12/30° spot
+  whose quad spans the smoothstep edge (center fully lit, corners near
+  zero), and the M2-T2 combination — point light + uniform (128) env
+  cube, where every prefiltered mip and the coarsest irradiance mip
+  sample the same constant, making the split-sum twin analytic
+  (Lagarde/Filament fit × C + C × albedo × (1 − metallic)); dropping
+  either half would differ by ~0.27/0.51 linear, far past tolerance.
+  Energy law: the same point light (range 20, window ≈ 1) at d = 1.5
+  vs 3.0 — the center pixel's format-decoded linear luminance ratio is
+  asserted ≈ 4 within [3.8, 4.2] (inverse-square + 8-bit quantization).
+  SKIPs without a device. Suite 22/22, ctest 13/13.
 
 #### M2-T3 · Directional shadows (CSM)
 - **Deps:** M2-T2 · **Covers:** R-REN-6

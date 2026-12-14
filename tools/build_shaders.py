@@ -143,6 +143,14 @@ PASSES = [
                 "stages": {"vertex": "vertMain", "fragment": "fragMain"},
                 "defines": ["PBR_LIGHTS"],
             },
+            "pbr_lights_ibl": {
+                # M2-T2 (R-REN-5): the combined permutation — the light
+                # list drives the direct term (PBR_LIGHTS, binding 14)
+                # and the split-sum IBL terms add on top (PBR_IBL,
+                # bindings 12/13). Same budget constant as pbr_lights.
+                "stages": {"vertex": "vertMain", "fragment": "fragMain"},
+                "defines": ["PBR_LIGHTS", "PBR_IBL"],
+            },
         },
     },
     {
