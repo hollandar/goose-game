@@ -96,11 +96,16 @@ fn f32x16_to_mat4(a: const f32[:]) -> vec4<f64>[4] {
 
 // --- the scene's geometry ------------------------------------------------------
 
-const FOV:      f64 = 1.1344640137963142; // 65 degrees
-const NEAR:     f64 = 0.1;
-const FAR:      f64 = 15.0;
-const MAP_SIZE: i64 = 1024;
-const BUDGET:   i64 = 8;
+const FOV:  f64 = 1.1344640137963142; // 65 degrees
+const NEAR: f64 = 0.1;
+const FAR:  f64 = 15.0;
+// M2-T3b: the shadow map is the 2x2 cascade atlas (ATLAS_SIZE^2);
+// MAP_SIZE is one cascade's tile edge. This test renders a SINGLE
+// cascade (shadow_fit, splits at +inf) into tile 0 — the atlas layout
+// is the shader's, the fit is T3a's.
+const MAP_SIZE:   i64 = 1024;
+const ATLAS_SIZE: i64 = 2048;
+const BUDGET:     i64 = 8;
 // The cube: base [0.1, 1.1]^2 on the plane, top at z=1. (Functions,
 // not consts — Goose consts want literals.)
 fn cube_min() -> vec3<f64> { vec3<f64> { 0.1, 0.1, 0.0 } }
@@ -408,14 +413,17 @@ fn main() {
     var pipe = render::mesh_pipeline_lights_shadows(d, rp);
     check("shadows pipeline", pipe.handle != 0);
 
-    // The shadow pass: depth-only rp + D32 map + framebuffer over the
-    // map's view (the texture outlives the framebuffer).
+    // The shadow pass: depth-only rp + the 2x2 cascade atlas + a
+    // framebuffer over the atlas's view (the texture outlives the
+    // framebuffer). This test's single cascade rides tile 0.
     var rp_d = render::render_pass_create_depth(d, 126);
     check("depth render pass", rp_d.handle != 0);
-    let map = render::texture_create_depth(d, MAP_SIZE as i32, MAP_SIZE as i32);
+    let map = render::texture_create_depth(d, ATLAS_SIZE as i32,
+                                           ATLAS_SIZE as i32);
     check("depth map texture", map != 0);
     var fb_d = render::framebuffer_create_depth(d, rp_d, map,
-                                                MAP_SIZE as i32, MAP_SIZE as i32);
+                                                ATLAS_SIZE as i32,
+                                                ATLAS_SIZE as i32);
     check("depth framebuffer", fb_d.handle != 0);
     var pipe_d = render::shadow_depth_pipeline(d, rp_d);
     check("shadow depth pipeline", pipe_d.handle != 0);
@@ -462,21 +470,40 @@ fn main() {
     let lights = scene::light_list_build(vp, BUDGET);
     check("light block built", lights[0] == 1.0);
 
-    // The SHADOWS variant's frame block: the standard 48 floats +
-    // shadow_vp (16) + shadow_params (4) = 68 floats / 272 bytes.
-    var frame68: f32[68] = [0.0; 68];
-    var k:       i64     = 0;
-    while k < 16 { frame68[k] = vf[k]; frame68[k + 16] = pf[k]; k += 1; }
-    frame68[40] = 0.0; frame68[41] = 0.0; frame68[42] = 3.0; // cam_pos
+    // The SHADOWS variant's frame block (M2-T3b's cascade layout): the
+    // standard 48 floats + shadow_vp[4] (64) + shadow_params[4] (16) +
+    // shadow_splits (4) = 132 floats / 528 bytes. This test is the
+    // single-cascade regression: cascade 0 carries shadow_fit's bytes,
+    // the unused cascades keep identity/zero, and the splits sit at
+    // +inf — the shader always selects cascade 0 and never blends.
+    var frame132: f32[132] = [0.0; 132];
+    var k:        i64      = 0;
+    while k < 16 { frame132[k] = vf[k]; frame132[k + 16] = pf[k]; k += 1; }
+    frame132[40] = 0.0; frame132[41] = 0.0; frame132[42] = 3.0; // cam_pos
     let svp = mat4_f32(sv.vp);
     k = 0;
-    while k < 16 { frame68[48 + k] = svp[k]; k += 1; }
-    frame68[64] = sv.params[0];
-    frame68[65] = sv.params[1];
-    frame68[66] = sv.params[2];
-    frame68[67] = sv.params[3];
+    while k < 16 { frame132[48 + k] = svp[k]; k += 1; }
+    // Cascades 1-3: identity vp (never sampled — the splits exclude
+    // them), zero params.
+    let ident16: f32[16] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    k = 0;
+    while k < 16 {
+        frame132[64 + k] = ident16[k];
+        frame132[80 + k] = ident16[k];
+        frame132[96 + k] = ident16[k];
+        k += 1;
+    }
+    frame132[112] = sv.params[0];
+    frame132[113] = sv.params[1];
+    frame132[114] = sv.params[2];
+    frame132[115] = sv.params[3];
+    frame132[128] = 1e30;
+    frame132[129] = 1e30;
+    frame132[130] = 1e30;
+    frame132[131] = 0.15; // the blend fraction (unused: no blending)
 
-    // The shadow pass's frame block: the same bytes, standalone (80 B).
+    // The shadow pass's frame block: cascade 0's bytes, standalone
+    // (80 B — the ShadowFrame is per-cascade).
     var sframe: f32[20] = [0.0; 20];
     k = 0;
     while k < 16 { sframe[k] = svp[k]; k += 1; }
@@ -507,8 +534,14 @@ fn main() {
 
     // The depth-only pass: every MeshRenderer with flags bit0, drawn
     // with the entity's world transform (the scene gates the loop).
+    // One render pass for the whole atlas: begin_pass clears it all
+    // (loadOp CLEAR ignores the scissor), then the viewport/scissor
+    // pin cascade 0's tile before the draws.
     render::begin_pass(sc, rp_d, fb_d, 0, 0,
-                       MAP_SIZE as u32, MAP_SIZE as u32, 0.0, 0.0, 0.0, 1.0);
+                       ATLAS_SIZE as u32, ATLAS_SIZE as u32,
+                       0.0, 0.0, 0.0, 1.0);
+    check("tile viewport", render::set_viewport_scissor(sc, 0, 0,
+                          MAP_SIZE as u32, MAP_SIZE as u32) == 0);
     render::pipeline_new_frame(pipe_d);
     var ncasters: i64 = 0;
     var e:        u32 = 0;
@@ -538,12 +571,12 @@ fn main() {
     render::pipeline_new_frame(pipe);
     let w_ident: f32[16] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     check("plane draw", render::draw_mesh(sc, pipe, plane_mesh.handle,
-                  mat_white, frame68, tex6, samp6, w_ident, lights) == 0);
+                  mat_white, frame132, tex6, samp6, w_ident, lights) == 0);
     // The cube's world: translate (0.6, 0.6, 0.5), identity rotation.
     var w_cube: f32[16] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
                            0.6, 0.6, 0.5, 1];
     check("cube draw", render::draw_mesh(sc, pipe, cube_mesh.handle,
-                  mat_white, frame68, tex6, samp6, w_cube, lights) == 0);
+                  mat_white, frame132, tex6, samp6, w_cube, lights) == 0);
     render::end_pass(sc);
 
     render::readback_record(rb, sc, fidx as i32);

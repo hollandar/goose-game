@@ -1,11 +1,15 @@
-// shadow_depth.slang — the depth-only shadow pass (M2-T3a, R-REN-6).
+// shadow_depth.slang — the depth-only shadow pass (M2-T3a/b, R-REN-6).
 //
-// Renders the shadow casters into the sun's fit-to-view ortho depth map
-// (a D32_SFLOAT texture behind a depth-only render pass —
+// Renders the shadow casters into the sun's cascaded fit-to-view ortho
+// atlas (a D32_SFLOAT texture behind a depth-only render pass —
 // eng_render_render_pass_create_depth / framebuffer_create_depth /
-// texture_create_depth). No color attachment, no fragment output: the
-// pipeline's depth test + write (LESS, eng_render_pipeline_mesh's depth
-// state keyed off the pass's depth_format) does all the work.
+// texture_create_depth). M2-T3b: one render pass renders every cascade
+// — the CPU pins each cascade's atlas tile with
+// eng_render_set_viewport_scissor between draw groups and draws each
+// group with that cascade's ShadowFrame bytes (scene::cascade_fit).
+// No color attachment, no fragment output: the pipeline's depth test +
+// write (LESS, eng_render_pipeline_mesh's depth state keyed off the
+// pass's depth_format) does all the work.
 //
 // Why it rides the MESH draw path (eng_render_pipeline_mesh /
 // eng_render_draw_mesh) instead of a new one: the vertex input, the
@@ -13,9 +17,10 @@
 // all the mesh path's, and ADR-06's two-uniform-buffer contract
 // (material lower binding, frame higher) is satisfied by a stub material
 // block here — the depth pass has no material. The frame block is this
-// pass's own ShadowFrame (shadow_vp + the same shadow_params the PBR
-// SHADOWS variants sample with — the CPU fills both from one
-// shadow_fit result, so the two can never disagree).
+// pass's own ShadowFrame (shadow_vp + shadow_params — the same per-
+// cascade bytes the PBR SHADOWS variants sample with; the CPU fills
+// both from one scene::cascade_fit result, so the two can never
+// disagree).
 //
 // NDC conventions (pinned by triangle.slang's header, shared with the
 // PBR SHADOWS sampling): the ortho projection is ZO — depth in [0, 1]

@@ -812,6 +812,43 @@ Milestone overview:
   shadow-pass loop over cascades.
 - **Test:** Cascade switch at distance doesn't double-darken
   (luminance continuity probe); goldens updated; validation clean.
+- **State (2026-12-14 — done, lavapipe host):** Cascaded shadow maps
+  (R-REN-6) — 4 geometric cascades in one 2048² atlas (2×2 tiles of
+  1024², cascade k at tile (k%2, k/2)), one render pass + one CLEAR,
+  the per-tile viewport pinned mid-pass. `scene.goose`:
+  `cascade_fit(view, proj, toward, n, map_size, const_bias,
+  slope_scale)` — geometric splits z_i = near·(far/near)^(i/n) between
+  the camera planes, each slab grown by the blend-band half-width on
+  both sides before a per-cascade `sun_ortho_fit` (unused splits stay
+  1e30); `CascadeView { vps[16]; params[16]; splits[4]; count }`,
+  `CASCADE_BLEND_FRAC = 0.15`. C side: `eng_render_set_viewport_scissor`
+  (vkCmdSetViewport+Scissor between draws — the atlas tiles all live in
+  the one depth-only pass); `draw_mesh` already takes its frame block
+  per draw, so per-cascade `ShadowFrame`s needed no C change. The
+  `SHADOWS` frame block grows to 132 floats / 528 B: base 48 unchanged
+  + `shadow_vp[4]` @192 (stride 64) + `shadow_params[4]` @448 (stride
+  16) + `shadow_splits` [z1,z2,z3,blend] @512 (every other variant
+  stays 192 B — the goldens' pinned layout). `mesh_pbr.slang`:
+  `shadow_visibility_cascade(c, …)` samples cascade c's tile (local uv
+  clamped a texel inside the tile edge so a PCF tap never reaches a
+  neighbor's tile, taps ×0.5 in atlas uv), select is by view-space
+  depth `eye_z = -mul(view, p).z`, and each split's band **lerps** the
+  two cascades meeting there (never multiplies — no double-darkening);
+  out-of-box / behind-far fragments are lit. Tests: `140` repacked to
+  the atlas / 132-float layout as the single-cascade regression (golden
+  "OK directional shadows v1" unchanged); new `test/unit/141_csm` —
+  4 cascades, the same analytic CPU twin plus the cascade probes: the
+  shadow crosses z3 (both cascades exercised), every deep-shadow band
+  pixel dark (no bright seam), and the band's mean luminance is
+  continuous across z3 (|below − above| small — a hard hand-off or a
+  double-darkened seam lands here). Development note: 141's first
+  failing run traced to the test's own ground quad — its vertices were
+  not in perimeter order, so the [0,1,2, 0,2,3] fan overlapped in the
+  near wedge and left the far wedge {z < −|x|} as a rasterization
+  hole (a magenta-fragMain discrimination run isolated it: the wedge
+  was clear color, the cube drew fine); ordering the vertices
+  perimeter-wise fixed it. Suite 24/24, ctest 13/13, drift `--check`
+  clean.
 
 #### M2-T4 · Spot & point shadows (budgeted)
 - **Deps:** M2-T3b · **Covers:** R-REN-6

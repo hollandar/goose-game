@@ -542,6 +542,7 @@ extern fn eng_render_draw_sky(swapchain: u64, pipeline: u64, frame: const f32[:]
 extern fn eng_render_framebuffer_create(device: u64, render_pass: u64, swapchain: u64, image_index: i32, width: i32, height: i32) -> u64 = "eng_render_framebuffer_create";
 extern fn eng_render_framebuffer_destroy(framebuffer: u64) = "eng_render_framebuffer_destroy";
 extern fn eng_render_begin_pass(swapchain: u64, render_pass: u64, framebuffer: u64, x: i32, y: i32, width: u32, height: u32, clear_r: f32, clear_g: f32, clear_b: f32, clear_a: f32) -> i32 = "eng_render_begin_pass";
+extern fn eng_render_set_viewport_scissor(swapchain: u64, x: i32, y: i32, width: u32, height: u32) -> i32 = "eng_render_set_viewport_scissor";
 extern fn eng_render_bind_pipeline(swapchain: u64, pipeline: u64) -> i32 = "eng_render_bind_pipeline";
 extern fn eng_render_bind_uniform(swapchain: u64, pipeline: u64, data: const f32[:]) -> i64 = "eng_render_bind_uniform";
 extern fn eng_render_draw(swapchain: u64, vertex_count: i32) -> i32 = "eng_render_draw";
@@ -869,14 +870,15 @@ fn mesh_pipeline_lights_ibl(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     return p;
 }
 
-/// The 'pbr_lights_shadows' variant's binding spec (M2-T3a, R-REN-6):
+/// The 'pbr_lights_shadows' variant's binding spec (M2-T3a/b, R-REN-6):
 /// the same base as mesh_pbr_bindings() (material + frame uniform
 /// buffers, the five texture/sampler pairs), plus the light-list storage
 /// buffer (14) and the sun's shadow map + sampler (15/16) — but built
 /// from the SHADOWS variant's reflected tables, because the frame block
-/// grows shadow_vp + shadow_params there: 272 bytes, not the 192 every
-/// other variant (and mesh_pbr_bindings()) carries. Flat (binding, kind,
-/// size) i64 triples.
+/// grows the cascade data there: 528 bytes (shadow_vp[4] +
+/// shadow_params[4] + shadow_splits), not the 192 every other variant
+/// (and mesh_pbr_bindings()) carries. Flat (binding, kind, size) i64
+/// triples.
 fn mesh_pbr_lights_shadows_bindings() -> i64[>..] {
     var b: i64[>..] = [];
     b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_UNIFORMS_BINDING);
@@ -933,16 +935,16 @@ fn mesh_pbr_lights_shadows_bindings() -> i64[>..] {
     return b;
 }
 
-/// Create the mesh PBR pipeline with directional shadows (M2-T3a,
+/// Create the mesh PBR pipeline with directional shadows (M2-T3a/b,
 /// R-REN-6): the 'pbr_lights_shadows' variant — PBR_LIGHTS + SHADOWS.
-/// The light list drives the direct term and the sun's shadow map
-/// (bindings 15/16, written by shadow_depth_pipeline's pass) darkens
-/// the directional lights carrying the shadow flag (pos_dir.w). The
-/// frame block grows shadow_vp + shadow_params: draw_mesh's `frame`
-/// slice is this variant's reflected 272 bytes (68 floats) — the
-/// standard 48 + the shadow_vp mat4 + the params quad, from the SAME
-/// scene::shadow_fit result the shadow pass renders with. Handle 0 on
-/// failure: error set + logged.
+/// The light list drives the direct term and the sun's cascaded shadow
+/// atlas (bindings 15/16, written by shadow_depth_pipeline's pass)
+/// darkens the directional lights carrying the shadow flag
+/// (pos_dir.w). The frame block grows the cascade data: draw_mesh's
+/// `frame` slice is this variant's reflected 528 bytes (132 floats) —
+/// the standard 48 + shadow_vp[4] + shadow_params[4] + shadow_splits,
+/// from the SAME scene::cascade_fit result the shadow pass renders with
+/// (per cascade). Handle 0 on failure: error set + logged.
 /// Example:
 ///     var p = render::mesh_pipeline_lights_shadows(d, rp);
 fn mesh_pipeline_lights_shadows(d: VkDevice&, rp: RenderPass&) -> Pipeline {
@@ -965,18 +967,22 @@ fn mesh_pipeline_lights_shadows(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     return p;
 }
 
-// === Directional shadow map (M2-T3a, R-REN-6) ====================================
+// === Directional shadow map (M2-T3a/b, R-REN-6) ===================================
 //
 // The depth-only pass that renders the shadow casters (the entities
-// whose MeshRenderer.flags bit0 is set) into the sun's fit-to-view
-// ortho depth map, which the pbr_lights_shadows variant samples. The
-// three resources: a color-less render pass (render_pass_create_depth,
-// above), a D32_SFLOAT texture (texture_create_depth, below) and a
-// framebuffer over the texture's view (framebuffer_create_depth,
-// above). The pass itself rides the mesh draw path — shadow_depth
-// pipelines are created with eng_render_pipeline_mesh's shape (stub
-// material UB + ShadowFrame block, engine vertex input, world push),
-// drawn with draw_mesh's empty texture/sampler/light lists.
+// whose MeshRenderer.flags bit0 is set) into the sun's cascaded
+// fit-to-view ortho atlas, which the pbr_lights_shadows variant
+// samples. The three resources: a color-less render pass
+// (render_pass_create_depth, above), a D32_SFLOAT texture
+// (texture_create_depth, below) and a framebuffer over the texture's
+// view (framebuffer_create_depth, above). The pass itself rides the
+// mesh draw path — shadow_depth pipelines are created with
+// eng_render_pipeline_mesh's shape (stub material UB + ShadowFrame
+// block, engine vertex input, world push), drawn with draw_mesh's
+// empty texture/sampler/light lists. M2-T3b: one render pass, one
+// clear, and one draw group per cascade tile — set_viewport_scissor
+// pins the tile between groups, each group draws with that cascade's
+// ShadowFrame bytes (scene::cascade_fit's per-cascade vp/params).
 
 /// The shadow_depth pass's binding spec: the two uniform buffers
 /// (ADR-06's contract — the stub material block, unused, + the pass's
@@ -999,8 +1005,10 @@ fn shadow_depth_bindings() -> i64[>..] {
 /// (render_pass_create_depth). Draws through draw_mesh with: an empty
 /// texture/sampler/light list, a 16-byte stub material slice, the
 /// ShadowFrame block (20 floats — shadow_vp mat4 + shadow_params quad,
-/// the same bytes mesh_pipeline_lights_shadows's frame block carries
-/// from one scene::shadow_fit), and the per-node world matrix.
+/// the SAME bytes mesh_pipeline_lights_shadows's frame block carries
+/// for that cascade from one scene::cascade_fit — one ShadowFrame per
+/// cascade draw, the per-tile viewport/scissor via
+/// set_viewport_scissor), and the per-node world matrix.
 /// normal_binding is -1 (the spec has no texture bindings). Handle 0 on
 /// failure: error set + logged.
 /// Example:
@@ -1062,9 +1070,9 @@ fn pipeline_new_frame(p: Pipeline&) {
 ///             (MESH_PBR_DEFAULT_FRAME_UNIFORMS_SIZE/4: view, proj,
 ///             light_dir, light_color, cam_pos, fog — std140, vec3s
 ///             padded to 16) for every variant except
-///             pbr_lights_shadows, whose frame block grows
-///             shadow_vp + shadow_params (68 floats, 272 bytes —
-///             M2-T3a).
+///             pbr_lights_shadows, whose frame block grows the cascade
+///             data (132 floats, 528 bytes — shadow_vp[4] +
+///             shadow_params[4] + shadow_splits; M2-T3a/b).
 ///   textures: one handle per texture binding, in mesh_pbr_bindings()'
 ///             order (mesh_pbr_ibl_bindings() appends the env cube);
 ///             0 = the pipeline's fallback (identity under glTF
@@ -1246,6 +1254,19 @@ fn begin_pass(sc: Swapchain&, rp: RenderPass&, fb: Framebuffer&,
     return eng_render_begin_pass(sc.handle, rp.handle, fb.handle,
                                  x, y, width, height,
                                  clear_r, clear_g, clear_b, clear_a);
+}
+
+/// M2-T3b (R-REN-6): re-pin the dynamic viewport + scissor to one
+/// rectangle of the current framebuffer — the shadow atlas's cascade
+/// tiles switch between draw groups inside one render pass (begin_pass
+/// pins the full extent; this overrides per tile). 0 = ok, ERR_BAD_ARG
+/// otherwise (error set; not logged — callers check the code).
+/// Example:
+///     render::set_viewport_scissor(sc, 1024, 0, 1024, 1024);
+fn set_viewport_scissor(sc: Swapchain&, x: i32, y: i32, width: u32,
+                        height: u32) -> i32 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_set_viewport_scissor(sc.handle, x, y, width, height);
 }
 
 /// Bind a pipeline (and its descriptor set, when it has one).

@@ -392,6 +392,12 @@ int32_t eng_render_begin_pass(uint64_t swapchain, uint64_t render_pass,
     (void)clear_a;
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
 }
+int32_t eng_render_set_viewport_scissor(uint64_t swapchain, int32_t x,
+                                        int32_t y, uint32_t width,
+                                        uint32_t height) {
+    (void)swapchain; (void)x; (void)y; (void)width; (void)height;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
 int32_t eng_render_bind_pipeline(uint64_t swapchain, uint64_t pipeline) {
     (void)swapchain; (void)pipeline;
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
@@ -3365,6 +3371,42 @@ int32_t eng_render_begin_pass(uint64_t swapchain, uint64_t render_pass,
     bi.pClearValues = clears;
     vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
 
+    VkViewport viewport;
+    viewport.x = (float)x;
+    viewport.y = (float)y;
+    viewport.width = (float)width;
+    viewport.height = (float)height;
+    viewport.minDepth = 0.0f;
+    viewport.maxDepth = 1.0f;
+    vkCmdSetViewport(cb, 0, 1, &viewport);
+    VkRect2D scissor;
+    scissor.offset.x = x;
+    scissor.offset.y = y;
+    scissor.extent.width = width;
+    scissor.extent.height = height;
+    vkCmdSetScissor(cb, 0, 1, &scissor);
+    return ENG_OK;
+}
+
+// M2-T3b (R-REN-6): the cascade tiles of the shadow atlas. One render
+// pass renders all cascades (one clear covers the whole attachment —
+// loadOp CLEAR ignores the scissor, so per-tile clears in separate
+// passes would wipe each other); between the draw groups this re-pins
+// the dynamic viewport + scissor to one tile. Both are dynamic state in
+// every pipeline here, so recording is all it takes.
+int32_t eng_render_set_viewport_scissor(uint64_t swapchain, int32_t x,
+                                        int32_t y, uint32_t width,
+                                        uint32_t height) {
+    const char* why = NULL;
+    VkCommandBuffer cb = eng_render_frame_cb(swapchain, &why);
+    if (!cb) {
+        eng__set_last_error(why);
+        return ENG_ERR_BAD_ARG;
+    }
+    if (width == 0 || height == 0) {
+        eng__set_last_error("viewport/scissor extent must be positive");
+        return ENG_ERR_BAD_ARG;
+    }
     VkViewport viewport;
     viewport.x = (float)x;
     viewport.y = (float)y;

@@ -55,7 +55,8 @@ import std;
 import vec;    // vec3/vec4 (bare, like geometry/camera)
 import mat;    // mul (bare)
 import quat;   // compose, angle_axis (bare)
-import math;   // cos/radians (spot cone cosines, M2-T1)
+import math;   // cos/radians (spot cone cosines, M2-T1), pow (cascade
+// splits, M2-T3b)
 import binary; // scene file reads/writes — namespaced: binary::reader etc.
 import engine; // log facade for load diagnostics (assets' pattern)
 import geometry; // Frustum + sphere overlap (the light-list cull, M2-T1)
@@ -831,15 +832,15 @@ fn light_list_build(vp: vec4<f64>[4], budget: i64) -> f32[>..] {
     return out;
 }
 
-// === Directional shadow fit (M2-T3a, R-REN-6) =====================================
+// === Directional shadow fit (M2-T3a, R-REN-6; cascaded in M2-T3b) =================
 //
 // shadow_fit builds the sun's ortho projection from the camera's view
-// frustum (v1's single cascade — M2-T3b's CSM splits this into 2-4) and
-// the sampling params the shader's SHADOWS variants consume. The two
-// frame blocks (shadow_depth's ShadowFrame and mesh_pbr's SHADOWS
-// FrameUniforms) carry the SAME vp/params bytes from one fit, so the
-// pass that writes the map and the pass that samples it can never
-// disagree.
+// frustum (the single-cascade fit) and the sampling params the shader's
+// SHADOWS variants consume; cascade_fit (below) splits the frustum into
+// 2-4 cascades and fits one ortho per slab. The frame blocks
+// (shadow_depth's ShadowFrame and mesh_pbr's SHADOWS FrameUniforms)
+// carry the SAME vp/params bytes from one fit, so the pass that writes
+// the map and the pass that samples it can never disagree.
 
 /// The sun's shadow projection + sampling params: `vp` is the ortho
 /// view-projection (world -> shadow-map clip, ZO depth like every other
@@ -857,55 +858,35 @@ struct ShadowView {
     params: f32[4] = [0.0, 0.0, 0.0, 0.0],
 }
 
-/// Fit the sun's ortho frustum to the camera's view frustum: the eight
-/// NDC corners (ZO: z 0 near, 1 far) inverse-project through `vp` to
-/// world, the extents bound them in the sun's basis (look_at along -
-/// `toward`, up world +Z unless the sun looks straight down it), and
-/// the box is squared for square texels (the PCF kernel offsets texels
-/// isotropically) with a 5%-of-side + 0.05 m margin on every axis.
-///
-/// `toward` is the direction TOWARD the sun (the light record's pos_dir;
-/// normalized here — a zero vector is rejected); `map_size` is the
-/// shadow map's square edge; const_bias/slope_scale are the shader's
-/// bias terms (world meters / tan-slope multiplier). The result's depth
-/// range is [near, far] along the sun direction, so
-/// params.w = 1/(far - near) converts world-unit biases to map-depth
-/// units in the shader.
-/// Example:
-///     let sv = scene::shadow_fit(vp, toward, 2048, 0.02, 2.0);
-fn shadow_fit(vp: vec4<f64>[4], toward: vec3<f64>, map_size: i64,
-              const_bias: f64, slope_scale: f64) -> ShadowView {
-    var out = ShadowView { .. };
-    let tl = length(toward);
-    if tl < 1e-12 || map_size < 1 { return out; }
-    let tw = toward / tl;                        // toward the sun
+// The sun's ortho fit shared by shadow_fit (one cascade over the whole
+// frustum) and cascade_fit (one per slab): bound `pts` in the sun's
+// basis (look_at along -`tw`, up world +Z unless the sun looks straight
+// down it — the same guard camera::view has), square the x/y box for
+// square texels (the PCF kernel offsets texels isotropically) with a
+// 5%-of-side + 0.05 m margin on every axis, and shift the eye back
+// along the look line so the z range lands on the view's negative-z
+// convention. Returns (vp, near, far): the ortho's depth range is
+// [near, far] along the sun direction, so 1/(far - near) converts
+// world-unit biases to map-depth units in the shader.
+fn sun_ortho_fit(pts: const vec3<f64>[:], tw: vec3<f64>)
+        -> vec4<f64>[4], f64, f64 {
     let f = vec3<f64> { -tw.x, -tw.y, -tw.z };   // the sun's look dir
-    // Basis up: world +Z unless the sun looks nearly straight down it
-    // (look_at's degenerate case — the same guard camera::view has).
     let up0 = if f.z > -0.99 && f.z < 0.99 {
         vec3<f64> { 0.0, 0.0, 1.0 }
     } else {
         vec3<f64> { 0.0, 1.0, 0.0 }
     };
-    // The frustum's world center: the average of the eight corners.
-    let inv = inverse(vp);
+    // The point set's center: the average of the corners.
     var cx = 0.0;
     var cy = 0.0;
     var cz = 0.0;
-    for zi in 0..2 {
-        for yi in 0..2 {
-            for xi in 0..2 {
-                let ndc = vec3<f64> { xi * 2.0 - 1.0,
-                                      yi * 2.0 - 1.0,
-                                      zi };
-                let c = transform_point(inv, ndc);
-                cx += c.x;
-                cy += c.y;
-                cz += c.z;
-            }
-        }
+    for i in 0..pts.len {
+        cx += pts[i].x;
+        cy += pts[i].y;
+        cz += pts[i].z;
     }
-    let center = vec3<f64> { cx / 8.0, cy / 8.0, cz / 8.0 };
+    let n = pts.len as f64;
+    let center = vec3<f64> { cx / n, cy / n, cz / n };
     // Pass 1 — the sun-basis extents. The x/y extents are independent
     // of where along the look line the eye sits (the basis vectors are
     // perpendicular to f), so a unit-distance eye suffices; z comes
@@ -918,21 +899,14 @@ fn shadow_fit(vp: vec4<f64>[4], toward: vec3<f64>, map_size: i64,
     var y_max = -1e30;
     var z_min = 1e30;
     var z_max = -1e30;
-    for zi in 0..2 {
-        for yi in 0..2 {
-            for xi in 0..2 {
-                let ndc = vec3<f64> { xi * 2.0 - 1.0,
-                                      yi * 2.0 - 1.0,
-                                      zi };
-                let p = transform_point(lv0, transform_point(inv, ndc));
-                if p.x < x_min { x_min = p.x; }
-                if p.x > x_max { x_max = p.x; }
-                if p.y < y_min { y_min = p.y; }
-                if p.y > y_max { y_max = p.y; }
-                if p.z < z_min { z_min = p.z; }
-                if p.z > z_max { z_max = p.z; }
-            }
-        }
+    for i in 0..pts.len {
+        let p = transform_point(lv0, pts[i]);
+        if p.x < x_min { x_min = p.x; }
+        if p.x > x_max { x_max = p.x; }
+        if p.y < y_min { y_min = p.y; }
+        if p.y > y_max { y_max = p.y; }
+        if p.z < z_min { z_min = p.z; }
+        if p.z > z_max { z_max = p.z; }
     }
     // Square the x/y box (square texels), margin on every axis.
     var side = if x_max - x_min > y_max - y_min { x_max - x_min }
@@ -951,9 +925,166 @@ fn shadow_fit(vp: vec4<f64>[4], toward: vec3<f64>, map_size: i64,
     let near = margin;
     let far = (z_max - z_min) + margin;
     let light_view = look_at(eye1, eye1 + f, up0);
-    out.vp = mul(ortho(ox, ox + side, oy, oy + side, near, far), light_view);
+    return mul(ortho(ox, ox + side, oy, oy + side, near, far), light_view),
+           near, far;
+}
+
+/// Fit the sun's ortho frustum to the camera's view frustum: the eight
+/// NDC corners (ZO: z 0 near, 1 far) inverse-project through `vp` to
+/// world and bound sun_ortho_fit. Degenerate fits (zero toward,
+/// map_size < 1) return the zero-value struct.
+///
+/// `toward` is the direction TOWARD the sun (the light record's pos_dir;
+/// normalized here — a zero vector is rejected); `map_size` is the
+/// shadow map's square edge; const_bias/slope_scale are the shader's
+/// bias terms (world meters / tan-slope multiplier).
+/// Example:
+///     let sv = scene::shadow_fit(vp, toward, 2048, 0.02, 2.0);
+fn shadow_fit(vp: vec4<f64>[4], toward: vec3<f64>, map_size: i64,
+              const_bias: f64, slope_scale: f64) -> ShadowView {
+    var out = ShadowView { .. };
+    let tl = length(toward);
+    if tl < 1e-12 || map_size < 1 { return out; }
+    let tw = toward / tl;                        // toward the sun
+    let inv = inverse(vp);
+    var pts: vec3<f64>[>..] = [];
+    for zi in 0..2 {
+        for yi in 0..2 {
+            for xi in 0..2 {
+                let ndc = vec3<f64> { xi * 2.0 - 1.0,
+                                      yi * 2.0 - 1.0,
+                                      zi };
+                pts.push(transform_point(inv, ndc));
+            }
+        }
+    }
+    let svp, near, far = sun_ortho_fit(pts, tw);
+    out.vp = svp;
     out.params = [(1.0 / map_size) as f32, slope_scale as f32,
                   const_bias as f32, (1.0 / (far - near)) as f32];
+    return out;
+}
+
+// === Cascaded shadow fit (M2-T3b, R-REN-6) ========================================
+//
+// cascade_fit splits the camera frustum into 2-4 slabs along the view
+// axis (geometric splits between near and far) and fits one sun ortho
+// per slab — the cascades of the shadow atlas. The shader selects a
+// cascade per fragment by its view-space depth and lerps across a blend
+// band at each split (never multiplies — no double-darkening), so each
+// slab's fit is grown by the band half-width on both sides: every
+// fragment a blend can reach is inside at least one cascade's box.
+
+/// The cascade fit: `vps` is 4 cascades' ortho view-projections
+/// (vec4[4] columns each, the mat4_f32/std140 flat order — cascade k's
+/// columns at [k*4 .. k*4+3]); `params` is 4 shadow_params quads (the
+/// same layout shadow_fit's: texel, slope scale, const bias m, depth
+/// per world unit — per cascade, because each ortho's near/far differ);
+/// `splits` is (z1, z2, z3, blend fraction): the interior split
+/// distances in view-space depth (positive, along the camera's forward
+/// axis) — unused slots (n < 4 cascades) are +inf, so the shader never
+/// selects them — and the blend band half-width as a FRACTION of the
+/// split distance (band = [z - f*z, z + f*z]); `count` is the number of
+/// valid cascades (0 = degenerate input, nothing fitted).
+struct CascadeView {
+    vps: vec4<f64>[16] = [
+        vec4<f64> { 1.0, 0.0, 0.0, 0.0 }, vec4<f64> { 0.0, 1.0, 0.0, 0.0 },
+        vec4<f64> { 0.0, 0.0, 1.0, 0.0 }, vec4<f64> { 0.0, 0.0, 0.0, 1.0 },
+        vec4<f64> { 1.0, 0.0, 0.0, 0.0 }, vec4<f64> { 0.0, 1.0, 0.0, 0.0 },
+        vec4<f64> { 0.0, 0.0, 1.0, 0.0 }, vec4<f64> { 0.0, 0.0, 0.0, 1.0 },
+        vec4<f64> { 1.0, 0.0, 0.0, 0.0 }, vec4<f64> { 0.0, 1.0, 0.0, 0.0 },
+        vec4<f64> { 0.0, 0.0, 1.0, 0.0 }, vec4<f64> { 0.0, 0.0, 0.0, 1.0 },
+        vec4<f64> { 1.0, 0.0, 0.0, 0.0 }, vec4<f64> { 0.0, 1.0, 0.0, 0.0 },
+        vec4<f64> { 0.0, 0.0, 1.0, 0.0 }, vec4<f64> { 0.0, 0.0, 0.0, 1.0 },
+    ],
+    params: f32[16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                       0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    splits: f32[4] = [1e30, 1e30, 1e30, 0.15],
+    count:  i64    = 0,
+}
+
+// The blend band half-width as a fraction of the split distance
+// (documented here, pinned by test 141): wide enough to smooth the
+// cascade switch across the PCF penumbra, narrow enough that bands of
+// neighboring splits never collide for sane near/far ratios.
+const CASCADE_BLEND_FRAC: f64 = 0.15;
+
+/// Fit 2-4 sun cascades to the camera frustum: `view`/`proj` are the
+/// camera's matrices (mul(proj, view) is the view-projection — the same
+/// pair the frame block carries), `toward` the direction TOWARD the sun,
+/// `n` the cascade count (1-4; 1 degenerates to shadow_fit's single
+/// fit), `map_size` each atlas tile's square edge, const_bias/slope_scale
+/// the shader's bias terms. Splits are geometric between the camera's
+/// near and far planes (z_i = near * (far/near)^(i/n)); each slab grows
+/// by the blend band half-width on both sides before the fit. Invalid
+/// input (n out of range, zero toward, map_size < 1, degenerate
+/// projection) returns the zero-value struct (count 0).
+/// Example:
+///     let cv = scene::cascade_fit(view, proj, toward, 4, 1024, 0.03, 0.06);
+fn cascade_fit(view: vec4<f64>[4], proj: vec4<f64>[4], toward: vec3<f64>,
+               n: i64, map_size: i64, const_bias: f64,
+               slope_scale: f64) -> CascadeView {
+    var out = CascadeView { .. };
+    if n < 1 || n > 4 { return out; }
+    let tl = length(toward);
+    if tl < 1e-12 || map_size < 1 { return out; }
+    out.count = n;
+    let tw = toward / tl;                        // toward the sun
+    let vp = mul(proj, view);
+    let inv = inverse(vp);
+    // The camera's near/far: the view-space depths of the NDC z = 0/1
+    // planes (the view looks down -Z, so depth = -view.z).
+    let p_near = transform_point(inv, vec3<f64> { 0.0, 0.0, 0.0 });
+    let p_far = transform_point(inv, vec3<f64> { 0.0, 0.0, 1.0 });
+    let cam_near = -mul(view, vec4<f64> { p_near.x, p_near.y, p_near.z,
+                                           1.0 }).z;
+    let cam_far = -mul(view, vec4<f64> { p_far.x, p_far.y, p_far.z,
+                                         1.0 }).z;
+    if cam_near <= 0.0 || cam_far <= cam_near { return out; }
+    // Geometric splits; unused slots stay +inf (the shader never
+    // selects a cascade past `count`).
+    let ratio = pow(cam_far / cam_near, 1.0 / n);
+    for i in 0..3 { out.splits[i] = 1e30; }
+    for i in 1..n {
+        out.splits[i - 1] = (cam_near * pow(ratio, i)) as f32;
+    }
+    out.splits[3] = CASCADE_BLEND_FRAC as f32;
+    // One fit per slab. The slab grows by the blend band half-width on
+    // both sides (a fragment in a band samples both neighboring
+    // cascades, so both boxes must cover it); the end cascades clamp to
+    // the camera planes.
+    for c in 0..n {
+        let z_lo = if c == 0 { cam_near }
+                   else { out.splits[c - 1] * (1.0 - CASCADE_BLEND_FRAC) };
+        let z_hi = if c == n - 1 { cam_far }
+                   else { out.splits[c] * (1.0 + CASCADE_BLEND_FRAC) };
+        var pts: vec3<f64>[>..] = [];
+        for zi in 0..2 {
+            let z_slab = if zi == 0 { z_lo } else { z_hi };
+            // Depth is affine along a world line, and the NDC z = 0/1
+            // inverse-projections sit on the near/far planes, so the
+            // point at view depth z on the frustum edge ray is the
+            // lerp at t = (z - near) / (far - near).
+            let t = (z_slab - cam_near) / (cam_far - cam_near);
+            for yi in 0..2 {
+                for xi in 0..2 {
+                    let sx = xi * 2.0 - 1.0;
+                    let sy = yi * 2.0 - 1.0;
+                    let o = transform_point(inv, vec3<f64> { sx, sy, 0.0 });
+                    let d = transform_point(inv, vec3<f64> { sx, sy, 1.0 });
+                    pts.push(o + (d - o) * t);
+                }
+            }
+        }
+        let svp, near, far = sun_ortho_fit(pts, tw);
+        for r in 0..4 {
+            out.vps[c * 4 + r] = svp[r];
+        }
+        out.params[c * 4 + 0] = (1.0 / map_size) as f32;
+        out.params[c * 4 + 1] = slope_scale as f32;
+        out.params[c * 4 + 2] = const_bias as f32;
+        out.params[c * 4 + 3] = (1.0 / (far - near)) as f32;
+    }
     return out;
 }
 

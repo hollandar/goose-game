@@ -46,15 +46,20 @@
 // type goldens and the energy law (2x distance ≈ 1/4 intensity).
 //
 // M2-T3a (R-REN-6) adds the 'pbr_lights_shadows' variant: SHADOWS
-// composes with PBR_LIGHTS — the frame block grows shadow_vp +
-// shadow_params and the sun's shadow map (a depth-only pass into a
-// D32_SFLOAT texture, shaders/passes/shadow_depth.slang) rides
-// bindings 15/16. Directional lights whose record carries the shadow
-// flag (pos_dir.w, packed by scene.goose's light_pack_rec) multiply
-// their contribution by a PCF'd visibility term. The frame block and
-// binding set are UNCHANGED for every other variant, so all existing
-// goldens are untouched (the default variant's 192-byte frame block
-// is pinned by every golden test).
+// composes with PBR_LIGHTS — the frame block grows the shadow data and
+// the sun's shadow map (a depth-only pass into a D32_SFLOAT texture,
+// shaders/passes/shadow_depth.slang) rides bindings 15/16.
+// Directional lights whose record carries the shadow flag (pos_dir.w,
+// packed by scene.goose's light_pack_rec) multiply their contribution
+// by a PCF'd visibility term. M2-T3b cascades the map: the frame block
+// carries 2-4 fit-to-view orthos (shadow_vp[4]) + per-cascade params +
+// the split distances, and the atlas is a 2x2 grid of square tiles
+// (default 4 x 1024^2 = the 2048^2 budget) — a fragment selects its
+// cascade by view-space depth and lerps across each split's blend band
+// (never multiplies — no double-darkening). The frame block and binding
+// set are UNCHANGED for every other variant, so all existing goldens
+// are untouched (the default variant's 192-byte frame block is pinned
+// by every golden test).
 //
 // Conventions:
 //   * All shading math is LINEAR. The swapchain format decides whether
@@ -96,11 +101,12 @@
 //                      list drives the direct term and the prefiltered
 //                      cube adds the ambient/split-sum terms on top
 //                      (bindings 12/13 + 14, normals on).
-//   pbr_lights_shadows pbr_lights + SHADOWS (M2-T3a, R-REN-6): the sun's
-//                      shadow map (bindings 15/16) darkens the
-//                      directional lights that carry the shadow flag;
-//                      the frame block grows shadow_vp + shadow_params
-//                      (272 bytes — the other variants keep 192).
+//   pbr_lights_shadows pbr_lights + SHADOWS (M2-T3a/b, R-REN-6): the
+//                      sun's cascaded shadow atlas (bindings 15/16)
+//                      darkens the directional lights that carry the
+//                      shadow flag; the frame block grows
+//                      shadow_vp[4] + shadow_params[4] + shadow_splits
+//                      (528 bytes — the other variants keep 192).
 
 struct PbrUniforms {
     float4 base_color;  // linear albedo tint (glTF baseColorFactor)
@@ -119,14 +125,26 @@ struct FrameUniforms {
     float4   fog;       // rgb = fog color (linear), w = density (1/m);
                         // density 0 = fog off (R-SKY-4 distance fog, v1)
 #ifdef SHADOWS
-    // M2-T3a (R-REN-6): the sun's shadow projection + sampling params,
-    // SHADOWS variants only — every other variant's frame block stays
-    // 192 bytes (the goldens' pinned layout), this one is 272.
-    float4x4 shadow_vp;     // world -> shadow-map clip space (the sun's
-                            // fit-to-view ortho projection)
-    float4   shadow_params; // x: texel size (1/map_size), y: slope scale,
-                            // z: constant bias (world m), w: depth per
-                            // world unit (1/(ortho_far - ortho_near))
+    // M2-T3a/b (R-REN-6): the sun's cascaded shadow data, SHADOWS
+    // variants only — every other variant's frame block stays 192
+    // bytes (the goldens' pinned layout), this one is 528. scene.goose's
+    // cascade_fit fills all of it from ONE fit result (the depth pass's
+    // ShadowFrame carries the same per-cascade bytes).
+    float4x4 shadow_vp[4];     // world -> cascade k's atlas-tile clip
+                               // space (per-cascade fit-to-view ortho;
+                               // unused cascades keep the identity)
+    float4   shadow_params[4]; // per cascade: x: texel size
+                               // (1/tile_edge), y: slope scale,
+                               // z: constant bias (world m), w: depth
+                               // per world unit (1/(ortho_far -
+                               // ortho_near) — per cascade: each
+                               // ortho's depth range differs)
+    float4   shadow_splits;    // x/y/z: the interior split distances in
+                               // view-space depth (positive, along the
+                               // camera's forward axis; +inf when no
+                               // cascade past that split is used),
+                               // w: the blend band half-width as a
+                               // fraction of the split distance
 #endif
 };
 
@@ -201,13 +219,16 @@ struct LightBlock {
 [[vk::binding(14, 0)]] StructuredBuffer<LightBlock> light_list;
 #endif
 #ifdef SHADOWS
-// M2-T3a (R-REN-6): the sun's shadow map + its sampler. Declared only in
-// the SHADOWS variants — every other variant's binding set (and every
-// golden) is untouched. The map is a D32_SFLOAT depth texture written by
-// the depth-only pass (shadow_depth.slang); the sampler is NEAREST +
-// CLAMP_TO_EDGE (PCF taps offset it manually — linear would smear the
-// depth edges). An unbound slot samples the pipeline's 1x1 white-texture
-// fallback (depth 1.0 = fully lit): the sane no-shadow identity.
+// M2-T3a/b (R-REN-6): the sun's cascaded shadow atlas + its sampler.
+// Declared only in the SHADOWS variants — every other variant's binding
+// set (and every golden) is untouched. The atlas is a D32_SFLOAT depth
+// texture written by the depth-only pass (shadow_depth.slang, one
+// cascade per 2x2 tile); the sampler is NEAREST + CLAMP_TO_EDGE (PCF
+// taps offset it manually — linear would smear the depth edges; the
+// shader clamps taps a texel inside each tile so they never reach a
+// neighboring cascade). An unbound slot samples the pipeline's 1x1
+// white-texture fallback (depth 1.0 = fully lit): the sane no-shadow
+// identity.
 [[vk::binding(15, 0)]] Texture2D shadow_tex;
 [[vk::binding(16, 0)]] SamplerState shadow_samp;
 #endif
@@ -268,26 +289,35 @@ float3 normalToWorld(float3x3 w, float3 n) {
 }
 
 #ifdef SHADOWS
-// --- Directional shadow map (M2-T3a, R-REN-6) ----------------------------------
+// --- Cascaded directional shadow map (M2-T3a/b, R-REN-6) ------------------------
 //
-// The sun's fit-to-view ortho depth map (shadow_depth.slang). Visibility
-// for one fragment: project to the map, compare depths with a slope-
-// scaled bias, average a 3x3 PCF kernel.
+// The sun's cascaded fit-to-view ortho atlas (shadow_depth.slang
+// renders one cascade per tile; scene.goose's cascade_fit fills the
+// frame block). Visibility for one fragment: pick the cascade by view-
+// space depth, project to that cascade's tile, compare depths with a
+// slope-scaled bias, average a 3x3 PCF kernel — then lerp across each
+// split's blend band toward the neighboring cascade (a lerp, never a
+// multiply: two occluded cascades must not double-darken).
 //
 // NDC conventions (pinned by triangle.slang's header): the ortho
-// projection is ZO — ndc.z in [0, 1] straight from the clip w-divide —
+// projections are ZO — ndc.z in [0, 1] straight from the clip w-divide —
 // and Vulkan's framebuffer y points DOWN (ndc.y = -1 is row 0), so the
 // shadow uv needs NO y flip: v = ndc.y*0.5 + 0.5 lands on the same texel
-// row the depth pass rasterized into.
-float shadow_visibility(float3 p_world, float NoL) {
-    float4 sc = mul(frame.shadow_vp, float4(p_world, 1.0));
+// row the depth pass rasterized into. The atlas is a 2x2 grid of square
+// tiles (cascade k at column k%2, row k/2): the tile's local uv is
+// ndc*0.5 + 0.5, the atlas uv is local*0.5 + tile offset — the same
+// offset the depth pass's per-tile viewport writes with.
+float shadow_visibility_cascade(int c, float3 p_world, float NoL) {
+    float4x4 svp = frame.shadow_vp[c];
+    float4 prm = frame.shadow_params[c];
+    float4 sc = mul(svp, float4(p_world, 1.0));
     float3 ndc = sc.xyz / sc.w;
-    float2 uv = float2(ndc.x * 0.5 + 0.5, ndc.y * 0.5 + 0.5);
+    float2 lu = float2(ndc.x * 0.5 + 0.5, ndc.y * 0.5 + 0.5);
     float d = ndc.z;
-    // Outside the sun's ortho box (or behind the far plane): nothing was
-    // rendered there that could occlude — lit.
-    if (d > 1.0 || d < 0.0 || uv.x < 0.0 || uv.x > 1.0
-        || uv.y < 0.0 || uv.y > 1.0) {
+    // Outside this cascade's ortho box (or behind its far plane):
+    // nothing was rendered there that could occlude — lit.
+    if (d > 1.0 || d < 0.0 || lu.x < 0.0 || lu.x > 1.0
+        || lu.y < 0.0 || lu.y > 1.0) {
         return 1.0;
     }
     // Slope-scaled bias, world units -> map depth units: the constant
@@ -295,24 +325,78 @@ float shadow_visibility(float3 p_world, float NoL) {
     // tan(slope) term grows the bias on grazing surfaces (the acne
     // direction — depth precision is worst there). NoL is clamped
     // [0, 1] at the call site; the 0.04 floor caps the grazing blow-up.
+    // The world-unit bias is cascade-independent (only the depth
+    // conversion prm.w differs), so the shadow edge does not step
+    // between cascades.
     float tan_slope = sqrt(max(1.0 - NoL * NoL, 0.0)) / max(NoL, 0.04);
-    float bias = (frame.shadow_params.z + frame.shadow_params.y * tan_slope)
-                 * frame.shadow_params.w;
+    float bias = (prm.z + prm.y * tan_slope) * prm.w;
     // 3x3 PCF: average of nine point compares one texel apart. A tap is
     // occluded when the stored depth is strictly nearer the sun than the
     // fragment's biased depth (step's edges: equal = lit). The texel
-    // size is params.x on BOTH axes (params.y is the slope scale, not a
-    // texel size).
-    float texel = frame.shadow_params.x;
+    // size is prm.x on BOTH axes (prm.y is the slope scale, not a texel
+    // size); in atlas uv a tile texel is half as wide (the tiles are
+    // half the atlas edge). The local uv is clamped a texel in from the
+    // tile edge so a tap never reaches a NEIGHBORING cascade's tile.
+    float texel = prm.x;
+    float2 luc = clamp(lu, float2(texel), float2(1.0) - float2(texel));
+    float2 tile = float2(c % 2, c / 2) * 0.5;
+    float2 uv = luc * 0.5 + tile;
     float vis = 0.0;
     for (int dy = -1; dy <= 1; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
             float dmap = shadow_tex.Sample(shadow_samp,
-                                uv + float2(dx, dy) * texel).r;
+                                uv + float2(dx, dy) * texel * 0.5).r;
             vis += step(d - bias, dmap);
         }
     }
     return vis / 9.0;
+}
+
+float shadow_visibility(float3 p_world, float NoL) {
+    // The cascade select key: the fragment's view-space depth (the
+    // camera looks down -Z; the splits are positive depths along the
+    // forward axis — scene.goose's cascade_fit computes them from the
+    // same view matrix the frame block carries).
+    float eye_z = -mul(frame.view, float4(p_world, 1.0)).z;
+    int c = 0;
+    if (eye_z >= frame.shadow_splits.x) c = 1;
+    if (eye_z >= frame.shadow_splits.y) c = 2;
+    if (eye_z >= frame.shadow_splits.z) c = 3;
+    float vis = shadow_visibility_cascade(c, p_world, NoL);
+    // Blend bands: each split z has a band [z - w, z + w] (w = the
+    // fraction times z) where the two cascades meeting at z lerp. The
+    // selected cascade owns the band's lower half (it blends down
+    // toward c-1) and upper half (up toward c+1); unused splits are
+    // +inf and the finite guards keep the ends of a short cascade
+    // stack unblended.
+    if (c > 0) {
+        float s_lo = c == 1 ? frame.shadow_splits.x
+                   : (c == 2 ? frame.shadow_splits.y
+                             : frame.shadow_splits.z);
+        if (s_lo < 1e29) {
+            float w = frame.shadow_splits.w * s_lo;
+            float t = clamp((eye_z - (s_lo - w)) / (2.0 * w), 0.0, 1.0);
+            if (t < 1.0) {
+                vis = lerp(shadow_visibility_cascade(c - 1, p_world, NoL),
+                           vis, t);
+            }
+        }
+    }
+    if (c < 3) {
+        float s_up = c == 0 ? frame.shadow_splits.x
+                   : (c == 1 ? frame.shadow_splits.y
+                             : frame.shadow_splits.z);
+        if (s_up < 1e29) {
+            float w = frame.shadow_splits.w * s_up;
+            float t = clamp((eye_z - (s_up - w)) / (2.0 * w), 0.0, 1.0);
+            if (t > 0.0) {
+                vis = lerp(vis,
+                           shadow_visibility_cascade(c + 1, p_world, NoL),
+                           t);
+            }
+        }
+    }
+    return vis;
 }
 #endif
 

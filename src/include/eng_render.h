@@ -498,6 +498,18 @@ int32_t eng_render_begin_pass(uint64_t swapchain, uint64_t render_pass,
                               float clear_r, float clear_g, float clear_b,
                               float clear_a);
 
+// M2-T3b (R-REN-6): re-pin the dynamic viewport + scissor to one
+// rectangle of the current framebuffer — the cascade tiles of the
+// shadow atlas switch between draw groups inside one render pass
+// (begin_pass pins the full extent; this overrides per tile). Both are
+// dynamic state in every pipeline here, so the call only records
+// vkCmdSetViewport + vkCmdSetScissor; the draws that follow land in the
+// rectangle until the next begin_pass/this call. Valid inside the frame
+// window (like every recording call). ENG_OK / ENG_ERR_BAD_ARG.
+int32_t eng_render_set_viewport_scissor(uint64_t swapchain, int32_t x,
+                                        int32_t y, uint32_t width,
+                                        uint32_t height);
+
 // Bind a pipeline (and its descriptor set, when it has one).
 int32_t eng_render_bind_pipeline(uint64_t swapchain, uint64_t pipeline);
 
