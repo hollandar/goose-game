@@ -151,6 +151,27 @@ PASSES = [
                 "stages": {"vertex": "vertMain", "fragment": "fragMain"},
                 "defines": ["PBR_LIGHTS", "PBR_IBL"],
             },
+            "pbr_lights_shadows": {
+                # M2-T3a (R-REN-6): the light list + the sun's shadow map
+                # (PBR_LIGHTS, binding 14 + SHADOWS, bindings 15/16). The
+                # frame block grows shadow_vp + shadow_params (272 bytes;
+                # every other variant keeps 192).
+                "stages": {"vertex": "vertMain", "fragment": "fragMain"},
+                "defines": ["PBR_LIGHTS", "SHADOWS"],
+            },
+        },
+    },
+    {
+        "name": "shadow_depth",
+        # M2-T3a (R-REN-6): the depth-only shadow pass — casters into the
+        # sun's ortho depth map. No color output (the fragment stage
+        # exists only because eng_render_pipeline_mesh creates 2-stage
+        # pipelines); rides the mesh draw path with a stub material UB
+        # (ADR-06's 2-UB contract) + its own ShadowFrame block.
+        "source": "shaders/passes/shadow_depth.slang",
+        "variants": {
+            "default": {"stages": {"vertex": "vertMain",
+                                   "fragment": "fragMain"}},
         },
     },
     {

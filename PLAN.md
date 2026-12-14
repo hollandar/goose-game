@@ -736,18 +736,85 @@ Milestone overview:
   asserted ≈ 4 within [3.8, 4.2] (inverse-square + 8-bit quantization).
   SKIPs without a device. Suite 22/22, ctest 13/13.
 
-#### M2-T3 · Directional shadows (CSM)
+#### M2-T3a · Directional shadows v1 (single fit-to-view map)
 - **Deps:** M2-T2 · **Covers:** R-REN-6
-- **Work:** Depth-only pass from sun; cascaded shadow maps (v1: 2–4
-  cascades, 2048² total budget, fit-to-view); PCF filtering;
-  bias/slope-scale; cascade blend band; sample in PBR shader behind
-  specialization.
+- **Work:** Depth-only render pass + offscreen depth framebuffer
+  (D32_SFLOAT); sun ortho frustum fit-to-view (single cascade, no
+  splitting); depth-only pass shader; PBR `SHADOWS` specialization:
+  shadow-map sampling behind a new binding, bias/slope-scale, PCF
+  filtering; `Light.shadows` packed into the light record (a free
+  word) and read by the shader. The infrastructure slice of M2-T3 —
+  R-REN-6's "minimum one 2048² map fitting the view".
 - **Test:** Golden: cube on plane shows shadow in expected screen
-  region (pixel mask compare); cascade switch at distance doesn't
-  double-darken (luminance continuity probe); validation clean.
+  region (pixel mask compare); bias sanity (no acne on the plane, no
+  over-shifted contact); validation clean.
+- **State (2026-12-14 — done, lavapipe host):** Directional shadows
+  v1 (R-REN-6) — one fit-to-view depth map, no cascades (those are
+  M2-T3b). C side: `eng_render_render_pass_create_depth` (single D32
+  attachment, CLEAR load → SHADER_READ_ONLY final layout, no color),
+  `eng_render_texture_create_depth` (D32_SFLOAT, DEPTH-aspect view,
+  device-local memory, no staging — the pass's clear initializes it),
+  `eng_render_framebuffer_create_depth` (borrows the texture's view;
+  the texture must outlive it) and `eng_render_barrier_depth_read`
+  (the engine's first public barrier: MEMORY_WRITE → SHADER_READ,
+  SHADER_READ_ONLY → SHADER_READ_ONLY, DEPTH aspect, recorded between
+  the two passes in one frame). `begin_pass` learned depth-only
+  passes (color clear only when the pass has a color attachment;
+  depth always clears 1.0; viewport/scissor from the pass extent).
+  `ENG_RENDER_MAX_BINDINGS` 16 → 32 (the shadows variant's sampler
+  rides binding 16; arrays are list-position-indexed, pools size off
+  the binding list). Shaders: new `shadow_depth.slang` — stub material
+  UB @0 (ADR-06's 2-UB contract) + `ShadowFrame` (shadow_vp +
+  shadow_params) @1 + world push; fragment stage `void fragMain()`
+  with no SV_Target (depth-only). `mesh_pbr.slang` grew the `SHADOWS`
+  specialization: the frame block grows `shadow_vp` @192 +
+  `shadow_params` @256 (272 B; every other variant stays 192 B, the
+  goldens' pinned layout), the map + sampler ride bindings 15/16
+  (unbound slot → the white 1×1 fallback = depth 1.0 = lit), and
+  `shadow_visibility` does ZO NDC (no y flip — the depth pass and the
+  sampler share one `shadow_fit` result), slope-scaled bias
+  (`(const + slope·tan)·(1/(far−near))`, NoL floored at 0.04) and a
+  3×3 PCF one texel apart (`params.x` on BOTH axes — the first cut
+  read `params.xy`, i.e. the slope scale as the V texel size: the
+  ±1 taps landed 60 texels away in the cleared region and every
+  shadow washed out to 8/9 lit; the 140 test's mask compare caught
+  it). Out-of-map/behind-far fragments are lit. New variant
+  `pbr_lights_shadows` (PBR_LIGHTS + SHADOWS); the default/ibl/
+  lights variants are untouched. `scene.goose`: `Light.shadows`
+  packs into the light record's free `pos_dir.w` word (punctual
+  lights pack false — goldens unchanged); `shadow_fit(vp, toward,
+  map_size, const_bias, slope_scale)` fits one ortho cascade to the
+  view (ZO depth, `params` = [texel, slope, const, 1/(far−near)]).
+  `render.goose`: wrappers for the four C calls +
+  `mesh_pipeline_lights_shadows` / `shadow_depth_pipeline` + the
+  binding lists (the shadows list carries the 15/16 pair).
+  Tests: `test/unit/140_directional_shadows` — cube (caster) on
+  plane (receiver), sun toward normalize(0.4, 0.3, 1.0), 1024² map,
+  golden = an ANALYTIC CPU twin: every pixel's camera ray is
+  classified through the f32-rounded vp (cube hit → skip; plane hit →
+  sun ray vs box → shadow/lit) and compared against the GPU's
+  dark/lit mask with R = 3 px erosion/dilation margins that absorb
+  the bias, the PCF reach and texel quantization: no dark pixel
+  outside the dilated expected region minus the dilated cube
+  silhouette (the rasterizer covers a subpixel band around the
+  analytic box with the cube's black faces — acne/wrong-region
+  check), every eroded shadow pixel dark (no peter-panning), two
+  contact probes 0.15 m past the base edges dark, and the dark
+  centroid on the sun-opposite side of the cube. Suite 23/23,
+  ctest 13/13, drift `--check` clean.
+
+#### M2-T3b · Cascaded shadow maps (CSM)
+- **Deps:** M2-T3a · **Covers:** R-REN-6
+- **Work:** Cascade splitting (frustum corners, geometric splits,
+  per-cascade view-projection fit-to-view); 2–4 cascades within the
+  2048² total budget (default 4 × 1024²); cascade select + blend band
+  in the shader (no double-darkening); per-cascade matrix path;
+  shadow-pass loop over cascades.
+- **Test:** Cascade switch at distance doesn't double-darken
+  (luminance continuity probe); goldens updated; validation clean.
 
 #### M2-T4 · Spot & point shadows (budgeted)
-- **Deps:** M2-T3 · **Covers:** R-REN-6
+- **Deps:** M2-T3b · **Covers:** R-REN-6
 - **Work:** Spot: single depth map per light; point: omni/cube maps
   within a configurable casting-light budget (default: spots yes,
   points optional per R-REN-6); shadow atlas or per-light targets —
@@ -766,7 +833,7 @@ Milestone overview:
   golden tonemapped image.
 
 #### M2-T6 · Render settings & debug cvars
-- **Deps:** M2-T3..T5 · **Covers:** R-REN-9 (partial)
+- **Deps:** M2-T3a..T5 · **Covers:** R-REN-9 (partial)
 - **Work:** Config-driven settings (shadow res/bias, cascade count,
   light budget, FXAA on/off, exposure mode); wireframe + bounds debug
   draw modes; stats overlay data (draw calls, triangles) exposed for

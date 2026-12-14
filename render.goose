@@ -476,6 +476,13 @@ let MESH_PBR_LIGHTS_IBL_VERTEX_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_lights_ibl.vertex.spv");
 let MESH_PBR_LIGHTS_IBL_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_lights_ibl.fragment.spv");
+// M2-T3a (R-REN-6): the shadow variant — PBR_LIGHTS + SHADOWS. The
+// frame block grows shadow_vp + shadow_params (272 bytes; every other
+// variant keeps 192) and the sun's shadow map rides bindings 15/16.
+let MESH_PBR_LIGHTS_SHADOWS_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_lights_shadows.vertex.spv");
+let MESH_PBR_LIGHTS_SHADOWS_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_lights_shadows.fragment.spv");
 
 // Skybox pass SPIR-V (shaders/passes/skybox.slang, M1-T9): the
 // background pass — full-screen triangle, depth test + write off.
@@ -483,6 +490,15 @@ let SKYBOX_VERTEX_SPV: const u8[:] =
     embed_file("shaders/spv/skybox__default.vertex.spv");
 let SKYBOX_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/skybox__default.fragment.spv");
+
+// Shadow depth pass SPIR-V (shaders/passes/shadow_depth.slang, M2-T3a):
+// the depth-only pass that renders the shadow casters into the sun's
+// ortho map. Rides the mesh draw path (same vertex input + push-constant
+// world); the fragment stage has no color output.
+let SHADOW_DEPTH_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/shadow_depth__default.vertex.spv");
+let SHADOW_DEPTH_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/shadow_depth__default.fragment.spv");
 
 // Binding kinds for the mesh pipeline spec — mirror eng_render.h's
 // ENG_RENDER_BIND_* (C macros do not cross into Goose; these are the
@@ -504,6 +520,16 @@ const BIND_TEXTURE_CUBE: i64 = 3;
 const BIND_STORAGE_BUFFER: i64 = 4;
 
 extern fn eng_render_render_pass_create(device: u64, color_format: i32, depth_format: i32) -> u64 = "eng_render_render_pass_create";
+// M2-T3a (R-REN-6): the depth-only shadow pass's three resources — a
+// color-less render pass, a D32_SFLOAT depth texture (no staging upload;
+// the pass's loadOp CLEAR initializes it), and a framebuffer over the
+// texture's own view (the texture must outlive it).
+extern fn eng_render_render_pass_create_depth(device: u64, depth_format: i32) -> u64 = "eng_render_render_pass_create_depth";
+extern fn eng_render_texture_create_depth(device: u64, width: i32, height: i32) -> u64 = "eng_render_texture_create_depth";
+extern fn eng_render_framebuffer_create_depth(device: u64, render_pass: u64, texture: u64, width: i32, height: i32) -> u64 = "eng_render_framebuffer_create_depth";
+// M2-T3a: the shadow map's write->read barrier (recorded on the frame
+// command buffer; see eng_render.h).
+extern fn eng_render_barrier_depth_read(swapchain: u64, texture: u64) -> i32 = "eng_render_barrier_depth_read";
 extern fn eng_render_staging_destroy(device: u64) = "eng_render_staging_destroy";
 extern fn eng_render_render_pass_destroy(render_pass: u64) = "eng_render_render_pass_destroy";
 extern fn eng_render_pipeline_create(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], uniform_size: i64) -> u64 = "eng_render_pipeline_create";
@@ -557,6 +583,24 @@ fn render_pass_create(d: VkDevice&, color_format: i32, depth_format: i32) -> Ren
     if rp.handle == 0 {
         rp.error = last_error();
         log("render pass creation failed", rp.error);
+    }
+    return rp;
+}
+
+/// M2-T3a (R-REN-6): a depth-only render pass for the shadow map — no
+/// color attachment, one depth attachment (a VkFormat; the shadow path
+/// uses D32_SFLOAT = 126, matching texture_create_depth). loadOp CLEAR,
+/// storeOp STORE, finalLayout SHADER_READ_ONLY_OPTIMAL — the layout the
+/// PBR SHADOWS variants sample the map in. Back it with a depth texture
+/// + framebuffer_create_depth. handle == 0 on failure: error set + logged.
+/// Example:
+///     var rp = render::render_pass_create_depth(d, 126);
+fn render_pass_create_depth(d: VkDevice&, depth_format: i32) -> RenderPass {
+    var rp = RenderPass { handle: 0, error: [] };
+    rp.handle = eng_render_render_pass_create_depth(d.handle, depth_format);
+    if rp.handle == 0 {
+        rp.error = last_error();
+        log("depth render pass creation failed", rp.error);
     }
     return rp;
 }
@@ -825,6 +869,178 @@ fn mesh_pipeline_lights_ibl(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     return p;
 }
 
+/// The 'pbr_lights_shadows' variant's binding spec (M2-T3a, R-REN-6):
+/// the same base as mesh_pbr_bindings() (material + frame uniform
+/// buffers, the five texture/sampler pairs), plus the light-list storage
+/// buffer (14) and the sun's shadow map + sampler (15/16) — but built
+/// from the SHADOWS variant's reflected tables, because the frame block
+/// grows shadow_vp + shadow_params there: 272 bytes, not the 192 every
+/// other variant (and mesh_pbr_bindings()) carries. Flat (binding, kind,
+/// size) i64 triples.
+fn mesh_pbr_lights_shadows_bindings() -> i64[>..] {
+    var b: i64[>..] = [];
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_UNIFORMS_BINDING);
+    b.push(BIND_UNIFORM);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_UNIFORMS_SIZE);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_UNIFORMS_BINDING);
+    b.push(BIND_UNIFORM);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_UNIFORMS_SIZE);
+    // Texture/sampler pairs, ascending binding order: albedo,
+    // metal-rough, normal, occlusion, emissive — the same slots every
+    // variant has (the SHADOWS variant's reflection carries them).
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_ALBEDO_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_ALBEDO_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_METAL_ROUGH_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_METAL_ROUGH_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_NORMAL_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_NORMAL_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_OCCLUSION_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_OCCLUSION_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_EMISSIVE_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_EMISSIVE_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    // The light list (binding 14) + the sun's shadow map/sampler
+    // (15/16) — the unbound map slot samples the pipeline's white 1x1
+    // fallback (depth 1.0 = fully lit, the sane no-shadow identity).
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_BINDING);
+    b.push(BIND_STORAGE_BUFFER);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_SIZE);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_SHADOW_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_SHADOW_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    return b;
+}
+
+/// Create the mesh PBR pipeline with directional shadows (M2-T3a,
+/// R-REN-6): the 'pbr_lights_shadows' variant — PBR_LIGHTS + SHADOWS.
+/// The light list drives the direct term and the sun's shadow map
+/// (bindings 15/16, written by shadow_depth_pipeline's pass) darkens
+/// the directional lights carrying the shadow flag (pos_dir.w). The
+/// frame block grows shadow_vp + shadow_params: draw_mesh's `frame`
+/// slice is this variant's reflected 272 bytes (68 floats) — the
+/// standard 48 + the shadow_vp mat4 + the params quad, from the SAME
+/// scene::shadow_fit result the shadow pass renders with. Handle 0 on
+/// failure: error set + logged.
+/// Example:
+///     var p = render::mesh_pipeline_lights_shadows(d, rp);
+fn mesh_pipeline_lights_shadows(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var b = mesh_pbr_lights_shadows_bindings();
+    p.handle = eng_render_pipeline_mesh(
+        d.handle, rp.handle,
+        MESH_PBR_LIGHTS_SHADOWS_VERTEX_SPV,
+        MESH_PBR_LIGHTS_SHADOWS_FRAGMENT_SPV,
+        render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_VERTEX_ENTRY,
+        render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_FRAGMENT_ENTRY,
+        b, // (binding, kind, size) i64 triples; C reads len / 3
+        render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_WORLD_PUSH_SIZE,
+        1, // engine mesh vertex input
+        render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_NORMAL_TEX_BINDING);
+    if p.handle == 0 {
+        p.error = last_error();
+        log("mesh pipeline creation failed", p.error);
+    }
+    return p;
+}
+
+// === Directional shadow map (M2-T3a, R-REN-6) ====================================
+//
+// The depth-only pass that renders the shadow casters (the entities
+// whose MeshRenderer.flags bit0 is set) into the sun's fit-to-view
+// ortho depth map, which the pbr_lights_shadows variant samples. The
+// three resources: a color-less render pass (render_pass_create_depth,
+// above), a D32_SFLOAT texture (texture_create_depth, below) and a
+// framebuffer over the texture's view (framebuffer_create_depth,
+// above). The pass itself rides the mesh draw path — shadow_depth
+// pipelines are created with eng_render_pipeline_mesh's shape (stub
+// material UB + ShadowFrame block, engine vertex input, world push),
+// drawn with draw_mesh's empty texture/sampler/light lists.
+
+/// The shadow_depth pass's binding spec: the two uniform buffers
+/// (ADR-06's contract — the stub material block, unused, + the pass's
+/// ShadowFrame block: shadow_vp + shadow_params, 80 bytes reflected),
+/// no textures, no storage buffer. Flat (binding, kind, size) i64
+/// triples.
+fn shadow_depth_bindings() -> i64[>..] {
+    var b: i64[>..] = [];
+    b.push(render_bindings::SHADOW_DEPTH_DEFAULT_STUB_UNIFORMS_BINDING);
+    b.push(BIND_UNIFORM);
+    b.push(render_bindings::SHADOW_DEPTH_DEFAULT_STUB_UNIFORMS_SIZE);
+    b.push(render_bindings::SHADOW_DEPTH_DEFAULT_FRAME_UNIFORMS_BINDING);
+    b.push(BIND_UNIFORM);
+    b.push(render_bindings::SHADOW_DEPTH_DEFAULT_FRAME_UNIFORMS_SIZE);
+    return b;
+}
+
+/// Create the depth-only shadow pass pipeline (shadow_depth.slang,
+/// variant 'default') on a depth-only render pass
+/// (render_pass_create_depth). Draws through draw_mesh with: an empty
+/// texture/sampler/light list, a 16-byte stub material slice, the
+/// ShadowFrame block (20 floats — shadow_vp mat4 + shadow_params quad,
+/// the same bytes mesh_pipeline_lights_shadows's frame block carries
+/// from one scene::shadow_fit), and the per-node world matrix.
+/// normal_binding is -1 (the spec has no texture bindings). Handle 0 on
+/// failure: error set + logged.
+/// Example:
+///     var p = render::shadow_depth_pipeline(d, rp_d);
+fn shadow_depth_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var b = shadow_depth_bindings();
+    p.handle = eng_render_pipeline_mesh(
+        d.handle, rp.handle,
+        SHADOW_DEPTH_VERTEX_SPV, SHADOW_DEPTH_FRAGMENT_SPV,
+        render_bindings::SHADOW_DEPTH_DEFAULT_VERTEX_ENTRY,
+        render_bindings::SHADOW_DEPTH_DEFAULT_FRAGMENT_ENTRY,
+        b, // (binding, kind, size) i64 triples; C reads len / 3
+        render_bindings::SHADOW_DEPTH_DEFAULT_WORLD_PUSH_SIZE,
+        1, // engine mesh vertex input
+        -1); // no texture bindings — nothing to name a flat-normal on
+    if p.handle == 0 {
+        p.error = last_error();
+        log("shadow depth pipeline creation failed", p.error);
+    }
+    return p;
+}
+
+/// M2-T3a (R-REN-6): the sun's shadow map — a D32_SFLOAT depth texture
+/// (single layer, no mips). No staging upload: the depth-only pass's
+/// loadOp CLEAR initializes it, so texture_wait is an immediate no-op
+/// and the handle wraps in an assets::Texture for the existing
+/// wait/destroy helpers (is_cube 0, mip_levels 1). Returns 0 on failure
+/// (logged). The texture must outlive the framebuffer built over it
+/// (framebuffer_create_depth).
+/// Example:
+///     let map = render::texture_create_depth(d, 2048, 2048);
+fn texture_create_depth(d: VkDevice&, width: i32, height: i32) -> u64 {
+    let h = eng_render_texture_create_depth(d.handle, width, height);
+    if h == 0 {
+        log("depth texture creation failed", last_error());
+    }
+    return h;
+}
+
 /// Reset the pipeline's per-frame draw-set cursor. Call once per frame,
 /// before that frame's draw_mesh calls (a frame exceeding the 32-set
 /// budget fails the draw with a clear error).
@@ -842,9 +1058,13 @@ fn pipeline_new_frame(p: Pipeline&) {
 /// pipeline + mesh buffers, pushes `world`, vkCmdDrawIndexed.
 ///   material: exactly MESH_PBR_DEFAULT_MATERIAL_UNIFORMS_SIZE/4 floats
 ///             (assets.goose's Material mirror fills these).
-///   frame:    exactly MESH_PBR_DEFAULT_FRAME_UNIFORMS_SIZE/4 floats
-///             (view, proj, light_dir, light_color, cam_pos — std140,
-///             vec3s padded to 16).
+///   frame:    the pipeline variant's reflected frame block — 48 floats
+///             (MESH_PBR_DEFAULT_FRAME_UNIFORMS_SIZE/4: view, proj,
+///             light_dir, light_color, cam_pos, fog — std140, vec3s
+///             padded to 16) for every variant except
+///             pbr_lights_shadows, whose frame block grows
+///             shadow_vp + shadow_params (68 floats, 272 bytes —
+///             M2-T3a).
 ///   textures: one handle per texture binding, in mesh_pbr_bindings()'
 ///             order (mesh_pbr_ibl_bindings() appends the env cube);
 ///             0 = the pipeline's fallback (identity under glTF
@@ -858,8 +1078,9 @@ fn pipeline_new_frame(p: Pipeline&) {
 ///   lights:   the storage-buffer block (M2-T1, R-REN-5): the per-view
 ///             light list — scene.goose's light_list_build output,
 ///             MESH_PBR_PBR_LIGHTS_LIGHT_LIST_SIZE/4 floats. Empty for
-///             pipelines without a storage binding (all existing
-///             variants); ERR_BAD_ARG otherwise (size mismatch).
+///             pipelines without a storage binding (default,
+///             pbr_no_normal, pbr_ibl, shadow_depth); ERR_BAD_ARG
+///             otherwise (size mismatch).
 /// ENG_OK / ERR_BAD_ARG (bad handles, wrong sizes, outside the frame
 /// window, draw-set budget exceeded, upload not waited; reason in
 /// last_error).
@@ -976,6 +1197,26 @@ fn framebuffer_create(d: VkDevice&, rp: RenderPass&, sc: Swapchain&, image_index
     return fb;
 }
 
+/// M2-T3a (R-REN-6): a framebuffer over a depth texture's own view (the
+/// shadow-map pass renders into texture_create_depth's image instead of
+/// a swapchain image). `rp` must be a depth-only pass
+/// (render_pass_create_depth); the framebuffer owns NOTHING — the
+/// attachment view belongs to the texture, so destroy the texture AFTER
+/// the framebuffer. handle == 0 on failure: error set + logged.
+/// Example:
+///     var fb = render::framebuffer_create_depth(d, rp_d, depth_tex, 2048, 2048);
+fn framebuffer_create_depth(d: VkDevice&, rp: RenderPass&, texture: u64,
+                            width: i32, height: i32) -> Framebuffer {
+    var fb = Framebuffer { handle: 0, error: [] };
+    fb.handle = eng_render_framebuffer_create_depth(d.handle, rp.handle,
+                                                    texture, width, height);
+    if fb.handle == 0 {
+        fb.error = last_error();
+        log("depth framebuffer creation failed", fb.error);
+    }
+    return fb;
+}
+
 /// Destroy a framebuffer; destroying twice is safe.
 /// Example:
 ///     render::framebuffer_destroy(fb);
@@ -1042,6 +1283,22 @@ fn draw(sc: Swapchain&, vertex_count: i32) -> i32 {
 fn end_pass(sc: Swapchain&) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
     return eng_render_end_pass(sc.handle);
+}
+
+/// M2-T3a (R-REN-6): record the shadow map's write -> read barrier on
+/// the frame command buffer — everything recorded before it (the
+/// depth-only shadow pass) becomes visible to the fragment shader stage
+/// of everything after (the pass that samples the map). No layout
+/// transition: the depth pass's finalLayout already left the attachment
+/// SHADER_READ_ONLY_OPTIMAL. `texture` is texture_create_depth's handle.
+/// Call between begin_frame/end_frame, after the depth pass's end_pass
+/// and before the sampling pass begins. 0 = ok, ERR_BAD_ARG otherwise
+/// (error set; not logged — callers check the code).
+/// Example:
+///     render::barrier_depth_read(sc, map);
+fn barrier_depth_read(sc: Swapchain&, texture: u64) -> i32 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_barrier_depth_read(sc.handle, texture);
 }
 
 /// The triangle pass's uniform data: one vec4 color at offset 0 (the

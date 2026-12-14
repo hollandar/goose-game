@@ -45,6 +45,17 @@
 // is the shipping curve; test/unit/130_light_types pins the per-light-
 // type goldens and the energy law (2x distance ≈ 1/4 intensity).
 //
+// M2-T3a (R-REN-6) adds the 'pbr_lights_shadows' variant: SHADOWS
+// composes with PBR_LIGHTS — the frame block grows shadow_vp +
+// shadow_params and the sun's shadow map (a depth-only pass into a
+// D32_SFLOAT texture, shaders/passes/shadow_depth.slang) rides
+// bindings 15/16. Directional lights whose record carries the shadow
+// flag (pos_dir.w, packed by scene.goose's light_pack_rec) multiply
+// their contribution by a PCF'd visibility term. The frame block and
+// binding set are UNCHANGED for every other variant, so all existing
+// goldens are untouched (the default variant's 192-byte frame block
+// is pinned by every golden test).
+//
 // Conventions:
 //   * All shading math is LINEAR. The swapchain format decides whether
 //     sRGB encoding happens on store (sRGB-correct output, R-REN-3);
@@ -60,6 +71,7 @@
 //       10/11 emissive tex/sampler
 //       12/13 env cube tex/sampler    (PBR_IBL variants — M1-T10)
 //       14    light list SSBO         (PBR_LIGHTS variants — M2-T1)
+//       15/16 shadow map tex/sampler  (SHADOWS variants — M2-T3a)
 //     Push constant: world matrix (64 B, both stages).
 //
 // Variants (build_shaders.py):
@@ -84,6 +96,11 @@
 //                      list drives the direct term and the prefiltered
 //                      cube adds the ambient/split-sum terms on top
 //                      (bindings 12/13 + 14, normals on).
+//   pbr_lights_shadows pbr_lights + SHADOWS (M2-T3a, R-REN-6): the sun's
+//                      shadow map (bindings 15/16) darkens the
+//                      directional lights that carry the shadow flag;
+//                      the frame block grows shadow_vp + shadow_params
+//                      (272 bytes — the other variants keep 192).
 
 struct PbrUniforms {
     float4 base_color;  // linear albedo tint (glTF baseColorFactor)
@@ -101,6 +118,16 @@ struct FrameUniforms {
     float3   cam_pos;   // world space (specular view vector)
     float4   fog;       // rgb = fog color (linear), w = density (1/m);
                         // density 0 = fog off (R-SKY-4 distance fog, v1)
+#ifdef SHADOWS
+    // M2-T3a (R-REN-6): the sun's shadow projection + sampling params,
+    // SHADOWS variants only — every other variant's frame block stays
+    // 192 bytes (the goldens' pinned layout), this one is 272.
+    float4x4 shadow_vp;     // world -> shadow-map clip space (the sun's
+                            // fit-to-view ortho projection)
+    float4   shadow_params; // x: texel size (1/map_size), y: slope scale,
+                            // z: constant bias (world m), w: depth per
+                            // world unit (1/(ortho_far - ortho_near))
+#endif
 };
 
 // --- Per-view light list (M2-T1, R-REN-5) -------------------------------------
@@ -124,7 +151,10 @@ struct LightData {
                     //      direction TOWARD the light (directional — the
                     //      light entity's world +Z axis; it shines along
                     //      its -Z, the camera's forward convention).
-                    //      w unused.
+                    //      w: shadow flag (M2-T3a — 1 = this directional
+                    //      light casts the sun shadow map; punctual
+                    //      lights ignore it, v1 has one shadow-casting
+                    //      sun). Packed by scene.goose's light_pack_rec.
     float4 color;   // rgb: linear light color, w: intensity (multiplier).
     float4 params;  // x: range (point/spot, m — the window radius),
                     // y: kind (0 directional, 1 point, 2 spot),
@@ -169,6 +199,17 @@ struct LightBlock {
 // light_dir/light_color go unused here (the list carries the sun too);
 // they stay in the block so every variant shares one reflected layout.
 [[vk::binding(14, 0)]] StructuredBuffer<LightBlock> light_list;
+#endif
+#ifdef SHADOWS
+// M2-T3a (R-REN-6): the sun's shadow map + its sampler. Declared only in
+// the SHADOWS variants — every other variant's binding set (and every
+// golden) is untouched. The map is a D32_SFLOAT depth texture written by
+// the depth-only pass (shadow_depth.slang); the sampler is NEAREST +
+// CLAMP_TO_EDGE (PCF taps offset it manually — linear would smear the
+// depth edges). An unbound slot samples the pipeline's 1x1 white-texture
+// fallback (depth 1.0 = fully lit): the sane no-shadow identity.
+[[vk::binding(15, 0)]] Texture2D shadow_tex;
+[[vk::binding(16, 0)]] SamplerState shadow_samp;
 #endif
 
 struct WorldPush {
@@ -225,6 +266,55 @@ float3 normalToWorld(float3x3 w, float3 n) {
     float3 c2 = mul(w, float3(0.0, 0.0, 1.0));
     return n.x * cross(c1, c2) + n.y * cross(c2, c0) + n.z * cross(c0, c1);
 }
+
+#ifdef SHADOWS
+// --- Directional shadow map (M2-T3a, R-REN-6) ----------------------------------
+//
+// The sun's fit-to-view ortho depth map (shadow_depth.slang). Visibility
+// for one fragment: project to the map, compare depths with a slope-
+// scaled bias, average a 3x3 PCF kernel.
+//
+// NDC conventions (pinned by triangle.slang's header): the ortho
+// projection is ZO — ndc.z in [0, 1] straight from the clip w-divide —
+// and Vulkan's framebuffer y points DOWN (ndc.y = -1 is row 0), so the
+// shadow uv needs NO y flip: v = ndc.y*0.5 + 0.5 lands on the same texel
+// row the depth pass rasterized into.
+float shadow_visibility(float3 p_world, float NoL) {
+    float4 sc = mul(frame.shadow_vp, float4(p_world, 1.0));
+    float3 ndc = sc.xyz / sc.w;
+    float2 uv = float2(ndc.x * 0.5 + 0.5, ndc.y * 0.5 + 0.5);
+    float d = ndc.z;
+    // Outside the sun's ortho box (or behind the far plane): nothing was
+    // rendered there that could occlude — lit.
+    if (d > 1.0 || d < 0.0 || uv.x < 0.0 || uv.x > 1.0
+        || uv.y < 0.0 || uv.y > 1.0) {
+        return 1.0;
+    }
+    // Slope-scaled bias, world units -> map depth units: the constant
+    // term keeps contact shadows attached to their caster, the
+    // tan(slope) term grows the bias on grazing surfaces (the acne
+    // direction — depth precision is worst there). NoL is clamped
+    // [0, 1] at the call site; the 0.04 floor caps the grazing blow-up.
+    float tan_slope = sqrt(max(1.0 - NoL * NoL, 0.0)) / max(NoL, 0.04);
+    float bias = (frame.shadow_params.z + frame.shadow_params.y * tan_slope)
+                 * frame.shadow_params.w;
+    // 3x3 PCF: average of nine point compares one texel apart. A tap is
+    // occluded when the stored depth is strictly nearer the sun than the
+    // fragment's biased depth (step's edges: equal = lit). The texel
+    // size is params.x on BOTH axes (params.y is the slope scale, not a
+    // texel size).
+    float texel = frame.shadow_params.x;
+    float vis = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            float dmap = shadow_tex.Sample(shadow_samp,
+                                uv + float2(dx, dy) * texel).r;
+            vis += step(d - bias, dmap);
+        }
+    }
+    return vis / 9.0;
+}
+#endif
 
 V2F vertMain(
     float3 position, // vertex-buffer location 0 (SV_Position output below)
@@ -317,6 +407,15 @@ float4 fragMain(V2F i) : SV_Target {
             // Directional: pos_dir is the (normalized) direction toward
             // the light; no attenuation.
             L = normalize(ld.pos_dir.xyz);
+#ifdef SHADOWS
+            // M2-T3a (R-REN-6): the shadow flag rides pos_dir.w (packed
+            // by scene.goose's light_pack_rec). Only directional lights
+            // cast — v1 is one sun, one fit-to-view map; punctual lights
+            // ignore the flag (no per-light shadow slots yet).
+            if (ld.pos_dir.w > 0.5) {
+                atten *= shadow_visibility(P, clamp(dot(N, L), 0.0, 1.0));
+            }
+#endif
         } else {
             // Point/spot: inverse-square falloff with a smooth range
             // window (q^2 -> 0 at the range edge). M2-T2 refines the

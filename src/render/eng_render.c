@@ -350,6 +350,11 @@ uint64_t eng_render_render_pass_create(uint64_t device, int32_t color_format,
     ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
 }
 void eng_render_render_pass_destroy(uint64_t render_pass) { (void)render_pass; }
+uint64_t eng_render_render_pass_create_depth(uint64_t device,
+                                             int32_t depth_format) {
+    (void)device; (void)depth_format;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
 
 uint64_t eng_render_pipeline_create(uint64_t device, uint64_t render_pass,
                                     EngStr vert_spv, EngStr frag_spv,
@@ -368,6 +373,14 @@ uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
     ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
 }
 void eng_render_framebuffer_destroy(uint64_t framebuffer) { (void)framebuffer; }
+uint64_t eng_render_framebuffer_create_depth(uint64_t device,
+                                             uint64_t render_pass,
+                                             uint64_t texture,
+                                             int32_t width, int32_t height) {
+    (void)device; (void)render_pass; (void)texture;
+    (void)width; (void)height;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
 
 int32_t eng_render_begin_pass(uint64_t swapchain, uint64_t render_pass,
                               uint64_t framebuffer, int32_t x, int32_t y,
@@ -466,6 +479,15 @@ uint64_t eng_render_texture_create_cube(uint64_t device, int32_t size,
                                         EngU8Slice chain) {
     (void)device; (void)size; (void)srgb; (void)mip_levels; (void)chain;
     ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+uint64_t eng_render_texture_create_depth(uint64_t device, int32_t width,
+                                         int32_t height) {
+    (void)device; (void)width; (void)height;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+int32_t eng_render_barrier_depth_read(uint64_t swapchain, uint64_t texture) {
+    (void)swapchain; (void)texture;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
 }
 int32_t eng_render_texture_wait(uint64_t texture) {
     (void)texture;
@@ -715,6 +737,75 @@ void eng_render_render_pass_destroy(uint64_t render_pass) {
     memset(p, 0, sizeof(*p));
 }
 
+// M2-T3a (R-REN-6): the depth-only shadow pass. No color attachment —
+// the single depth attachment is cleared every pass (loadOp CLEAR, 1.0)
+// and left SHADER_READ_ONLY at the end (finalLayout), the layout the
+// PBR SHADOWS variants sample it in (eng_render_draw_mesh writes the
+// descriptor with the same layout). The shadow-map texture that backs
+// the pass's framebuffer is created by eng_render_texture_create_depth.
+uint64_t eng_render_render_pass_create_depth(uint64_t device,
+                                             int32_t depth_format) {
+    VkDevice dev = eng_vk_raw_device(device);
+    if (!dev) {
+        eng__set_last_error("invalid device handle");
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_RPS; i++) {
+        if (!g_rp[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("render pass table full (ENG_RENDER_MAX_RPS)");
+        return 0;
+    }
+
+    VkAttachmentDescription att;
+    memset(&att, 0, sizeof(att));
+    att.format = (VkFormat)depth_format;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkSubpassDescription sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    VkAttachmentReference depth_ref;
+    memset(&depth_ref, 0, sizeof(depth_ref));
+    depth_ref.attachment = 0;
+    depth_ref.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    sub.pDepthStencilAttachment = &depth_ref;
+
+    VkRenderPassCreateInfo rpci;
+    memset(&rpci, 0, sizeof(rpci));
+    rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpci.attachmentCount = 1;
+    rpci.pAttachments = &att;
+    rpci.subpassCount = 1;
+    rpci.pSubpasses = &sub;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkResult r = vkCreateRenderPass(dev, &rpci, NULL, &rp);
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkCreateRenderPass (depth-only): %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
+    EngRenderPass* p = &g_rp[slot];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    p->rp = rp;
+    p->dev = dev;
+    p->color_format = 0; // none — eng_render_begin_pass keys off this
+    p->depth_format = depth_format;
+    return (uint64_t)(slot + 1);
+}
+
 // --- framebuffer ----------------------------------------------------------------
 
 // Aspect mask a framebuffer depth view needs for `format`: the depth-
@@ -946,7 +1037,11 @@ void eng_render_framebuffer_destroy(uint64_t framebuffer) {
     EngRenderFramebuffer* p = eng_render_find_fb(framebuffer);
     if (!p) return; // invalid/double-destroy: safe no-op
     vkDestroyFramebuffer(p->dev, p->fb, NULL);
-    vkDestroyImageView(p->dev, p->view, NULL); // view dies with its framebuffer
+    // view dies with its framebuffer — except the depth-only framebuffers
+    // (M2-T3a), whose attachment view belongs to the texture (NULL here).
+    if (p->view != VK_NULL_HANDLE) {
+        vkDestroyImageView(p->dev, p->view, NULL);
+    }
     // Depth attachment (issue #1 P1): owned by the framebuffer.
     if (p->depth_view != VK_NULL_HANDLE) {
         vkDestroyImageView(p->dev, p->depth_view, NULL);
@@ -954,6 +1049,82 @@ void eng_render_framebuffer_destroy(uint64_t framebuffer) {
     if (p->depth_mem != VK_NULL_HANDLE) vkFreeMemory(p->dev, p->depth_mem, NULL);
     if (p->depth_img != VK_NULL_HANDLE) vkDestroyImage(p->dev, p->depth_img, NULL);
     memset(p, 0, sizeof(*p));
+}
+
+// M2-T3a (R-REN-6): a framebuffer over a depth texture's own view — the
+// shadow-map pass renders into an eng_render_texture_create_depth image
+// instead of a swapchain image. The render pass must be a depth-only
+// one (eng_render_render_pass_create_depth: no color attachment, one
+// depth attachment). The framebuffer owns NOTHING here: the attachment
+// view belongs to the texture (p->view stays NULL; the destroy above is
+// a no-op for it), so the texture must outlive the framebuffer.
+uint64_t eng_render_framebuffer_create_depth(uint64_t device,
+                                             uint64_t render_pass,
+                                             uint64_t texture,
+                                             int32_t width, int32_t height) {
+    VkDevice dev = eng_vk_raw_device(device);
+    EngRenderPass* rp = eng_render_find_rp(render_pass);
+    if (!dev || !rp) {
+        eng__set_last_error("invalid device or render pass handle");
+        return 0;
+    }
+    if (rp->color_format != 0 || rp->depth_format == 0) {
+        eng__set_last_error("framebuffer_create_depth needs a depth-only "
+                            "render pass (eng_render_render_pass_create_depth)");
+        return 0;
+    }
+    if (width <= 0 || height <= 0) {
+        eng__set_last_error("framebuffer extent must be positive");
+        return 0;
+    }
+    EngRenderTexture* t = eng_render_find_tex(texture);
+    if (!t) {
+        eng__set_last_error("invalid texture handle");
+        return 0;
+    }
+    if (t->is_cube) {
+        eng__set_last_error("framebuffer_create_depth needs a 2D texture");
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_FBS; i++) {
+        if (!g_fb[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("framebuffer table full (ENG_RENDER_MAX_FBS)");
+        return 0;
+    }
+
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkImageView fb_views[1] = { t->view };
+    {
+        VkFramebufferCreateInfo fi;
+        memset(&fi, 0, sizeof(fi));
+        fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fi.renderPass = rp->rp;
+        fi.attachmentCount = 1;
+        fi.pAttachments = fb_views;
+        fi.width = (uint32_t)width;
+        fi.height = (uint32_t)height;
+        fi.layers = 1;
+        VkResult r = vkCreateFramebuffer(dev, &fi, NULL, &fb);
+        if (r != VK_SUCCESS) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "vkCreateFramebuffer (depth): %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+    }
+
+    EngRenderFramebuffer* p = &g_fb[slot];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    p->fb = fb;
+    p->view = VK_NULL_HANDLE; // the texture owns its view (see above)
+    p->dev = dev;
+    p->rp = rp->rp;
+    return (uint64_t)(slot + 1);
 }
 
 // Round `v` up to a multiple of `a` (a > 0).
@@ -2170,7 +2341,10 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
                              | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
     VkPipelineColorBlendStateCreateInfo cbstate = {0};
     cbstate.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    cbstate.attachmentCount = 1;
+    // Depth-only passes (M2-T3a's shadow map) have no color attachment:
+    // the blend state's attachment count must not exceed the render
+    // pass's color attachment count, so it goes to 0 there.
+    cbstate.attachmentCount = (rp->color_format != 0) ? 1 : 0;
     cbstate.pAttachments = &blend_att;
     // Depth (issue #1 P1): test + write, LESS, when the render pass has
     // a depth attachment. This is the actual fix for "rear triangles
@@ -3158,20 +3332,25 @@ int32_t eng_render_begin_pass(uint64_t swapchain, uint64_t render_pass,
         return ENG_ERR_BAD_ARG;
     }
 
-    // Clear values in attachment order (color 0, depth 1): the depth
-    // clear (issue #1 P1) accompanies the color clear whenever the
-    // render pass declares a depth attachment.
+    // Clear values in attachment order: the color clear first when the
+    // pass has one, then the depth clear (issue #1 P1) whenever the
+    // render pass declares a depth attachment. The depth-only passes
+    // (M2-T3a's shadow map) carry no color attachment — their single
+    // clear value is the depth one (the color args go unused).
     VkClearValue clears[2];
     memset(clears, 0, sizeof(clears));
-    clears[0].color.float32[0] = clear_r;
-    clears[0].color.float32[1] = clear_g;
-    clears[0].color.float32[2] = clear_b;
-    clears[0].color.float32[3] = clear_a;
-    uint32_t clear_count = 1;
+    uint32_t clear_count = 0;
+    if (rp->color_format != 0) {
+        clears[clear_count].color.float32[0] = clear_r;
+        clears[clear_count].color.float32[1] = clear_g;
+        clears[clear_count].color.float32[2] = clear_b;
+        clears[clear_count].color.float32[3] = clear_a;
+        clear_count++;
+    }
     if (rp->depth_format != 0) {
-        clears[1].depthStencil.depth = 1.0f;
-        clears[1].depthStencil.stencil = 0;
-        clear_count = 2;
+        clears[clear_count].depthStencil.depth = 1.0f;
+        clears[clear_count].depthStencil.stencil = 0;
+        clear_count++;
     }
     VkRenderPassBeginInfo bi;
     memset(&bi, 0, sizeof(bi));
@@ -4175,6 +4354,207 @@ uint64_t eng_render_texture_create_cube(uint64_t device, int32_t size,
     }
     return eng_render_texture_create_impl(device, size, size, 1, srgb,
                                           mip_levels, chain);
+}
+
+// M2-T3a (R-REN-6): a depth texture for the shadow pass — D32_SFLOAT,
+// depth-attachment writes + sampled reads, no mips, single layer. No
+// staging upload: the shadow pass's loadOp CLEAR initializes the image
+// (initialLayout UNDEFINED), so `pending` stays 0 and wait/destroy skip
+// the staging ring (texture_wait is idempotent on pending == 0). The
+// sampled-image view carries the DEPTH aspect; eng_render_draw_mesh's
+// texture slots bind it like any 2D handle (is_cube 0), and the layout
+// it is sampled in (SHADER_READ_ONLY) is the depth-only render pass's
+// finalLayout.
+uint64_t eng_render_texture_create_depth(uint64_t device, int32_t width,
+                                         int32_t height) {
+    VkDevice dev = eng_vk_raw_device(device);
+    if (!dev) {
+        eng__set_last_error("invalid device handle");
+        return 0;
+    }
+    if (width <= 0 || height <= 0) {
+        eng__set_last_error("depth texture extent must be positive");
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_TEX; i++) {
+        if (!g_tex[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("texture table full (ENG_RENDER_MAX_TEX)");
+        return 0;
+    }
+
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    {
+        VkImageCreateInfo ii;
+        memset(&ii, 0, sizeof(ii));
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.extent = (VkExtent3D){ (uint32_t)width, (uint32_t)height, 1 };
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.format = VK_FORMAT_D32_SFLOAT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                 | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkResult r = vkCreateImage(dev, &ii, NULL, &img);
+        if (r != VK_SUCCESS) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "vkCreateImage (depth texture): %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+
+        // Device-local preferred, any visible fallback (the texture
+        // upload's memory-type choice).
+        VkPhysicalDevice pd = eng_vk_raw_physical(device);
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(dev, img, &req);
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+        uint32_t chosen = UINT32_MAX;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+            if (mp.memoryTypes[i].propertyFlags
+                    & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                chosen = i;
+                break;
+            }
+        }
+        if (chosen == UINT32_MAX) {
+            for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+                if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+                if (mp.memoryTypes[i].propertyFlags
+                        & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                    chosen = i;
+                    break;
+                }
+            }
+        }
+        if (chosen == UINT32_MAX) {
+            vkDestroyImage(dev, img, NULL);
+            eng__set_last_error("no suitable memory type for depth texture");
+            return 0;
+        }
+        VkMemoryAllocateInfo ai;
+        memset(&ai, 0, sizeof(ai));
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = chosen;
+        r = vkAllocateMemory(dev, &ai, NULL, &mem);
+        if (r != VK_SUCCESS) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "vkAllocateMemory (depth texture): %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            vkDestroyImage(dev, img, NULL);
+            return 0;
+        }
+        r = vkBindImageMemory(dev, img, mem, 0);
+        if (r != VK_SUCCESS) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "vkBindImageMemory (depth texture): %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            vkFreeMemory(dev, mem, NULL);
+            vkDestroyImage(dev, img, NULL);
+            return 0;
+        }
+
+        // Sampled-image view: DEPTH aspect (a mismatched mask is a
+        // validation error — eng_render_depth_aspects' rule).
+        VkImageViewCreateInfo vi;
+        memset(&vi, 0, sizeof(vi));
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = img;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_D32_SFLOAT;
+        vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        vi.subresourceRange.levelCount = 1;
+        vi.subresourceRange.layerCount = 1;
+        r = vkCreateImageView(dev, &vi, NULL, &view);
+        if (r != VK_SUCCESS) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "vkCreateImageView (depth texture): %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            vkFreeMemory(dev, mem, NULL);
+            vkDestroyImage(dev, img, NULL);
+            return 0;
+        }
+    }
+
+    EngRenderTexture* t = &g_tex[slot];
+    memset(t, 0, sizeof(*t));
+    t->used = 1;
+    t->pending = 0; // never uploaded — see the function comment
+    t->slot = -1;   // no staging slot (wait/destroy key off pending)
+    t->device = device;
+    t->dev = dev;
+    t->img = img;
+    t->view = view;
+    t->mem = mem;
+    t->format = VK_FORMAT_D32_SFLOAT;
+    t->width = width;
+    t->height = height;
+    t->mip_levels = 1;
+    t->srgb = 0;
+    t->is_cube = 0;
+    return (uint64_t)(slot + 1);
+}
+
+// M2-T3a (R-REN-6): the shadow map's write -> read dependency. The
+// depth-only pass wrote the D32 image (its finalLayout leaves the
+// attachment SHADER_READ_ONLY_OPTIMAL); the pass after it samples that
+// image. No layout transition happens here — the barrier is pure
+// execution/memory visibility: everything recorded before it (the depth
+// pass) becomes visible to the fragment shader stage of everything
+// recorded after it. `texture` is an eng_render_texture_create_depth
+// handle; call between begin_frame/end_frame, after the depth pass's
+// end_pass and before the sampling pass begins.
+int32_t eng_render_barrier_depth_read(uint64_t swapchain, uint64_t texture) {
+    const char* why = NULL;
+    VkCommandBuffer cb = eng_render_frame_cb(swapchain, &why);
+    if (!cb) {
+        eng__set_last_error(why);
+        return ENG_ERR_BAD_ARG;
+    }
+    EngRenderTexture* t = eng_render_find_tex(texture);
+    if (!t || t->format != VK_FORMAT_D32_SFLOAT) {
+        eng__set_last_error("barrier_depth_read needs a depth texture "
+                            "(eng_render_texture_create_depth)");
+        return ENG_ERR_BAD_ARG;
+    }
+    int32_t fam = eng_vk_raw_graphics_family(t->device);
+    if (fam < 0) {
+        eng__set_last_error("no graphics queue family");
+        return ENG_ERR_BAD_ARG;
+    }
+    VkImageMemoryBarrier b;
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.image = t->img;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    b.srcQueueFamilyIndex = (uint32_t)fam;
+    b.dstQueueFamilyIndex = (uint32_t)fam;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                         0, NULL, 0, NULL, 1, &b);
+    return ENG_OK;
 }
 
 int32_t eng_render_texture_wait(uint64_t texture) {

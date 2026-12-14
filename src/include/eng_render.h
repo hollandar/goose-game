@@ -34,6 +34,13 @@
 // copy needs its own barrier (see test/native/test_render.c).
 uint64_t eng_render_render_pass_create(uint64_t device, int32_t color_format,
                                        int32_t depth_format);
+// M2-T3a (R-REN-6): a depth-only render pass — no color attachment, one
+// depth attachment (depth_format). loadOp CLEAR, storeOp STORE,
+// finalLayout SHADER_READ_ONLY_OPTIMAL (the layout the PBR SHADOWS
+// variants sample the map in). Backed by a depth texture created with
+// eng_render_texture_create_depth.
+uint64_t eng_render_render_pass_create_depth(uint64_t device,
+                                             int32_t depth_format);
 void eng_render_render_pass_destroy(uint64_t render_pass);
 
 // Graphics pipeline from SPIR-V stages + a render pass. vert_spv/frag_spv
@@ -91,7 +98,11 @@ void eng_render_pipeline_destroy(uint64_t pipeline);
 // (std430-padded, render_bindings' *_SIZE).
 #define ENG_RENDER_BIND_STORAGE_BUFFER 4
 
-#define ENG_RENDER_MAX_BINDINGS 16
+// Binding-index cap: the highest binding a shader may declare + 1.
+// M2-T3a's pbr_lights_shadows variant reaches binding 16 (the sun's
+// shadow-map sampler), so 16 was one too few; 32 leaves headroom
+// without meaningful stack cost (the per-pipeline tables below).
+#define ENG_RENDER_MAX_BINDINGS 32
 // Per-frame draw sets per mesh pipeline: each draw gets its own set +
 // uniform-buffer slice (draws of different materials in one frame do
 // not clobber each other); eng_render_pipeline_new_frame resets the
@@ -228,6 +239,16 @@ uint64_t eng_render_framebuffer_create(uint64_t device,
                                        uint64_t render_pass,
                                        uint64_t swapchain, int32_t image_index,
                                        int32_t width, int32_t height);
+// M2-T3a (R-REN-6): a framebuffer over a depth texture's own view (the
+// shadow-map pass renders into an eng_render_texture_create_depth image
+// instead of a swapchain image). `render_pass` must be a depth-only one
+// (eng_render_render_pass_create_depth). The framebuffer owns NOTHING:
+// the attachment view belongs to the texture, so the texture must
+// outlive the framebuffer.
+uint64_t eng_render_framebuffer_create_depth(uint64_t device,
+                                             uint64_t render_pass,
+                                             uint64_t texture,
+                                             int32_t width, int32_t height);
 void eng_render_framebuffer_destroy(uint64_t framebuffer);
 
 // --- Readback / golden screenshot (M0-T11) -----------------------------------
@@ -337,6 +358,28 @@ uint64_t eng_render_texture_create(uint64_t device, int32_t width,
 uint64_t eng_render_texture_create_cube(uint64_t device, int32_t size,
                                         int32_t srgb, int32_t mip_levels,
                                         EngU8Slice chain);
+
+// M2-T3a (R-REN-6): a DEPTH texture (VK_FORMAT_D32_SFLOAT, single
+// layer, no mips) for the shadow pass: depth-attachment writes +
+// sampled reads, no staging upload (the depth-only render pass's
+// loadOp CLEAR initializes it, so wait/fence are immediate no-ops).
+// Sample it in a PBR SHADOWS variant as any 2D handle; its
+// finalLayout (SHADER_READ_ONLY_OPTIMAL) is what eng_render_draw_mesh's
+// descriptor writes declare. Returns a 1-based handle (0 = failure +
+// eng_last_error).
+uint64_t eng_render_texture_create_depth(uint64_t device, int32_t width,
+                                         int32_t height);
+
+// M2-T3a (R-REN-6): the shadow map's write -> read dependency — record
+// an image barrier on the frame command buffer making everything
+// recorded before it (the depth-only pass) visible to the fragment
+// shader stage of everything after (the pass that samples the map).
+// No layout transition: the depth pass's finalLayout already left the
+// attachment SHADER_READ_ONLY_OPTIMAL. `texture` is an
+// eng_render_texture_create_depth handle; call between
+// begin_frame/end_frame, after the depth pass's end_pass and before the
+// sampling pass begins. ENG_OK / ENG_ERR_BAD_ARG.
+int32_t eng_render_barrier_depth_read(uint64_t swapchain, uint64_t texture);
 
 // Block until the texture's upload fence signals (idempotent; the ring
 // slot is reusable afterwards). ENG_OK / ENG_ERR_BAD_ARG.

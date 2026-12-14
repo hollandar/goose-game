@@ -546,6 +546,153 @@ const MESH_PBR_PBR_LIGHTS_IBL_LIGHT_LIST_LIGHTS_STRIDE: i64 = 64;
 const MESH_PBR_PBR_LIGHTS_IBL_WORLD_PUSH_BINDING: i32 = 0;
 const MESH_PBR_PBR_LIGHTS_IBL_WORLD_PUSH_SIZE: i64 = 64;
 
+// variant 'pbr_lights_shadows': stages fragment=fragMain, vertex=vertMain.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAGMENT_ENTRY: u8[:] = "fragMain";
+const MESH_PBR_PBR_LIGHTS_SHADOWS_VERTEX_ENTRY: u8[:] = "vertMain";
+
+// Uniform block 'material' — descriptor set 0, binding 0, 64 bytes (std140-padded).
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_UNIFORMS_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_UNIFORMS_BINDING: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_UNIFORMS_SIZE: i64 = 64;
+
+// Field 'base_color': offset 0, size 16, f32 x4.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_BASE_COLOR_OFFSET: i64 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_BASE_COLOR_SIZE: i64 = 16;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_BASE_COLOR_STRIDE: i64 = 4;
+
+// Field 'metal_rough': offset 16, size 8, f32 x2.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_METAL_ROUGH_OFFSET: i64 = 16;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_METAL_ROUGH_SIZE: i64 = 8;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_METAL_ROUGH_STRIDE: i64 = 4;
+
+// Field 'emissive': offset 32, size 12, f32 x3.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_EMISSIVE_OFFSET: i64 = 32;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_EMISSIVE_SIZE: i64 = 12;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_EMISSIVE_STRIDE: i64 = 4;
+
+// Field 'tiling': offset 48, size 8, f32 x2.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_TILING_OFFSET: i64 = 48;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_TILING_SIZE: i64 = 8;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_TILING_STRIDE: i64 = 4;
+
+// Field 'offset': offset 56, size 8, f32 x2.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_OFFSET_OFFSET: i64 = 56;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_OFFSET_SIZE: i64 = 8;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_MATERIAL_OFFSET_STRIDE: i64 = 4;
+
+// Uniform block 'frame' — descriptor set 0, binding 1, 272 bytes (std140-padded).
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_UNIFORMS_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_UNIFORMS_BINDING: i32 = 1;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_UNIFORMS_SIZE: i64 = 272;
+
+// Field 'view': offset 0, size 64, matrix 4x4.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_VIEW_OFFSET: i64 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_VIEW_SIZE: i64 = 64;
+
+// Field 'proj': offset 64, size 64, matrix 4x4.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_PROJ_OFFSET: i64 = 64;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_PROJ_SIZE: i64 = 64;
+
+// Field 'light_dir': offset 128, size 12, f32 x3.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_LIGHT_DIR_OFFSET: i64 = 128;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_LIGHT_DIR_SIZE: i64 = 12;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_LIGHT_DIR_STRIDE: i64 = 4;
+
+// Field 'light_color': offset 144, size 12, f32 x3.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_LIGHT_COLOR_OFFSET: i64 = 144;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_LIGHT_COLOR_SIZE: i64 = 12;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_LIGHT_COLOR_STRIDE: i64 = 4;
+
+// Field 'cam_pos': offset 160, size 12, f32 x3.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_CAM_POS_OFFSET: i64 = 160;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_CAM_POS_SIZE: i64 = 12;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_CAM_POS_STRIDE: i64 = 4;
+
+// Field 'fog': offset 176, size 16, f32 x4.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_FOG_OFFSET: i64 = 176;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_FOG_SIZE: i64 = 16;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_FOG_STRIDE: i64 = 4;
+
+// Field 'shadow_vp': offset 192, size 64, matrix 4x4.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_SHADOW_VP_OFFSET: i64 = 192;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_SHADOW_VP_SIZE: i64 = 64;
+
+// Field 'shadow_params': offset 256, size 16, f32 x4.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_SHADOW_PARAMS_OFFSET: i64 = 256;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_SHADOW_PARAMS_SIZE: i64 = 16;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_FRAME_SHADOW_PARAMS_STRIDE: i64 = 4;
+
+// Texture 'albedo_tex' (texture2D) — descriptor set 0, binding 2.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_ALBEDO_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_ALBEDO_TEX_BINDING: i32 = 2;
+
+// Sampler 'albedo_samp' — descriptor set 0, binding 3.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_ALBEDO_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_ALBEDO_SAMP_BINDING: i32 = 3;
+
+// Texture 'metal_rough_tex' (texture2D) — descriptor set 0, binding 4.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_METAL_ROUGH_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_METAL_ROUGH_TEX_BINDING: i32 = 4;
+
+// Sampler 'metal_rough_samp' — descriptor set 0, binding 5.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_METAL_ROUGH_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_METAL_ROUGH_SAMP_BINDING: i32 = 5;
+
+// Texture 'normal_tex' (texture2D) — descriptor set 0, binding 6.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_NORMAL_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_NORMAL_TEX_BINDING: i32 = 6;
+
+// Sampler 'normal_samp' — descriptor set 0, binding 7.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_NORMAL_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_NORMAL_SAMP_BINDING: i32 = 7;
+
+// Texture 'occlusion_tex' (texture2D) — descriptor set 0, binding 8.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_OCCLUSION_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_OCCLUSION_TEX_BINDING: i32 = 8;
+
+// Sampler 'occlusion_samp' — descriptor set 0, binding 9.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_OCCLUSION_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_OCCLUSION_SAMP_BINDING: i32 = 9;
+
+// Texture 'emissive_tex' (texture2D) — descriptor set 0, binding 10.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_EMISSIVE_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_EMISSIVE_TEX_BINDING: i32 = 10;
+
+// Sampler 'emissive_samp' — descriptor set 0, binding 11.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_EMISSIVE_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_EMISSIVE_SAMP_BINDING: i32 = 11;
+
+// Storage buffer 'light_list' — descriptor set 0, binding 14, 544 bytes (std430-padded).
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_BINDING: i32 = 14;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_SIZE: i64 = 544;
+
+// Field 'count': offset 0, size 4, f32.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_COUNT_OFFSET: i64 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_COUNT_SIZE: i64 = 4;
+
+// Field 'pad': offset 16, size 12, f32 x3.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_PAD_OFFSET: i64 = 16;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_PAD_SIZE: i64 = 12;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_PAD_STRIDE: i64 = 4;
+
+// Field 'lights': offset 32, size 512, array.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_LIGHTS_OFFSET: i64 = 32;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_LIGHTS_SIZE: i64 = 512;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_LIGHT_LIST_LIGHTS_STRIDE: i64 = 64;
+
+// Texture 'shadow_tex' (texture2D) — descriptor set 0, binding 15.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_SHADOW_TEX_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_SHADOW_TEX_BINDING: i32 = 15;
+
+// Sampler 'shadow_samp' — descriptor set 0, binding 16.
+const MESH_PBR_PBR_LIGHTS_SHADOWS_SHADOW_SAMP_SET: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_SHADOW_SAMP_BINDING: i32 = 16;
+
+// Push constant 'world' — 64 bytes, all stages (push index 0).
+const MESH_PBR_PBR_LIGHTS_SHADOWS_WORLD_PUSH_BINDING: i32 = 0;
+const MESH_PBR_PBR_LIGHTS_SHADOWS_WORLD_PUSH_SIZE: i64 = 64;
+
 // variant 'pbr_no_normal': stages fragment=fragMain, vertex=vertMain.
 const MESH_PBR_PBR_NO_NORMAL_FRAGMENT_ENTRY: u8[:] = "fragMain";
 const MESH_PBR_PBR_NO_NORMAL_VERTEX_ENTRY: u8[:] = "vertMain";
@@ -656,6 +803,40 @@ const MESH_PBR_PBR_NO_NORMAL_EMISSIVE_SAMP_BINDING: i32 = 11;
 // Push constant 'world' — 64 bytes, all stages (push index 0).
 const MESH_PBR_PBR_NO_NORMAL_WORLD_PUSH_BINDING: i32 = 0;
 const MESH_PBR_PBR_NO_NORMAL_WORLD_PUSH_SIZE: i64 = 64;
+
+// === pass: shadow_depth (shaders/passes/shadow_depth.slang) ====================
+
+// variant 'default': stages fragment=fragMain, vertex=vertMain.
+const SHADOW_DEPTH_DEFAULT_FRAGMENT_ENTRY: u8[:] = "fragMain";
+const SHADOW_DEPTH_DEFAULT_VERTEX_ENTRY: u8[:] = "vertMain";
+
+// Uniform block 'stub' — descriptor set 0, binding 0, 16 bytes (std140-padded).
+const SHADOW_DEPTH_DEFAULT_STUB_UNIFORMS_SET: i32 = 0;
+const SHADOW_DEPTH_DEFAULT_STUB_UNIFORMS_BINDING: i32 = 0;
+const SHADOW_DEPTH_DEFAULT_STUB_UNIFORMS_SIZE: i64 = 16;
+
+// Field 'pad': offset 0, size 16, f32 x4.
+const SHADOW_DEPTH_DEFAULT_STUB_PAD_OFFSET: i64 = 0;
+const SHADOW_DEPTH_DEFAULT_STUB_PAD_SIZE: i64 = 16;
+const SHADOW_DEPTH_DEFAULT_STUB_PAD_STRIDE: i64 = 4;
+
+// Uniform block 'frame' — descriptor set 0, binding 1, 80 bytes (std140-padded).
+const SHADOW_DEPTH_DEFAULT_FRAME_UNIFORMS_SET: i32 = 0;
+const SHADOW_DEPTH_DEFAULT_FRAME_UNIFORMS_BINDING: i32 = 1;
+const SHADOW_DEPTH_DEFAULT_FRAME_UNIFORMS_SIZE: i64 = 80;
+
+// Field 'shadow_vp': offset 0, size 64, matrix 4x4.
+const SHADOW_DEPTH_DEFAULT_FRAME_SHADOW_VP_OFFSET: i64 = 0;
+const SHADOW_DEPTH_DEFAULT_FRAME_SHADOW_VP_SIZE: i64 = 64;
+
+// Field 'shadow_params': offset 64, size 16, f32 x4.
+const SHADOW_DEPTH_DEFAULT_FRAME_SHADOW_PARAMS_OFFSET: i64 = 64;
+const SHADOW_DEPTH_DEFAULT_FRAME_SHADOW_PARAMS_SIZE: i64 = 16;
+const SHADOW_DEPTH_DEFAULT_FRAME_SHADOW_PARAMS_STRIDE: i64 = 4;
+
+// Push constant 'world' — 64 bytes, all stages (push index 0).
+const SHADOW_DEPTH_DEFAULT_WORLD_PUSH_BINDING: i32 = 0;
+const SHADOW_DEPTH_DEFAULT_WORLD_PUSH_SIZE: i64 = 64;
 
 // === pass: skybox (shaders/passes/skybox.slang) ====================
 

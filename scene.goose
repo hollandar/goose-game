@@ -178,9 +178,10 @@ struct WorldTransform {
 /// Mesh draw reference. mesh/material are scene asset-table indices
 /// (asset_add; 0 = none) — never GPU handles, never raw pointers
 /// (R-ENT-4: assets by path + hash). flags: bit0 cast-shadows /
-/// bit1 receive-shadows are read by the renderer from M2-T3 on; v0
-/// stores them only. Bounds are not stored — the mesh's own bounds
-/// (assets) transformed by the world matrix answer that.
+/// bit1 receive-shadows are read by the renderer from M2-T3a on (the
+/// shadow pass draws bit0 entities; the SHADOWS shader variants
+/// receive); v0 stores them only. Bounds are not stored — the mesh's
+/// own bounds (assets) transformed by the world matrix answer that.
 struct MeshRenderer {
     mesh:     u32 = 0,
     material: u32 = 0,
@@ -197,7 +198,7 @@ const LIGHT_SPOT:        i32 = 2;
 
 /// A light source (M2-T1, R-REN-5): kind, linear color, intensity
 /// multiplier, range (punctual), spot cone half-angles (degrees; spot
-/// only), and the cast-shadow flag (read by M2-T3's shadow passes —
+/// only), and the cast-shadow flag (read by M2-T3a's shadow pass —
 /// stored from here on). Placement comes from the entity's Transform:
 /// directional uses the world +Z axis as the direction TOWARD the
 /// light (it shines along -Z), punctual lights use the world
@@ -210,7 +211,7 @@ struct Light {
     range:     f64       = 10.0,    // point/spot (m); directional ignores
     inner_deg: f64       = 0.0,     // spot inner cone half-angle (deg)
     outer_deg: f64       = 30.0,    // spot outer cone half-angle (deg)
-    shadows:   bool      = false,   // M2-T3 reads it; stored from here
+    shadows:   bool      = false,   // M2-T3a reads it; stored from here
 }
 
 /// The scene's environment record (DESIGN §10.4/§10.5): the sky
@@ -717,14 +718,17 @@ fn world_axis_z(m: vec4<f64>[4]) -> vec3<f64> {
 /// Push one LightData record — the four float4s the shader declares
 /// (pos_dir, color, params, spot_dir) — onto the block. The scene
 /// stores f64; the block is the shader's f32 storage, so the casts
-/// happen here (120_lights' CPU reference packs identically).
-fn light_pack_rec(out: f32[>..]&, pos_dir: vec3<f64>, color: vec3<f64>,
+/// happen here (120_lights' CPU reference packs identically). `shadows`
+/// packs into pos_dir.w — the directional shadow flag (M2-T3a); punctual
+/// lights pass false (v1: one shadow-casting sun).
+fn light_pack_rec(out: f32[>..]&, pos_dir: vec3<f64>, shadows: bool,
+                  color:     vec3<f64>,
                   intensity: f64, range: f64, kind: f64,
                   cos_outer: f64, cos_inner: f64, spot_dir: vec3<f64>) {
     out.push(pos_dir.x as f32);
     out.push(pos_dir.y as f32);
     out.push(pos_dir.z as f32);
-    out.push(0.0); // pos_dir.w unused
+    out.push(if shadows { 1.0 } else { 0.0 }); // pos_dir.w = shadow flag
     out.push(color.x as f32);
     out.push(color.y as f32);
     out.push(color.z as f32);
@@ -776,7 +780,7 @@ fn light_list_build(vp: vec4<f64>[4], budget: i64) -> f32[>..] {
         let w, wok = world_transform_get(entity_pack(s as u32, g_slot_gen[s]));
         if !wok { continue; }
         let toward = world_axis_z(w.matrix);
-        light_pack_rec(out, toward, lt.color, lt.intensity,
+        light_pack_rec(out, toward, lt.shadows, lt.color, lt.intensity,
                        0.0, 0.0, 0.0, 0.0, vec3<f64> { 0.0, 0.0, 0.0 });
         kept += 1;
     }
@@ -808,7 +812,7 @@ fn light_list_build(vp: vec4<f64>[4], budget: i64) -> f32[>..] {
             let zaxis = world_axis_z(w.matrix);
             spot = vec3<f64> { -zaxis.x, -zaxis.y, -zaxis.z };
         }
-        light_pack_rec(out, pos, lt.color, lt.intensity, rng,
+        light_pack_rec(out, pos, false, lt.color, lt.intensity, rng,
                        lt.kind, cos_o, cos_i, spot);
         kept += 1;
     }
@@ -824,6 +828,132 @@ fn light_list_build(vp: vec4<f64>[4], budget: i64) -> f32[>..] {
                "): dropped ", dropped, " light(s)");
         engine::log(msg, engine::LOG_WARN, "scene");
     }
+    return out;
+}
+
+// === Directional shadow fit (M2-T3a, R-REN-6) =====================================
+//
+// shadow_fit builds the sun's ortho projection from the camera's view
+// frustum (v1's single cascade — M2-T3b's CSM splits this into 2-4) and
+// the sampling params the shader's SHADOWS variants consume. The two
+// frame blocks (shadow_depth's ShadowFrame and mesh_pbr's SHADOWS
+// FrameUniforms) carry the SAME vp/params bytes from one fit, so the
+// pass that writes the map and the pass that samples it can never
+// disagree.
+
+/// The sun's shadow projection + sampling params: `vp` is the ortho
+/// view-projection (world -> shadow-map clip, ZO depth like every other
+/// projection here); `params` is the shader's shadow_params quad —
+/// (texel size = 1/map_size, slope scale, constant bias in world
+/// meters, depth per world unit = 1/(far - near)). Degenerate fits
+/// (zero toward, map_size < 1) return the zero-value struct.
+struct ShadowView {
+    vp: vec4<f64>[4] = [
+        vec4<f64> { 1.0, 0.0, 0.0, 0.0 },
+        vec4<f64> { 0.0, 1.0, 0.0, 0.0 },
+        vec4<f64> { 0.0, 0.0, 1.0, 0.0 },
+        vec4<f64> { 0.0, 0.0, 0.0, 1.0 },
+    ],
+    params: f32[4] = [0.0, 0.0, 0.0, 0.0],
+}
+
+/// Fit the sun's ortho frustum to the camera's view frustum: the eight
+/// NDC corners (ZO: z 0 near, 1 far) inverse-project through `vp` to
+/// world, the extents bound them in the sun's basis (look_at along -
+/// `toward`, up world +Z unless the sun looks straight down it), and
+/// the box is squared for square texels (the PCF kernel offsets texels
+/// isotropically) with a 5%-of-side + 0.05 m margin on every axis.
+///
+/// `toward` is the direction TOWARD the sun (the light record's pos_dir;
+/// normalized here — a zero vector is rejected); `map_size` is the
+/// shadow map's square edge; const_bias/slope_scale are the shader's
+/// bias terms (world meters / tan-slope multiplier). The result's depth
+/// range is [near, far] along the sun direction, so
+/// params.w = 1/(far - near) converts world-unit biases to map-depth
+/// units in the shader.
+/// Example:
+///     let sv = scene::shadow_fit(vp, toward, 2048, 0.02, 2.0);
+fn shadow_fit(vp: vec4<f64>[4], toward: vec3<f64>, map_size: i64,
+              const_bias: f64, slope_scale: f64) -> ShadowView {
+    var out = ShadowView { .. };
+    let tl = length(toward);
+    if tl < 1e-12 || map_size < 1 { return out; }
+    let tw = toward / tl;                        // toward the sun
+    let f = vec3<f64> { -tw.x, -tw.y, -tw.z };   // the sun's look dir
+    // Basis up: world +Z unless the sun looks nearly straight down it
+    // (look_at's degenerate case — the same guard camera::view has).
+    let up0 = if f.z > -0.99 && f.z < 0.99 {
+        vec3<f64> { 0.0, 0.0, 1.0 }
+    } else {
+        vec3<f64> { 0.0, 1.0, 0.0 }
+    };
+    // The frustum's world center: the average of the eight corners.
+    let inv = inverse(vp);
+    var cx = 0.0;
+    var cy = 0.0;
+    var cz = 0.0;
+    for zi in 0..2 {
+        for yi in 0..2 {
+            for xi in 0..2 {
+                let ndc = vec3<f64> { xi * 2.0 - 1.0,
+                                      yi * 2.0 - 1.0,
+                                      zi };
+                let c = transform_point(inv, ndc);
+                cx += c.x;
+                cy += c.y;
+                cz += c.z;
+            }
+        }
+    }
+    let center = vec3<f64> { cx / 8.0, cy / 8.0, cz / 8.0 };
+    // Pass 1 — the sun-basis extents. The x/y extents are independent
+    // of where along the look line the eye sits (the basis vectors are
+    // perpendicular to f), so a unit-distance eye suffices; z comes
+    // back relative to that eye and is shifted below.
+    let eye0 = center + tw;
+    let lv0 = look_at(eye0, eye0 + f, up0);
+    var x_min = 1e30;
+    var x_max = -1e30;
+    var y_min = 1e30;
+    var y_max = -1e30;
+    var z_min = 1e30;
+    var z_max = -1e30;
+    for zi in 0..2 {
+        for yi in 0..2 {
+            for xi in 0..2 {
+                let ndc = vec3<f64> { xi * 2.0 - 1.0,
+                                      yi * 2.0 - 1.0,
+                                      zi };
+                let p = transform_point(lv0, transform_point(inv, ndc));
+                if p.x < x_min { x_min = p.x; }
+                if p.x > x_max { x_max = p.x; }
+                if p.y < y_min { y_min = p.y; }
+                if p.y > y_max { y_max = p.y; }
+                if p.z < z_min { z_min = p.z; }
+                if p.z > z_max { z_max = p.z; }
+            }
+        }
+    }
+    // Square the x/y box (square texels), margin on every axis.
+    var side = if x_max - x_min > y_max - y_min { x_max - x_min }
+               else { y_max - y_min };
+    if side < 1e-9 { side = 1.0; }
+    let margin = 0.05 * side + 0.05;
+    let ox = (x_min + x_max) / 2.0 - side / 2.0;
+    let oy = (y_min + y_max) / 2.0 - side / 2.0;
+    // Pass 2 — shift the eye back along the look line so the z range
+    // [z_min, z_max] lands on [-far, -near] (the view's negative-z
+    // convention): moving the eye toward the sun by s0 shifts every z
+    // by -s0, so s0 = z_max + margin gives near = margin,
+    // far = span + margin.
+    let s0 = z_max + margin;
+    let eye1 = eye0 + tw * s0;
+    let near = margin;
+    let far = (z_max - z_min) + margin;
+    let light_view = look_at(eye1, eye1 + f, up0);
+    out.vp = mul(ortho(ox, ox + side, oy, oy + side, near, far), light_view);
+    out.params = [(1.0 / map_size) as f32, slope_scale as f32,
+                  const_bias as f32, (1.0 / (far - near)) as f32];
     return out;
 }
 
