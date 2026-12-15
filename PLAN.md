@@ -1001,6 +1001,34 @@ Milestone overview:
 - **Test:** ctest + Goose: fixture animated glTF → bone count/names/
   parent structure match ground truth; clip duration & track counts
   match; invalid fixture → clean error.
+- **State (2026-12-16 — done):** `anim.goose` carries the engine
+  `Skeleton`/`Clip`/`Track` types (DESIGN §12) in append-only module
+  arenas on the scene.goose pattern: 1-based handles (0 = invalid),
+  accessors hand out owned copies, no destroy API (shared content
+  outlives a play cycle, R-ANIM-6). `skeleton_load(doc, skin)` maps
+  glTF joints — names from the node names, parent indices through the
+  node hierarchy (a joint whose node parent isn't a joint is a root),
+  column-major IBMs — and rejects joints whose node is unreachable
+  from any scene root (iterative stack walk, DESIGN §11).
+  `clip_load(doc, anim, skel)` binds channels to joints by node; a
+  channel targeting a non-joint node stays in the clip unbound
+  (joint = -1, playback skips it); duration = max key time.
+  `skeleton_build` is the canonical constructor + validator: orphan
+  joints (out-of-range parent, parent cycle), missing IBMs (pool short
+  of 16 floats/joint) and truncated name blobs are clean errors via
+  `last_error()`. Fixtures: `tools/gen_anim_fixtures.py` →
+  `test/fixtures/gltf/anim.glb` (5-bone rig Hip→{Spine→Head,
+  L_Wing→L_WingTip}, one non-identity IBM, 4-channel "Walk" clip
+  covering translation/rotation/scale paths, LINEAR+STEP, and an
+  unbound track) plus `badrig/orphan_joint.glb` (joint node detached
+  from the scene graph → engine rejection) and `badrig/short_ibm.glb`
+  (IBM accessor count < joints → C-loader rejection). Test
+  `test/unit/85_anim` asserts the generator's ground truth (bone
+  count/names/parents/nodes/IBMs; track count/duration/per-track
+  keys) + all clean-error paths + bad-handle accessors; the C-side
+  descriptor ground truth was already gated by `test/native/test_gltf.c`
+  (M1-T3), so no new C code was needed. Gates: 29/29 goose tests +
+  13/13 ctest + shader-drift check green.
 
 #### M3-T2 · GPU skinning
 - **Deps:** M3-T1, M1-T5 · **Covers:** R-ANIM-2
