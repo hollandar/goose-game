@@ -153,6 +153,31 @@ jobs:
           path: golden.ppm
           if-no-files-found: error
 
+      - name: M2 demo — headless lit render + golden verify + validation-clean (02_lit)
+        # M2-T7 exit criterion (the M2 milestone gate): CI builds + runs the
+        # shadowed-lighting testbed (sun with cascaded shadows + a
+        # shadow-casting spot + a warm point fill, through the HDR post
+        # chain), structurally verifies its golden, then re-runs it under
+        # --validation (the demo exits FATAL on any validation error the
+        # render adds over the ICD-enumeration baseline it takes first).
+        # Same windowless branch as the M0/M1 demos (no xvfb-run: glfwInit
+        # fails -> engine::init falls back to VK_EXT_headless_surface, so the
+        # demo caps at FRAME_CAP frames and saves golden.ppm). The golden gate
+        # (tools/verify_lit_golden.py) is a structural smoke test of the M2
+        # features — sunlit floor, the cascade cast-shadow footprint, the warm
+        # point pool, per-material albedo, ACES rolloff — not pixel-exact.
+        run: |
+          goose run examples/02_lit/game.goose
+          python3 tools/verify_lit_golden.py golden.ppm --width 1280 --height 720
+          goose run examples/02_lit/game.goose -- --validation
+
+      - name: Upload lit golden screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: lit-golden
+          path: golden.ppm
+          if-no-files-found: error
+
       - name: Upload test results
         if: failure()
         uses: actions/upload-artifact@v4

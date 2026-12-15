@@ -935,6 +935,58 @@ Milestone overview:
   post chain on; settings exercised.
 - **Test:** Golden screenshot; CI validation-clean run; manual
   checklist (shadow acne/peter-panning acceptable ranges).
+- **State (2026-12-15 — done, lavapipe host):** `examples/02_lit`
+  (game.goose + config.json) is the M2 milestone-exit demo: a procedural
+  lighting testbed (40×40 ground + backdrop wall + three box casters —
+  known geometry so the golden verifier can reason about where shadows
+  fall without re-deriving a glTF). Three scene Light entities feed
+  `light_list_build`: a directional **sun** (white, intensity 3, toward
+  normalize(-0.35,0.62,-0.70), **4 cascaded shadows** at 1024 px tiles),
+  a **spot** (warm-white, intensity 150, range 16, cone 14°/26°,
+  **casts** through the 512 px 2×2-of-256 atlas, ADR-12) and a warm
+  **point** fill (unshadowed — ADR-12 defers omni maps). Render:
+  `mesh_pipeline_lights_shadows` (PBR_LIGHTS+SHADOWS — there is no
+  three-way lights+IBL+shadows variant, so the demo carries no IBL term
+  and the env-cube slot stays on the black fallback); the cascade atlas
+  is always 2×2 tiles of `shadow_map_size` (`scene::cascade_fit`) and the
+  spot atlas comes from `scene::spot_shadow_pack`, one draw group per
+  tile/slot with per-tile viewport pinning; the frame block is the 228-
+  float pbr_lights_shadows layout (view/proj/cam @0..47, cascade vp@48 /
+  params@112 / splits@128, spot@132) and the light block is zero-padded
+  to the shader's exact 136 floats (C rejects any other length; the loop
+  bound is the header count, so the pad is never read). Post chain is
+  145's shape: scene → RGBA16F offscreen → ACES tonemap (exposure 1.0,
+  curve 0) → FXAA → present. The M2-T6 settings drive everything from
+  the config.json `"render"` section + CLI (`--kebab-case` **after `--`**;
+  goose run otherwise eats the flags), and the stats counters print every
+  60 frames (the M6 profiler's data source). Headless/windowless
+  adaptivity is 00/01's (FRAME_CAP 120, golden.ppm; a failed render setup
+  in windowless mode is FATAL so the golden gate can't pass on a stale
+  file). **Validation gate:** the demo baselines `verr0` right after
+  `engine::init` — the loader forwards ICD init failures (a broken /
+  GPU-less ICD, e.g. radeon on a software-only box) as ERROR-severity
+  debug messages, so the count is already nonzero by then; the gate is
+  the **delta** over setup + the loop (test_swapchain's pattern, found by
+  M0-T9 on a llvmpipe-only box). `--validation` exits FATAL on a nonzero
+  delta; where the Khronos layer is absent the messenger reports nothing,
+  so it holds there too. Golden gate `tools/verify_lit_golden.py` is
+  structural (valid P6 1280x720; richness; sunlit floor band; the
+  cascade cast-shadow footprint as a near-black zone; the warm point pool
+  R-B>30; red/blue box albedo; ACES no-blowout, max channel <255) and is
+  wired into CI after the M1 scene golden (separate `lit-golden`
+  artifact) plus the `--validation` re-run. Orientation note (do not
+  re-litigate): pinned Vulkan NDC — ndc.y=-1 is the framebuffer top, so
+  the floor band sits along the TOP of the image, the wall across the
+  middle, the (absent) sky along the bottom. Verified on this host: the
+  sun-only floor is exactly Hill-ACES(albedo/π·3·NoL) = (60,60,63); the
+  boxes' cascade-shadow footprints read 40–58 darker with shadows on than
+  off (box-3's goes to ~0 — the spot/point don't reach it); the spot pool
+  + wall shadow and the point's warm floor pool are present. Suite 28/28
+  goose + 13/13 ctest green, shader drift `--check` clean. The manual
+  shadow-quality sign-off (acne / peter-panning / cascade-seam acceptable
+  ranges + the settings knobs exercised live) is `docs/checklists/
+  m2-t7-manual.md` — user sign-off on a windowed machine. **M2
+  (T1..T7) complete.**
 
 ---
 
