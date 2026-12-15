@@ -30,7 +30,7 @@ on:
     # Nightly, 04:17 UTC — off-peak, away from the :00 cron pile-up.
     # Scheduled runs can be delayed by minutes on busy days; that is
     # fine for a nightly.
-    - cron: "17 4 * * *"
+    - cron: "17 16 * * *"
   workflow_dispatch:
 
 permissions:
