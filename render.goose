@@ -491,6 +491,19 @@ let SKYBOX_VERTEX_SPV: const u8[:] =
 let SKYBOX_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/skybox__default.fragment.spv");
 
+// HDR post chain SPIR-V (shaders/passes/post_tonemap.slang +
+// post_fxaa.slang, M2-T5): the tonemap + FXAA passes — full-screen
+// triangles riding the sky pipeline shape (one UBO + one texture/sampler
+// pair, depth off; see the post-chain section below).
+let POST_TONEMAP_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/post_tonemap__default.vertex.spv");
+let POST_TONEMAP_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/post_tonemap__default.fragment.spv");
+let POST_FXAA_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/post_fxaa__default.vertex.spv");
+let POST_FXAA_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/post_fxaa__default.fragment.spv");
+
 // Shadow depth pass SPIR-V (shaders/passes/shadow_depth.slang, M2-T3a):
 // the depth-only pass that renders the shadow casters into the sun's
 // ortho map. Rides the mesh draw path (same vertex input + push-constant
@@ -530,6 +543,15 @@ extern fn eng_render_framebuffer_create_depth(device: u64, render_pass: u64, tex
 // M2-T3a: the shadow map's write->read barrier (recorded on the frame
 // command buffer; see eng_render.h).
 extern fn eng_render_barrier_depth_read(swapchain: u64, texture: u64) -> i32 = "eng_render_barrier_depth_read";
+// M2-T5 (R-REN-7): the HDR post chain's offscreen resources — a
+// color-ending-SHADER_READ_ONLY render pass (+ optional depth), an
+// offscreen color target texture (RGBA16F scene target / RGBA8 LDR
+// target; no staging upload), a framebuffer over their views, and the
+// color target's write->read barrier (see eng_render.h).
+extern fn eng_render_render_pass_create_offscreen(device: u64, color_format: i32, depth_format: i32) -> u64 = "eng_render_render_pass_create_offscreen";
+extern fn eng_render_texture_create_color(device: u64, width: i32, height: i32, format: i32) -> u64 = "eng_render_texture_create_color";
+extern fn eng_render_framebuffer_create_offscreen(device: u64, render_pass: u64, color_texture: u64, depth_texture: u64, width: i32, height: i32) -> u64 = "eng_render_framebuffer_create_offscreen";
+extern fn eng_render_barrier_color_read(swapchain: u64, texture: u64) -> i32 = "eng_render_barrier_color_read";
 extern fn eng_render_staging_destroy(device: u64) = "eng_render_staging_destroy";
 extern fn eng_render_render_pass_destroy(render_pass: u64) = "eng_render_render_pass_destroy";
 extern fn eng_render_pipeline_create(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], uniform_size: i64) -> u64 = "eng_render_pipeline_create";
@@ -602,6 +624,29 @@ fn render_pass_create_depth(d: VkDevice&, depth_format: i32) -> RenderPass {
     if rp.handle == 0 {
         rp.error = last_error();
         log("depth render pass creation failed", rp.error);
+    }
+    return rp;
+}
+
+/// M2-T5 (R-REN-7): an OFFSCREEN render pass for the HDR post chain —
+/// color attachment (color_format) + optional depth (depth_format, 0 =
+/// none). Unlike render_pass_create the color attachment ends
+/// SHADER_READ_ONLY_OPTIMAL (not present-ready): the next pass SAMPLES
+/// the target (the tonemap pass reads the scene's HDR color). Back it
+/// with texture_create_color / texture_create_depth textures via
+/// framebuffer_create_offscreen; the write -> read dependency is
+/// barrier_color_read. handle == 0 on failure: error set + logged.
+/// Example:
+///     var rp = render::render_pass_create_offscreen(d, 97, 126);
+fn render_pass_create_offscreen(d: VkDevice&, color_format: i32,
+                                depth_format: i32) -> RenderPass {
+    var rp = RenderPass { handle: 0, error: [] };
+    rp.handle = eng_render_render_pass_create_offscreen(d.handle,
+                                                        color_format,
+                                                        depth_format);
+    if rp.handle == 0 {
+        rp.error = last_error();
+        log("offscreen render pass creation failed", rp.error);
     }
     return rp;
 }
@@ -1063,6 +1108,25 @@ fn texture_create_depth(d: VkDevice&, width: i32, height: i32) -> u64 {
     return h;
 }
 
+/// M2-T5 (R-REN-7): an OFFSCREEN COLOR target texture — the post chain's
+/// scene target (format = VK_FORMAT_R16G16B16A16_SFLOAT, 97: HDR scene
+/// color) or LDR target (format = VK_FORMAT_R8G8B8A8_UNORM, 37: the
+/// tonemap pass's linear output). COLOR_ATTACHMENT + SAMPLED usage,
+/// sampled-image view, no staging upload (the offscreen pass's loadOp
+/// CLEAR initializes it — texture_wait is an immediate no-op). Any other
+/// format fails create (logged, returns 0). The texture must outlive the
+/// framebuffer built over it (framebuffer_create_offscreen).
+/// Example:
+///     let hdr = render::texture_create_color(d, 256, 256, 97);
+fn texture_create_color(d: VkDevice&, width: i32, height: i32,
+                        format: i32) -> u64 {
+    let h = eng_render_texture_create_color(d.handle, width, height, format);
+    if h == 0 {
+        log("color texture creation failed", last_error());
+    }
+    return h;
+}
+
 /// Reset the pipeline's per-frame draw-set cursor. Call once per frame,
 /// before that frame's draw_mesh calls (a frame exceeding the 32-set
 /// budget fails the draw with a clear error).
@@ -1204,6 +1268,123 @@ fn draw_sky(sc: Swapchain&, p: Pipeline&, frame: const f32[:],
     return eng_render_draw_sky(sc.handle, p.handle, frame, textures, samplers);
 }
 
+// === HDR post chain (M2-T5, R-REN-7) ==========================================
+//
+// The tonemap + FXAA passes of DESIGN §8.1's chain (scene -> RGBA16F
+// offscreen -> tonemap -> RGBA8 LDR -> FXAA -> present). Both passes are
+// full-screen single-primitive draws with one uniform block + one
+// texture/sampler pair and no depth — exactly the shape eng_render_
+// pipeline_sky / eng_render_draw_sky build and record (the C names stay
+// sky-shaped; the pipeline record's is_sky flag routes bind/draw
+// validation — see eng_render.h). The resources around them (offscreen
+// passes/targets/barriers) are the render_pass_create_offscreen /
+// texture_create_color / framebuffer_create_offscreen /
+// barrier_color_read family above.
+
+/// The tonemap pass's binding spec, built from the reflected tables: the
+/// post uniform block (exposure + curve, 16 bytes), then the HDR
+/// texture/sampler pair in binding order (the scene's RGBA16F target).
+/// Flat (binding, kind, size) i64 triples — the same form skybox_bindings
+/// uses; eng_render_pipeline_sky reads len / 3.
+fn post_tonemap_bindings() -> i64[>..] {
+    var b: i64[>..] = [];
+    b.push(render_bindings::POST_TONEMAP_DEFAULT_POST_UNIFORMS_BINDING);
+    b.push(BIND_UNIFORM);
+    b.push(render_bindings::POST_TONEMAP_DEFAULT_POST_UNIFORMS_SIZE);
+    b.push(render_bindings::POST_TONEMAP_DEFAULT_HDR_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::POST_TONEMAP_DEFAULT_HDR_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    return b;
+}
+
+/// The FXAA pass's binding spec: the post uniform block (enabled /
+/// threshold / span_max / inv_res, 32 bytes), then the source
+/// texture/sampler pair (the tonemap pass's LDR target).
+fn post_fxaa_bindings() -> i64[>..] {
+    var b: i64[>..] = [];
+    b.push(render_bindings::POST_FXAA_DEFAULT_POST_UNIFORMS_BINDING);
+    b.push(BIND_UNIFORM);
+    b.push(render_bindings::POST_FXAA_DEFAULT_POST_UNIFORMS_SIZE);
+    b.push(render_bindings::POST_FXAA_DEFAULT_SRC_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::POST_FXAA_DEFAULT_SRC_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    return b;
+}
+
+/// The tonemap pass's pipeline (shaders/passes/post_tonemap.slang,
+/// variant 'default'): created against the OFFSCREEN LDR pass
+/// (render_pass_create_offscreen(d, 37, 0) — its color format becomes
+/// the pipeline's attachment format). Full-screen triangle, depth off,
+/// one UBO + one texture/sampler pair. handle == 0 on failure: error set
+/// + logged.
+/// Example:
+///     var p = render::post_tonemap_pipeline(d, rp_ldr);
+fn post_tonemap_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var b = post_tonemap_bindings();
+    p.handle = eng_render_pipeline_sky(
+        d.handle, rp.handle, POST_TONEMAP_VERTEX_SPV,
+        POST_TONEMAP_FRAGMENT_SPV,
+        render_bindings::POST_TONEMAP_DEFAULT_VERTEX_ENTRY,
+        render_bindings::POST_TONEMAP_DEFAULT_FRAGMENT_ENTRY,
+        b);
+    if p.handle == 0 {
+        p.error = last_error();
+        log("post tonemap pipeline creation failed", p.error);
+    }
+    return p;
+}
+
+/// The FXAA pass's pipeline (shaders/passes/post_fxaa.slang, variant
+/// 'default'): created against the PRESENT pass (render_pass_create —
+/// the swapchain's format). Same shape as post_tonemap_pipeline.
+/// Example:
+///     var p = render::post_fxaa_pipeline(d, rp_present);
+fn post_fxaa_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var b = post_fxaa_bindings();
+    p.handle = eng_render_pipeline_sky(
+        d.handle, rp.handle, POST_FXAA_VERTEX_SPV, POST_FXAA_FRAGMENT_SPV,
+        render_bindings::POST_FXAA_DEFAULT_VERTEX_ENTRY,
+        render_bindings::POST_FXAA_DEFAULT_FRAGMENT_ENTRY,
+        b);
+    if p.handle == 0 {
+        p.error = last_error();
+        log("post FXAA pipeline creation failed", p.error);
+    }
+    return p;
+}
+
+/// One full-screen post draw through a post pipeline (the tonemap or
+/// FXAA pipeline above — same shape as draw_sky, so it rides
+/// eng_render_draw_sky). Records into the frame command buffer: writes
+/// the frame slot's post block, updates the slot's descriptor set, binds
+/// pipeline + set, vkCmdDraw(3).
+///   frame:    exactly the pass's reflected POST_*_UNIFORMS_SIZE/4
+///             floats (tonemap: exposure @0, curve @4; FXAA: enabled
+///             @0, threshold @4, span_max @8, inv_res @16..17).
+///   textures: one handle per texture binding (the pass's source
+///             target); must be waited (texture_wait) when nonzero —
+///             offscreen targets never upload, so they need no wait.
+///   samplers: one handle per sampler binding (the post chain's
+///             linear+clamp sampler); 0 = the pipeline's default.
+/// ENG_OK / ERR_BAD_ARG (bad handles, wrong sizes, outside the frame
+/// window; reason in last_error).
+/// Example:
+///     render::draw_post(sc, p, post_frame_floats, tex_handles,
+///                       samp_handles);
+fn draw_post(sc: Swapchain&, p: Pipeline&, frame: const f32[:],
+             textures: const u64[:], samplers: const u64[:]) -> i32 {
+    if sc.handle == 0 || p.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_draw_sky(sc.handle, p.handle, frame, textures, samplers);
+}
+
 /// Framebuffer over swapchain image `image_index` at the swapchain's current
 /// extent. handle == 0 on failure: error set + logged.
 /// Example:
@@ -1235,6 +1416,32 @@ fn framebuffer_create_depth(d: VkDevice&, rp: RenderPass&, texture: u64,
     if fb.handle == 0 {
         fb.error = last_error();
         log("depth framebuffer creation failed", fb.error);
+    }
+    return fb;
+}
+
+/// M2-T5 (R-REN-7): a framebuffer over OFFSCREEN texture views — the
+/// post chain's scene target (color_texture = a texture_create_color
+/// RGBA16F handle + depth_texture = a texture_create_depth handle) or
+/// LDR target (color only; depth_texture = 0). `rp` must be an
+/// offscreen pass (render_pass_create_offscreen) and the texture formats
+/// must match its attachments. Like framebuffer_create_depth the
+/// framebuffer owns NOTHING — the views belong to the textures, so
+/// destroy the textures AFTER the framebuffer. handle == 0 on failure:
+/// error set + logged.
+/// Example:
+///     var fb = render::framebuffer_create_offscreen(d, rp, hdr, depth, 256, 256);
+fn framebuffer_create_offscreen(d: VkDevice&, rp: RenderPass&,
+                                color_texture: u64, depth_texture: u64,
+                                width: i32, height: i32) -> Framebuffer {
+    var fb = Framebuffer { handle: 0, error: [] };
+    fb.handle = eng_render_framebuffer_create_offscreen(d.handle, rp.handle,
+                                                        color_texture,
+                                                        depth_texture,
+                                                        width, height);
+    if fb.handle == 0 {
+        fb.error = last_error();
+        log("offscreen framebuffer creation failed", fb.error);
     }
     return fb;
 }
@@ -1334,6 +1541,22 @@ fn end_pass(sc: Swapchain&) -> i32 {
 fn barrier_depth_read(sc: Swapchain&, texture: u64) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
     return eng_render_barrier_depth_read(sc.handle, texture);
+}
+
+/// M2-T5 (R-REN-7): the post chain's color-target write -> read barrier
+/// — barrier_depth_read's shape verbatim (pure execution/memory
+/// visibility, no layout transition: the offscreen pass's finalLayout
+/// already left the attachment SHADER_READ_ONLY_OPTIMAL), COLOR aspect,
+/// for texture_create_color handles (the scene's HDR target before the
+/// tonemap pass samples it; the LDR target before the FXAA pass). Call
+/// between begin_frame/end_frame, after the writing pass's end_pass and
+/// before the sampling pass begins. 0 = ok, ERR_BAD_ARG otherwise
+/// (error set; not logged — callers check the code).
+/// Example:
+///     render::barrier_color_read(sc, hdr);
+fn barrier_color_read(sc: Swapchain&, texture: u64) -> i32 {
+    if sc.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_barrier_color_read(sc.handle, texture);
 }
 
 /// The triangle pass's uniform data: one vec4 color at offset 0 (the

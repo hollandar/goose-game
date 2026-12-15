@@ -187,6 +187,32 @@ PASSES = [
                                    "fragment": "fragMain"}},
         },
     },
+    {
+        "name": "post_tonemap",
+        # M2-T5 (R-REN-7): the HDR post chain's tonemap pass. Samples
+        # the scene's RGBA16F target, applies fixed exposure + a
+        # selectable curve (ACES / Reinhard / linear clamp), writes the
+        # linear LDR target. Full-screen triangle riding the sky
+        # pipeline shape (eng_render_pipeline_sky: one UBO + one
+        # texture/sampler pair, depth off).
+        "source": "shaders/passes/post_tonemap.slang",
+        "variants": {
+            "default": {"stages": {"vertex": "vertMain",
+                                   "fragment": "fragMain"}},
+        },
+    },
+    {
+        "name": "post_fxaa",
+        # M2-T5 (R-REN-7): the post chain's FXAA pass — the classic
+        # console-preset FXAA over the tonemap pass's LDR target,
+        # written to the swapchain. enabled = 0 is the exact center-sample
+        # passthrough (the 144 test diffs an enabled/disabled pair).
+        "source": "shaders/passes/post_fxaa.slang",
+        "variants": {
+            "default": {"stages": {"vertex": "vertMain",
+                                   "fragment": "fragMain"}},
+        },
+    },
 ]
 
 

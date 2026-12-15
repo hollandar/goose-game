@@ -75,6 +75,12 @@ typedef struct EngRenderPass {
     VkDevice dev; // owning device (destroy ordering)
     int32_t color_format;
     int32_t depth_format;
+    // M2-T5: the pass flavor — 0 present-ready (render_pass_create:
+    // color ends PRESENT_SRC), 1 depth-only (create_depth), 2 offscreen
+    // (create_offscreen: color ends SHADER_READ_ONLY, sampled by the
+    // next pass). The framebuffer creators validate against it (the
+    // attachment kinds must match the views they borrow).
+    int32_t kind;
 #endif
 } EngRenderPass;
 
@@ -355,6 +361,12 @@ uint64_t eng_render_render_pass_create_depth(uint64_t device,
     (void)device; (void)depth_format;
     ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
 }
+uint64_t eng_render_render_pass_create_offscreen(uint64_t device,
+                                                 int32_t color_format,
+                                                 int32_t depth_format) {
+    (void)device; (void)color_format; (void)depth_format;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
 
 uint64_t eng_render_pipeline_create(uint64_t device, uint64_t render_pass,
                                     EngStr vert_spv, EngStr frag_spv,
@@ -379,6 +391,15 @@ uint64_t eng_render_framebuffer_create_depth(uint64_t device,
                                              int32_t width, int32_t height) {
     (void)device; (void)render_pass; (void)texture;
     (void)width; (void)height;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+uint64_t eng_render_framebuffer_create_offscreen(uint64_t device,
+                                                 uint64_t render_pass,
+                                                 uint64_t color_texture,
+                                                 uint64_t depth_texture,
+                                                 int32_t width, int32_t height) {
+    (void)device; (void)render_pass; (void)color_texture;
+    (void)depth_texture; (void)width; (void)height;
     ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
 }
 
@@ -491,7 +512,16 @@ uint64_t eng_render_texture_create_depth(uint64_t device, int32_t width,
     (void)device; (void)width; (void)height;
     ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
 }
+uint64_t eng_render_texture_create_color(uint64_t device, int32_t width,
+                                         int32_t height, int32_t format) {
+    (void)device; (void)width; (void)height; (void)format;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
 int32_t eng_render_barrier_depth_read(uint64_t swapchain, uint64_t texture) {
+    (void)swapchain; (void)texture;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
+int32_t eng_render_barrier_color_read(uint64_t swapchain, uint64_t texture) {
     (void)swapchain; (void)texture;
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
 }
@@ -733,6 +763,7 @@ uint64_t eng_render_render_pass_create(uint64_t device, int32_t color_format,
     p->dev = dev;
     p->color_format = color_format;
     p->depth_format = depth_format;
+    p->kind = 0; // present-ready
     return (uint64_t)(slot + 1);
 }
 
@@ -809,6 +840,103 @@ uint64_t eng_render_render_pass_create_depth(uint64_t device,
     p->dev = dev;
     p->color_format = 0; // none — eng_render_begin_pass keys off this
     p->depth_format = depth_format;
+    p->kind = 1; // depth-only
+    return (uint64_t)(slot + 1);
+}
+
+// M2-T5 (R-REN-7): the HDR post chain's offscreen pass — color
+// attachment (color_format) + optional depth, both cleared every pass,
+// the color one ending SHADER_READ_ONLY_OPTIMAL (finalLayout): the next
+// pass SAMPLES the target (the tonemap pass reads the scene's HDR
+// color), which PRESENT_SRC would not allow. The scene target backs
+// with a texture_create_color RGBA16F + a texture_create_depth D32 via
+// framebuffer_create_offscreen; the LDR target is color-only.
+uint64_t eng_render_render_pass_create_offscreen(uint64_t device,
+                                                 int32_t color_format,
+                                                 int32_t depth_format) {
+    VkDevice dev = eng_vk_raw_device(device);
+    if (!dev) {
+        eng__set_last_error("invalid device handle");
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_RPS; i++) {
+        if (!g_rp[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("render pass table full (ENG_RENDER_MAX_RPS)");
+        return 0;
+    }
+
+    VkAttachmentDescription atts[2];
+    uint32_t att_count = 0;
+    memset(atts, 0, sizeof(atts));
+    // Color: cleared every pass, stored, SHADER_READ_ONLY at the end
+    // (the post chain samples it — barrier_color_read covers the
+    // write -> read visibility).
+    atts[att_count].format = (VkFormat)color_format;
+    atts[att_count].samples = VK_SAMPLE_COUNT_1_BIT;
+    atts[att_count].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts[att_count].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    atts[att_count].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    atts[att_count].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    atts[att_count].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    atts[att_count].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    att_count++;
+    if (depth_format != 0) {
+        // Depth: same recipe as render_pass_create's (never sampled by
+        // the post chain — DONT_CARE store, attachment-optimal end).
+        atts[att_count].format = (VkFormat)depth_format;
+        atts[att_count].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[att_count].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        atts[att_count].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[att_count].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        atts[att_count].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[att_count].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        atts[att_count].finalLayout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        att_count++;
+    }
+
+    VkSubpassDescription sub = {0};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    VkAttachmentReference color_ref = {0};
+    color_ref.attachment = 0;
+    color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &color_ref;
+    VkAttachmentReference depth_ref = {0};
+    if (depth_format != 0) {
+        depth_ref.attachment = 1;
+        depth_ref.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        sub.pDepthStencilAttachment = &depth_ref;
+    }
+
+    VkRenderPassCreateInfo rpci;
+    memset(&rpci, 0, sizeof(rpci));
+    rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpci.attachmentCount = att_count;
+    rpci.pAttachments = atts;
+    rpci.subpassCount = 1;
+    rpci.pSubpasses = &sub;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkResult r = vkCreateRenderPass(dev, &rpci, NULL, &rp);
+    if (r != VK_SUCCESS) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "vkCreateRenderPass (offscreen): %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return 0;
+    }
+
+    EngRenderPass* p = &g_rp[slot];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    p->rp = rp;
+    p->dev = dev;
+    p->color_format = color_format;
+    p->depth_format = depth_format;
+    p->kind = 2; // offscreen
     return (uint64_t)(slot + 1);
 }
 
@@ -835,6 +963,14 @@ uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
     EngRenderPass* rp = eng_render_find_rp(render_pass);
     if (!dev || !rp) {
         eng__set_last_error("invalid device or render pass handle");
+        return 0;
+    }
+    // M2-T5: the swapchain-image views this creates carry the pass's
+    // color format — only meaningful for a present-ready pass (the
+    // offscreen/depth flavors attach texture views instead).
+    if (rp->kind != 0) {
+        eng__set_last_error("framebuffer_create needs a present-ready "
+                            "render pass (eng_render_render_pass_create)");
         return 0;
     }
     VkImage image = eng_vk_raw_image(swapchain, image_index);
@@ -1128,6 +1264,114 @@ uint64_t eng_render_framebuffer_create_depth(uint64_t device,
     p->used = 1;
     p->fb = fb;
     p->view = VK_NULL_HANDLE; // the texture owns its view (see above)
+    p->dev = dev;
+    p->rp = rp->rp;
+    return (uint64_t)(slot + 1);
+}
+
+// M2-T5 (R-REN-7): a framebuffer over OFFSCREEN texture views — the
+// post chain's scene target (RGBA16F color + D32 depth) or LDR target
+// (color only). Same borrow-the-view contract as
+// framebuffer_create_depth: the framebuffer owns NOTHING (p->view stays
+// NULL), so the textures must outlive it. The render pass must be an
+// offscreen one and the texture formats must match its attachments.
+uint64_t eng_render_framebuffer_create_offscreen(uint64_t device,
+                                                 uint64_t render_pass,
+                                                 uint64_t color_texture,
+                                                 uint64_t depth_texture,
+                                                 int32_t width, int32_t height) {
+    VkDevice dev = eng_vk_raw_device(device);
+    EngRenderPass* rp = eng_render_find_rp(render_pass);
+    if (!dev || !rp) {
+        eng__set_last_error("invalid device or render pass handle");
+        return 0;
+    }
+    if (rp->kind != 2) {
+        eng__set_last_error("framebuffer_create_offscreen needs an "
+                            "offscreen render pass "
+                            "(eng_render_render_pass_create_offscreen)");
+        return 0;
+    }
+    if (width <= 0 || height <= 0) {
+        eng__set_last_error("framebuffer extent must be positive");
+        return 0;
+    }
+    EngRenderTexture* ct = eng_render_find_tex(color_texture);
+    if (!ct) {
+        eng__set_last_error("invalid color texture handle");
+        return 0;
+    }
+    if (ct->is_cube || ct->format != (VkFormat)rp->color_format) {
+        eng__set_last_error("color texture is not a 2D target of the "
+                            "render pass's color format "
+                            "(eng_render_texture_create_color)");
+        return 0;
+    }
+    EngRenderTexture* dt = NULL;
+    if (rp->depth_format != 0) {
+        if (depth_texture == 0) {
+            eng__set_last_error("render pass has a depth attachment; "
+                                "depth_texture is required");
+            return 0;
+        }
+        dt = eng_render_find_tex(depth_texture);
+        if (!dt) {
+            eng__set_last_error("invalid depth texture handle");
+            return 0;
+        }
+        if (dt->is_cube || dt->format != (VkFormat)rp->depth_format) {
+            eng__set_last_error("depth texture is not a 2D target of the "
+                                "render pass's depth format "
+                                "(eng_render_texture_create_depth)");
+            return 0;
+        }
+    } else if (depth_texture != 0) {
+        eng__set_last_error("render pass has no depth attachment; "
+                            "depth_texture must be 0");
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_FBS; i++) {
+        if (!g_fb[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("framebuffer table full (ENG_RENDER_MAX_FBS)");
+        return 0;
+    }
+
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkImageView fb_views[2];
+    fb_views[0] = ct->view;
+    uint32_t fb_att_count = 1;
+    if (dt) {
+        fb_views[1] = dt->view;
+        fb_att_count = 2;
+    }
+    {
+        VkFramebufferCreateInfo fi;
+        memset(&fi, 0, sizeof(fi));
+        fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fi.renderPass = rp->rp;
+        fi.attachmentCount = fb_att_count;
+        fi.pAttachments = fb_views;
+        fi.width = (uint32_t)width;
+        fi.height = (uint32_t)height;
+        fi.layers = 1;
+        VkResult r = vkCreateFramebuffer(dev, &fi, NULL, &fb);
+        if (r != VK_SUCCESS) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "vkCreateFramebuffer (offscreen): %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+    }
+
+    EngRenderFramebuffer* p = &g_fb[slot];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    p->fb = fb;
+    p->view = VK_NULL_HANDLE; // the textures own their views (see above)
     p->dev = dev;
     p->rp = rp->rp;
     return (uint64_t)(slot + 1);
@@ -4553,6 +4797,172 @@ uint64_t eng_render_texture_create_depth(uint64_t device, int32_t width,
     return (uint64_t)(slot + 1);
 }
 
+// M2-T5 (R-REN-7): the post chain's offscreen COLOR target — the scene's
+// HDR color (VK_FORMAT_R16G16B16A16_SFLOAT, 97) or the tonemap pass's
+// LDR output (VK_FORMAT_R8G8B8A8_UNORM, 37). Same no-upload shape as
+// texture_create_depth (the offscreen pass's loadOp CLEAR initializes
+// it — wait/fence are immediate no-ops); COLOR_ATTACHMENT + SAMPLED
+// usage, sampled-image view, COLOR aspect. The render pass that draws
+// it is render_pass_create_offscreen; the pass after it samples it
+// through barrier_color_read.
+uint64_t eng_render_texture_create_color(uint64_t device, int32_t width,
+                                         int32_t height, int32_t format) {
+    VkDevice dev = eng_vk_raw_device(device);
+    if (!dev) {
+        eng__set_last_error("invalid device handle");
+        return 0;
+    }
+    if (width <= 0 || height <= 0) {
+        eng__set_last_error("color texture extent must be positive");
+        return 0;
+    }
+    // The post chain's two target formats — anything else is a caller
+    // error (the pass + framebuffer validation key off these).
+    if (format != 97 && format != 37) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "texture_create_color: format %d not supported (want "
+                 "R16G16B16A16_SFLOAT = 97 or R8G8B8A8_UNORM = 37)",
+                 format);
+        eng__set_last_error(msg);
+        return 0;
+    }
+    int slot = -1;
+    for (int i = 0; i < ENG_RENDER_MAX_TEX; i++) {
+        if (!g_tex[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("texture table full (ENG_RENDER_MAX_TEX)");
+        return 0;
+    }
+
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    {
+        VkImageCreateInfo ii;
+        memset(&ii, 0, sizeof(ii));
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.extent = (VkExtent3D){ (uint32_t)width, (uint32_t)height, 1 };
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.format = (VkFormat)format;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                 | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkResult r = vkCreateImage(dev, &ii, NULL, &img);
+        if (r != VK_SUCCESS) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "vkCreateImage (color texture): %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            return 0;
+        }
+
+        // Device-local preferred, any visible fallback (the depth
+        // texture's memory-type choice).
+        VkPhysicalDevice pd = eng_vk_raw_physical(device);
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(dev, img, &req);
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+        uint32_t chosen = UINT32_MAX;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+            if (mp.memoryTypes[i].propertyFlags
+                    & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                chosen = i;
+                break;
+            }
+        }
+        if (chosen == UINT32_MAX) {
+            for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+                if ((req.memoryTypeBits & (1u << i)) == 0) continue;
+                if (mp.memoryTypes[i].propertyFlags
+                        & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+                    chosen = i;
+                    break;
+                }
+            }
+        }
+        if (chosen == UINT32_MAX) {
+            vkDestroyImage(dev, img, NULL);
+            eng__set_last_error("no suitable memory type for color texture");
+            return 0;
+        }
+        VkMemoryAllocateInfo ai;
+        memset(&ai, 0, sizeof(ai));
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = chosen;
+        r = vkAllocateMemory(dev, &ai, NULL, &mem);
+        if (r != VK_SUCCESS) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "vkAllocateMemory (color texture): %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            vkDestroyImage(dev, img, NULL);
+            return 0;
+        }
+        r = vkBindImageMemory(dev, img, mem, 0);
+        if (r != VK_SUCCESS) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "vkBindImageMemory (color texture): %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            vkFreeMemory(dev, mem, NULL);
+            vkDestroyImage(dev, img, NULL);
+            return 0;
+        }
+
+        // Sampled-image view: COLOR aspect (the post passes sample it;
+        // the drawing pass's attachment reference uses the same view).
+        VkImageViewCreateInfo vi;
+        memset(&vi, 0, sizeof(vi));
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = img;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = (VkFormat)format;
+        vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        vi.subresourceRange.levelCount = 1;
+        vi.subresourceRange.layerCount = 1;
+        r = vkCreateImageView(dev, &vi, NULL, &view);
+        if (r != VK_SUCCESS) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "vkCreateImageView (color texture): %s",
+                     eng_render_result_str(r));
+            eng__set_last_error(msg);
+            vkFreeMemory(dev, mem, NULL);
+            vkDestroyImage(dev, img, NULL);
+            return 0;
+        }
+    }
+
+    EngRenderTexture* t = &g_tex[slot];
+    memset(t, 0, sizeof(*t));
+    t->used = 1;
+    t->pending = 0; // never uploaded — see the function comment
+    t->slot = -1;   // no staging slot (wait/destroy key off pending)
+    t->device = device;
+    t->dev = dev;
+    t->img = img;
+    t->view = view;
+    t->mem = mem;
+    t->format = (VkFormat)format;
+    t->width = width;
+    t->height = height;
+    t->mip_levels = 1;
+    t->srgb = 0; // linear targets — the tonemap output is linear, the
+                 // swapchain format decides the encode on store
+    t->is_cube = 0;
+    return (uint64_t)(slot + 1);
+}
+
 // M2-T3a (R-REN-6): the shadow map's write -> read dependency. The
 // depth-only pass wrote the D32 image (its finalLayout leaves the
 // attachment SHADER_READ_ONLY_OPTIMAL); the pass after it samples that
@@ -4589,6 +4999,50 @@ int32_t eng_render_barrier_depth_read(uint64_t swapchain, uint64_t texture) {
     b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     b.image = t->img;
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    b.subresourceRange.levelCount = 1;
+    b.subresourceRange.layerCount = 1;
+    b.srcQueueFamilyIndex = (uint32_t)fam;
+    b.dstQueueFamilyIndex = (uint32_t)fam;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                         0, NULL, 0, NULL, 1, &b);
+    return ENG_OK;
+}
+
+// M2-T5 (R-REN-7): the post chain's color-target write -> read
+// dependency — barrier_depth_read's shape verbatim (pure execution/
+// memory visibility, no layout transition: the offscreen pass's
+// finalLayout leaves the attachment SHADER_READ_ONLY_OPTIMAL), COLOR
+// aspect, for texture_create_color handles (the HDR scene target before
+// the tonemap pass samples it, the LDR target before the FXAA pass).
+int32_t eng_render_barrier_color_read(uint64_t swapchain, uint64_t texture) {
+    const char* why = NULL;
+    VkCommandBuffer cb = eng_render_frame_cb(swapchain, &why);
+    if (!cb) {
+        eng__set_last_error(why);
+        return ENG_ERR_BAD_ARG;
+    }
+    EngRenderTexture* t = eng_render_find_tex(texture);
+    if (!t || (t->format != VK_FORMAT_R16G16B16A16_SFLOAT &&
+               t->format != VK_FORMAT_R8G8B8A8_UNORM)) {
+        eng__set_last_error("barrier_color_read needs a color target "
+                            "(eng_render_texture_create_color)");
+        return ENG_ERR_BAD_ARG;
+    }
+    int32_t fam = eng_vk_raw_graphics_family(t->device);
+    if (fam < 0) {
+        eng__set_last_error("no graphics queue family");
+        return ENG_ERR_BAD_ARG;
+    }
+    VkImageMemoryBarrier b;
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.image = t->img;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.subresourceRange.levelCount = 1;
     b.subresourceRange.layerCount = 1;
     b.srcQueueFamilyIndex = (uint32_t)fam;

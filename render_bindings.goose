@@ -833,6 +833,83 @@ const MESH_PBR_PBR_NO_NORMAL_EMISSIVE_SAMP_BINDING: i32 = 11;
 const MESH_PBR_PBR_NO_NORMAL_WORLD_PUSH_BINDING: i32 = 0;
 const MESH_PBR_PBR_NO_NORMAL_WORLD_PUSH_SIZE: i64 = 64;
 
+// === pass: post_fxaa (shaders/passes/post_fxaa.slang) ====================
+
+// variant 'default': stages fragment=fragMain, vertex=vertMain.
+const POST_FXAA_DEFAULT_FRAGMENT_ENTRY: u8[:] = "fragMain";
+const POST_FXAA_DEFAULT_VERTEX_ENTRY: u8[:] = "vertMain";
+
+// Uniform block 'post' — descriptor set 0, binding 0, 32 bytes (std140-padded).
+const POST_FXAA_DEFAULT_POST_UNIFORMS_SET: i32 = 0;
+const POST_FXAA_DEFAULT_POST_UNIFORMS_BINDING: i32 = 0;
+const POST_FXAA_DEFAULT_POST_UNIFORMS_SIZE: i64 = 32;
+
+// Field 'enabled': offset 0, size 4, f32.
+const POST_FXAA_DEFAULT_POST_ENABLED_OFFSET: i64 = 0;
+const POST_FXAA_DEFAULT_POST_ENABLED_SIZE: i64 = 4;
+
+// Field 'threshold': offset 4, size 4, f32.
+const POST_FXAA_DEFAULT_POST_THRESHOLD_OFFSET: i64 = 4;
+const POST_FXAA_DEFAULT_POST_THRESHOLD_SIZE: i64 = 4;
+
+// Field 'span_max': offset 8, size 4, f32.
+const POST_FXAA_DEFAULT_POST_SPAN_MAX_OFFSET: i64 = 8;
+const POST_FXAA_DEFAULT_POST_SPAN_MAX_SIZE: i64 = 4;
+
+// Field '_pad0': offset 12, size 4, f32.
+const POST_FXAA_DEFAULT_POST_PAD0_OFFSET: i64 = 12;
+const POST_FXAA_DEFAULT_POST_PAD0_SIZE: i64 = 4;
+
+// Field 'inv_res': offset 16, size 8, f32 x2.
+const POST_FXAA_DEFAULT_POST_INV_RES_OFFSET: i64 = 16;
+const POST_FXAA_DEFAULT_POST_INV_RES_SIZE: i64 = 8;
+const POST_FXAA_DEFAULT_POST_INV_RES_STRIDE: i64 = 4;
+
+// Field '_pad1': offset 24, size 8, f32 x2.
+const POST_FXAA_DEFAULT_POST_PAD1_OFFSET: i64 = 24;
+const POST_FXAA_DEFAULT_POST_PAD1_SIZE: i64 = 8;
+const POST_FXAA_DEFAULT_POST_PAD1_STRIDE: i64 = 4;
+
+// Texture 'src_tex' (texture2D) — descriptor set 0, binding 1.
+const POST_FXAA_DEFAULT_SRC_TEX_SET: i32 = 0;
+const POST_FXAA_DEFAULT_SRC_TEX_BINDING: i32 = 1;
+
+// Sampler 'src_samp' — descriptor set 0, binding 2.
+const POST_FXAA_DEFAULT_SRC_SAMP_SET: i32 = 0;
+const POST_FXAA_DEFAULT_SRC_SAMP_BINDING: i32 = 2;
+
+// === pass: post_tonemap (shaders/passes/post_tonemap.slang) ====================
+
+// variant 'default': stages fragment=fragMain, vertex=vertMain.
+const POST_TONEMAP_DEFAULT_FRAGMENT_ENTRY: u8[:] = "fragMain";
+const POST_TONEMAP_DEFAULT_VERTEX_ENTRY: u8[:] = "vertMain";
+
+// Uniform block 'post' — descriptor set 0, binding 0, 16 bytes (std140-padded).
+const POST_TONEMAP_DEFAULT_POST_UNIFORMS_SET: i32 = 0;
+const POST_TONEMAP_DEFAULT_POST_UNIFORMS_BINDING: i32 = 0;
+const POST_TONEMAP_DEFAULT_POST_UNIFORMS_SIZE: i64 = 16;
+
+// Field 'exposure': offset 0, size 4, f32.
+const POST_TONEMAP_DEFAULT_POST_EXPOSURE_OFFSET: i64 = 0;
+const POST_TONEMAP_DEFAULT_POST_EXPOSURE_SIZE: i64 = 4;
+
+// Field 'curve': offset 4, size 4, f32.
+const POST_TONEMAP_DEFAULT_POST_CURVE_OFFSET: i64 = 4;
+const POST_TONEMAP_DEFAULT_POST_CURVE_SIZE: i64 = 4;
+
+// Field '_pad': offset 8, size 8, f32 x2.
+const POST_TONEMAP_DEFAULT_POST_PAD_OFFSET: i64 = 8;
+const POST_TONEMAP_DEFAULT_POST_PAD_SIZE: i64 = 8;
+const POST_TONEMAP_DEFAULT_POST_PAD_STRIDE: i64 = 4;
+
+// Texture 'hdr_tex' (texture2D) — descriptor set 0, binding 1.
+const POST_TONEMAP_DEFAULT_HDR_TEX_SET: i32 = 0;
+const POST_TONEMAP_DEFAULT_HDR_TEX_BINDING: i32 = 1;
+
+// Sampler 'hdr_samp' — descriptor set 0, binding 2.
+const POST_TONEMAP_DEFAULT_HDR_SAMP_SET: i32 = 0;
+const POST_TONEMAP_DEFAULT_HDR_SAMP_BINDING: i32 = 2;
+
 // === pass: shadow_depth (shaders/passes/shadow_depth.slang) ====================
 
 // variant 'default': stages fragment=fragMain, vertex=vertMain.

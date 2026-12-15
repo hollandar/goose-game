@@ -41,6 +41,17 @@ uint64_t eng_render_render_pass_create(uint64_t device, int32_t color_format,
 // eng_render_texture_create_depth.
 uint64_t eng_render_render_pass_create_depth(uint64_t device,
                                              int32_t depth_format);
+// M2-T5 (R-REN-7): an OFFSCREEN render pass for the HDR post chain —
+// color attachment (color_format) + optional depth (depth_format, 0 =
+// none), unlike render_pass_create the color attachment ends
+// SHADER_READ_ONLY_OPTIMAL (not present-ready): the next pass SAMPLES
+// the target (the tonemap pass reads the scene's HDR color), so the
+// post chain's write -> read dependency is barrier_color_read. Backed
+// by eng_render_texture_create_color / _create_depth textures via
+// eng_render_framebuffer_create_offscreen.
+uint64_t eng_render_render_pass_create_offscreen(uint64_t device,
+                                                 int32_t color_format,
+                                                 int32_t depth_format);
 void eng_render_render_pass_destroy(uint64_t render_pass);
 
 // Graphics pipeline from SPIR-V stages + a render pass. vert_spv/frag_spv
@@ -204,6 +215,16 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
 // eng_render_bind_pipeline / eng_render_bind_uniform / eng_render_draw
 // reject a sky pipeline ("use eng_render_draw_sky"), and draw_mesh
 // rejects it as a non-mesh pipeline.
+//
+// M2-T5 (R-REN-7): the post chain's full-screen passes (post_tonemap,
+// post_fxaa — shaders/passes/) ride THIS path unchanged: one uniform
+// block + texture/sampler pairs, no vertex input, no depth is exactly
+// the shape a post pass needs, so eng_render_pipeline_sky creates them
+// (against the offscreen LDR pass / the present pass) and
+// eng_render_draw_sky draws them (render.goose wraps the pair as
+// post_tonemap_pipeline / post_fxaa_pipeline / draw_post). The C
+// names stay sky-shaped — the pipeline record's is_sky flag routes
+// bind/draw validation — the comment is the only contract.
 
 // Create a sky pipeline. Binding spec: flat (binding, kind, size) i64
 // triples (triple count = len / 3) — exactly one ENG_RENDER_BIND_UNIFORM
@@ -249,6 +270,20 @@ uint64_t eng_render_framebuffer_create_depth(uint64_t device,
                                              uint64_t render_pass,
                                              uint64_t texture,
                                              int32_t width, int32_t height);
+// M2-T5 (R-REN-7): a framebuffer over OFFSCREEN texture views — the
+// post chain's scene target (color_texture = an RGBA16F
+// texture_create_color handle + depth_texture = a
+// texture_create_depth handle) or LDR target (color only;
+// depth_texture = 0). `render_pass` must be an offscreen one
+// (eng_render_render_pass_create_offscreen); the texture formats must
+// match the pass's attachments. Like framebuffer_create_depth the
+// framebuffer owns NOTHING (the views belong to the textures), so the
+// textures must outlive it.
+uint64_t eng_render_framebuffer_create_offscreen(uint64_t device,
+                                                 uint64_t render_pass,
+                                                 uint64_t color_texture,
+                                                 uint64_t depth_texture,
+                                                 int32_t width, int32_t height);
 void eng_render_framebuffer_destroy(uint64_t framebuffer);
 
 // --- Readback / golden screenshot (M0-T11) -----------------------------------
@@ -370,6 +405,17 @@ uint64_t eng_render_texture_create_cube(uint64_t device, int32_t size,
 uint64_t eng_render_texture_create_depth(uint64_t device, int32_t width,
                                          int32_t height);
 
+// M2-T5 (R-REN-7): an OFFSCREEN COLOR target texture — the post chain's
+// scene target (format = VK_FORMAT_R16G16B16A16_SFLOAT, 97: HDR scene
+// color) or LDR target (format = VK_FORMAT_R8G8B8A8_UNORM, 37: the
+// tonemap pass's output). COLOR_ATTACHMENT + SAMPLED usage, sampled
+// image view, no staging upload — like texture_create_depth the pass's
+// loadOp CLEAR initializes it, so wait/fence are immediate no-ops. Any
+// other format fails create with a clear error. Returns a 1-based
+// handle (0 = failure + eng_last_error).
+uint64_t eng_render_texture_create_color(uint64_t device, int32_t width,
+                                         int32_t height, int32_t format);
+
 // M2-T3a (R-REN-6): the shadow map's write -> read dependency — record
 // an image barrier on the frame command buffer making everything
 // recorded before it (the depth-only pass) visible to the fragment
@@ -380,6 +426,17 @@ uint64_t eng_render_texture_create_depth(uint64_t device, int32_t width,
 // begin_frame/end_frame, after the depth pass's end_pass and before the
 // sampling pass begins. ENG_OK / ENG_ERR_BAD_ARG.
 int32_t eng_render_barrier_depth_read(uint64_t swapchain, uint64_t texture);
+
+// M2-T5 (R-REN-7): the post chain's color-target write -> read
+// dependency — the same barrier as barrier_depth_read (pure execution/
+// memory visibility, no layout transition: the offscreen pass's
+// finalLayout already left the attachment SHADER_READ_ONLY_OPTIMAL),
+// COLOR aspect, for eng_render_texture_create_color handles (the
+// scene's HDR target before the tonemap pass samples it; the LDR
+// target before the FXAA pass does). Call between begin_frame/end_frame,
+// after the writing pass's end_pass and before the sampling pass begins.
+// ENG_OK / ENG_ERR_BAD_ARG.
+int32_t eng_render_barrier_color_read(uint64_t swapchain, uint64_t texture);
 
 // Block until the texture's upload fence signals (idempotent; the ring
 // slot is reusable afterwards). ENG_OK / ENG_ERR_BAD_ARG.
