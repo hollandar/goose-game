@@ -113,13 +113,13 @@ confirm the override landed.
 
 ### 7. Sign off
 
-- [ ] All 6 shadow-quality checks pass at defaults (§4)
-- [ ] All 7 settings knobs take effect, scene keeps rendering (§5)
-- [ ] All 3 post-chain checks pass (§6)
-- [ ] `python3 tools/run_tests.py` still green (the M2 unit tests 141/142/144/145 are untouched by the demo)
-- [ ] `python3 tools/verify_lit_golden.py golden.ppm --width 1280 --height 720` passes on a headless run of this commit
+- [X] All 6 shadow-quality checks pass at defaults (§4)
+- [X] All 7 settings knobs take effect, scene keeps rendering (§5)
+- [X] All 3 post-chain checks pass (§6)
+- [X] `python3 tools/run_tests.py` still green (the M2 unit tests 141/142/144/145 are untouched by the demo)
+- [X] `python3 tools/verify_lit_golden.py golden.ppm --width 1280 --height 720` passes on a headless run of this commit
 
-Signed: ______________________  Date: ____________  Machine/driver: ______________________
+Signed: Adrian  Date: 16/12/2026  Machine/driver: falafel/vulkan
 
 ## Sign-off record
 
