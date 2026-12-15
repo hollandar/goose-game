@@ -44,6 +44,7 @@
 #include "eng_vk_raw.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -158,6 +159,17 @@ typedef struct EngRenderPipeline {
     VkDeviceMemory light_pool_mem;
     void* light_pool_map;
     int32_t cursor[ENG_VK_FRAMES_IN_FLIGHT]; // per-slot draw cursors
+    // M2-T6 debug draws (eng_render_draw_mesh_ex modes 1/2): the mesh
+    // pipeline's LINE_LIST twin — same layout + shader modules, input
+    // assembly LINE_LIST instead of TRIANGLE_LIST. Created lazily on
+    // the first debug draw (a pipeline that never draws in debug mode
+    // never pays for it); the shader modules stay alive from
+    // pipeline_mesh for the twin's sake and die with the pipeline.
+    uint64_t rp;                    // the pipeline's render pass handle
+    VkShaderModule vert_mod, frag_mod;
+    char vert_entry[64];            // NUL-terminated (the twin's pName)
+    char frag_entry[64];
+    VkPipeline wire_pipe;           // 0 until the first debug draw
     VkImage fb_white, fb_flat;          // 1x1 fallback textures
     VkDeviceMemory fb_white_mem, fb_flat_mem;
     VkImageView fb_white_view, fb_flat_view;
@@ -265,6 +277,15 @@ typedef struct EngRenderMesh {
     VkDevice dev;
     VkBuffer vbo, ibo;
     VkDeviceMemory vbo_mem, ibo_mem;
+    // M2-T6 debug geometry (eng_render_draw_mesh_ex): the wireframe
+    // edge index buffer (every triangle expanded to its three edges —
+    // LINE_LIST pairs) + the AABB box edge index buffer (12 segments
+    // over the 8 corners mesh_create appends to the vertex buffer, at
+    // indices vert_count..vert_count+7). wf_index_count = 3 per
+    // complete triangle (a partial trailing triangle has no edges).
+    VkBuffer wf_ibo, bnd_ibo;
+    VkDeviceMemory wf_ibo_mem, bnd_ibo_mem;
+    int64_t wf_index_count;
 #endif
 } EngRenderMesh;
 
@@ -455,6 +476,17 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     (void)textures; (void)samplers; (void)world; (void)lights;
     ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
 }
+int32_t eng_render_draw_mesh_ex(uint64_t swapchain, uint64_t pipeline,
+                                uint64_t mesh, int32_t mode,
+                                EngF32Slice material, EngF32Slice frame,
+                                EngU64Slice textures,
+                                EngU64Slice samplers, EngF32Slice world,
+                                EngF32Slice lights) {
+    (void)swapchain; (void)pipeline; (void)mesh; (void)mode;
+    (void)material; (void)frame; (void)textures; (void)samplers;
+    (void)world; (void)lights;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_NO_VULKAN)
+}
 uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
                                  EngStr vert_spv, EngStr frag_spv,
                                  EngStr vert_entry, EngStr frag_entry,
@@ -589,6 +621,17 @@ int32_t eng_render_sampler_aniso_max(uint64_t device) {
 }
 void eng_render_sampler_destroy(uint64_t sampler) { (void)sampler; }
 void eng_render_staging_destroy(uint64_t device) { (void)device; }
+
+// M2-T6: the stats counters never move without Vulkan (no draws are
+// ever recorded on the no-loader path).
+void eng_render_stats_reset(void) {}
+void eng_render_stats_get(EngRenderStats* out) {
+    if (out) {
+        out->draw_calls = 0;
+        out->triangles = 0;
+        out->vertices = 0;
+    }
+}
 
 #else // ENGINE_HAS_VULKAN
 
@@ -1859,6 +1902,11 @@ void eng_render_pipeline_destroy(uint64_t pipeline) {
     if (p->set_layout != VK_NULL_HANDLE) {
         vkDestroyDescriptorSetLayout(dev, p->set_layout, NULL);
     }
+    // M2-T6: the debug twin + the shader modules it was built from
+    // (mesh pipelines only — zero elsewhere, NULL-safe).
+    if (p->wire_pipe != VK_NULL_HANDLE) vkDestroyPipeline(dev, p->wire_pipe, NULL);
+    if (p->vert_mod != VK_NULL_HANDLE) vkDestroyShaderModule(dev, p->vert_mod, NULL);
+    if (p->frag_mod != VK_NULL_HANDLE) vkDestroyShaderModule(dev, p->frag_mod, NULL);
     vkDestroyPipeline(dev, p->pipe, NULL);
     memset(p, 0, sizeof(*p));
 }
@@ -2630,9 +2678,9 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     pci.renderPass = rp->rp;
     pci.subpass = 0;
     r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pci, NULL, &p->pipe);
-    vkDestroyShaderModule(dev, vert_mod, NULL);
-    vkDestroyShaderModule(dev, frag_mod, NULL);
     if (r != VK_SUCCESS) {
+        vkDestroyShaderModule(dev, vert_mod, NULL);
+        vkDestroyShaderModule(dev, frag_mod, NULL);
         if (mat_pool_map) vkUnmapMemory(dev, mat_pool_mem);
         if (mat_pool_mem != VK_NULL_HANDLE) vkFreeMemory(dev, mat_pool_mem, NULL);
         if (mat_pool != VK_NULL_HANDLE) vkDestroyBuffer(dev, mat_pool, NULL);
@@ -2662,6 +2710,15 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
         return 0;
     }
 
+    // M2-T6: the shader modules stay alive for the lazily-created
+    // LINE_LIST twin (eng_render_draw_mesh_ex modes 1/2) and die with
+    // the pipeline; the render pass handle feeds the twin's depth/blend
+    // state (same attachment kinds as the main pipeline).
+    p->vert_mod = vert_mod;
+    p->frag_mod = frag_mod;
+    p->rp = render_pass;
+    memcpy(p->vert_entry, vert_name, sizeof(p->vert_entry));
+    memcpy(p->frag_entry, frag_name, sizeof(p->frag_entry));
     p->layout = layout;
     p->set_layout = set_layout;
     p->pool = pool;
@@ -2692,11 +2749,145 @@ void eng_render_pipeline_new_frame(uint64_t pipeline) {
     }
 }
 
-int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
-                             uint64_t mesh, EngF32Slice material,
-                             EngF32Slice frame, EngU64Slice textures,
-                             EngU64Slice samplers, EngF32Slice world,
-                             EngF32Slice lights) {
+// --- M2-T6 debug draws (R-REN-9: wireframe + bounds modes) ----------------------
+
+// Frame stats (eng_render_stats_reset/get): flat process-wide counters
+// (recording is single-threaded — see eng_render.h's note). M6's
+// profiler resets once per frame and reads after the frame's draws.
+static EngRenderStats g_stats = { 0, 0, 0 };
+
+void eng_render_stats_reset(void) {
+    g_stats.draw_calls = 0;
+    g_stats.triangles = 0;
+    g_stats.vertices = 0;
+}
+
+void eng_render_stats_get(EngRenderStats* out) {
+    if (out) *out = g_stats;
+}
+
+// The mesh pipeline's LINE_LIST twin (eng_render_draw_mesh_ex modes
+// 1/2): same pipeline layout, shader modules and descriptor sets as
+// the main pipeline — input assembly LINE_LIST instead of
+// TRIANGLE_LIST is the ONLY state difference (topology is pipeline
+// state, not draw state). Created lazily on the first debug draw; a
+// pipeline that never draws in debug mode never pays for it. The depth
+// + blend state mirrors the main pipeline's (the render pass's
+// attachment kinds decide — same rp handle).
+static VkResult eng_render_wire_twin(EngRenderPipeline* p) {
+    if (p->wire_pipe != VK_NULL_HANDLE) return VK_SUCCESS;
+    VkDevice dev = p->dev;
+    EngRenderPass* rp = eng_render_find_rp(p->rp);
+    if (!rp) return VK_ERROR_INITIALIZATION_FAILED;
+
+    // The engine mesh vertex layout (pipeline_mesh's, verbatim — the
+    // twin draws the same vertex buffer: mesh verts, wireframe edges
+    // and AABB corners all share the interleaved layout).
+    VkPipelineVertexInputStateCreateInfo vi = {0};
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkVertexInputBindingDescription vbd;
+    memset(&vbd, 0, sizeof(vbd));
+    VkVertexInputAttributeDescription vad[4];
+    memset(vad, 0, sizeof(vad));
+    if (p->has_vertex_input) {
+        vbd.binding = 0;
+        vbd.stride = (uint32_t)(ENG_RENDER_MESH_VERTEX_FLOATS * 4);
+        vbd.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        vad[0].location = 0; vad[0].binding = 0;
+        vad[0].format = VK_FORMAT_R32G32B32_SFLOAT; vad[0].offset = 0;
+        vad[1].location = 1; vad[1].binding = 0;
+        vad[1].format = VK_FORMAT_R32G32B32_SFLOAT; vad[1].offset = 12;
+        vad[2].location = 2; vad[2].binding = 0;
+        vad[2].format = VK_FORMAT_R32G32B32A32_SFLOAT; vad[2].offset = 24;
+        vad[3].location = 3; vad[3].binding = 0;
+        vad[3].format = VK_FORMAT_R32G32_SFLOAT; vad[3].offset = 40;
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &vbd;
+        vi.vertexAttributeDescriptionCount = 4;
+        vi.pVertexAttributeDescriptions = vad;
+    }
+    VkPipelineInputAssemblyStateCreateInfo ia = {0};
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; // the one difference
+    VkPipelineViewportStateCreateInfo vp = {0};
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs = {0};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL; // lines: polygon mode is moot
+    rs.cullMode = VK_CULL_MODE_NONE;       // winding-agnostic, as main
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms = {0};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState blend_att = {0};
+    blend_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+                             | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbstate = {0};
+    cbstate.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbstate.attachmentCount = (rp->color_format != 0) ? 1 : 0;
+    cbstate.pAttachments = &blend_att;
+    VkPipelineDepthStencilStateCreateInfo ds = {0};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT,
+                                    VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn = {0};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dyn_states;
+
+    VkPipelineShaderStageCreateInfo stages[2] = {{0}, {0}};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = p->vert_mod;
+    stages[0].pName = p->vert_entry;
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = p->frag_mod;
+    stages[1].pName = p->frag_entry;
+    VkGraphicsPipelineCreateInfo pci;
+    memset(&pci, 0, sizeof(pci));
+    pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pci.stageCount = 2;
+    pci.pStages = stages;
+    pci.pVertexInputState = &vi;
+    pci.pInputAssemblyState = &ia;
+    pci.pViewportState = &vp;
+    pci.pRasterizationState = &rs;
+    pci.pMultisampleState = &ms;
+    pci.pColorBlendState = &cbstate;
+    pci.pDepthStencilState = (rp->depth_format != 0) ? &ds : NULL;
+    pci.pDynamicState = &dyn;
+    pci.layout = p->layout;
+    pci.renderPass = rp->rp;
+    pci.subpass = 0;
+    return vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pci, NULL,
+                                     &p->wire_pipe);
+}
+
+// M2-T6: eng_render_draw_mesh's body, with the debug-draw mode. The
+// geometry selection happens at record time (below); every other check
+// and write is shared. eng_render_draw_mesh == mode ENG_DRAW_SOLID.
+static int32_t eng_render_draw_mesh_mode(uint64_t swapchain,
+                                         uint64_t pipeline, uint64_t mesh,
+                                         int32_t mode,
+                                         EngF32Slice material,
+                                         EngF32Slice frame,
+                                         EngU64Slice textures,
+                                         EngU64Slice samplers,
+                                         EngF32Slice world,
+                                         EngF32Slice lights) {
+    if (mode != ENG_DRAW_SOLID && mode != ENG_DRAW_WIREFRAME &&
+        mode != ENG_DRAW_BOUNDS) {
+        eng__set_last_error("draw mode out of range "
+                            "(ENG_DRAW_SOLID/WIREFRAME/BOUNDS)");
+        return ENG_ERR_BAD_ARG;
+    }
     const char* why = NULL;
     VkCommandBuffer cb = eng_render_frame_cb(swapchain, &why);
     EngRenderPipeline* p = eng_render_find_pipe(pipeline);
@@ -2720,6 +2911,11 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     }
     if (m->index_count <= 0) {
         eng__set_last_error("mesh has no indices");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (mode == ENG_DRAW_WIREFRAME && m->wf_index_count <= 0) {
+        eng__set_last_error("mesh has no wireframe indices "
+                            "(no complete triangle in the index list)");
         return ENG_ERR_BAD_ARG;
     }
     if (!material.data || material.len * 4 != p->mat_size) {
@@ -2940,13 +3136,32 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
     }
     vkUpdateDescriptorSets(p->dev, (uint32_t)nw, &writes[0], 0, NULL);
 
-    // Record the draw.
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
+    // Record the draw. The debug modes rasterize lines through the
+    // pipeline's LINE_LIST twin (created lazily; the shader modules it
+    // needs stayed alive from pipeline_mesh); the geometry is the
+    // wireframe edge list (mode 1) or the AABB box (mode 2) — both over
+    // the same vertex buffer, so the vertex state is untouched.
+    VkPipeline pipe = p->pipe;
+    if (mode != ENG_DRAW_SOLID) {
+        VkResult tr = eng_render_wire_twin(p);
+        if (tr != VK_SUCCESS) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "wireframe twin: %s",
+                     eng_render_result_str(tr));
+            eng__set_last_error(msg);
+            return ENG_ERR_VK_CALL;
+        }
+        pipe = p->wire_pipe;
+    }
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     if (p->has_vertex_input) {
         VkBuffer vb = m->vbo;
         VkDeviceSize voff = 0;
         vkCmdBindVertexBuffers(cb, 0, 1, &vb, &voff);
-        vkCmdBindIndexBuffer(cb, m->ibo, 0, VK_INDEX_TYPE_UINT32);
+        VkBuffer ib = m->ibo;
+        if (mode == ENG_DRAW_WIREFRAME) ib = m->wf_ibo;
+        if (mode == ENG_DRAW_BOUNDS) ib = m->bnd_ibo;
+        vkCmdBindIndexBuffer(cb, ib, 0, VK_INDEX_TYPE_UINT32);
     }
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout,
                             0, 1, &dset, 0, NULL);
@@ -2955,9 +3170,43 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, (uint32_t)p->push_size, world.data);
     }
-    vkCmdDrawIndexed(cb, (uint32_t)m->index_count, 1, 0, 0, 0);
+    uint32_t idx_count = (uint32_t)m->index_count;
+    if (mode == ENG_DRAW_WIREFRAME) idx_count = (uint32_t)m->wf_index_count;
+    if (mode == ENG_DRAW_BOUNDS) idx_count = 24; // the 12 box edges
+    vkCmdDrawIndexed(cb, idx_count, 1, 0, 0, 0);
+    // M2-T6 stats (R-REN-9's draw counters — the M6 profiler's data):
+    // every recorded draw counts; triangles only from solid draws (the
+    // line modes rasterize vertices and draw calls, not triangles).
+    g_stats.draw_calls += 1;
+    g_stats.vertices += (mode == ENG_DRAW_BOUNDS)
+                            ? 24
+                            : (mode == ENG_DRAW_WIREFRAME
+                                   ? m->wf_index_count
+                                   : m->index_count);
+    if (mode == ENG_DRAW_SOLID) g_stats.triangles += m->index_count / 3;
     p->cursor[slot] = cursor + 1;
     return ENG_OK;
+}
+
+int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
+                             uint64_t mesh, EngF32Slice material,
+                             EngF32Slice frame, EngU64Slice textures,
+                             EngU64Slice samplers, EngF32Slice world,
+                             EngF32Slice lights) {
+    return eng_render_draw_mesh_mode(swapchain, pipeline, mesh,
+                                     ENG_DRAW_SOLID, material, frame,
+                                     textures, samplers, world, lights);
+}
+
+int32_t eng_render_draw_mesh_ex(uint64_t swapchain, uint64_t pipeline,
+                                uint64_t mesh, int32_t mode,
+                                EngF32Slice material, EngF32Slice frame,
+                                EngU64Slice textures,
+                                EngU64Slice samplers, EngF32Slice world,
+                                EngF32Slice lights) {
+    return eng_render_draw_mesh_mode(swapchain, pipeline, mesh, mode,
+                                     material, frame, textures, samplers,
+                                     world, lights);
 }
 
 // --- M1-T9 sky pipeline + full-screen draws ---------------------------------------
@@ -3559,6 +3808,10 @@ int32_t eng_render_draw_sky(uint64_t swapchain, uint64_t pipeline,
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout,
                             0, 1, &p->sets[slot], 0, NULL);
     vkCmdDraw(cb, 3, 1, 0, 0);
+    // M2-T6 stats: the screen-covering triangle is one draw / one tri.
+    g_stats.draw_calls += 1;
+    g_stats.triangles += 1;
+    g_stats.vertices += 3;
     return ENG_OK;
 }
 
@@ -3751,6 +4004,11 @@ int32_t eng_render_draw(uint64_t swapchain, int32_t vertex_count) {
         return ENG_ERR_BAD_ARG;
     }
     vkCmdDraw(cb, (uint32_t)vertex_count, 1, 0, 0);
+    // M2-T6 stats (same counting as the mesh path: the pass's triangles
+    // are vertex_count / 3 when it draws a triangle list).
+    g_stats.draw_calls += 1;
+    g_stats.vertices += vertex_count;
+    g_stats.triangles += vertex_count / 3;
     return ENG_OK;
 }
 
@@ -5367,6 +5625,76 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
             return 0;
         }
     }
+
+    // M2-T6 debug geometry (eng_render_draw_mesh_ex modes 1/2), built
+    // CPU-side here so the debug draws need no extra API:
+    //   * the wireframe edge indices — every COMPLETE triangle expands
+    //     to its three edges (a,b / b,c / c,a — LINE_LIST pairs); a
+    //     partial trailing triangle (index_count % 3 != 0) has no
+    //     wireframe (wf_count stays 0 and mode 1 reports it).
+    //   * the AABB box — the 8 corners appended to the vertex upload
+    //     (at indices vert_count..vert_count+7 of the SAME buffer;
+    //     outward-radial normals so the PBR vertex stage's normalize()
+    //     never sees a zero vector, zero tangent = the shader's
+    //     vertex-normal fallback) + the 12 edge segments over them.
+    int64_t tri_count = index_count / 3;
+    int64_t wf_count = tri_count * 6; // 3 edges x 2 indices per triangle
+    uint32_t* wf = NULL;
+    if (wf_count > 0) {
+        wf = (uint32_t*)malloc((size_t)wf_count * sizeof(uint32_t));
+        if (!wf) {
+            eng__set_last_error("wireframe index alloc failed");
+            return 0;
+        }
+        for (int64_t t = 0; t < tri_count; t++) {
+            uint32_t a = indices.data[t * 3];
+            uint32_t b = indices.data[t * 3 + 1];
+            uint32_t c = indices.data[t * 3 + 2];
+            wf[t * 6]     = a; wf[t * 6 + 1] = b;
+            wf[t * 6 + 2] = b; wf[t * 6 + 3] = c;
+            wf[t * 6 + 4] = c; wf[t * 6 + 5] = a;
+        }
+    }
+    float amin[3], amax[3];
+    for (int k = 0; k < 3; k++) {
+        amin[k] = verts.data[k];
+        amax[k] = verts.data[k];
+    }
+    for (int64_t i = 1; i < vert_count; i++) {
+        const float* v = verts.data + i * ENG_RENDER_MESH_VERTEX_FLOATS;
+        for (int k = 0; k < 3; k++) {
+            if (v[k] < amin[k]) amin[k] = v[k];
+            if (v[k] > amax[k]) amax[k] = v[k];
+        }
+    }
+    float corners[8 * ENG_RENDER_MESH_VERTEX_FLOATS];
+    float center[3];
+    for (int k = 0; k < 3; k++) center[k] = (amin[k] + amax[k]) * 0.5f;
+    for (int k = 0; k < 8; k++) {
+        float* c = corners + k * ENG_RENDER_MESH_VERTEX_FLOATS;
+        c[0] = (k & 1) ? amax[0] : amin[0]; // bit 1 = +x
+        c[1] = (k & 2) ? amax[1] : amin[1]; // bit 2 = +y
+        c[2] = (k & 4) ? amax[2] : amin[2]; // bit 4 = +z
+        float d[3] = { c[0] - center[0], c[1] - center[1], c[2] - center[2] };
+        float dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (dl > 1e-9f) { d[0] /= dl; d[1] /= dl; d[2] /= dl; }
+        else { d[0] = 0.0f; d[1] = 0.0f; d[2] = 1.0f; } // zero-extent AABB
+        c[3] = d[0]; c[4] = d[1]; c[5] = d[2];
+        c[6] = 0.0f; c[7] = 0.0f; c[8] = 0.0f; c[9] = 0.0f; // tangent
+        c[10] = 0.0f; c[11] = 0.0f;                          // uv
+    }
+    // The 12 box edges over the 8 corners (bottom ring, top ring,
+    // verticals — every corner appears in exactly 3 edges).
+    static const uint32_t box_edges[24] = {
+        0, 1, 1, 3, 3, 2, 2, 0,   // z-min ring
+        4, 5, 5, 7, 7, 6, 6, 4,   // z-max ring
+        0, 4, 1, 5, 2, 6, 3, 7,   // verticals
+    };
+    uint32_t bnd[24];
+    for (int i = 0; i < 24; i++) {
+        bnd[i] = (uint32_t)vert_count + box_edges[i];
+    }
+
     int slot = -1;
     for (int i = 0; i < ENG_RENDER_MAX_MESHES; i++) {
         if (!g_mesh[i].used) { slot = i; break; }
@@ -5377,14 +5705,19 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
     }
 
     int64_t vbytes = verts.len * 4;   // f32
+    int64_t cbytes = (int64_t)sizeof(corners); // f32 AABB corners
     int64_t ibytes = indices.len * 4; // u32
-    int64_t need = vbytes + ibytes;
+    int64_t wfbytes = wf_count * 4;   // u32 wireframe edges
+    int64_t bndbytes = (int64_t)sizeof(bnd); // u32 box edges
+    int64_t need = vbytes + cbytes + ibytes + wfbytes + bndbytes;
 
-    // Staging slot (round-robin, same ring as textures): verts first,
-    // then indices, into the slot's persistent host-visible mapping.
+    // Staging slot (round-robin, same ring as textures): verts, then
+    // the AABB corners, indices, wireframe edges and box edges, into
+    // the slot's persistent host-visible mapping.
     VkResult sr = VK_SUCCESS;
     EngRenderStaging* st = eng_render_stage_acquire(device, dev, need, &sr);
     if (!st) {
+        if (wf) free(wf);
         char msg[160];
         snprintf(msg, sizeof(msg), "staging slot: %s",
                  eng_render_result_str(sr));
@@ -5392,15 +5725,26 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
         return 0;
     }
     memcpy(st->mapped, verts.data, (size_t)vbytes);
-    memcpy((uint8_t*)st->mapped + vbytes, indices.data, (size_t)ibytes);
+    memcpy((uint8_t*)st->mapped + vbytes, corners, (size_t)cbytes);
+    memcpy((uint8_t*)st->mapped + vbytes + cbytes, indices.data,
+           (size_t)ibytes);
+    if (wf_count > 0) {
+        memcpy((uint8_t*)st->mapped + vbytes + cbytes + ibytes, wf,
+               (size_t)wfbytes);
+    }
+    memcpy((uint8_t*)st->mapped + vbytes + cbytes + ibytes + wfbytes, bnd,
+           (size_t)bndbytes);
+    free(wf); // the staging mapping owns the copies from here on
 
     VkBuffer vbo = VK_NULL_HANDLE, ibo = VK_NULL_HANDLE;
+    VkBuffer wf_ibo = VK_NULL_HANDLE, bnd_ibo = VK_NULL_HANDLE;
     VkDeviceMemory vmem = VK_NULL_HANDLE, imem = VK_NULL_HANDLE;
+    VkDeviceMemory wf_mem = VK_NULL_HANDLE, bnd_mem = VK_NULL_HANDLE;
     VkBufferCreateInfo bi;
     memset(&bi, 0, sizeof(bi));
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    bi.size = (VkDeviceSize)vbytes;
+    bi.size = (VkDeviceSize)(vbytes + cbytes); // verts + AABB corners
     bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
              | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
              | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -5412,8 +5756,20 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
                  | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         r = vkCreateBuffer(dev, &bi, NULL, &ibo);
     }
+    if (r == VK_SUCCESS && wf_count > 0) {
+        bi.size = (VkDeviceSize)wfbytes;
+        r = vkCreateBuffer(dev, &bi, NULL, &wf_ibo);
+    }
+    if (r == VK_SUCCESS) {
+        bi.size = (VkDeviceSize)bndbytes;
+        r = vkCreateBuffer(dev, &bi, NULL, &bnd_ibo);
+    }
     if (r == VK_SUCCESS) r = eng_render_alloc_dev_mem(device, dev, vbo, &vmem);
     if (r == VK_SUCCESS) r = eng_render_alloc_dev_mem(device, dev, ibo, &imem);
+    if (r == VK_SUCCESS && wf_count > 0) {
+        r = eng_render_alloc_dev_mem(device, dev, wf_ibo, &wf_mem);
+    }
+    if (r == VK_SUCCESS) r = eng_render_alloc_dev_mem(device, dev, bnd_ibo, &bnd_mem);
 
     if (r == VK_SUCCESS) {
         vkResetCommandBuffer(st->cb, 0);
@@ -5426,12 +5782,24 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
     if (r == VK_SUCCESS) {
         VkBufferCopy c;
         memset(&c, 0, sizeof(c));
-        c.size = (VkDeviceSize)vbytes;
+        c.size = (VkDeviceSize)(vbytes + cbytes); // verts + corners contiguous
         vkCmdCopyBuffer(st->cb, st->buf, vbo, 1, &c);
         memset(&c, 0, sizeof(c));
-        c.srcOffset = (VkDeviceSize)vbytes; // indices sit after the verts
+        // indices sit after the verts AND the AABB corners (M2-T6's
+        // staging layout: [verts | corners | indices | wf | bnd]).
+        c.srcOffset = (VkDeviceSize)(vbytes + cbytes);
         c.size = (VkDeviceSize)ibytes;
         vkCmdCopyBuffer(st->cb, st->buf, ibo, 1, &c);
+        if (wf_count > 0) {
+            memset(&c, 0, sizeof(c));
+            c.srcOffset = (VkDeviceSize)(vbytes + cbytes + ibytes);
+            c.size = (VkDeviceSize)wfbytes;
+            vkCmdCopyBuffer(st->cb, st->buf, wf_ibo, 1, &c);
+        }
+        memset(&c, 0, sizeof(c));
+        c.srcOffset = (VkDeviceSize)(vbytes + cbytes + ibytes + wfbytes);
+        c.size = (VkDeviceSize)bndbytes;
+        vkCmdCopyBuffer(st->cb, st->buf, bnd_ibo, 1, &c);
         r = vkEndCommandBuffer(st->cb);
     }
 
@@ -5451,8 +5819,12 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
     if (r != VK_SUCCESS) {
         if (ibo != VK_NULL_HANDLE) vkDestroyBuffer(dev, ibo, NULL);
         if (vbo != VK_NULL_HANDLE) vkDestroyBuffer(dev, vbo, NULL);
+        if (bnd_ibo != VK_NULL_HANDLE) vkDestroyBuffer(dev, bnd_ibo, NULL);
+        if (wf_ibo != VK_NULL_HANDLE) vkDestroyBuffer(dev, wf_ibo, NULL);
         if (imem != VK_NULL_HANDLE) vkFreeMemory(dev, imem, NULL);
         if (vmem != VK_NULL_HANDLE) vkFreeMemory(dev, vmem, NULL);
+        if (bnd_mem != VK_NULL_HANDLE) vkFreeMemory(dev, bnd_mem, NULL);
+        if (wf_mem != VK_NULL_HANDLE) vkFreeMemory(dev, wf_mem, NULL);
         char msg[160];
         snprintf(msg, sizeof(msg), "mesh upload: %s",
                  eng_render_result_str(r));
@@ -5477,6 +5849,12 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
     m->ibo = ibo;
     m->vbo_mem = vmem;
     m->ibo_mem = imem;
+    // M2-T6 debug geometry (the corners live in the vbo's tail).
+    m->wf_ibo = wf_ibo;
+    m->wf_ibo_mem = wf_mem;
+    m->wf_index_count = wf_count;
+    m->bnd_ibo = bnd_ibo;
+    m->bnd_ibo_mem = bnd_mem;
     return (uint64_t)(slot + 1);
 }
 
@@ -5696,6 +6074,11 @@ void eng_render_mesh_destroy(uint64_t mesh) {
     vkDestroyBuffer(m->dev, m->ibo, NULL);
     vkFreeMemory(m->dev, m->vbo_mem, NULL);
     vkFreeMemory(m->dev, m->ibo_mem, NULL);
+    // M2-T6 debug geometry (NULL-safe when the mesh had no wireframe).
+    vkDestroyBuffer(m->dev, m->wf_ibo, NULL);
+    vkFreeMemory(m->dev, m->wf_ibo_mem, NULL);
+    vkDestroyBuffer(m->dev, m->bnd_ibo, NULL);
+    vkFreeMemory(m->dev, m->bnd_ibo_mem, NULL);
     memset(m, 0, sizeof(*m));
 }
 

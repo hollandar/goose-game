@@ -186,6 +186,34 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
                              EngU64Slice samplers, EngF32Slice world,
                              EngF32Slice lights);
 
+// M2-T6 (R-REN-9): the debug-draw variant of eng_render_draw_mesh —
+// identical in every way (same pipeline, descriptors, push constants)
+// except the rasterized geometry:
+//   mode 0 (ENG_DRAW_SOLID):    the mesh's triangles (== draw_mesh).
+//   mode 1 (ENG_DRAW_WIREFRAME): the mesh as line segments — every
+//       triangle's three edges (the wireframe index buffer mesh_create
+//       builds alongside the triangles). The PBR pipeline's LINE_LIST
+//       twin rasterizes them (created lazily on the first debug draw;
+//       pipelines that never draw in debug mode never pay for it).
+//   mode 2 (ENG_DRAW_BOUNDS):  the mesh's axis-aligned bounding box as
+//       12 line segments (the 8 AABB corners mesh_create appends to the
+//       vertex buffer + the box edge index buffer). Same twin.
+// The material/frame/light blocks, texture lists and world push apply
+// exactly as in draw_mesh (a bounds draw usually passes an emissive
+// material so the box reads as a flat debug color). Counted by
+// eng_render_stats_get like every other draw. ENG_OK /
+// ENG_ERR_BAD_ARG (bad handles/sizes, bad mode, outside the frame
+// window, ...).
+#define ENG_DRAW_SOLID     0
+#define ENG_DRAW_WIREFRAME 1
+#define ENG_DRAW_BOUNDS    2
+int32_t eng_render_draw_mesh_ex(uint64_t swapchain, uint64_t pipeline,
+                                uint64_t mesh, int32_t mode,
+                                EngF32Slice material, EngF32Slice frame,
+                                EngU64Slice textures,
+                                EngU64Slice samplers, EngF32Slice world,
+                                EngF32Slice lights);
+
 // --- Skybox background pass (M1-T9, R-SKY-1/2) ----------------------------------
 //
 // The same reflection-driven shape as the mesh pipeline (a flat
@@ -588,5 +616,28 @@ int32_t eng_render_draw(uint64_t swapchain, int32_t vertex_count);
 // End the render pass (the frame command buffer itself is ended +
 // submitted by eng_vk_swapchain_end_frame).
 int32_t eng_render_end_pass(uint64_t swapchain);
+
+// --- Frame stats (M2-T6, R-REN-9 partial: the M6 profiler's data) ---------------
+//
+// Per-process draw counters, incremented by every recorded draw
+// (eng_render_draw_mesh / _ex, eng_render_draw_sky — the post passes
+// included, they ride the sky path — and eng_render_draw). The
+// triangle count is triangles RASTERIZED (index_count / 3 for solid
+// draws; 0 for the line modes — wireframe/bounds contribute vertices
+// and draw calls, not triangles). Single-threaded recording means a
+// flat global is the honest scope; M6's profiler resets once per frame
+// (eng_render_stats_reset) and reads after the frame's draws.
+typedef struct EngRenderStats {
+    int64_t draw_calls; // recorded draw calls since the last reset
+    int64_t triangles;  // rasterized triangles (solid draws only)
+    int64_t vertices;   // vertices processed (index counts; 24 per bounds box)
+} EngRenderStats;
+
+// Zero the counters (call once per frame before the frame's draws, or
+// between the measurement window and the read).
+void eng_render_stats_reset(void);
+
+// Copy the counters into `out` (never fails; `out` may be NULL).
+void eng_render_stats_get(EngRenderStats* out);
 
 #endif // ENG_RENDER_H

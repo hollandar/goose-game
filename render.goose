@@ -8,6 +8,7 @@ namespace render;
 
 import std;
 import os;
+import json; // the "render" config section (M2-T6; engine.goose's config layer's sibling)
 import render_bindings; // generated reflection tables (M0-T9; tools/gen_reflection.py)
 
 /// Module name, for import verification and diagnostics.
@@ -559,6 +560,11 @@ extern fn eng_render_pipeline_destroy(pipeline: u64) = "eng_render_pipeline_dest
 extern fn eng_render_pipeline_mesh(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:], push_size: i64, vertex_input: i32, normal_binding: i32) -> u64 = "eng_render_pipeline_mesh";
 extern fn eng_render_pipeline_new_frame(pipeline: u64) = "eng_render_pipeline_new_frame";
 extern fn eng_render_draw_mesh(swapchain: u64, pipeline: u64, mesh: u64, material: const f32[:], frame: const f32[:], textures: const u64[:], samplers: const u64[:], world: const f32[:], lights: const f32[:]) -> i32 = "eng_render_draw_mesh";
+// M2-T6: the debug-draw variant (mode 0/1/2 — see draw_mesh_ex) + the
+// frame stats counters (the M6 profiler's data).
+extern fn eng_render_draw_mesh_ex(swapchain: u64, pipeline: u64, mesh: u64, mode: i32, material: const f32[:], frame: const f32[:], textures: const u64[:], samplers: const u64[:], world: const f32[:], lights: const f32[:]) -> i32 = "eng_render_draw_mesh_ex";
+extern fn eng_render_stats_get(out: RenderStats&) = "eng_render_stats_get";
+extern fn eng_render_stats_reset() = "eng_render_stats_reset";
 extern fn eng_render_pipeline_sky(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:]) -> u64 = "eng_render_pipeline_sky";
 extern fn eng_render_draw_sky(swapchain: u64, pipeline: u64, frame: const f32[:], textures: const u64[:], samplers: const u64[:]) -> i32 = "eng_render_draw_sky";
 extern fn eng_render_framebuffer_create(device: u64, render_pass: u64, swapchain: u64, image_index: i32, width: i32, height: i32) -> u64 = "eng_render_framebuffer_create";
@@ -1183,6 +1189,62 @@ fn draw_mesh(sc: Swapchain&, p: Pipeline&, mesh: u64,
                                 lights);
 }
 
+// --- M2-T6 debug draws + frame stats (R-REN-9 partial) ----------------------------
+
+// Mirror of C's EngRenderStats (flat i64 fields, DESIGN §6.3): the
+// draw counters every recorded path feeds (mesh draws including the
+// debug modes, sky + post draws, the M0 triangle path) since the last
+// stats_reset() — the M6 profiler's data source.
+struct RenderStats {
+    draw_calls: i64, // recorded draw calls
+    triangles:  i64, // rasterized triangles (solid draws only — the line modes contribute vertices, not triangles)
+    vertices:   i64, // vertices processed (index counts; 24 per bounds box)
+}
+
+// draw_mesh_ex's modes (C's ENG_DRAW_*): the mesh's triangles (==
+// draw_mesh), the mesh as wireframe (every triangle's edges as lines),
+// or the mesh's AABB box (12 line segments over the 8 corners). The
+// debug modes rasterize through the pipeline's lazy LINE_LIST twin —
+// the material/frame/light blocks and world push apply exactly as in
+// draw_mesh (a bounds draw usually passes an emissive material so the
+// box reads as a flat debug color).
+const DRAW_SOLID: i32 = 0;
+const DRAW_WIREFRAME: i32 = 1;
+const DRAW_BOUNDS: i32 = 2;
+
+/// Debug-draw variant of draw_mesh (mode: DRAW_SOLID / DRAW_WIREFRAME
+/// / DRAW_BOUNDS). Same checks, same descriptor writes — only the
+/// rasterized geometry differs. Counted by stats_get like every draw.
+/// Example:
+///     let mode = if s.wireframe { render::DRAW_WIREFRAME } else { render::DRAW_SOLID };
+///     render::draw_mesh_ex(sc, pipe, mesh, mode, mat, frame, tex, samp, world, lights);
+fn draw_mesh_ex(sc: Swapchain&, p: Pipeline&, mesh: u64, mode: i32,
+                material: const f32[:], frame: const f32[:],
+                textures: const u64[:], samplers: const u64[:],
+                world: const f32[:], lights: const f32[:]) -> i32 {
+    if sc.handle == 0 || p.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_draw_mesh_ex(sc.handle, p.handle, mesh, mode,
+                                   material, frame, textures, samplers,
+                                   world, lights);
+}
+
+/// Zero the frame stats counters — M6's profiler resets once per frame,
+/// before the frame's draws (a test resets between its measurement
+/// windows).
+fn stats_reset() {
+    eng_render_stats_reset();
+}
+
+/// Copy the frame stats counters into `out` (draw calls / rasterized
+/// triangles / vertices since the last stats_reset(); triangles only
+/// count solid draws — the wireframe/bounds modes rasterize lines).
+/// Example:
+///     var st = render::RenderStats { draw_calls: 0, triangles: 0, vertices: 0 };
+///     render::stats_get(st);
+fn stats_get(out: RenderStats&) {
+    eng_render_stats_get(out);
+}
+
 // === Skybox background pass (M1-T9, R-SKY-1/2) ====================================
 //
 // The same reflection-driven shape as the mesh path above, specialized
@@ -1383,6 +1445,253 @@ fn draw_post(sc: Swapchain&, p: Pipeline&, frame: const f32[:],
              textures: const u64[:], samplers: const u64[:]) -> i32 {
     if sc.handle == 0 || p.handle == 0 { return ERR_BAD_ARG; }
     return eng_render_draw_sky(sc.handle, p.handle, frame, textures, samplers);
+}
+
+// === Render settings & debug cvars (M2-T6, R-REN-9 partial) =======================
+//
+// The renderer's config-driven settings layer: one Settings struct the
+// game loads from a config file's "render" section + CLI overrides —
+// the SAME config.json engine.goose's load_config_file reads (that
+// module knows nothing about render settings and ignores the section;
+// the game passes the same path to both) — then wires the values into
+// its per-frame calls:
+//   * shadow_map_size / shadow_cascades / shadow_const_bias /
+//     shadow_slope_scale  -> scene::shadow_fit / cascade_fit arguments
+//   * light_budget         -> scene::light_list_build's budget
+//   * fxaa / fxaa_threshold-> fxaa_frame's FXAA uniform block
+//   * wireframe / bounds   -> draw_mesh_ex's mode (the debug draws)
+//   * exposure             -> the tonemap pass's mode (0 = fixed, v1;
+//     1 = adaptive is the v1.1 follow-up the plan parks it under —
+//     accepted and round-tripped, no behavior change until then)
+// The draw counters (stats_reset/stats_get above) always collect — no
+// cvar gates them (the M6 profiler reads them per frame).
+//
+// settings_set/get are the runtime cvar layer M6's console will drive;
+// settings_load_file/settings_apply_args are the persistent layers.
+// Names are the canonical snake_case (the JSON keys); the CLI accepts
+// kebab-case too (--shadow-map-size) plus bare toggles for the bools
+// (--wireframe).
+
+struct Settings {
+    shadow_map_size: i64,    // one cascade's shadow map tile edge (px)
+    shadow_cascades: i64,    // cascade count (1..4; 4 = the 2x2 atlas)
+    shadow_const_bias: f64,  // constant depth bias (world meters)
+    shadow_slope_scale: f64, // slope-scaled bias multiplier
+    light_budget: i64,       // punctual lights kept per view (<= 8, the shader's PBR_LIGHT_BUDGET)
+    fxaa: bool,              // the FXAA post pass on/off
+    fxaa_threshold: f64,     // luma-contrast edge threshold (absolute, linear LDR; 0 AA's everything)
+    exposure: i64,           // 0 = fixed (v1); 1 = adaptive (v1.1 — accepted, no-op until then)
+    wireframe: bool,         // debug: draw meshes as wireframe (draw_mesh_ex mode 1)
+    bounds: bool,            // debug: draw each mesh's AABB box (mode 2, additive)
+}
+
+/// The defaults — the values the M2 tests pin (140's cascade tile +
+/// biases, 144's FXAA threshold, the shader permutation's light
+/// budget). A config file or CLI override replaces them key by key.
+fn default_settings() -> Settings {
+    return Settings {
+        shadow_map_size: 1024, shadow_cascades: 4,
+        shadow_const_bias: 0.03, shadow_slope_scale: 0.06,
+        light_budget: 8, fxaa: true, fxaa_threshold: 0.05,
+        exposure: 0, wireframe: false, bounds: false,
+    };
+}
+
+/// Set one cvar by name (the runtime layer; M6's console drives this).
+/// Every cvar takes an f64 — the bools 0.0/1.0. Out-of-range values are
+/// REJECTED (ERR_BAD_ARG, the setting unchanged): shadow_map_size
+/// 1..16384, shadow_cascades 1..4, light_budget 0..8 (the shader
+/// permutation's PBR_LIGHT_BUDGET cap), exposure 0..1, the bias/threshold
+/// floats >= 0, the bools 0.0 or 1.0; the integer cvars reject
+/// non-integer values. Unknown name: ERR_BAD_ARG.
+/// Example:
+///     check(render::settings_set(s, "fxaa_threshold", 0.1) == 0);
+fn settings_set(s: Settings&, name: const u8[:], value: f64) -> i32 {
+    if name == "shadow_map_size" {
+        let iv = value as i64;
+        if iv != value || iv < 1 || iv > 16384 { return ERR_BAD_ARG; }
+        s.shadow_map_size = iv;
+        return 0;
+    }
+    if name == "shadow_cascades" {
+        let iv = value as i64;
+        if iv != value || iv < 1 || iv > 4 { return ERR_BAD_ARG; }
+        s.shadow_cascades = iv;
+        return 0;
+    }
+    if name == "shadow_const_bias" {
+        if value < 0.0 { return ERR_BAD_ARG; }
+        s.shadow_const_bias = value;
+        return 0;
+    }
+    if name == "shadow_slope_scale" {
+        if value < 0.0 { return ERR_BAD_ARG; }
+        s.shadow_slope_scale = value;
+        return 0;
+    }
+    if name == "light_budget" {
+        let iv = value as i64;
+        if iv != value || iv < 0 || iv > 8 { return ERR_BAD_ARG; }
+        s.light_budget = iv;
+        return 0;
+    }
+    if name == "fxaa" {
+        if value != 0.0 && value != 1.0 { return ERR_BAD_ARG; }
+        s.fxaa = value == 1.0;
+        return 0;
+    }
+    if name == "fxaa_threshold" {
+        if value < 0.0 { return ERR_BAD_ARG; }
+        s.fxaa_threshold = value;
+        return 0;
+    }
+    if name == "exposure" {
+        let iv = value as i64;
+        if iv != value || iv < 0 || iv > 1 { return ERR_BAD_ARG; }
+        s.exposure = iv;
+        return 0;
+    }
+    if name == "wireframe" {
+        if value != 0.0 && value != 1.0 { return ERR_BAD_ARG; }
+        s.wireframe = value == 1.0;
+        return 0;
+    }
+    if name == "bounds" {
+        if value != 0.0 && value != 1.0 { return ERR_BAD_ARG; }
+        s.bounds = value == 1.0;
+        return 0;
+    }
+    return ERR_BAD_ARG; // unknown cvar
+}
+
+/// Read one cvar by name into `out` (every cvar reads back as f64 —
+/// the bools 0.0/1.0). ENG_OK / ERR_BAD_ARG (unknown name).
+/// Example:
+///     var v = 0.0;
+///     check(render::settings_get(s, "shadow_map_size", v) == 0);
+fn settings_get(s: Settings&, name: const u8[:], out: f64&) -> i32 {
+    if name == "shadow_map_size" { out = s.shadow_map_size; return 0; }
+    if name == "shadow_cascades" { out = s.shadow_cascades; return 0; }
+    if name == "shadow_const_bias" { out = s.shadow_const_bias; return 0; }
+    if name == "shadow_slope_scale" { out = s.shadow_slope_scale; return 0; }
+    if name == "light_budget" { out = s.light_budget; return 0; }
+    if name == "fxaa" { out = if s.fxaa { 1.0 } else { 0.0 }; return 0; }
+    if name == "fxaa_threshold" { out = s.fxaa_threshold; return 0; }
+    if name == "exposure" { out = s.exposure; return 0; }
+    if name == "wireframe" { out = if s.wireframe { 1.0 } else { 0.0 }; return 0; }
+    if name == "bounds" { out = if s.bounds { 1.0 } else { 0.0 }; return 0; }
+    return ERR_BAD_ARG; // unknown cvar
+}
+
+// One "render" section key: a JSON true/false applies to the bool
+// cvars, a number to every cvar; a missing key or a value settings_set
+// rejects leaves the setting alone (a partially-applied section beats a
+// hard failure for a debug knob).
+fn settings_load_key(s: Settings&, sec: json::Node?, key: const u8[:]) {
+    let n = json::member(sec, key);
+    let b, bok = json::as_bool(n);
+    if bok {
+        settings_set(s, key, if b { 1.0 } else { 0.0 });
+        return;
+    }
+    let f, fok = json::as_f64(n);
+    if fok { settings_set(s, key, f); }
+}
+
+/// Load the config file's "render" section (the same JSON
+/// engine.goose's load_config_file parses — its unknown-key tolerance
+/// covers this section, and this module ignores the window/app keys).
+/// Missing file or unparsable JSON: false, the settings keep their
+/// current values (the caller's defaults or prior overrides). A file
+/// without a "render" section: true (nothing to apply). Per-key
+/// failures are skipped, not fatal (settings_load_key).
+/// Example:
+///     guard render::settings_load_file(s, "config.json") else { ... }
+fn settings_load_file(s: Settings&, path: const u8[:]) -> bool {
+    var text: u8[>..] = [];
+    if !read_file(path, text) { return false; }
+    var doc:     json::Node[>..] = [];
+    var decoded: u8[>..]         = [];
+    let root, err = json::parse(text, doc, decoded);
+    guard root else { return false; }
+    let rs = json::member(root, "render");
+    settings_load_key(s, rs, "shadow_map_size");
+    settings_load_key(s, rs, "shadow_cascades");
+    settings_load_key(s, rs, "shadow_const_bias");
+    settings_load_key(s, rs, "shadow_slope_scale");
+    settings_load_key(s, rs, "light_budget");
+    settings_load_key(s, rs, "fxaa");
+    settings_load_key(s, rs, "fxaa_threshold");
+    settings_load_key(s, rs, "exposure");
+    settings_load_key(s, rs, "wireframe");
+    settings_load_key(s, rs, "bounds");
+    return true;
+}
+
+/// Apply CLI overrides — the --key=value form engine.goose's
+/// config_apply_args uses (kebab-case and snake_case keys both work;
+/// the bare --fxaa/--wireframe/--bounds toggles set the bools true).
+/// Unknown keys and unparsable values are ignored (the engine layer's
+/// config_apply_arg is silent about unknown keys too — the game may
+/// hand the full argv to both). Returns the count applied.
+/// Example:
+///     let n = render::settings_apply_args(s, args);
+fn settings_apply_args(s: Settings&, args: const (const u8[:])[:]) -> i64 {
+    var n: i64 = 0;
+    var i = 1; // args[0] is the program name (config_apply_args' convention)
+    while i < args.len {
+        n = n + settings_apply_arg(s, args[i]);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn settings_apply_arg(s: Settings&, arg: const u8[:]) -> i64 {
+    if !starts_with(arg, "--") { return 0; } // positional: ignored here
+    let body = arg[2..];
+    let eq = find(body, "=");
+    if eq >= 0 {
+        var keybuf: u8[>..] = [];
+        cvar_normalize(body[..eq], keybuf);
+        let val, ok = parse_flt(body[eq + 1..]);
+        if !ok { return 0; }
+        return if settings_set(s, keybuf, val) == 0 { 1 } else { 0 };
+    }
+    // Bare toggles: the bool cvars only.
+    var namebuf: u8[>..] = [];
+    cvar_normalize(body, namebuf);
+    if namebuf == "fxaa" || namebuf == "wireframe" || namebuf == "bounds" {
+        return if settings_set(s, namebuf, 1.0) == 0 { 1 } else { 0 };
+    }
+    return 0;
+}
+
+// The CLI's kebab-case onto the canonical snake_case cvar name
+// (--shadow-map-size -> shadow_map_size; names carry no '-', so the
+// mapping is the identity for already-snake keys). Caller-owned buffer
+// (the json_escape pattern — a growable array can't outlive its
+// function as a slice).
+fn cvar_normalize(key: const u8[:], out: u8[>..]&) {
+    var i = 0;
+    while i < key.len {
+        out.push(if key[i] == '-' { '_' } else { key[i] });
+        i = i + 1;
+    }
+}
+
+/// The FXAA pass's 8-float uniform block from the settings + the
+/// viewport extent — the block post_fxaa.slang reflects (enabled @0,
+/// threshold @4, span_max @8, _pad @12..15, inv_res @16..17, _pad
+/// @24..31 — 32 bytes), i.e. exactly what draw_post's `frame` argument
+/// wants. span_max is the console preset's 8 texels (not a cvar in v1);
+/// enabled rides the fxaa cvar, threshold the fxaa_threshold one (the
+/// shader defers its default to this layer — no hidden floor).
+/// Example:
+///     var fframe = render::fxaa_frame(s, W as i32, H as i32);
+fn fxaa_frame(s: const Settings&, w: i32, h: i32) -> f32[8] {
+    let en = if s.fxaa { 1.0 } else { 0.0 };
+    return [en as f32, s.fxaa_threshold as f32, 8.0, 0.0,
+            1.0 / w, 1.0 / h, 0.0, 0.0];
 }
 
 /// Framebuffer over swapchain image `image_index` at the swapchain's current
