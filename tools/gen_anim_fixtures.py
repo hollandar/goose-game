@@ -92,6 +92,31 @@ Files written:
                               hand (slot 63 = translation(3,0,0) must
                               move the right edge exactly 3 units).
 
+M3-T3 (cubic.glb) — the CUBICSPLINE fixture: the M3-T1 rig (all-identity
+IBMs; pose evaluation never touches IBMs) with a two-channel "Cubic"
+clip, every value hand-computable from the glTF 2.0 spec Appendix C.5
+hermite  v = (2t³-3t²+1)v_k + t_d(t³-2t²+t)b_k + (-2t³+3t²)v_{k+1}
++ t_d(t³-t²)a_{k+1}  (t = normalized segment time, t_d = key delta):
+
+  ch0 node 2 "Spine"  translation CUBICSPLINE, times [0, 2]:
+       key0: in (0,0,0)  value (0,0,0)  out (1,0,0)
+       key1: in (1,0,0)  value (2,0,0)  out (0,0,0)
+       => x(t) = t exactly (the tangents cancel the endpoint blend to a
+       ramp). The t_d factor is pinned: dropping it would give
+       x(0.5) = 0.40625 instead of 0.5.
+  ch1 node 3 "Head"   rotation    CUBICSPLINE, times [0, 1]:
+       key0: in (0,0,0,0)  value (0,0,0,1)                   out (0,0,0,0)
+       key1: in (0,0,0,0)  value (0,0.7071068,0,0.7071068)   out (0,0,0,0)
+       => zero tangents: the hermite degenerates to a smoothstep blend
+       (ease-in-out), then normalize (the spec's quaternion rule); at
+       t=0.5 smoothstep is exactly 0.5, so that sample is the
+       22.5deg-about-Y quaternion (0, 0.3826834, 0, 0.9238795).
+
+Ground truth for test/unit/155_playback:
+       clip "Cubic": 2 tracks, duration 2.0, joints [1, 2], interps
+       CUBICSPLINE, comps 9/12; pose_at(0.5) Spine x == 0.5, Head ==
+       22.5deg Y; pose_at(2) Spine x == 2.0.
+
 Run:  python3 tools/gen_anim_fixtures.py   (from the repo root)
 """
 
@@ -433,6 +458,82 @@ def stress_json(bin_len, layout):
     return doc
 
 
+# --- M3-T3 fixture: cubic.glb (CUBICSPLINE) -------------------------------------
+
+def cubic_segments():
+    """cubic.glb's buffer: 5 identity IBMs + the two CUBICSPLINE
+    channels (in/value/out tangent triples per key — glTF Appendix C.5).
+    Ground truth (hermite, t_d-scaled tangents): ch0's ramp x(t) = t,
+    ch1's zero tangents smoothstep-blend + normalize to 22.5deg Y at
+    t=0.5 (smoothstep(0.5) = 0.5 coincides with a lerp there)."""
+    return [
+        (IDENT4 * 5, 4),
+        # ch0 times [0, 2]
+        (f32([0, 2]), 4),
+        # ch0 values: key0 (in 0,0,0 | val 0,0,0 | out 1,0,0),
+        #             key1 (in 1,0,0 | val 2,0,0 | out 0,0,0)
+        (f32([0, 0, 0,  0, 0, 0,  1, 0, 0,
+              1, 0, 0,  2, 0, 0,  0, 0, 0]), 4),
+        # ch1 times [0, 1]
+        (f32([0, 1]), 4),
+        # ch1 values: key0 (in 0000 | val 0,0,0,1 | out 0000),
+        #             key1 (in 0000 | val 0,s,0,s | out 0000),
+        #             s = 0.7071068 (90deg about Y, rounded like anim.glb)
+        (f32([0, 0, 0, 0,  0, 0, 0, 1,  0, 0, 0, 0,
+              0, 0, 0, 0,  0, 0.7071068, 0, 0.7071068,  0, 0, 0, 0]), 4),
+    ]
+
+
+def cubic_json(bin_len, layout):
+    """The cubic.glb document: the M3-T1 rig + the Cubic clip. Accessor
+    order: 0 ibm, 1 ch0 times, 2 ch0 values (VEC3 x6), 3 ch1 times,
+    4 ch1 values (VEC4 x6)."""
+    doc = {
+        "asset": {"version": "2.0", "generator": "goose-game gen_anim_fixtures"},
+        "scene": 0,
+        "scenes": [{"name": "Scene", "nodes": [0]}],
+        "nodes": [
+            {"name": "Armature", "children": [1]},
+            {"name": "Hip", "children": [2, 4]},
+            {"name": "Spine", "children": [3]},
+            {"name": "Head"},
+            {"name": "L_Wing", "children": [5]},
+            {"name": "L_WingTip"},
+        ],
+        "skins": [{"name": "Rig", "joints": [1, 2, 3, 4, 5],
+                   "inverseBindMatrices": 0, "skeleton": 1}],
+        "animations": [{
+            "name": "Cubic",
+            "samplers": [
+                {"input": 1, "output": 2, "interpolation": "CUBICSPLINE"},
+                {"input": 3, "output": 4, "interpolation": "CUBICSPLINE"},
+            ],
+            "channels": [
+                {"sampler": 0, "target": {"node": 2, "path": "translation"}},
+                {"sampler": 1, "target": {"node": 3, "path": "rotation"}},
+            ],
+        }],
+        "accessors": [
+            {"bufferView": 0, "byteOffset": 0, "componentType": 5126,
+             "count": 5, "type": "MAT4"},
+            {"bufferView": 1, "byteOffset": 0, "componentType": 5126,
+             "count": 2, "type": "SCALAR"},
+            {"bufferView": 2, "byteOffset": 0, "componentType": 5126,
+             "count": 6, "type": "VEC3"},
+            {"bufferView": 3, "byteOffset": 0, "componentType": 5126,
+             "count": 2, "type": "SCALAR"},
+            {"bufferView": 4, "byteOffset": 0, "componentType": 5126,
+             "count": 6, "type": "VEC4"},
+        ],
+        "bufferViews": [],
+        "buffers": [{"byteLength": bin_len}],
+    }
+    for off, ln in layout:
+        doc["bufferViews"].append({"buffer": 0, "byteOffset": off,
+                                   "byteLength": ln})
+    return doc
+
+
 # --- GLB container -------------------------------------------------------------
 
 def build_glb(json_bytes: bytes, bin_bytes: bytes) -> bytes:
@@ -474,6 +575,12 @@ def main() -> int:
     xbuf, xlayout = build_bin_mixed(stress_segments())
     write(os.path.join(OUT, "stress64.glb"),
           build_glb(dumps(stress_json(len(xbuf), xlayout)), xbuf))
+
+    # M3-T3: the CUBICSPLINE fixture (hand-computable hermite ground
+    # truth — see the module docstring and test/unit/155_playback).
+    cbuf, clayout = build_bin_mixed(cubic_segments())
+    write(os.path.join(OUT, "cubic.glb"),
+          build_glb(dumps(cubic_json(len(cbuf), clayout)), cbuf))
     return 0
 
 

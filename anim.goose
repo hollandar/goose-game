@@ -18,6 +18,14 @@
 // palette the pbr_skin vertex stage blends by). Still pure CPU: the
 // GPU side is assets' mesh_upload_skin + render's mesh_pipeline_skin.
 //
+// M3-T3 (R-ANIM-3, R-ANIM-7): CUBICSPLINE evaluation in pose_at (the
+// glTF Appendix C.5 hermite, tangents scaled by the key delta,
+// rotations normalized), named clip markers (authored event times for
+// footsteps/attacks), and the playback state machine — play/pause/stop,
+// speed, loop modes (once/wrap/ping-pong), start/end range, and
+// marker-crossing events queued per playback for the game to drain
+// (the scene event bus that consumes them is M3-T7, DESIGN §5.3).
+//
 // Storage follows scene.goose's arena pattern: append-only module
 // arrays, 1-based handles (0 = invalid), accessors hand out owned
 // copies. There is deliberately no destroy API — skeletons and clips
@@ -64,21 +72,80 @@ struct Track {
     key_count: i32 = 0,
     comp:      i32 = 0,   // floats per key (3 translation/scale, 4
     // rotation, N morph weights; CUBICSPLINE
-    // triples it — evaluation is M3-T3)
+    // triples it — in/value/out tangent triples)
     time_off:  i64 = 0,   // g_times run start (key_count floats)
     value_off: i64 = 0,   // g_values run start (key_count * comp floats)
 }
 
 /// One animation clip: its tracks plus the max key time over all of
 /// them (0.0 for an empty clip). Track runs live in g_tracks; the
-/// keyframe floats live in the g_times/g_values pools.
+/// keyframe floats live in the g_times/g_values pools. Markers are
+/// authored event times (M3-T3) in a private g_markers run.
 struct Clip {
-    track_count: i32 = 0,
-    duration:    f32 = 0.0,
-    track_off:   i64 = 0,   // g_tracks run start
+    track_count:  i32 = 0,
+    duration:     f32 = 0.0,
+    track_off:    i64 = 0,  // g_tracks run start
+    marker_count: i32 = 0,  // M3-T3: named marker count
+    marker_off:   i64 = 0,  // g_markers run start
+}
+
+/// One named marker on a clip (M3-T3, R-ANIM-3): an authored event
+/// time (a footstep, an attack) the playback fires when the playhead
+/// crosses it. Names live NUL-terminated in g_marker_names.
+struct Marker {
+    time:     f32 = 0.0,
+    name_off: i64 = 0,   // g_marker_names run start (NUL-terminated)
+}
+
+/// Playback states (playback_state / the state machine, R-ANIM-3).
+const PLAYBACK_STOPPED: i32 = 0;
+const PLAYBACK_PLAYING: i32 = 1;
+const PLAYBACK_PAUSED:  i32 = 2;
+
+/// Loop modes (playback_set_loop, R-ANIM-3): ONCE stops at the range
+/// end; WRAP restarts at the range start; PINGPONG reflects at either
+/// end (the direction flips, so the clip plays back and forth).
+const LOOP_ONCE:     i32 = 0;
+const LOOP_WRAP:     i32 = 1;
+const LOOP_PINGPONG: i32 = 2;
+
+/// One playback instance (M3-T3): the clip's playhead plus its state.
+/// Handles are 1-based indices into g_playbacks (0 = invalid); slots
+/// freed by playback_delete are reused. The pending marker events live
+/// in the shared g_pb_events pool (keyed by the slot), not inline —
+/// Goose forbids resizable fields in array-element structs.
+struct Playback {
+    skel:      u32 = 0,   // bound skeleton (0 = slot free)
+    clip:      u32 = 0,   // bound clip
+    time:      f32 = 0.0, // playhead, within [start, end]
+    state:     i32 = 0,   // PLAYBACK_STOPPED/PLAYING/PAUSED
+    speed:     f32 = 1.0, // time multiplier (negative = reverse)
+    loop_mode: i32 = 0,   // LOOP_ONCE/LOOP_WRAP/LOOP_PINGPONG
+    start:     f32 = 0.0, // playback range (clamped to [0, duration])
+    end:       f32 = 0.0,
+    dir:       f32 = 1.0, // +1/-1: ping-pong's current heading
+}
+
+/// One fired marker event, drained by playback_drain_events (M3-T3):
+/// the clip-space marker index (resolve the name with
+/// clip_marker_name) and the marker's authored time. DESIGN §5.3's
+/// flat-struct event shape; the scene event bus that consumes these
+/// is M3-T7.
+struct PlaybackEvent {
+    marker: i32 = 0,
+    time:   f32 = 0.0,
 }
 
 // === Arenas (append-only; scene.goose pattern) =================================
+
+// M3-T3: pending marker events, keyed by playback slot (the pool is
+// append/fire-ordered; drain copies one playback's events out and
+// compacts the rest — FIFO per playback, DESIGN §5.3).
+struct PBEvent {
+    pb:     i32 = 0,     // playback slot index (handle - 1)
+    marker: i32 = 0,     // marker index within the clip
+    time:   f32 = 0.0,   // the marker's authored time
+}
 
 var g_skeletons:   Skeleton[>..] = [];
 var g_joint_nodes: i32[>..]      = []; // glTF node index per joint (-1 = none)
@@ -86,12 +153,16 @@ var g_parents:     i32[>..]      = []; // parent joint index per joint (-1 = roo
 var g_ibms:        f32[>..]      = []; // inverse bind matrices, 16 floats each
 var g_binds:       f32[>..]      = []; // M3-T2: bind-pose TRS per joint
 // (10 floats: t3 q4 s3 — the decomposed joint-node local transform)
-var g_names:      u8[>..]    = []; // NUL-terminated joint names, concatenated
-var g_clips:      Clip[>..]  = [];
-var g_tracks:     Track[>..] = [];
-var g_times:      f32[>..]   = [];     // keyframe times, per-track runs
-var g_values:     f32[>..]   = [];     // keyframe values, per-track runs
-var g_last_error: u8[>..]    = [];
+var g_names:        u8[>..]       = []; // NUL-terminated joint names, concatenated
+var g_clips:        Clip[>..]     = [];
+var g_tracks:       Track[>..]    = [];
+var g_times:        f32[>..]      = []; // keyframe times, per-track runs
+var g_values:       f32[>..]      = []; // keyframe values, per-track runs
+var g_markers:      Marker[>..]   = []; // M3-T3: per-clip marker runs
+var g_marker_names: u8[>..]       = []; // M3-T3: NUL-terminated marker names
+var g_playbacks:    Playback[>..] = []; // M3-T3: playback instances
+var g_pb_events:    PBEvent[>..]  = [];
+var g_last_error:   u8[>..]       = [];
 
 /// The last failure reason (empty when the last call succeeded).
 fn last_error() -> u8[>..] {
@@ -525,6 +596,18 @@ fn clip_load(doc: assets::GltfDoc, anim: i32, skel: u32) -> u32 {
             value_off: value_off,
         });
     }
+    // The channel loop recorded the tracks' offsets against the
+    // clip-LOCAL pools; the pools commit to the global g_times/
+    // g_values below, so the offsets need the global bases — without
+    // this, the second clip loaded in a process would read the first
+    // clip's keyframes (latent since M3-T1: every test loaded one
+    // clip per process until M3-T3's playback suite).
+    let times_base = g_times.len;
+    let values_base = g_values.len;
+    for i in 0..tracks.len {
+        tracks[i].time_off += times_base;
+        tracks[i].value_off += values_base;
+    }
     for i in 0..tracks.len { g_tracks.push(tracks[i]); }
     for i in 0..times_pool.len { g_times.push(times_pool[i]); }
     for i in 0..values_pool.len { g_values.push(values_pool[i]); }
@@ -592,6 +675,80 @@ fn clip_track_values(c: u32, t: i32) -> f32[>..] {
     return out;
 }
 
+// === Clip markers (M3-T3, R-ANIM-3) =============================================
+
+/// Attach a named marker at `time` on clip `c` — an authored event
+/// time (a footstep, an attack) that playback fires when the playhead
+/// crosses it (R-ANIM-3's "named markers"; glTF has no marker concept,
+/// so markers are engine-side, attached by game/editor code). Markers
+/// keep insertion order; clip_marker_* reads them back in that order.
+/// False + last_error() on an invalid handle, an empty name, or a
+/// NaN/negative time. Storage note: the clip's marker run is copied to
+/// the arena tail on every add (the pool is append-only and Goose
+/// forbids resizable fields in array-element structs; adds are
+/// author-time, so the copy is negligible — the abandoned run's space
+/// is harmless in a bump arena).
+/// Example:
+///     anim::clip_add_marker(clip, "step_l", 0.25);
+fn clip_add_marker(c: u32, name: const u8[:], time: f32) -> bool {
+    if !clip_valid(c) {
+        set_error(str("invalid clip handle ", c));
+        return false;
+    }
+    if name.len == 0 {
+        set_error(str("marker name is empty"));
+        return false;
+    }
+    if is_nan(time) || time < 0.0 {
+        set_error(str("marker time must be a non-negative number"));
+        return false;
+    }
+    let clip = g_clips[(c - 1) as i64];
+    // The name into the blob, NUL-terminated (skeleton name pattern).
+    let name_off = g_marker_names.len;
+    for i in 0..name.len { g_marker_names.push(name[i]); }
+    g_marker_names.push(0);
+    // Copy the clip's run to the tail, then append (see doc comment).
+    let base = g_markers.len;
+    for i in 0..clip.marker_count {
+        let m = g_markers[clip.marker_off + i];
+        g_markers.push(m);
+    }
+    g_markers.push(Marker { time: time, name_off: name_off });
+    g_clips[(c - 1) as i64].marker_off = base;
+    g_clips[(c - 1) as i64].marker_count = clip.marker_count + 1;
+    return true;
+}
+
+/// Marker count (-1 for an invalid handle).
+fn clip_marker_count(c: u32) -> i32 {
+    if !clip_valid(c) { return -1; }
+    return g_clips[(c - 1) as i64].marker_count;
+}
+
+/// Authored time of marker `i` (-1.0 for an invalid handle/index).
+fn clip_marker_time(c: u32, i: i32) -> f32 {
+    if !clip_valid(c) || i < 0 { return -1.0; }
+    let clip = g_clips[(c - 1) as i64];
+    if i >= clip.marker_count { return -1.0; }
+    return g_markers[clip.marker_off + i].time;
+}
+
+/// Name of marker `i` (empty for an invalid handle/index).
+fn clip_marker_name(c: u32, i: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if !clip_valid(c) || i < 0 { return out; }
+    let clip = g_clips[(c - 1) as i64];
+    if i >= clip.marker_count { return out; }
+    let m = g_markers[clip.marker_off + i];
+    var at = m.name_off;
+    while at < g_marker_names.len && g_marker_names[at] != 0 {
+        out.push(g_marker_names[at]);
+        at += 1;
+    }
+    return out;
+}
+
 // === Pose evaluation (M3-T2 — the core M3-T3's playback wraps) ==================
 
 /// The keyframe segment around time `tt` in a track's times run (the
@@ -629,12 +786,14 @@ fn key_seg(times: f32[:], off: i64, k: i64, tt: f32) -> i64, i64, f32 {
 /// (owned copy; empty = failure, last_error() has the reason). Starts
 /// from the bind pose and applies every bound track: LINEAR lerps
 /// translations/scales and slerps rotations, STEP holds the previous
-/// key's value; t clamps to [0, clip duration]. Later tracks win on a
+/// key's value, CUBICSPLINE hermites per component (glTF Appendix C.5,
+/// tangents scaled by the key delta; interpolated rotations are
+/// normalized); t clamps to [0, clip duration]. Later tracks win on a
 /// duplicate joint+path (glTF channels may overlap). Unbound tracks
 /// (joint = -1: the channel targets a non-joint node) and PATH_WEIGHTS
-/// (morph targets — no morph API yet) are skipped. CUBICSPLINE is a
-/// clean error: its evaluation (in/value/out tangent triples) lands
-/// with M3-T3's playback suite.
+/// (morph targets — no morph API yet) are skipped. Sampling at a
+/// keyframe time is bit-exact (the hold path takes the key's value
+/// verbatim — no interpolate-then-round-trip).
 /// Example:
 ///     var pose = anim::pose_at(skel, clip, 0.5);
 ///     var pal: f32[>..] = []; pal.resize(1024, 0.0);
@@ -662,22 +821,21 @@ fn pose_at(s: u32, c: u32, t: f32) -> f32[>..] {
         let trk = g_tracks[clip.track_off + k];
         if trk.joint < 0 { continue; } // unbound: non-joint node
         if trk.path == assets::PATH_WEIGHTS { continue; } // morph: M3-T3+
-        if trk.interp == assets::INTERP_CUBICSPLINE {
-            set_error(str("track ", k, ": cubicspline evaluation is M3-T3"));
-            out.resize(0, 0.0);
-            return out;
-        }
         let vc = trk.comp as i64;
+        // CUBICSPLINE carries in/value/out tangent triples: comp is
+        // 3x the base (9 translation/scale, 12 rotation).
+        let cub = trk.interp == assets::INTERP_CUBICSPLINE;
+        let mult: i64 = if cub { 3 } else { 1 };
         if (trk.path == assets::PATH_TRANSLATION
-            || trk.path == assets::PATH_SCALE) && vc != 3 {
-            set_error(str("track ", k, ": translation/scale needs 3 components, got ",
-                          trk.comp));
+            || trk.path == assets::PATH_SCALE) && vc != 3 * mult {
+            set_error(str("track ", k, ": translation/scale needs ", 3 * mult,
+                          " components, got ", trk.comp));
             out.resize(0, 0.0);
             return out;
         }
-        if trk.path == assets::PATH_ROTATION && vc != 4 {
-            set_error(str("track ", k, ": rotation needs 4 components, got ",
-                          trk.comp));
+        if trk.path == assets::PATH_ROTATION && vc != 4 * mult {
+            set_error(str("track ", k, ": rotation needs ", 4 * mult,
+                          " components, got ", trk.comp));
             out.resize(0, 0.0);
             return out;
         }
@@ -687,14 +845,52 @@ fn pose_at(s: u32, c: u32, t: f32) -> f32[>..] {
         let v0 = trk.value_off + i0 * vc;
         let v1 = trk.value_off + i1 * vc;
         let hold = trk.interp == assets::INTERP_STEP || u == 0.0;
+        // CUBICSPLINE: the key's value slot starts after the in-tangent
+        // (glTF stores in/value/out per key); LINEAR/STEP read the
+        // value in place.
+        let vd: i64 = if cub { vc / 3 } else { 0 };
+        // Hermite coefficients (glTF Appendix C.5), tangents scaled by
+        // the key delta t_d; only a CUBICSPLINE track reads them.
+        let t2 = u * u;
+        let t3 = t2 * u;
+        let td = g_times[trk.time_off + i1] - g_times[trk.time_off + i0];
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = td * (t3 - 2.0 * t2 + u);
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = td * (t3 - t2);
         if trk.path == assets::PATH_ROTATION {
-            let q0 = quat<f32> { g_values[v0], g_values[v0 + 1],
-                                 g_values[v0 + 2], g_values[v0 + 3] };
+            let q0 = quat<f32> { g_values[v0 + vd], g_values[v0 + vd + 1],
+                                 g_values[v0 + vd + 2], g_values[v0 + vd + 3] };
             if hold {
                 out[b + 3] = q0.x;
                 out[b + 4] = q0.y;
                 out[b + 5] = q0.z;
                 out[b + 6] = q0.w;
+            } else if cub {
+                // Per-component hermite, then normalize (the spec's
+                // quaternion rule); a degenerate all-zero blend falls
+                // back to the lower key's value instead of dividing by
+                // a zero length.
+                for ci in 0..4 {
+                    out[b + 3 + ci] = h00 * g_values[v0 + vd + ci]
+                        + h10 * g_values[v0 + 2 * vd + ci]
+                        + h01 * g_values[v1 + vd + ci]
+                        + h11 * g_values[v1 + ci];
+                }
+                let nrm = sqrt(out[b + 3] * out[b + 3]
+                             + out[b + 4] * out[b + 4]
+                             + out[b + 5] * out[b + 5]
+                             + out[b + 6] * out[b + 6]);
+                if nrm > 0.0 {
+                    for ci in 0..4 {
+                        out[b + 3 + ci] = out[b + 3 + ci] / nrm;
+                    }
+                } else {
+                    out[b + 3] = q0.x;
+                    out[b + 4] = q0.y;
+                    out[b + 5] = q0.z;
+                    out[b + 6] = q0.w;
+                }
             } else {
                 let q1 = quat<f32> { g_values[v1], g_values[v1 + 1],
                                      g_values[v1 + 2], g_values[v1 + 3] };
@@ -706,16 +902,21 @@ fn pose_at(s: u32, c: u32, t: f32) -> f32[>..] {
             }
         } else {
             // Translation / scale: per-component lerp (STEP/hold takes
-            // the lower key's value verbatim). Scale lands in the TRS
-            // scale slot (7..9), translation in the position slot
-            // (0..2).
+            // the lower key's value verbatim; CUBICSPLINE hermites the
+            // same slots). Scale lands in the TRS scale slot (7..9),
+            // translation in the position slot (0..2).
             let sb = if trk.path == assets::PATH_SCALE { b + 7 } else { b };
             for ci in 0..3 {
-                let a = g_values[v0 + ci];
+                let a = g_values[v0 + vd + ci];
                 if hold {
                     out[sb + ci] = a;
+                } else if cub {
+                    out[sb + ci] = h00 * g_values[v0 + vd + ci]
+                        + h10 * g_values[v0 + 2 * vd + ci]
+                        + h01 * g_values[v1 + vd + ci]
+                        + h11 * g_values[v1 + ci];
                 } else {
-                    out[sb + ci] = a + (g_values[v1 + ci] - a) * u;
+                    out[sb + ci] = a + (g_values[v1 + vd + ci] - a) * u;
                 }
             }
         }
@@ -828,4 +1029,413 @@ fn skeleton_palette(s: u32, pose: f32[:], out: f32[:]) -> bool {
         out[o + 15] = 1.0;
     }
     return true;
+}
+
+// === Playback (M3-T3, R-ANIM-3) ==================================================
+
+/// True when `pb` names a live playback slot (handle = arena slot +
+/// 1). Slots freed by playback_delete are reused, so a stale handle
+/// may name a NEW instance — delete playbacks you're done with.
+fn playback_valid(pb: u32) -> bool {
+    if pb < 1 || pb > g_playbacks.len { return false; }
+    let p = g_playbacks[(pb - 1) as i64];
+    return p.skel != 0 && p.clip != 0;
+}
+
+/// Create a playback of clip `c` on skeleton `s`: stopped, playhead at
+/// the range start (0), speed 1, LOOP_ONCE. 0 + last_error() on an
+/// invalid handle. Freed slots are reused.
+/// Example:
+///     var pb = anim::playback_new(skel, clip);
+///     anim::playback_play(pb);
+fn playback_new(s: u32, c: u32) -> u32 {
+    if !skeleton_valid(s) {
+        set_error(str("invalid skeleton handle ", s));
+        return 0;
+    }
+    if !clip_valid(c) {
+        set_error(str("invalid clip handle ", c));
+        return 0;
+    }
+    let clip = g_clips[(c - 1) as i64];
+    var p = Playback {
+        skel:  s, clip: c, time: 0.0, state: PLAYBACK_STOPPED,
+        speed: 1.0, loop_mode: LOOP_ONCE, start: 0.0,
+        end:   clip.duration, dir: 1.0,
+    };
+    var slot: i64 = -1;
+    for i in 0..g_playbacks.len {
+        if g_playbacks[i].skel == 0 { slot = i; break; }
+    }
+    if slot >= 0 {
+        g_playbacks[slot] = p;
+    } else {
+        g_playbacks.push(p);
+        slot = g_playbacks.len - 1;
+    }
+    return (slot + 1) as u32;
+}
+
+/// Copy slot `idx`'s pending events out (fire order) and compact them
+/// from the pool. Shared by drain and delete.
+fn pb_events_take(idx: i32, out: PlaybackEvent[>..]&) {
+    var kept: PBEvent[>..] = [];
+    for i in 0..g_pb_events.len {
+        let e = g_pb_events[i];
+        if e.pb != idx {
+            kept.push(e);
+        } else {
+            out.push(PlaybackEvent { marker: e.marker, time: e.time });
+        }
+    }
+    g_pb_events = copy(kept);
+}
+
+/// Fire the clip markers a traversal crossed into the pending pool.
+/// Forward segments own (a, b] — b inclusive, the playhead reaches it;
+/// backward segments own [b, a). Events go out in marker-time order
+/// (selection sort — markers are few). Returns the event count.
+fn pb_fire(clip: Clip, idx: i32, a: f32, b: f32, forward: bool) -> i32 {
+    var hits: i64[>..] = [];
+    for m in 0..clip.marker_count {
+        let mk = g_markers[clip.marker_off + m];
+        let in_seg = if forward {
+            mk.time > a && mk.time <= b
+        } else {
+            mk.time >= b && mk.time < a
+        };
+        if in_seg { hits.push(m); }
+    }
+    // Selection sort by marker time (strict < keeps the earliest of
+    // equal times first).
+    let n = hits.len;
+    for s_ in 0..n {
+        var best = s_;
+        for k in s_ + 1..n {
+            if g_markers[clip.marker_off + hits[k]].time
+                < g_markers[clip.marker_off + hits[best]].time {
+                best = k;
+            }
+        }
+        let tmp = hits[s_]; hits[s_] = hits[best]; hits[best] = tmp;
+    }
+    for i in 0..hits.len {
+        let m = hits[i];
+        g_pb_events.push(PBEvent {
+            pb:     idx,
+            marker: m as i32,
+            time:   g_markers[clip.marker_off + m].time,
+        });
+    }
+    return hits.len as i32;
+}
+
+/// Free a playback slot (its pending events go with it). False +
+/// last_error() on an invalid handle; the slot is reusable.
+fn playback_delete(pb: u32) -> bool {
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return false;
+    }
+    let slot = (pb - 1) as i64;
+    var drop: PlaybackEvent[>..] = [];
+    pb_events_take((pb - 1) as i32, drop);
+    g_playbacks[slot].skel = 0;
+    g_playbacks[slot].clip = 0;
+    return true;
+}
+
+/// Playback state: PLAYBACK_STOPPED/PLAYING/PAUSED (-1 invalid).
+fn playback_state(pb: u32) -> i32 {
+    if !playback_valid(pb) { return -1; }
+    return g_playbacks[(pb - 1) as i64].state;
+}
+
+/// Playhead time within the range (0.0 for an invalid handle).
+fn playback_time(pb: u32) -> f32 {
+    if !playback_valid(pb) { return 0.0; }
+    return g_playbacks[(pb - 1) as i64].time;
+}
+
+/// Ping-pong's current heading: +1 forward, -1 backward (1.0 for an
+/// invalid handle).
+fn playback_direction(pb: u32) -> f32 {
+    if !playback_valid(pb) { return 1.0; }
+    return g_playbacks[(pb - 1) as i64].dir;
+}
+
+/// The bound clip handle (0 for an invalid handle).
+fn playback_clip(pb: u32) -> u32 {
+    if !playback_valid(pb) { return 0; }
+    return g_playbacks[(pb - 1) as i64].clip;
+}
+
+/// The bound skeleton handle (0 for an invalid handle).
+fn playback_skeleton(pb: u32) -> u32 {
+    if !playback_valid(pb) { return 0; }
+    return g_playbacks[(pb - 1) as i64].skel;
+}
+
+/// Start the playback. From a stop at/past the range end this
+/// restarts from the range start; from a pause (or a stop after a
+/// seek) it resumes where the playhead is. False + last_error() on an
+/// invalid handle.
+/// Example:
+///     anim::playback_play(pb);
+fn playback_play(pb: u32) -> bool {
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return false;
+    }
+    let slot = (pb - 1) as i64;
+    var p = g_playbacks[slot];
+    if p.state == PLAYBACK_STOPPED && p.time >= p.end {
+        p.time = p.start;
+    }
+    p.state = PLAYBACK_PLAYING;
+    g_playbacks[slot] = p;
+    return true;
+}
+
+/// Pause: the playhead holds (advance becomes a no-op). False +
+/// last_error() on an invalid handle; pausing a non-playing playback
+/// is a no-op success.
+fn playback_pause(pb: u32) -> bool {
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return false;
+    }
+    let slot = (pb - 1) as i64;
+    var p = g_playbacks[slot];
+    if p.state == PLAYBACK_PLAYING { p.state = PLAYBACK_PAUSED; }
+    g_playbacks[slot] = p;
+    return true;
+}
+
+/// Stop: paused, playhead back at the range start, heading reset.
+/// Pending events stay queued — drain them first if you need them.
+/// False + last_error() on an invalid handle.
+fn playback_stop(pb: u32) -> bool {
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return false;
+    }
+    let slot = (pb - 1) as i64;
+    var p = g_playbacks[slot];
+    p.state = PLAYBACK_STOPPED;
+    p.time = p.start;
+    p.dir = 1.0;
+    g_playbacks[slot] = p;
+    return true;
+}
+
+/// Set the speed multiplier (finite required; negative plays
+/// backward). False + last_error() on an invalid handle / NaN.
+fn playback_set_speed(pb: u32, s: f32) -> bool {
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return false;
+    }
+    if is_nan(s) {
+        set_error(str("speed is not a number"));
+        return false;
+    }
+    g_playbacks[(pb - 1) as i64].speed = s;
+    return true;
+}
+
+/// Set the loop mode: LOOP_ONCE (stop at the range end), LOOP_WRAP
+/// (restart at the range start), LOOP_PINGPONG (reflect at either
+/// end). False + last_error() on an invalid handle / unknown mode.
+fn playback_set_loop(pb: u32, mode: i32) -> bool {
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return false;
+    }
+    if mode != LOOP_ONCE && mode != LOOP_WRAP && mode != LOOP_PINGPONG {
+        set_error(str("unknown loop mode ", mode));
+        return false;
+    }
+    g_playbacks[(pb - 1) as i64].loop_mode = mode;
+    return true;
+}
+
+/// Set the playback range, clamped to [0, clip duration] (start <= end
+/// required after clamping); the playhead clamps into the new range.
+/// False + last_error() on an invalid handle / NaN / inverted range.
+fn playback_set_range(pb: u32, start: f32, end: f32) -> bool {
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return false;
+    }
+    if is_nan(start) || is_nan(end) {
+        set_error(str("range bounds must be numbers"));
+        return false;
+    }
+    let dur = g_clips[(g_playbacks[(pb - 1) as i64].clip - 1) as i64].duration;
+    var s = start;
+    if s < 0.0 { s = 0.0; }
+    if s > dur { s = dur; }
+    var e = end;
+    if e < 0.0 { e = 0.0; }
+    if e > dur { e = dur; }
+    if s > e {
+        set_error(str("range start ", s, " after end ", e));
+        return false;
+    }
+    let slot = (pb - 1) as i64;
+    var p = g_playbacks[slot];
+    p.start = s;
+    p.end = e;
+    if p.time < s { p.time = s; }
+    if p.time > e { p.time = e; }
+    g_playbacks[slot] = p;
+    return true;
+}
+
+/// Seek: move the playhead to `t`, clamped into the range. Fires no
+/// markers (seeking is not a traversal) and leaves the state alone.
+/// False + last_error() on an invalid handle / NaN.
+fn playback_seek(pb: u32, t: f32) -> bool {
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return false;
+    }
+    if is_nan(t) {
+        set_error(str("seek time is not a number"));
+        return false;
+    }
+    let slot = (pb - 1) as i64;
+    var p = g_playbacks[slot];
+    var tt = t;
+    if tt < p.start { tt = p.start; }
+    if tt > p.end { tt = p.end; }
+    p.time = tt;
+    g_playbacks[slot] = p;
+    return true;
+}
+
+/// Advance the playhead by `dt` seconds (scaled by speed) and fire the
+/// markers it crosses; returns the event count, or -1 + last_error()
+/// on an invalid handle / non-finite dt. Stopped/paused playbacks
+/// don't move (0). Loop handling per playback_set_loop: ONCE stops at
+/// the range end (going backward it clamps at the start and keeps
+/// playing); WRAP restarts at the other end; PINGPONG reflects and
+/// flips the heading. Marker convention: a segment owns (a, b] going
+/// forward / [b, a) backward, so a marker fires once per crossing and
+/// never at a segment's starting point — a marker at the range start
+/// therefore never fires forward (place markers strictly inside the
+/// range). An absurd dt (more than 4096 range lengths in one advance)
+/// clamps into range instead of wrapping forever.
+/// Example:
+///     anim::playback_advance(pb, 1.0 / 60.0);
+fn playback_advance(pb: u32, dt: f32) -> i32 {
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return -1;
+    }
+    if !is_finite(dt) {
+        set_error(str("dt is not a finite number"));
+        return -1;
+    }
+    let slot = (pb - 1) as i64;
+    var p = g_playbacks[slot];
+    if p.state != PLAYBACK_PLAYING { return 0; }
+    // dir carries ping-pong's heading; speed carries reverse (a
+    // negative speed flips both the sign and — via dir — the ping-pong
+    // reflections keep working).
+    let delta = dt * p.speed * p.dir;
+    if delta == 0.0 { return 0; }
+    let clip = g_clips[(p.clip - 1) as i64];
+    let span = p.end - p.start;
+    if span <= 0.0 { return 0; }
+    var t = p.time;
+    var rem = delta;
+    var fired: i32 = 0;
+    var steps: i32 = 0;
+    while rem != 0.0 {
+        steps += 1;
+        if steps > 4096 {
+            // Absurd dt: clamp into range (one frame should never get
+            // here — wrapping thousands of times would).
+            if t < p.start { t = p.start; }
+            if t > p.end { t = p.end; }
+            rem = 0.0;
+            break;
+        }
+        var bound = if rem > 0.0 { p.end } else { p.start };
+        var dist = bound - t;
+        if (rem > 0.0 && dist > rem) || (rem < 0.0 && dist < rem) {
+            // The boundary isn't reached: traverse the whole remainder.
+            fired += pb_fire(clip, (pb - 1) as i32, t, t + rem, rem > 0.0);
+            t = t + rem;
+            rem = 0.0;
+            break;
+        }
+        if rem > 0.0 {
+            fired += pb_fire(clip, (pb - 1) as i32, t, p.end, true);
+            rem = rem - (p.end - t);
+            t = p.end;
+            if p.loop_mode == LOOP_ONCE {
+                p.state = PLAYBACK_STOPPED;
+                rem = 0.0;
+                break;
+            }
+            if p.loop_mode == LOOP_WRAP {
+                t = p.start;
+                continue;
+            }
+            p.dir = -1.0; // PINGPONG: reflect at the end
+            rem = -rem;
+        } else {
+            fired += pb_fire(clip, (pb - 1) as i32, p.start, t, false);
+            rem = rem + (t - p.start);
+            t = p.start;
+            if p.loop_mode == LOOP_ONCE {
+                rem = 0.0; // clamp at the start; keep playing
+                break;
+            }
+            if p.loop_mode == LOOP_WRAP {
+                t = p.end;
+                continue;
+            }
+            p.dir = 1.0; // PINGPONG: reflect at the start
+            rem = -rem;
+        }
+    }
+    p.time = t;
+    g_playbacks[slot] = p;
+    return fired;
+}
+
+/// Drain this playback's pending marker events (fire order) and clear
+/// them — the per-frame poll DESIGN §5.3 describes; M3-T7 routes them
+/// into the scene event bus. Empty on an invalid handle.
+/// Example:
+///     for ev in anim::playback_drain_events(pb) {
+///         print("marker ", anim::clip_marker_name(clip, ev.marker));
+///     }
+fn playback_drain_events(pb: u32) -> PlaybackEvent[>..] {
+    var out: PlaybackEvent[>..] = [];
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return out;
+    }
+    pb_events_take((pb - 1) as i32, out);
+    return out;
+}
+
+/// Evaluate the pose at the current playhead (pose_at at time());
+/// empty on failure (pose_at's errors).
+/// Example:
+///     var pose = anim::playback_pose(pb);
+///     anim::skeleton_palette(skel, pose, pal);
+fn playback_pose(pb: u32) -> f32[>..] {
+    var empty: f32[>..] = [];
+    if !playback_valid(pb) {
+        set_error(str("invalid playback handle ", pb));
+        return empty;
+    }
+    let p = g_playbacks[(pb - 1) as i64];
+    return pose_at(p.skel, p.clip, p.time);
 }

@@ -1099,6 +1099,47 @@ Milestone overview:
 - **Test:** Unit (heavy): sample at t == keyframe times → exact values;
   mid-track interpolation vs hand-computed reference; loop wrap
   continuity; events fire once per marker crossing at various speeds.
+- **State (2026-12-17 — done):** anim.goose: CUBICSPLINE evaluation in
+  `pose_at` per glTF Appendix C.5 — per-component hermite with the
+  tangents scaled by the key delta t_d, in/value/out slots per key
+  (comp validation 9 translation/scale, 12 rotation), interpolated
+  rotations normalized (a degenerate zero-norm blend falls back to the
+  lower key); keyframe times stay bit-exact (the hold path takes the
+  key's value verbatim). Latent M3-T1 bug fixed: `clip_load` recorded
+  track offsets against clip-LOCAL pools while committing to the
+  global g_times/g_values — the second clip loaded in a process read
+  the first clip's keyframes (invisible until this task's multi-clip
+  suite). Markers: no glTF standard exists, so they are engine-side —
+  `clip_add_marker`/`clip_marker_count`/`clip_marker_time`/
+  `clip_marker_name`, insertion-ordered, NUL-terminated names in a
+  blob arena; the clip's run is copied to the arena tail on add (the
+  pool is append-only and Goose forbids resizable fields in
+  array-element structs; adds are author-time). Playback: 1-based
+  slot handles (freed slots reused — stale handles may alias a new
+  instance, documented), `playback_new/delete/valid/play/pause/stop/
+  set_speed/set_loop/set_range/seek/time/state/direction/clip/
+  skeleton/advance/drain_events/pose`; negative speed plays backward;
+  LOOP_ONCE stops at the range end (backward it clamps at the start,
+  staying playing), LOOP_WRAP wraps, LOOP_PINGPONG reflects and flips
+  a `dir` heading that advance multiplies into the delta; ranges
+  clamp to [0, duration]; seek fires no markers (not a traversal);
+  advance is a boundary loop with a 4096 guard for absurd dt. Marker
+  crossings: a segment owns (a, b] going forward / [b, a) backward, so
+  each marker fires once per crossing, never at a segment's start
+  point (a range-start marker never fires forward); events queue
+  per-playback (marker index + time, marker-time order) in a PBEvent
+  pool, drained by `playback_drain_events` — M3-T7 routes them into
+  the scene bus. Fixture: `cubic.glb` (ch0 ramp x(t) = t pins the
+  t_d-scaled tangent formula — dropping t_d gives x(0.5) = 0.40625;
+  ch1 zero-tangent rotation degenerates to a smoothstep blend, the
+  22.5°-about-Y quaternion at t=0.5); existing fixtures stay
+  byte-identical. Test `test/unit/155_playback`: keyframe exactness,
+  mid-track vs hand-computed references (lerp/slerp/STEP/smoothstep),
+  clamps, the full state machine (speed/reverse/once/wrap/pingpong/
+  range/seek/slot reuse/bad inputs), marker firing at speeds 1/2/0.5/
+  -1 in time and reverse order, the seam convention, per-playback
+  queues. Gates: 31/31 goose tests + 13/13 ctest + shader-drift check
+  green.
 
 #### M3-T4 · Blending & crossfade
 - **Deps:** M3-T3 · **Covers:** R-ANIM-4
