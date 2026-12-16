@@ -484,6 +484,16 @@ let MESH_PBR_LIGHTS_SHADOWS_VERTEX_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_lights_shadows.vertex.spv");
 let MESH_PBR_LIGHTS_SHADOWS_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_lights_shadows.fragment.spv");
+// M3-T2 (R-ANIM-2): the skinning variant — SKINNING. The vertex stage
+// blends the bone palette (binding-14 storage buffer, 64 mat4s) into
+// position/normal; the palette rides draw_mesh's `lights` slot (the C
+// draw path validates the payload against the reflected size). The
+// uniform blocks are unchanged, so an identity palette reproduces the
+// bind pose exactly (150_skinning pins that).
+let MESH_PBR_SKIN_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_skin.vertex.spv");
+let MESH_PBR_SKIN_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_skin.fragment.spv");
 
 // Skybox pass SPIR-V (shaders/passes/skybox.slang, M1-T9): the
 // background pass — full-screen triangle, depth test + write off.
@@ -796,6 +806,24 @@ fn mesh_pbr_lights_bindings() -> i64[>..] {
     return b;
 }
 
+/// The 'pbr_skin' variant's binding spec (M3-T2, R-ANIM-2):
+/// mesh_pbr_bindings()' list plus the bone palette storage buffer
+/// (binding 14, reflected from the pbr_skin variant — 64 mat4s =
+/// 4096 bytes). draw_mesh's `lights` slot carries the palette: the C
+/// draw path validates the payload against the reflected size, and
+/// anim.goose's skeleton_palette writes exactly MESH_PBR_PBR_SKIN_
+/// BONE_PALETTE_SIZE/4 floats. SKINNING and PBR_LIGHTS are never
+/// combined yet — a future lights+skin variant moves the palette to
+/// another binding (mesh_pbr.slang's header notes it). Flat
+/// (binding, kind, size) i64 triples.
+fn mesh_pbr_skin_bindings() -> i64[>..] {
+    var b = mesh_pbr_bindings();
+    b.push(render_bindings::MESH_PBR_PBR_SKIN_BONE_PALETTE_BINDING);
+    b.push(BIND_STORAGE_BUFFER);
+    b.push(render_bindings::MESH_PBR_PBR_SKIN_BONE_PALETTE_SIZE);
+    return b;
+}
+
 /// The 'pbr_lights_ibl' variant's binding spec (M2-T2): the IBL spec
 /// (mesh_pbr_bindings() + the env cube/sampler pair 12/13) plus the
 /// light-list storage buffer (14) — ascending binding order, one
@@ -913,6 +941,39 @@ fn mesh_pipeline_lights_ibl(d: VkDevice&, rp: RenderPass&) -> Pipeline {
         b, // (binding, kind, size) i64 triples; C reads len / 3
         render_bindings::MESH_PBR_DEFAULT_WORLD_PUSH_SIZE,
         1, // engine mesh vertex input
+        render_bindings::MESH_PBR_DEFAULT_NORMAL_TEX_BINDING);
+    if p.handle == 0 {
+        p.error = last_error();
+        log("mesh pipeline creation failed", p.error);
+    }
+    return p;
+}
+
+/// Create the skinning pipeline (M3-T2, R-ANIM-2): the 'pbr_skin'
+/// variant — the default pass's uniform blocks + the bone-palette
+/// storage buffer (binding 14) and a second vertex input (binding 1:
+/// the {joints:4, weights:4} skin attributes assets'
+/// mesh_upload_skin uploads). draw_mesh takes the mesh (created with
+/// eng_render_mesh_create_skin — a plain mesh fails the draw cleanly),
+/// the palette in its `lights` slot (anim.goose's skeleton_palette
+/// output, MESH_PBR_PBR_SKIN_BONE_PALETTE_SIZE/4 floats), and the
+/// IDENTITY world push — the palette carries world-space joint
+/// transforms (glTF convention), so world stays 1. Zero-weight vertices
+/// (the AABB debug corners' padding) pass through unskinned. Handle 0
+/// on failure: error set + logged.
+/// Example:
+///     var p = render::mesh_pipeline_skin(d, rp);
+fn mesh_pipeline_skin(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var b = mesh_pbr_skin_bindings();
+    p.handle = eng_render_pipeline_mesh(
+        d.handle, rp.handle,
+        MESH_PBR_SKIN_VERTEX_SPV, MESH_PBR_SKIN_FRAGMENT_SPV,
+        render_bindings::MESH_PBR_PBR_SKIN_VERTEX_ENTRY,
+        render_bindings::MESH_PBR_PBR_SKIN_FRAGMENT_ENTRY,
+        b, // (binding, kind, size) i64 triples; C reads len / 3
+        render_bindings::MESH_PBR_DEFAULT_WORLD_PUSH_SIZE,
+        2, // engine mesh + skin attributes (M3-T2)
         render_bindings::MESH_PBR_DEFAULT_NORMAL_TEX_BINDING);
     if p.handle == 0 {
         p.error = last_error();
@@ -1208,9 +1269,9 @@ struct RenderStats {
 // the material/frame/light blocks and world push apply exactly as in
 // draw_mesh (a bounds draw usually passes an emissive material so the
 // box reads as a flat debug color).
-const DRAW_SOLID: i32 = 0;
+const DRAW_SOLID:     i32 = 0;
 const DRAW_WIREFRAME: i32 = 1;
-const DRAW_BOUNDS: i32 = 2;
+const DRAW_BOUNDS:    i32 = 2;
 
 /// Debug-draw variant of draw_mesh (mode: DRAW_SOLID / DRAW_WIREFRAME
 /// / DRAW_BOUNDS). Same checks, same descriptor writes — only the
@@ -1473,16 +1534,16 @@ fn draw_post(sc: Swapchain&, p: Pipeline&, frame: const f32[:],
 // (--wireframe).
 
 struct Settings {
-    shadow_map_size: i64,    // one cascade's shadow map tile edge (px)
-    shadow_cascades: i64,    // cascade count (1..4; 4 = the 2x2 atlas)
-    shadow_const_bias: f64,  // constant depth bias (world meters)
-    shadow_slope_scale: f64, // slope-scaled bias multiplier
-    light_budget: i64,       // punctual lights kept per view (<= 8, the shader's PBR_LIGHT_BUDGET)
-    fxaa: bool,              // the FXAA post pass on/off
-    fxaa_threshold: f64,     // luma-contrast edge threshold (absolute, linear LDR; 0 AA's everything)
-    exposure: i64,           // 0 = fixed (v1); 1 = adaptive (v1.1 — accepted, no-op until then)
-    wireframe: bool,         // debug: draw meshes as wireframe (draw_mesh_ex mode 1)
-    bounds: bool,            // debug: draw each mesh's AABB box (mode 2, additive)
+    shadow_map_size:    i64,  // one cascade's shadow map tile edge (px)
+    shadow_cascades:    i64,  // cascade count (1..4; 4 = the 2x2 atlas)
+    shadow_const_bias:  f64,  // constant depth bias (world meters)
+    shadow_slope_scale: f64,  // slope-scaled bias multiplier
+    light_budget:       i64,  // punctual lights kept per view (<= 8, the shader's PBR_LIGHT_BUDGET)
+    fxaa:               bool, // the FXAA post pass on/off
+    fxaa_threshold:     f64,  // luma-contrast edge threshold (absolute, linear LDR; 0 AA's everything)
+    exposure:           i64,  // 0 = fixed (v1); 1 = adaptive (v1.1 — accepted, no-op until then)
+    wireframe:          bool, // debug: draw meshes as wireframe (draw_mesh_ex mode 1)
+    bounds:             bool, // debug: draw each mesh's AABB box (mode 2, additive)
 }
 
 /// The defaults — the values the M2 tests pin (140's cascade tile +
@@ -1490,10 +1551,10 @@ struct Settings {
 /// budget). A config file or CLI override replaces them key by key.
 fn default_settings() -> Settings {
     return Settings {
-        shadow_map_size: 1024, shadow_cascades: 4,
+        shadow_map_size:   1024, shadow_cascades: 4,
         shadow_const_bias: 0.03, shadow_slope_scale: 0.06,
-        light_budget: 8, fxaa: true, fxaa_threshold: 0.05,
-        exposure: 0, wireframe: false, bounds: false,
+        light_budget:      8, fxaa: true, fxaa_threshold: 0.05,
+        exposure:          0, wireframe: false, bounds: false,
     };
 }
 

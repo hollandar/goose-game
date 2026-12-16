@@ -412,6 +412,8 @@ const ATTR_POSITION:  i32 = 0;
 const ATTR_NORMAL:    i32 = 1;
 const ATTR_TANGENT:   i32 = 2;
 const ATTR_TEXCOORD0: i32 = 3; // TEXCOORD_i = 3 + i (set 0 only for now)
+const ATTR_JOINTS0:   i32 = 150; // JOINTS_i = 150 + i (M3-T2 skinning)
+const ATTR_WEIGHTS0:  i32 = 200; // WEIGHTS_i = 200 + i (M3-T2 skinning)
 
 /// Animation channel target paths.
 const PATH_TRANSLATION: i32 = 0;
@@ -701,6 +703,7 @@ fn gltf_anim_values(doc: GltfDoc, anim: i32, chan: i32) -> f32[>..] {
 // (vertex input + vkCmdDrawIndexed) arrives with M1-T7.
 
 extern fn eng_render_mesh_create(device: u64, verts: f32[:], vert_count: i64, indices: u32[:], index_count: i64) -> u64 = "eng_render_mesh_create";
+extern fn eng_render_mesh_create_skin(device: u64, verts: f32[:], vert_count: i64, indices: u32[:], index_count: i64, skin: f32[:]) -> u64 = "eng_render_mesh_create_skin";
 extern fn eng_render_mesh_wait(mesh: u64) -> i32 = "eng_render_mesh_wait";
 extern fn eng_render_mesh_fence_done(mesh: u64) -> i32 = "eng_render_mesh_fence_done";
 extern fn eng_render_mesh_readback(mesh: u64, verts: f32[:], indices: u32[:]) -> i32 = "eng_render_mesh_readback";
@@ -710,6 +713,10 @@ extern fn eng_render_mesh_live_count() -> i32 = "eng_render_mesh_live_count";
 /// Interleaved floats per vertex (mirror ENG_RENDER_MESH_VERTEX_FLOATS:
 /// {pos:3, nrm:3, tan:4, uv:2} = 48 bytes).
 const MESH_VERTEX_FLOATS: i64 = 12;
+
+/// Interleaved skin floats per vertex (mirror ENG_RENDER_MESH_SKIN_FLOATS:
+/// {joints:4, weights:4} = 32 bytes; M3-T2).
+const MESH_SKIN_FLOATS: i64 = 8;
 
 /// One attribute's component-k float of vertex v, zero-filled when the
 /// attribute is missing, short, or narrower than k (comp = its component
@@ -785,6 +792,45 @@ fn gltf_prim_verts(doc: GltfDoc, mesh: i32, prim: i32) -> f32[>..] {
         }
         out[o + 10] = attr_at(uv, v, uc, 0);
         out[o + 11] = attr_at(uv, v, uc, 1);
+        v += 1;
+    }
+    return out;
+}
+
+/// Interleaved skin attributes per vertex (M3-T2, R-ANIM-2):
+/// vert_count * MESH_SKIN_FLOATS floats {joints:4, weights:4} from the
+/// primitive's JOINTS_0 + WEIGHTS_0 (attr_data's dense-float copy
+/// resolves JOINTS_0's ubyte/ushort components raw — exactly right for
+/// joint indices). MISSING EITHER ATTRIBUTE -> EMPTY SLICE (a
+/// mesh without skin data draws through the plain pipeline; the
+/// skinning stage's wsum == 0 pass-through covers any other zero
+/// weights).
+fn gltf_prim_skin_verts(doc: GltfDoc, mesh: i32, prim: i32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if doc.handle == 0 { return out; }
+    let vc = gltf_prim_vert_count(doc, mesh, prim);
+    if vc <= 0 { return out; }
+    let ja = gltf_prim_attr_find(doc, mesh, prim, ATTR_JOINTS0);
+    let wa = gltf_prim_attr_find(doc, mesh, prim, ATTR_WEIGHTS0);
+    if ja < 0 || wa < 0 { return out; }
+    let jc = gltf_prim_attr_components(doc, mesh, prim, ja) as i64;
+    let wc = gltf_prim_attr_components(doc, mesh, prim, wa) as i64;
+    if jc != 4 || wc != 4 { return out; }
+    let jdata = gltf_prim_attr_data(doc, mesh, prim, ja);
+    let wdata = gltf_prim_attr_data(doc, mesh, prim, wa);
+    if jdata.len < vc * 4 || wdata.len < vc * 4 { return out; }
+    out.resize(vc * MESH_SKIN_FLOATS, 0.0);
+    var v: i64 = 0;
+    while v < vc {
+        let o = v * MESH_SKIN_FLOATS;
+        out[o] = jdata[v * 4];
+        out[o + 1] = jdata[v * 4 + 1];
+        out[o + 2] = jdata[v * 4 + 2];
+        out[o + 3] = jdata[v * 4 + 3];
+        out[o + 4] = wdata[v * 4];
+        out[o + 5] = wdata[v * 4 + 1];
+        out[o + 6] = wdata[v * 4 + 2];
+        out[o + 7] = wdata[v * 4 + 3];
         v += 1;
     }
     return out;
@@ -868,6 +914,31 @@ fn mesh_upload(device: u64, verts: f32[:], vert_count: i64,
         return gpu_mesh_failed(vert_count, index_count, bounds);
     }
     let h = eng_render_mesh_create(device, verts, vert_count, idx, index_count);
+    if h == 0 { return gpu_mesh_failed(vert_count, index_count, bounds); }
+    return GpuMesh { h, vert_count, index_count, bounds, false };
+}
+
+/// Upload a skinned mesh (M3-T2, R-ANIM-2): verts/vert_count/idx as
+/// mesh_upload, plus `skin` = vert_count * MESH_SKIN_FLOATS floats
+/// {joints:4, weights:4} (gltf_prim_skin_verts' layout). An empty skin
+/// slice uploads the plain mesh (one call site serves both). Drawable
+/// only through render's mesh_pipeline_skin (vertex_input == 2).
+fn mesh_upload_skin(device: u64, verts: f32[:], vert_count: i64,
+                    skin: f32[:], idx: u32[:], index_count: i64) -> GpuMesh {
+    let bounds = mesh_bounds_of(verts);
+    let vc = verts.len / MESH_VERTEX_FLOATS;
+    if verts.len == 0 || vc != vert_count
+        || vc * MESH_VERTEX_FLOATS != verts.len {
+        return gpu_mesh_failed(vert_count, index_count, bounds);
+    }
+    if idx.len != index_count {
+        return gpu_mesh_failed(vert_count, index_count, bounds);
+    }
+    if skin.len != 0 && (vc * MESH_SKIN_FLOATS != skin.len) {
+        return gpu_mesh_failed(vert_count, index_count, bounds);
+    }
+    let h = eng_render_mesh_create_skin(device, verts, vert_count, idx,
+                                        index_count, skin);
     if h == 0 { return gpu_mesh_failed(vert_count, index_count, bounds); }
     return GpuMesh { h, vert_count, index_count, bounds, false };
 }

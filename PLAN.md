@@ -1038,12 +1038,64 @@ Milestone overview:
 - **Test:** Readback: skinned pose with identity palette == static
   bind-pose render (pixel equality); advancing clip changes pixels
   (diff > threshold); 64-bone stress fixture renders.
+- **State (2026-12-16 — done):** C layer: `eng_render_mesh_create_skin`
+  (shared create impl; the skin slice appends to the staging slot after
+  the bnd edges, +8 zero-filled entries so the AABB-corner debug draws
+  stay in bounds — their zero weights trip the shader's bind-pose
+  pass-through), vertex_input 2 = mesh + skin attributes (binding 1:
+  loc4 joints + loc5 weights, R32G32A32, stride 32; the wire twin
+  mirrors it), and the draw path binds the skin VBO at binding 1 with a
+  clean ENG_ERR_BAD_ARG for a plain mesh through a skin pipeline.
+  Shader: the `pbr_skin` variant (SKINNING define, `vertMainSkin`
+  entry) blends `bone_palette[0].bones[clamp(j, 0, 63)]` by the weights
+  (SKIN_BONE_COUNT 64; the palette struct rides the binding-14 storage
+  slot — the same slot draw_mesh's `lights` slice carries, and C
+  validates the payload against the reflected size, so the palette IS
+  the draw's SSBO payload: zero ripple to the draw API); the world push
+  is IDENTITY for skinned draws — the palette carries world-space joint
+  transforms (glTF convention), and wsum <= 0 vertices pass the world
+  push through untouched. anim.goose: `skeleton_build` takes a `binds`
+  slice (16 column-major floats/joint, empty = all-identity) stored
+  decomposed as TRS (`mat_trs_decompose`); `skeleton_load` fills the
+  binds from the joint nodes' local transforms; `pose_at(s, c, t)`
+  evaluates a clip into joint_count·10 TRS floats (binary keyframe
+  search, lerp/slerp/step, t clamped, unbound tracks + PATH_WEIGHTS
+  skipped, CUBICSPLINE a clean error) — PULLED FORWARD from M3-T3
+  because the "advancing clip changes pixels" test needs it (T3 keeps
+  the playback wrapper, the heavy interpolation suite and
+  cubicspline); `skeleton_palette(s, pose, out)` writes exactly 1024
+  column-major floats (palette[k] = global[k] × IBM[k] via an iterative
+  hierarchy walk; identity padding past joint_count; > 64 joints a
+  clean error). assets.goose: `gltf_prim_skin_verts` (interleaved
+  {joints:4, weights:4}; JOINTS_0's ubyte components arrive unnormalized
+  — exactly right for indices) + `mesh_upload_skin`. render.goose:
+  `mesh_pbr_skin_bindings()` + `mesh_pipeline_skin(d, rp)`
+  (vertex_input 2). Fixtures: `skin.glb` (the M3-T1 rig with identity
+  node TRS/IBMs + the skinned quad — exact 1/0.5 weights keep the
+  identity-palette render bit-exact — reusing the Walk clip) and
+  `stress64.glb` (64-joint chain, quad weighted to joints 0/63);
+  `anim.glb`/`badrig` stay byte-identical so 85_anim's ground truth
+  stands. Test `test/unit/150_skinning`: CPU palette ground truth
+  (bind at t=0, Spine T(0,1,0) + Head 45° at t=0.5 with the hierarchy-
+  carried translation/scale, STEP scale at the end, clamping, clean
+  errors) + the GPU readback suite (identity palette == default-variant
+  render BYTE-exact; t=0.5 palette diffs > 100 pixels; 64-bone stress
+  renders; plain mesh through the skin pipeline fails cleanly).
+  Deferred: shadow-pass skinning (animated casters render bind-pose
+  shadows until the shadow_depth variant gains the palette) and
+  scene-level skinned-draw dispatch (M3-T8); SKINNING and PBR_LIGHTS
+  are never combined yet — a combined variant must move the palette off
+  binding 14 (mesh_pbr.slang's header notes it). Gates: 30/30 goose
+  tests + 13/13 ctest + shader-drift check green.
 
 #### M3-T3 · Clip playback & CPU pose evaluation
 - **Deps:** M3-T1 · **Covers:** R-ANIM-3, R-ANIM-7
 - **Work:** `anim::pose(skeleton, clip, t, out)`: binary keyframe
   search, quat slerp/linear interp, scale lerp; play/pause/stop,
   speed, loop modes, start/end; markers → scene event queue (§5.3).
+  (The evaluation core landed early as M3-T2's `pose_at` — T3 wraps it
+  in the playback state machine, adds CUBICSPLINE and the heavy
+  interpolation suite below.)
 - **Test:** Unit (heavy): sample at t == keyframe times → exact values;
   mid-track interpolation vs hand-computed reference; loop wrap
   continuity; events fire once per marker crossing at various speeds.

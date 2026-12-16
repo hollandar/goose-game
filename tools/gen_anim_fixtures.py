@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Regenerate the M3-T1 animation fixtures in test/fixtures/gltf/.
+"""Regenerate the M3 animation fixtures in test/fixtures/gltf/.
 
 The fixtures are COMMITTED (deterministic ground truth, no build-time
 deps); this script documents exactly how they were made and regenerates
 them byte-identically (pure stdlib: json + struct).
 
-Contents — a skeleton-only scene (no meshes; M3-T2 adds the skinned
-mesh + JOINTS_0/WEIGHTS_0 attributes), identical ground truth in every
-variant, so the tests can tell engine-side validation apart from C-side
-load failures:
+M3-T1 (anim.glb + badrig/) — a skeleton-only scene (no meshes), identical
+ground truth in every variant, so the tests can tell engine-side
+validation apart from C-side load failures:
 
   nodes (6):   0 "Armature"   scene root, children [1]
                1 "Hip"        joint 0, children [2, 4]
@@ -41,8 +40,19 @@ load failures:
                track joints [1, 2, 0, -1], paths trs/rot/scale/trs,
                interps LINEAR/LINEAR/STEP/LINEAR.
 
+M3-T2 (skin.glb + stress64.glb) — the GPU-skinning fixtures: the same
+rig geometry with a skinned mesh (POSITION/NORMAL + JOINTS_0 ubyte /
+WEIGHTS_0 float attributes) and the Walk clip, plus a 64-joint stress
+rig (R-ANIM-2's budget edge). skin.glb's IBMs are ALL identity and its
+joint nodes carry no TRS, so the bind pose is exact and hand-computable:
+the palette at t=0 is the identity, and the palette at t=0.5 moves the
+Spine-weighted vertices by exactly (0, 1, 0) (Walk ch0's mid keyframe).
+The mesh's weights are exact (1/0 and 0.5/0.5), which makes the
+identity-palette skinning render bit-equal the static bind-pose render
+(the 150_skinning pixel-equality test).
+
 Files written:
-  anim.glb                    the valid fixture (embedded buffer).
+  anim.glb                    the valid M3-T1 fixture (embedded buffer).
   badrig/orphan_joint.glb     node 5 detached from the scene graph
                               (L_Wing loses its child) but still in
                               skin.joints — the C layer loads it fine;
@@ -53,6 +63,34 @@ Files written:
                               loader rejects it ("inverseBindMatrices
                               count < joints"), so gltf_load_mem fails
                               cleanly (handle 0 + last_error).
+  skin.glb                    M3-T2: the 5-bone rig + a skinned quad
+                              (mesh 0 on node 0 "Armature", skin 0):
+                                verts (-1,-1,0) (1,-1,0) (1,1,0) (-1,1,0),
+                                normals +Z, no TANGENT (the vertex-normal
+                                fallback path), zero UVs;
+                                JOINTS_0 (VEC4 ubyte): v0,v1 -> Hip (0),
+                                v2 -> Hip+Spine (0,1), v3 -> Spine (1);
+                                WEIGHTS_0 (VEC4 float): (1,0,0,0),
+                                (1,0,0,0), (0.5,0.5,0,0), (0,1,0,0);
+                                indices [0,1,2, 0,2,3];
+                                the Walk animation (same 4 channels as
+                                anim.glb — ch3's unbound Armature track
+                                included).
+                              Ground truth for test/unit/150_skinning:
+                                palette(t=0)   = identity (64 slots);
+                                palette(t=0.5) = identity except slot 1
+                                (Spine) = translation(0,1,0);
+                                skinning with the t=0 palette renders
+                                bit-identically to the static mesh.
+  stress64.glb                M3-T2: the 64-bone budget edge — nodes
+                              1..64 "J0".."J63" chained under root
+                              "Root" (node 0), one skin (joints [1..64],
+                              all-identity IBMs) and a quad whose left
+                              edge (v0,v3) weights joint 0 and right
+                              edge (v1,v2) weights joint 63. No
+                              animation: the test drives the palette by
+                              hand (slot 63 = translation(3,0,0) must
+                              move the right edge exactly 3 units).
 
 Run:  python3 tools/gen_anim_fixtures.py   (from the repo root)
 """
@@ -193,6 +231,208 @@ def dumps(doc) -> bytes:
     return json.dumps(doc, separators=(",", ":"), sort_keys=False).encode()
 
 
+# --- M3-T2 fixtures: skin.glb + stress64.glb -----------------------------------
+
+def u8s(xs):
+    return struct.pack("<%dB" % len(xs), *xs)
+
+
+def u32s(xs):
+    return struct.pack("<%dI" % len(xs), *xs)
+
+
+def build_bin_mixed(segments):
+    """Lay out (data, alignment) segments; returns (bytes, layout) with
+    layout a parallel list of (offset, length). Unlike build_bin (which
+    assumes all-f32 segments) this takes the JOINTS_0 ubyte / index u32
+    segments M3-T2's meshes need."""
+    buf = bytearray()
+    layout = []
+    for data, a in segments:
+        off = align(len(buf), a)
+        while len(buf) < off:
+            buf.append(0)
+        buf.extend(data)
+        layout.append((off, len(data)))
+    while len(buf) % 4:
+        buf.append(0)
+    return bytes(buf), layout
+
+
+# The shared quad: 2x2 in the XY plane facing +Z, no TANGENT (the PBR
+# pass's vertex-normal fallback), zero UVs. Exact weights (1/0, 0.5/0.5)
+# keep the identity-palette skinning render bit-equal to the static one.
+QUAD_VERTS = [(-1.0, -1.0, 0.0), (1.0, -1.0, 0.0),
+              (1.0, 1.0, 0.0), (-1.0, 1.0, 0.0)]
+QUAD_NRM = [(0.0, 0.0, 1.0)] * 4
+QUAD_IDX = [0, 1, 2, 0, 2, 3]
+
+
+def _flat3(verts):
+    return f32([c for v in verts for c in v])
+
+
+def _flat4(rows):
+    return f32([c for v in rows for c in v])
+
+
+def skin_segments():
+    """skin.glb's buffer: 5 identity IBMs + the Walk channels (the same
+    bytes as anim.glb's) + the skinned quad's attributes."""
+    segs = [(IDENT4 * 5, 4)]
+    # Walk's times/values verbatim from the M3-T1 segments (indices 1..8).
+    for _name, data, _t in SEGMENTS[1:]:
+        segs.append((data, 4))
+    segs += [
+        (_flat3(QUAD_VERTS), 4),
+        (_flat3(QUAD_NRM), 4),
+        # v0,v1 -> Hip (0); v2 -> Hip+Spine (0,1); v3 -> Spine (1).
+        (u8s([0, 0, 0, 0,  0, 0, 0, 0,
+              0, 1, 0, 0,  1, 0, 0, 0]), 1),
+        (_flat4([(1, 0, 0, 0), (1, 0, 0, 0),
+                 (0.5, 0.5, 0, 0), (0, 1, 0, 0)]), 4),
+        (u32s(QUAD_IDX), 4),
+    ]
+    return segs
+
+
+def skin_json(bin_len, layout):
+    """The skin.glb document: the M3-T1 rig (identity node TRS, identity
+    IBMs — the bind pose is exact) + mesh 0 on node 0 + the Walk clip.
+    Accessor order: 0 ibm, 1-8 Walk times/values, 9 pos, 10 nrm,
+    11 joints (VEC4 ubyte), 12 weights (VEC4 float), 13 indices (u32)."""
+    doc = {
+        "asset": {"version": "2.0", "generator": "goose-game gen_anim_fixtures"},
+        "scene": 0,
+        "scenes": [{"name": "Scene", "nodes": [0]}],
+        "nodes": [
+            {"name": "Armature", "children": [1], "mesh": 0, "skin": 0},
+            {"name": "Hip", "children": [2, 4]},
+            {"name": "Spine", "children": [3]},
+            {"name": "Head"},
+            {"name": "L_Wing", "children": [5]},
+            {"name": "L_WingTip"},
+        ],
+        "meshes": [{"name": "Quad", "primitives": [{
+            "attributes": {"POSITION": 9, "NORMAL": 10,
+                           "JOINTS_0": 11, "WEIGHTS_0": 12},
+            "indices": 13,
+        }]}],
+        "skins": [{"name": "Rig", "joints": [1, 2, 3, 4, 5],
+                   "inverseBindMatrices": 0, "skeleton": 1}],
+        "animations": [{
+            "name": "Walk",
+            "samplers": [
+                {"input": 1, "output": 2, "interpolation": "LINEAR"},
+                {"input": 3, "output": 4, "interpolation": "LINEAR"},
+                {"input": 5, "output": 6, "interpolation": "STEP"},
+                {"input": 7, "output": 8, "interpolation": "LINEAR"},
+            ],
+            "channels": [
+                {"sampler": 0, "target": {"node": 2, "path": "translation"}},
+                {"sampler": 1, "target": {"node": 3, "path": "rotation"}},
+                {"sampler": 2, "target": {"node": 1, "path": "scale"}},
+                {"sampler": 3, "target": {"node": 0, "path": "translation"}},
+            ],
+        }],
+        "accessors": [
+            {"bufferView": 0, "byteOffset": 0, "componentType": 5126,
+             "count": 5, "type": "MAT4"},
+            {"bufferView": 1, "byteOffset": 0, "componentType": 5126,
+             "count": 3, "type": "SCALAR"},
+            {"bufferView": 2, "byteOffset": 0, "componentType": 5126,
+             "count": 3, "type": "VEC3"},
+            {"bufferView": 3, "byteOffset": 0, "componentType": 5126,
+             "count": 2, "type": "SCALAR"},
+            {"bufferView": 4, "byteOffset": 0, "componentType": 5126,
+             "count": 2, "type": "VEC4"},
+            {"bufferView": 5, "byteOffset": 0, "componentType": 5126,
+             "count": 2, "type": "SCALAR"},
+            {"bufferView": 6, "byteOffset": 0, "componentType": 5126,
+             "count": 2, "type": "VEC3"},
+            {"bufferView": 7, "byteOffset": 0, "componentType": 5126,
+             "count": 2, "type": "SCALAR"},
+            {"bufferView": 8, "byteOffset": 0, "componentType": 5126,
+             "count": 2, "type": "VEC3"},
+            {"bufferView": 9, "byteOffset": 0, "componentType": 5126,
+             "count": 4, "type": "VEC3"},
+            {"bufferView": 10, "byteOffset": 0, "componentType": 5126,
+             "count": 4, "type": "VEC3"},
+            {"bufferView": 11, "byteOffset": 0, "componentType": 5121,
+             "count": 4, "type": "VEC4"},
+            {"bufferView": 12, "byteOffset": 0, "componentType": 5126,
+             "count": 4, "type": "VEC4"},
+            {"bufferView": 13, "byteOffset": 0, "componentType": 5125,
+             "count": 6, "type": "SCALAR"},
+        ],
+        "bufferViews": [],
+        "buffers": [{"byteLength": bin_len}],
+    }
+    for off, ln in layout:
+        doc["bufferViews"].append({"buffer": 0, "byteOffset": off,
+                                   "byteLength": ln})
+    return doc
+
+
+def stress_segments():
+    """stress64.glb's buffer: 64 identity IBMs + the quad. No animation."""
+    return [
+        (IDENT4 * 64, 4),
+        (_flat3(QUAD_VERTS), 4),
+        (_flat3(QUAD_NRM), 4),
+        # Left edge (v0, v3) -> joint 0; right edge (v1, v2) -> joint 63.
+        (u8s([0, 0, 0, 0,  63, 0, 0, 0,
+              63, 0, 0, 0,  0, 0, 0, 0]), 1),
+        (_flat4([(1, 0, 0, 0)] * 4), 4),
+        (u32s(QUAD_IDX), 4),
+    ]
+
+
+def stress_json(bin_len, layout):
+    """The stress64.glb document: 64 chained joints (J0..J63 under the
+    Root node), one all-identity-IBM skin, and the quad. Accessor order:
+    0 ibm, 1 pos, 2 nrm, 3 joints, 4 weights, 5 indices."""
+    nodes = [{"name": "Root", "children": [1], "mesh": 0, "skin": 0}]
+    for k in range(64):
+        node = {"name": "J%d" % k}
+        if k < 63:
+            node["children"] = [k + 2]
+        nodes.append(node)
+    doc = {
+        "asset": {"version": "2.0", "generator": "goose-game gen_anim_fixtures"},
+        "scene": 0,
+        "scenes": [{"name": "Scene", "nodes": [0]}],
+        "nodes": nodes,
+        "meshes": [{"name": "Quad", "primitives": [{
+            "attributes": {"POSITION": 1, "NORMAL": 2,
+                           "JOINTS_0": 3, "WEIGHTS_0": 4},
+            "indices": 5,
+        }]}],
+        "skins": [{"name": "Stress", "joints": list(range(1, 65)),
+                   "inverseBindMatrices": 0, "skeleton": 1}],
+        "accessors": [
+            {"bufferView": 0, "byteOffset": 0, "componentType": 5126,
+             "count": 64, "type": "MAT4"},
+            {"bufferView": 1, "byteOffset": 0, "componentType": 5126,
+             "count": 4, "type": "VEC3"},
+            {"bufferView": 2, "byteOffset": 0, "componentType": 5126,
+             "count": 4, "type": "VEC3"},
+            {"bufferView": 3, "byteOffset": 0, "componentType": 5121,
+             "count": 4, "type": "VEC4"},
+            {"bufferView": 4, "byteOffset": 0, "componentType": 5126,
+             "count": 4, "type": "VEC4"},
+            {"bufferView": 5, "byteOffset": 0, "componentType": 5125,
+             "count": 6, "type": "SCALAR"},
+        ],
+        "bufferViews": [],
+        "buffers": [{"byteLength": bin_len}],
+    }
+    for off, ln in layout:
+        doc["bufferViews"].append({"buffer": 0, "byteOffset": off,
+                                   "byteLength": ln})
+    return doc
+
+
 # --- GLB container -------------------------------------------------------------
 
 def build_glb(json_bytes: bytes, bin_bytes: bytes) -> bytes:
@@ -224,6 +464,16 @@ def main() -> int:
           build_glb(dumps(build_json(len(buf), layout, _orphan)), buf))
     write(os.path.join(BADRIG, "short_ibm.glb"),
           build_glb(dumps(build_json(len(buf), layout, _short_ibm)), buf))
+
+    # M3-T2: the GPU-skinning fixtures (mixed-type segments: JOINTS_0 is
+    # ubyte, the index buffer u32 — build_bin's all-f32 assumption ends
+    # here).
+    sbuf, slayout = build_bin_mixed(skin_segments())
+    write(os.path.join(OUT, "skin.glb"),
+          build_glb(dumps(skin_json(len(sbuf), slayout)), sbuf))
+    xbuf, xlayout = build_bin_mixed(stress_segments())
+    write(os.path.join(OUT, "stress64.glb"),
+          build_glb(dumps(stress_json(len(xbuf), xlayout)), xbuf))
     return 0
 
 

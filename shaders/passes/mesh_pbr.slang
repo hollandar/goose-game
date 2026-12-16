@@ -61,6 +61,19 @@
 // are untouched (the default variant's 192-byte frame block is pinned
 // by every golden test).
 //
+// M3-T2 (R-ANIM-2) adds the 'pbr_skin' variant: SKINNING swaps the
+// VERTEX entry to vertMainSkin, which blends the bind-pose position and
+// normal by the bone palette (binding 14 — the light list's slot, the
+// two defines are never combined in a shipping variant) before the
+// usual transform. The palette carries WORLD-space joint transforms
+// (glTF convention: global_node x inverse_bind), so skinned draws push
+// the identity world matrix; a wsum == 0 vertex passes the world push
+// constant through untouched (unweighted meshes + the 8 AABB debug
+// corners mesh_create_skin zero-pads), which is also the bind-pose path
+// for static meshes. The fragment stage and both uniform blocks are
+// UNCHANGED, so an identity palette reproduces the default variant
+// bit-for-bit (test/unit/150_skinning pins the pixel equality).
+//
 // Conventions:
 //   * All shading math is LINEAR. The swapchain format decides whether
 //     sRGB encoding happens on store (sRGB-correct output, R-REN-3);
@@ -111,6 +124,12 @@
 //                      shadow_vp[4] + shadow_params[4] + shadow_splits
 //                      + spot_vp[4] + spot_params[4] + spot_tile[4]
 //                      (912 bytes — the other variants keep 192).
+//   pbr_skin           default + GPU skinning (M3-T2, R-ANIM-2): the
+//                      vertMainSkin vertex entry blends by the binding-
+//                      14 bone palette (SKIN_BONE_COUNT slots, world-
+//                      space joint transforms); the fragment stage is
+//                      the default's, so an identity palette is the
+//                      bit-exact bind-pose identity.
 
 // M2-T4 (R-REN-6, ADR-12): the spot-shadow slot count — the frame
 // block's spot arrays and scene.goose's spot_shadow_pack agree on it
@@ -252,6 +271,27 @@ struct LightBlock {
 // light_dir/light_color go unused here (the list carries the sun too);
 // they stay in the block so every variant shares one reflected layout.
 [[vk::binding(14, 0)]] StructuredBuffer<LightBlock> light_list;
+#endif
+#ifdef SKINNING
+// M3-T2 (R-ANIM-2): the bone palette — SKIN_BONE_COUNT world-space
+// joint matrices (anim.goose's skeleton_palette packs exactly that
+// many, identity-padded; the C side uploads the block through
+// draw_mesh's `lights` slice and validates the payload size against
+// the reflected layout). The struct wrapper (rather than a raw
+// StructuredBuffer<float4x4>) matches the light list's LightBlock
+// pattern: std430 gives the float4x4 array a 64-byte element stride,
+// so the block is 64 x 64 = 4096 bytes and the reflection reports the
+// field table like any other storage block. Binding 14 is SHARED with
+// the light list above: SKINNING and PBR_LIGHTS are never combined in
+// a shipping variant (M3's skinning rides the default single-light
+// frame), and a future combined permutation must move one of the two.
+#ifndef SKIN_BONE_COUNT
+#define SKIN_BONE_COUNT 64
+#endif
+struct BonePalette {
+    float4x4 bones[SKIN_BONE_COUNT];
+};
+[[vk::binding(14, 0)]] StructuredBuffer<BonePalette> bone_palette;
 #endif
 #ifdef SHADOWS
 // M2-T3a/b (R-REN-6): the sun's cascaded shadow atlas + its sampler.
@@ -520,6 +560,73 @@ V2F vertMain(
     o.vdir = frame.cam_pos - wp.xyz;
     return o;
 }
+
+#ifdef SKINNING
+// --- GPU skinning (M3-T2, R-ANIM-2) ------------------------------------------
+//
+// The 'pbr_skin' vertex entry: same mesh format as vertMain plus the
+// skin attributes at locations 4/5 (joints, weights — eng_render's
+// vertex_input == 2 binding 1; joint indices arrive as plain floats,
+// the C glTF layer unpacks JOINTS_0's ubyte/ushort components without
+// normalizing). The palette holds WORLD-space joint transforms (glTF
+// convention: palette[k] = global_node_transform[k] x inverse_bind_
+// matrix[k], packed by anim.goose's skeleton_palette), so the blend
+// result is already in world space and skinned draws push the identity
+// world matrix — the palette IS the transform.
+//
+// Bind-pose identity: vertices whose weights sum to <= 0 pass the
+// world push constant through untouched (unweighted meshes, and the 8
+// AABB debug corners mesh_create_skin zero-pads past vert_count). For
+// the weighted path, exact weights (1/0, 0.5/0.5) and an identity
+// palette keep every operation bit-exact — products and sums with
+// exact 0/1 factors are exact regardless of FMA contraction — so
+// skinning with the bind-pose palette reproduces vertMain's output
+// byte-for-byte when the world push is the identity (the 150_skinning
+// test pins the pixel equality).
+V2F vertMainSkin(
+    float3 position, // vertex-buffer location 0 (SV_Position output below)
+    float3 nrm,      // 1
+    float4 tan,      // 2
+    float2 uv,       // 3
+    float4 joints,   // 4: bone indices (floats; clamped to the budget)
+    float4 weights) { // 5: blend weights
+    float wsum = weights.x + weights.y + weights.z + weights.w;
+    float4 wp;
+    float3x3 w3;
+    if (wsum <= 0.0) {
+        // Bind-pose pass-through (unweighted / debug-corner vertex).
+        wp = mul(world.world, float4(position, 1.0));
+        w3 = (float3x3)world.world;
+    } else {
+        // Linear blend of the palette's world-space joint matrices.
+        // Indices clamp into the bone budget (the C side always
+        // uploads SKIN_BONE_COUNT slots), so a stray index degrades to
+        // slot 0 instead of reading out of bounds.
+        float4x4 skin =
+            bone_palette[0].bones[clamp(int(joints.x), 0, SKIN_BONE_COUNT - 1)]
+                * weights.x;
+        skin += bone_palette[0].bones[clamp(int(joints.y), 0, SKIN_BONE_COUNT - 1)]
+                * weights.y;
+        skin += bone_palette[0].bones[clamp(int(joints.z), 0, SKIN_BONE_COUNT - 1)]
+                * weights.z;
+        skin += bone_palette[0].bones[clamp(int(joints.w), 0, SKIN_BONE_COUNT - 1)]
+                * weights.w;
+        wp = mul(skin, float4(position, 1.0));
+        w3 = (float3x3)skin;
+    }
+    V2F o;
+    o.pos = mul(frame.proj, mul(frame.view, wp));
+    // Same convention as vertMain: normals transform by the
+    // inverse-transpose of the 3x3 (here the skin matrix's), tangents
+    // stay RAW (the fragment stage re-orthonormalizes and checks
+    // degeneracy).
+    o.nrm = normalize(normalToWorld(w3, nrm));
+    o.tan = float4(mul(w3, tan.xyz), tan.w);
+    o.uv  = uv;
+    o.vdir = frame.cam_pos - wp.xyz;
+    return o;
+}
+#endif
 
 float4 fragMain(V2F i) : SV_Target {
     // --- material + geometry ------------------------------------------------

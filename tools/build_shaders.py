@@ -160,6 +160,18 @@ PASSES = [
                 "stages": {"vertex": "vertMain", "fragment": "fragMain"},
                 "defines": ["PBR_LIGHTS", "SHADOWS"],
             },
+            "pbr_skin": {
+                # M3-T2 (R-ANIM-2): the GPU-skinning variant — SKINNING
+                # swaps the vertex entry to vertMainSkin (JOINTS/WEIGHTS
+                # at locations 4/5; the palette SSBO rides binding 14,
+                # the light list's slot — SKINNING and PBR_LIGHTS are
+                # never combined in a shipping variant). The fragment
+                # stage and both uniform blocks are the default's, so an
+                # identity palette reproduces the default variant
+                # bit-for-bit (150_skinning pins the pixel equality).
+                "stages": {"vertex": "vertMainSkin", "fragment": "fragMain"},
+                "defines": ["SKINNING"],
+            },
         },
     },
     {

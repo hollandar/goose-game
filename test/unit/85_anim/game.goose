@@ -184,32 +184,35 @@ fn main() {
     // --- skeleton_build: structural validation ---------------------------------------
     var p2: i32[>..] = []; p2.push(-1); p2.push(0);
     var n2: i32[>..] = []; n2.push(-1); n2.push(-1);
-    check("build valid", anim::skeleton_build(2, p2, ident2(), "A\0B\0", n2) != 0);
+    // Empty slices: no node provenance, no IBM pool, no bind matrices
+    // (M3-T2's skeleton_build takes binds — empty = all-identity).
+    var none_i: i32[>..] = [];
+    var none_f: f32[>..] = [];
+    check("build valid",
+        anim::skeleton_build(2, p2, ident2(), "A\0B\0", n2, none_f) != 0);
     // Parent out of range -> orphan joint.
     var bad_p: i32[>..] = []; bad_p.push(0); bad_p.push(5);
     check("build orphan range",
-        anim::skeleton_build(2, bad_p, ident2(), "A\0B\0", n2) == 0
+        anim::skeleton_build(2, bad_p, ident2(), "A\0B\0", n2, none_f) == 0
         && contains(anim::last_error(), "orphan joint 1"));
     // Parent cycle (0 -> 1 -> 0) -> orphan joint.
     var cyc: i32[>..] = []; cyc.push(1); cyc.push(0);
     check("build cycle",
-        anim::skeleton_build(2, cyc, ident2(), "A\0B\0", n2) == 0
+        anim::skeleton_build(2, cyc, ident2(), "A\0B\0", n2, none_f) == 0
         && contains(anim::last_error(), "cycle"));
     // IBM pool short of 16 floats per joint -> missing inverse bind matrix.
     var short_ibms: f32[>..] = [];
     for i in 0..24 { short_ibms.push(0.0); }
     check("build missing ibm",
-        anim::skeleton_build(2, p2, short_ibms, "A\0B\0", n2) == 0
+        anim::skeleton_build(2, p2, short_ibms, "A\0B\0", n2, none_f) == 0
         && contains(anim::last_error(), "missing inverse bind matrix"));
     // Name blob without joint_count NUL-terminated names.
     check("build bad names",
-        anim::skeleton_build(2, p2, ident2(), "A\0", n2) == 0
+        anim::skeleton_build(2, p2, ident2(), "A\0", n2, none_f) == 0
         && contains(anim::last_error(), "name blob truncated"));
     // Empty skeleton.
-    var none_i: i32[>..] = [];
-    var none_f: f32[>..] = [];
     check("build empty",
-        anim::skeleton_build(0, none_i, none_f, "", none_i) == 0
+        anim::skeleton_build(0, none_i, none_f, "", none_i, none_f) == 0
         && contains(anim::last_error(), "no joints"));
 
     // --- bad handles / indices -----------------------------------------------------------

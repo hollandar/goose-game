@@ -11,6 +11,13 @@
 // no C shim or GPU dependency of its own; playback/pose evaluation
 // (M3-T3) and the skinning payload (M3-T2) build on the same data.
 //
+// M3-T2 (R-ANIM-2): the skinning payload — bind-pose TRS per joint
+// (decomposed from the joint nodes' local transforms at load),
+// pose_at (clip evaluation at a time: the core M3-T3's playback
+// wraps), and skeleton_palette (hierarchy x IBM -> the 64-slot bone
+// palette the pbr_skin vertex stage blends by). Still pure CPU: the
+// GPU side is assets' mesh_upload_skin + render's mesh_pipeline_skin.
+//
 // Storage follows scene.goose's arena pattern: append-only module
 // arrays, 1-based handles (0 = invalid), accessors hand out owned
 // copies. There is deliberately no destroy API — skeletons and clips
@@ -20,6 +27,10 @@
 namespace anim;
 
 import assets;   // glTF descriptor queries (M1-T3 layer)
+import vec;      // vec3 (TRS decomposition columns, compose/slerp args)
+import mat;      // mul (hierarchy + palette matrix products)
+import quat;     // quat_cast / slerp / compose (TRS math — ADR-01)
+import math;     // sqrt (bind-column lengths)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "anim" }
@@ -37,7 +48,9 @@ struct Skeleton {
     node_off:    i64 = 0,   // g_joint_nodes run start (glTF node per joint)
     parent_off:  i64 = 0,   // g_parents run start
     ibm_off:     i64 = 0,   // g_ibms run start (16 floats per joint)
-    name_off:    i64 = 0,   // g_names run start (NUL-terminated blob)
+    bind_off:    i64 = 0,   // g_binds run start (M3-T2: 10 TRS floats per
+    // joint — the decomposed bind-pose local transform)
+    name_off: i64 = 0,      // g_names run start (NUL-terminated blob)
 }
 
 /// One animation channel bound to a skeleton joint. A channel whose
@@ -71,12 +84,14 @@ var g_skeletons:   Skeleton[>..] = [];
 var g_joint_nodes: i32[>..]      = []; // glTF node index per joint (-1 = none)
 var g_parents:     i32[>..]      = []; // parent joint index per joint (-1 = root)
 var g_ibms:        f32[>..]      = []; // inverse bind matrices, 16 floats each
-var g_names:       u8[>..]       = []; // NUL-terminated joint names, concatenated
-var g_clips:       Clip[>..]     = [];
-var g_tracks:      Track[>..]    = [];
-var g_times:       f32[>..]      = []; // keyframe times, per-track runs
-var g_values:      f32[>..]      = []; // keyframe values, per-track runs
-var g_last_error:  u8[>..]       = [];
+var g_binds:       f32[>..]      = []; // M3-T2: bind-pose TRS per joint
+// (10 floats: t3 q4 s3 — the decomposed joint-node local transform)
+var g_names:      u8[>..]    = []; // NUL-terminated joint names, concatenated
+var g_clips:      Clip[>..]  = [];
+var g_tracks:     Track[>..] = [];
+var g_times:      f32[>..]   = [];     // keyframe times, per-track runs
+var g_values:     f32[>..]   = [];     // keyframe values, per-track runs
+var g_last_error: u8[>..]    = [];
 
 /// The last failure reason (empty when the last call succeeded).
 fn last_error() -> u8[>..] {
@@ -165,22 +180,68 @@ fn skel_validate(joint_count: i32, parents: i32[:], ibms: f32[:],
 
 // === Skeleton construction ======================================================
 
+/// Decompose one column-major 16-float matrix into TRS: 10 floats
+/// {t:3, q:4 (x,y,z,w), s:3}. Scale = the basis columns' lengths,
+/// rotation = quat_cast of the normalized columns, translation =
+/// elements 12..14 (M3-T2's bind storage: pose evaluation and the
+/// palette rebuild from TRS, so the bind pose stores as TRS too).
+/// A zero-length column (degenerate scale) keeps the identity rotation
+/// and that column's zero scale; a MIRRORED matrix (negative
+/// determinant) decomposes to the nearest proper rotation — the same
+/// limitation normalToWorld has (mesh_pbr.slang). Short input: the
+/// identity TRS.
+fn mat_trs_decompose(m: f32[:]) -> f32[10] {
+    // Identity: t (0,0,0), q (0,0,0,1), s (1,1,1).
+    var out: f32[10] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    if m.len < 16 { return out; }
+    out[0] = m[12];
+    out[1] = m[13];
+    out[2] = m[14];
+    let sx = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    let sy = sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+    let sz = sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+    out[7] = sx;
+    out[8] = sy;
+    out[9] = sz;
+    if sx <= 0.0 || sy <= 0.0 || sz <= 0.0 {
+        return out; // degenerate: identity rotation + the zero scales
+    }
+    let q = quat_cast([vec3<f32> { m[0] / sx, m[1] / sx, m[2] / sx },
+                       vec3<f32> { m[4] / sy, m[5] / sy, m[6] / sy },
+                       vec3<f32> { m[8] / sz, m[9] / sz, m[10] / sz }]);
+    out[3] = q.x;
+    out[4] = q.y;
+    out[5] = q.z;
+    out[6] = q.w;
+    return out;
+}
+
 /// Build a skeleton from parts (copied into the arena). The canonical
 /// constructor + validator — see skel_validate for the rules. `names`
 /// is joint_count NUL-terminated names concatenated ("Hip\0Spine\0");
 /// `nodes` carries the source glTF node index per joint (-1 = none:
 /// procedural rigs have no node provenance; skinning binds by joint
-/// index either way, M3-T2). Returns the skeleton handle (0 = failure;
-/// last_error() has the reason).
+/// index either way, M3-T2). `binds` is the bind pose: 16 column-major
+/// floats per joint (the joint nodes' local transforms — what
+/// skeleton_load reads from the glTF file) or EMPTY for an
+/// all-identity bind (procedural rigs and the test fixtures). Each
+/// matrix is decomposed to TRS (mat_trs_decompose) for storage.
+/// Returns the skeleton handle (0 = failure; last_error() has the
+/// reason).
 /// Example:
 ///     var parents: i32[>..] = []; parents.push(-1); parents.push(0);
 ///     var h = anim::skeleton_build(2, parents, ibms, "Hip\0Spine\0",
-///                                  nodes);
+///                                  nodes, binds);
 fn skeleton_build(joint_count: i32, parents: i32[:], ibms: f32[:],
-                  names: const u8[:], nodes: i32[:]) -> u32 {
+                  names: const u8[:], nodes: i32[:], binds: f32[:]) -> u32 {
     if !skel_validate(joint_count, parents, ibms, names) { return 0; }
     if nodes.len != joint_count {
         set_error(str("nodes length ", nodes.len, " != joint count ", joint_count));
+        return 0;
+    }
+    let nb = joint_count as i64;
+    if binds.len != 0 && binds.len != nb * 16 {
+        set_error(str("binds length ", binds.len, " != joint count ", nb, " x 16"));
         return 0;
     }
     var skel = Skeleton {
@@ -188,12 +249,27 @@ fn skeleton_build(joint_count: i32, parents: i32[:], ibms: f32[:],
         node_off:    g_joint_nodes.len,
         parent_off:  g_parents.len,
         ibm_off:     g_ibms.len,
+        bind_off:    g_binds.len,
         name_off:    g_names.len,
     };
     for i in 0..nodes.len { g_joint_nodes.push(nodes[i]); }
     for i in 0..parents.len { g_parents.push(parents[i]); }
     for i in 0..ibms.len { g_ibms.push(ibms[i]); }
     for i in 0..names.len { g_names.push(names[i]); }
+    for j in 0..nb {
+        if binds.len == 0 {
+            // All-identity bind: push the identity TRS (t0 q0001 s111).
+            for i in 0..10 { g_binds.push(0.0); }
+            let b = skel.bind_off + j * 10;
+            g_binds[b + 6] = 1.0; // q.w
+            g_binds[b + 7] = 1.0; // s.x
+            g_binds[b + 8] = 1.0; // s.y
+            g_binds[b + 9] = 1.0; // s.z
+        } else {
+            let trs = mat_trs_decompose(binds[j * 16..(j + 1) * 16]);
+            for i in 0..10 { g_binds.push(trs[i]); }
+        }
+    }
     g_skeletons.push(skel);
     return g_skeletons.len as u32;
 }
@@ -260,6 +336,7 @@ fn skeleton_load(doc: assets::GltfDoc, skin: i32) -> u32 {
     for i in 0..node_count { node_of.push(-1); }
     var parents: i32[>..] = [];
     var ibms:    f32[>..] = [];
+    var binds:   f32[>..] = [];
     var nodes:   i32[>..] = [];
     var names:   u8[>..]  = [];
     for j in 0..joint_count {
@@ -281,6 +358,12 @@ fn skeleton_load(doc: assets::GltfDoc, skin: i32) -> u32 {
             return 0;
         }
         for i in 0..ibm.len { ibms.push(ibm[i]); }
+        // Bind pose (M3-T2): the joint node's local transform — the
+        // identity for a node without a TRS (gltf_node_transform's
+        // contract), which is what makes a consistent rig's bind palette
+        // the identity.
+        let bt = assets::gltf_node_transform(doc, node);
+        for i in 0..bt.len { binds.push(bt[i]); }
         let nm = assets::gltf_node_name(doc, node);
         for i in 0..nm.len { names.push(nm[i]); }
         names.push(0);
@@ -295,7 +378,7 @@ fn skeleton_load(doc: assets::GltfDoc, skin: i32) -> u32 {
             parents.push(-1);
         }
     }
-    return skeleton_build(joint_count, parents, ibms, names, nodes);
+    return skeleton_build(joint_count, parents, ibms, names, nodes, binds);
 }
 
 // === Skeleton accessors =========================================================
@@ -356,6 +439,20 @@ fn skeleton_ibm(s: u32, j: i32) -> f32[>..] {
     if j >= skel.joint_count { return out; }
     out.resize(16, 0.0);
     for i in 0..16 { out[i] = g_ibms[skel.ibm_off + j * 16 + i]; }
+    return out;
+}
+
+/// Bind-pose TRS, 10 floats {t:3, q:4 (x,y,z,w), s:3} (empty for an
+/// invalid handle/index) — the decomposed joint-node local transform
+/// (M3-T2). pose_at starts from it; the all-identity bind is
+/// t(0,0,0) q(0,0,0,1) s(1,1,1).
+fn skeleton_bind_trs(s: u32, j: i32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if !skeleton_valid(s) || j < 0 { return out; }
+    let skel = g_skeletons[(s - 1) as i64];
+    if j >= skel.joint_count { return out; }
+    out.resize(10, 0.0);
+    for i in 0..10 { out[i] = g_binds[skel.bind_off + j * 10 + i]; }
     return out;
 }
 
@@ -493,4 +590,242 @@ fn clip_track_values(c: u32, t: i32) -> f32[>..] {
     out.resize(trk.key_count * trk.comp, 0.0);
     for i in 0..trk.key_count * trk.comp { out[i] = g_values[trk.value_off + i]; }
     return out;
+}
+
+// === Pose evaluation (M3-T2 — the core M3-T3's playback wraps) ==================
+
+/// The keyframe segment around time `tt` in a track's times run (the
+/// pool + the run's start/count): the pair of key indices to blend
+/// plus the blend factor u. Before the first key: (0, 0, 0); at/after
+/// the last: (k-1, k-1, 0); between: the binary-searched bracket with
+/// u = (tt - t0) / (t1 - t0), 0 when the two times coincide. STEP
+/// tracks use the segment's lower index alone (the value HOLDS until
+/// the next key — glTF's STEP semantics); u == 0 likewise takes the
+/// lower key's value verbatim, which keeps t == 0 bit-exact on the
+/// bind pose (no interpolate-then-round-trip through slerp's normalize).
+fn key_seg(times: f32[:], off: i64, k: i64, tt: f32) -> i64, i64, f32 {
+    if k <= 1 || tt <= times[off] { return 0, 0, 0.0; }
+    if tt >= times[off + k - 1] { return k - 1, k - 1, 0.0; }
+    // Largest i in [0, k-2] with times[off + i] <= tt.
+    var lo: i64 = 0;
+    var hi: i64 = k - 1;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if times[off + mid] <= tt {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t0 = times[off + lo];
+    let d = times[off + lo + 1] - t0;
+    var u: f32 = 0.0;
+    if d > 0.0 { u = (tt - t0) / d; }
+    return lo, lo + 1, u;
+}
+
+/// Evaluate clip `c` on skeleton `s` at time `t`: the pose as
+/// joint_count * 10 TRS floats {t:3, q:4 (x,y,z,w), s:3} per joint
+/// (owned copy; empty = failure, last_error() has the reason). Starts
+/// from the bind pose and applies every bound track: LINEAR lerps
+/// translations/scales and slerps rotations, STEP holds the previous
+/// key's value; t clamps to [0, clip duration]. Later tracks win on a
+/// duplicate joint+path (glTF channels may overlap). Unbound tracks
+/// (joint = -1: the channel targets a non-joint node) and PATH_WEIGHTS
+/// (morph targets — no morph API yet) are skipped. CUBICSPLINE is a
+/// clean error: its evaluation (in/value/out tangent triples) lands
+/// with M3-T3's playback suite.
+/// Example:
+///     var pose = anim::pose_at(skel, clip, 0.5);
+///     var pal: f32[>..] = []; pal.resize(1024, 0.0);
+///     anim::skeleton_palette(skel, pose, pal);
+fn pose_at(s: u32, c: u32, t: f32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if !skeleton_valid(s) {
+        set_error(str("invalid skeleton handle ", s));
+        return out;
+    }
+    if !clip_valid(c) {
+        set_error(str("invalid clip handle ", c));
+        return out;
+    }
+    let skel = g_skeletons[(s - 1) as i64];
+    let clip = g_clips[(c - 1) as i64];
+    let n = skel.joint_count as i64;
+    // Start from the bind pose.
+    out.resize(n * 10, 0.0);
+    for i in 0..n * 10 { out[i] = g_binds[skel.bind_off + i]; }
+    var tt = t;
+    if tt < 0.0 { tt = 0.0; }
+    if tt > clip.duration { tt = clip.duration; }
+    for k in 0..clip.track_count {
+        let trk = g_tracks[clip.track_off + k];
+        if trk.joint < 0 { continue; } // unbound: non-joint node
+        if trk.path == assets::PATH_WEIGHTS { continue; } // morph: M3-T3+
+        if trk.interp == assets::INTERP_CUBICSPLINE {
+            set_error(str("track ", k, ": cubicspline evaluation is M3-T3"));
+            out.resize(0, 0.0);
+            return out;
+        }
+        let vc = trk.comp as i64;
+        if (trk.path == assets::PATH_TRANSLATION
+            || trk.path == assets::PATH_SCALE) && vc != 3 {
+            set_error(str("track ", k, ": translation/scale needs 3 components, got ",
+                          trk.comp));
+            out.resize(0, 0.0);
+            return out;
+        }
+        if trk.path == assets::PATH_ROTATION && vc != 4 {
+            set_error(str("track ", k, ": rotation needs 4 components, got ",
+                          trk.comp));
+            out.resize(0, 0.0);
+            return out;
+        }
+        let i0, i1, u = key_seg(g_times, trk.time_off,
+                                trk.key_count, tt);
+        let b = trk.joint as i64 * 10;
+        let v0 = trk.value_off + i0 * vc;
+        let v1 = trk.value_off + i1 * vc;
+        let hold = trk.interp == assets::INTERP_STEP || u == 0.0;
+        if trk.path == assets::PATH_ROTATION {
+            let q0 = quat<f32> { g_values[v0], g_values[v0 + 1],
+                                 g_values[v0 + 2], g_values[v0 + 3] };
+            if hold {
+                out[b + 3] = q0.x;
+                out[b + 4] = q0.y;
+                out[b + 5] = q0.z;
+                out[b + 6] = q0.w;
+            } else {
+                let q1 = quat<f32> { g_values[v1], g_values[v1 + 1],
+                                     g_values[v1 + 2], g_values[v1 + 3] };
+                let q = slerp(q0, q1, u);
+                out[b + 3] = q.x;
+                out[b + 4] = q.y;
+                out[b + 5] = q.z;
+                out[b + 6] = q.w;
+            }
+        } else {
+            // Translation / scale: per-component lerp (STEP/hold takes
+            // the lower key's value verbatim). Scale lands in the TRS
+            // scale slot (7..9), translation in the position slot
+            // (0..2).
+            let sb = if trk.path == assets::PATH_SCALE { b + 7 } else { b };
+            for ci in 0..3 {
+                let a = g_values[v0 + ci];
+                if hold {
+                    out[sb + ci] = a;
+                } else {
+                    out[sb + ci] = a + (g_values[v1 + ci] - a) * u;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// === Bone palette (M3-T2, R-ANIM-2) =============================================
+
+/// The bone palette's budget — SKIN_BONE_COUNT in mesh_pbr.slang. The
+/// reflected palette block is PALETTE_BONES * 64 bytes; render.goose
+/// binds it and the C draw path validates the payload against the
+/// reflection, so all three agree on this number.
+const PALETTE_BONES: i64 = 64;
+
+/// Compose the bone palette for `s` at `pose` (pose_at's joint_count *
+/// 10 TRS floats) into `out` — exactly PALETTE_BONES * 16 floats,
+/// column-major, palette[k] = global[k] x inverse_bind[k] (the glTF
+/// convention: the palette carries WORLD-space joint transforms, so
+/// the pbr_skin variant draws with an identity world push). Slots past
+/// joint_count are identity. The hierarchy walk is iterative (DESIGN
+/// §11): a joint's global is built from its parent's, parents before
+/// children whatever order the joint list is in. A skeleton wider than
+/// the palette budget, a short pose, or a short `out` is a clean error
+/// (false + last_error()).
+///
+/// The skeleton's own hierarchy IS the transform root: a joint whose
+/// node parent is not a joint becomes a root here, so transforms on
+/// NON-joint ancestors (e.g. an animated Armature node) are not part
+/// of the palette — scene integration (M3-T8) draws skinned meshes
+/// under the rig root and the palette carries the rest.
+/// Example:
+///     var pose = anim::pose_at(skel, clip, t);
+///     var pal: f32[>..] = []; pal.resize(1024, 0.0);
+///     if anim::skeleton_palette(skel, pose, pal) { /* draw */ }
+fn skeleton_palette(s: u32, pose: f32[:], out: f32[:]) -> bool {
+    if !skeleton_valid(s) {
+        set_error(str("invalid skeleton handle ", s));
+        return false;
+    }
+    if out.len != PALETTE_BONES * 16 {
+        set_error(str("palette buffer must hold ", PALETTE_BONES * 16,
+                      " floats, got ", out.len));
+        return false;
+    }
+    let skel = g_skeletons[(s - 1) as i64];
+    let n = skel.joint_count as i64;
+    if n > PALETTE_BONES {
+        set_error(str("skeleton has ", n, " joints — the bone palette holds ",
+                      PALETTE_BONES));
+        return false;
+    }
+    if pose.len != n * 10 {
+        set_error(str("pose must hold ", n * 10, " TRS floats, got ", pose.len));
+        return false;
+    }
+    // Hierarchy walk: global[k] = parent_global x local[k] (roots:
+    // global = local). Iterative with an explicit chain — skel_validate
+    // already ruled out cycles, so the walk terminates; the length
+    // guard below is belt-and-braces.
+    var globals: f32[>..] = [];
+    globals.resize(n * 16, 0.0);
+    var done: bool[>..] = [];
+    for i in 0..n { done.push(false); }
+    for j in 0..n {
+        if done[j] { continue; }
+        var chain: i64[>..] = [];
+        var cur = j;
+        // Walk up to the root (parent -1) or an already-done ancestor.
+        while cur >= 0 && !done[cur] {
+            chain.push(cur);
+            cur = g_parents[skel.parent_off + cur];
+        }
+        if chain.len > n {
+            set_error(str("parent cycle at joint ", j));
+            return false;
+        }
+        var ci = chain.len;
+        while ci > 0 {
+            ci -= 1; // parents first: the chain ends at a root
+            let jj = chain[ci];
+            let b = jj * 10;
+            let local = compose(
+                vec3<f32> { pose[b], pose[b + 1], pose[b + 2] },
+                quat<f32> { pose[b + 3], pose[b + 4], pose[b + 5], pose[b + 6] },
+                vec3<f32> { pose[b + 7], pose[b + 8], pose[b + 9] });
+            let p = g_parents[skel.parent_off + jj];
+            var gw = local;
+            if p >= 0 {
+                gw = mul(assets::mat4_of(globals[p * 16..(p + 1) * 16]), local);
+            }
+            let gf = assets::mat4_flat(gw);
+            for i in 0..16 { globals[jj * 16 + i] = gf[i]; }
+            done[jj] = true;
+        }
+    }
+    // palette[k] = global[k] x ibm[k]; identity padding past the joints.
+    for k in 0..n {
+        let g = assets::mat4_of(globals[k * 16..(k + 1) * 16]);
+        let ibm = assets::mat4_of(g_ibms[skel.ibm_off + k * 16..]);
+        let pf = assets::mat4_flat(mul(g, ibm));
+        for i in 0..16 { out[k * 16 + i] = pf[i]; }
+    }
+    for k in n..PALETTE_BONES {
+        let o = k * 16;
+        for i in 0..16 { out[o + i] = 0.0; }
+        out[o] = 1.0;
+        out[o + 5] = 1.0;
+        out[o + 10] = 1.0;
+        out[o + 15] = 1.0;
+    }
+    return true;
 }

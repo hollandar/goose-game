@@ -277,6 +277,16 @@ typedef struct EngRenderMesh {
     VkDevice dev;
     VkBuffer vbo, ibo;
     VkDeviceMemory vbo_mem, ibo_mem;
+    // M3-T2 GPU skinning (eng_render_mesh_create_skin): the optional
+    // per-vertex skin-attribute buffer (vertex binding 1 of a
+    // vertex_input == 2 pipeline: {joints:4, weights:4} f32,
+    // ENG_RENDER_MESH_SKIN_FLOATS per vertex) + the 8 zero-filled
+    // AABB-corner entries the debug draws index past vert_count (the
+    // skinning vertex stage's zero-weight fallback passes those through
+    // unskinned). VK_NULL_HANDLE when the mesh was created without
+    // skin data.
+    VkBuffer skin_vbo;
+    VkDeviceMemory skin_mem;
     // M2-T6 debug geometry (eng_render_draw_mesh_ex): the wireframe
     // edge index buffer (every triangle expanded to its three edges —
     // LINE_LIST pairs) + the AABB box edge index buffer (12 segments
@@ -584,6 +594,15 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
                                 int64_t index_count) {
     (void)device; (void)verts; (void)vert_count; (void)indices;
     (void)index_count;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+uint64_t eng_render_mesh_create_skin(uint64_t device, EngF32Slice verts,
+                                     int64_t vert_count,
+                                     EngU32Slice indices,
+                                     int64_t index_count,
+                                     EngF32Slice skin) {
+    (void)device; (void)verts; (void)vert_count; (void)indices;
+    (void)index_count; (void)skin;
     ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
 }
 int32_t eng_render_mesh_wait(uint64_t mesh) {
@@ -2111,6 +2130,53 @@ fail:
     return r;
 }
 
+// The engine mesh vertex input state, shared by eng_render_pipeline_mesh
+// and the wireframe twin's copy of it (M2-T6's "verbatim" comment):
+//   vertex_input 1 = binding 0, the 48-byte interleaved mesh format
+//     {pos3@loc0, nrm3@loc1, tan4@loc2, uv2@loc3};
+//   vertex_input 2 (M3-T2, R-ANIM-2) adds binding 1, the 32-byte skin
+//     format {joints4@loc4, weights4@loc5} that
+//     eng_render_mesh_create_skin uploads.
+// The caller owns the arrays (vbd[2], vad[6]); counts/pointers are set
+// here. vertex_input 0 leaves the state empty (SV_VertexID passes).
+static void eng_render_mesh_vi(int32_t vertex_input,
+                               VkPipelineVertexInputStateCreateInfo* vi,
+                               VkVertexInputBindingDescription* vbd,
+                               VkVertexInputAttributeDescription* vad) {
+    memset(vi, 0, sizeof(*vi));
+    vi->sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    memset(vbd, 0, 2 * sizeof(*vbd));
+    memset(vad, 0, 6 * sizeof(*vad));
+    if (vertex_input > 0) {
+        vbd[0].binding = 0;
+        vbd[0].stride = (uint32_t)(ENG_RENDER_MESH_VERTEX_FLOATS * 4);
+        vbd[0].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        vad[0].location = 0; vad[0].binding = 0;
+        vad[0].format = VK_FORMAT_R32G32B32_SFLOAT; vad[0].offset = 0;
+        vad[1].location = 1; vad[1].binding = 0;
+        vad[1].format = VK_FORMAT_R32G32B32_SFLOAT; vad[1].offset = 12;
+        vad[2].location = 2; vad[2].binding = 0;
+        vad[2].format = VK_FORMAT_R32G32B32A32_SFLOAT; vad[2].offset = 24;
+        vad[3].location = 3; vad[3].binding = 0;
+        vad[3].format = VK_FORMAT_R32G32_SFLOAT; vad[3].offset = 40;
+        vi->vertexBindingDescriptionCount = 1;
+        vi->pVertexBindingDescriptions = vbd;
+        vi->vertexAttributeDescriptionCount = 4;
+        vi->pVertexAttributeDescriptions = vad;
+    }
+    if (vertex_input == 2) {
+        vbd[1].binding = 1;
+        vbd[1].stride = (uint32_t)(ENG_RENDER_MESH_SKIN_FLOATS * 4);
+        vbd[1].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        vad[4].location = 4; vad[4].binding = 1;
+        vad[4].format = VK_FORMAT_R32G32B32A32_SFLOAT; vad[4].offset = 0;
+        vad[5].location = 5; vad[5].binding = 1;
+        vad[5].format = VK_FORMAT_R32G32B32A32_SFLOAT; vad[5].offset = 16;
+        vi->vertexBindingDescriptionCount = 2;
+        vi->vertexAttributeDescriptionCount = 6;
+    }
+}
+
 uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
                                   EngStr vert_spv, EngStr frag_spv,
                                   EngStr vert_entry, EngStr frag_entry,
@@ -2148,7 +2214,7 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
         eng__set_last_error("bindings null with nonzero binding_count");
         return 0;
     }
-    if (push_size < 0 || vertex_input < 0 || vertex_input > 1) {
+    if (push_size < 0 || vertex_input < 0 || vertex_input > 2) {
         eng__set_last_error("push_size/vertex_input out of range");
         return 0;
     }
@@ -2593,31 +2659,13 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
 
     // Pipeline state: the triangle pass's fixed state (fill, no cull,
     // dynamic viewport/scissor, no blend) + depth state when the render
-    // pass has one (issue #1 P1) + the engine mesh vertex input
-    // {pos3@0, nrm3@1, tan4@2, uv2@3} when requested.
-    VkPipelineVertexInputStateCreateInfo vi = {0};
-    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    VkVertexInputBindingDescription vbd;
-    memset(&vbd, 0, sizeof(vbd));
-    VkVertexInputAttributeDescription vad[4];
-    memset(vad, 0, sizeof(vad));
-    if (vertex_input) {
-        vbd.binding = 0;
-        vbd.stride = (uint32_t)(ENG_RENDER_MESH_VERTEX_FLOATS * 4);
-        vbd.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-        vad[0].location = 0; vad[0].binding = 0;
-        vad[0].format = VK_FORMAT_R32G32B32_SFLOAT; vad[0].offset = 0;
-        vad[1].location = 1; vad[1].binding = 0;
-        vad[1].format = VK_FORMAT_R32G32B32_SFLOAT; vad[1].offset = 12;
-        vad[2].location = 2; vad[2].binding = 0;
-        vad[2].format = VK_FORMAT_R32G32B32A32_SFLOAT; vad[2].offset = 24;
-        vad[3].location = 3; vad[3].binding = 0;
-        vad[3].format = VK_FORMAT_R32G32_SFLOAT; vad[3].offset = 40;
-        vi.vertexBindingDescriptionCount = 1;
-        vi.pVertexBindingDescriptions = &vbd;
-        vi.vertexAttributeDescriptionCount = 4;
-        vi.pVertexAttributeDescriptions = vad;
-    }
+    // pass has one (issue #1 P1) + the engine mesh vertex input (the
+    // shared helper: binding 0's 48-byte mesh format, plus binding 1's
+    // skin attributes at vertex_input 2 — M3-T2, R-ANIM-2).
+    VkPipelineVertexInputStateCreateInfo vi;
+    VkVertexInputBindingDescription vbd[2];
+    VkVertexInputAttributeDescription vad[6];
+    eng_render_mesh_vi(vertex_input, &vi, vbd, vad);
     VkPipelineInputAssemblyStateCreateInfo ia = {0};
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -2780,32 +2828,14 @@ static VkResult eng_render_wire_twin(EngRenderPipeline* p) {
     EngRenderPass* rp = eng_render_find_rp(p->rp);
     if (!rp) return VK_ERROR_INITIALIZATION_FAILED;
 
-    // The engine mesh vertex layout (pipeline_mesh's, verbatim — the
-    // twin draws the same vertex buffer: mesh verts, wireframe edges
-    // and AABB corners all share the interleaved layout).
-    VkPipelineVertexInputStateCreateInfo vi = {0};
-    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    VkVertexInputBindingDescription vbd;
-    memset(&vbd, 0, sizeof(vbd));
-    VkVertexInputAttributeDescription vad[4];
-    memset(vad, 0, sizeof(vad));
-    if (p->has_vertex_input) {
-        vbd.binding = 0;
-        vbd.stride = (uint32_t)(ENG_RENDER_MESH_VERTEX_FLOATS * 4);
-        vbd.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-        vad[0].location = 0; vad[0].binding = 0;
-        vad[0].format = VK_FORMAT_R32G32B32_SFLOAT; vad[0].offset = 0;
-        vad[1].location = 1; vad[1].binding = 0;
-        vad[1].format = VK_FORMAT_R32G32B32_SFLOAT; vad[1].offset = 12;
-        vad[2].location = 2; vad[2].binding = 0;
-        vad[2].format = VK_FORMAT_R32G32B32A32_SFLOAT; vad[2].offset = 24;
-        vad[3].location = 3; vad[3].binding = 0;
-        vad[3].format = VK_FORMAT_R32G32_SFLOAT; vad[3].offset = 40;
-        vi.vertexBindingDescriptionCount = 1;
-        vi.pVertexBindingDescriptions = &vbd;
-        vi.vertexAttributeDescriptionCount = 4;
-        vi.pVertexAttributeDescriptions = vad;
-    }
+    // The engine mesh vertex layout (the shared helper — pipeline_mesh's
+    // state verbatim, skin binding included at vertex_input 2: the twin
+    // draws the same buffers, and the skin buffer's 8 zero-filled corner
+    // entries keep the debug geometry's skin attributes in bounds).
+    VkPipelineVertexInputStateCreateInfo vi;
+    VkVertexInputBindingDescription vbd[2];
+    VkVertexInputAttributeDescription vad[6];
+    eng_render_mesh_vi(p->has_vertex_input, &vi, vbd, vad);
     VkPipelineInputAssemblyStateCreateInfo ia = {0};
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ia.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; // the one difference
@@ -2911,6 +2941,11 @@ static int32_t eng_render_draw_mesh_mode(uint64_t swapchain,
     }
     if (m->index_count <= 0) {
         eng__set_last_error("mesh has no indices");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (p->has_vertex_input == 2 && !m->skin_vbo) {
+        eng__set_last_error("pipeline expects skin attributes; mesh has "
+                            "no skin buffer (eng_render_mesh_create_skin)");
         return ENG_ERR_BAD_ARG;
     }
     if (mode == ENG_DRAW_WIREFRAME && m->wf_index_count <= 0) {
@@ -3158,6 +3193,14 @@ static int32_t eng_render_draw_mesh_mode(uint64_t swapchain,
         VkBuffer vb = m->vbo;
         VkDeviceSize voff = 0;
         vkCmdBindVertexBuffers(cb, 0, 1, &vb, &voff);
+        if (p->has_vertex_input == 2) {
+            // M3-T2 (R-ANIM-2): binding 1 = the skin-attribute buffer
+            // (validated above: a skin-input pipeline's mesh always has
+            // one; the 8 zero-filled corner entries cover the debug
+            // geometry's extra vertices).
+            VkBuffer sb = m->skin_vbo;
+            vkCmdBindVertexBuffers(cb, 1, 1, &sb, &voff);
+        }
         VkBuffer ib = m->ibo;
         if (mode == ENG_DRAW_WIREFRAME) ib = m->wf_ibo;
         if (mode == ENG_DRAW_BOUNDS) ib = m->bnd_ibo;
@@ -5577,9 +5620,16 @@ int32_t eng_render_texture_live_count(void) {
 // copies in one submit, the staging mapping written coherently by the
 // host (the texture path's assumption).
 
-uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
-                                int64_t vert_count, EngU32Slice indices,
-                                int64_t index_count) {
+// The shared upload core (M3-T2): `skin` empty/zero-length = the plain
+// mesh; vert_count * ENG_RENDER_MESH_SKIN_FLOATS floats = the skinned
+// variant. eng_render_mesh_create / eng_render_mesh_create_skin are the
+// two public faces.
+static uint64_t eng_render_mesh_create_impl(uint64_t device,
+                                            EngF32Slice verts,
+                                            int64_t vert_count,
+                                            EngU32Slice indices,
+                                            int64_t index_count,
+                                            EngF32Slice skin) {
     VkDevice dev = eng_vk_raw_device(device);
     if (!dev) {
         eng__set_last_error("invalid device handle");
@@ -5624,6 +5674,25 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
             eng__set_last_error(msg);
             return 0;
         }
+    }
+    // M3-T2 (R-ANIM-2): the skin attributes are optional (len is
+    // authoritative — a zero-length list may carry any data pointer);
+    // when present they must cover exactly vert_count vertices (the 8
+    // AABB-corner entries the debug draws index are zero-filled at
+    // upload, so the skinning stage's bind-pose fallback covers them).
+    int64_t skin_len = skin.len;
+    if (skin_len != 0 &&
+        (skin_len != vert_count * ENG_RENDER_MESH_SKIN_FLOATS ||
+         !skin.data)) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "skin data %lld floats != %lld (vert_count %lld x %d "
+                 "{joints4, weights4})",
+                 (long long)skin_len,
+                 (long long)(vert_count * ENG_RENDER_MESH_SKIN_FLOATS),
+                 (long long)vert_count, ENG_RENDER_MESH_SKIN_FLOATS);
+        eng__set_last_error(msg);
+        return 0;
     }
 
     // M2-T6 debug geometry (eng_render_draw_mesh_ex modes 1/2), built
@@ -5709,11 +5778,19 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
     int64_t ibytes = indices.len * 4; // u32
     int64_t wfbytes = wf_count * 4;   // u32 wireframe edges
     int64_t bndbytes = (int64_t)sizeof(bnd); // u32 box edges
-    int64_t need = vbytes + cbytes + ibytes + wfbytes + bndbytes;
+    // M3-T2: the skin attributes + the 8 zero-filled AABB-corner entries
+    // after them (the debug draws index the vertex buffer past
+    // vert_count; the skinning stage's zero-weight fallback passes those
+    // through unskinned). Staging layout: [verts | corners | indices |
+    // wf | bnd | skin].
+    int64_t skinbytes = (skin_len > 0)
+        ? (vert_count + 8) * ENG_RENDER_MESH_SKIN_FLOATS * 4 : 0;
+    int64_t need = vbytes + cbytes + ibytes + wfbytes + bndbytes + skinbytes;
 
     // Staging slot (round-robin, same ring as textures): verts, then
-    // the AABB corners, indices, wireframe edges and box edges, into
-    // the slot's persistent host-visible mapping.
+    // the AABB corners, indices, wireframe edges, box edges and (M3-T2)
+    // the skin attributes, into the slot's persistent host-visible
+    // mapping.
     VkResult sr = VK_SUCCESS;
     EngRenderStaging* st = eng_render_stage_acquire(device, dev, need, &sr);
     if (!st) {
@@ -5734,12 +5811,24 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
     }
     memcpy((uint8_t*)st->mapped + vbytes + cbytes + ibytes + wfbytes, bnd,
            (size_t)bndbytes);
+    if (skinbytes > 0) {
+        uint8_t* skin_at = (uint8_t*)st->mapped + vbytes + cbytes +
+                           ibytes + wfbytes + bndbytes;
+        memcpy(skin_at, skin.data, (size_t)(skin_len * 4));
+        // The 8 corner entries: zero weights = the skinning stage's
+        // bind-pose fallback. The staging mapping is persistent (the
+        // ring reuses slots), so the tail is zeroed explicitly.
+        memset(skin_at + (size_t)(skin_len * 4), 0,
+               (size_t)(8 * ENG_RENDER_MESH_SKIN_FLOATS * 4));
+    }
     free(wf); // the staging mapping owns the copies from here on
 
     VkBuffer vbo = VK_NULL_HANDLE, ibo = VK_NULL_HANDLE;
     VkBuffer wf_ibo = VK_NULL_HANDLE, bnd_ibo = VK_NULL_HANDLE;
+    VkBuffer skin_vbo = VK_NULL_HANDLE;
     VkDeviceMemory vmem = VK_NULL_HANDLE, imem = VK_NULL_HANDLE;
     VkDeviceMemory wf_mem = VK_NULL_HANDLE, bnd_mem = VK_NULL_HANDLE;
+    VkDeviceMemory skin_mem = VK_NULL_HANDLE;
     VkBufferCreateInfo bi;
     memset(&bi, 0, sizeof(bi));
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -5764,12 +5853,24 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
         bi.size = (VkDeviceSize)bndbytes;
         r = vkCreateBuffer(dev, &bi, NULL, &bnd_ibo);
     }
+    if (r == VK_SUCCESS && skinbytes > 0) {
+        // M3-T2: the skin-attribute buffer (vertex binding 1 of a
+        // vertex_input == 2 pipeline).
+        bi.size = (VkDeviceSize)skinbytes;
+        bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+                 | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                 | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        r = vkCreateBuffer(dev, &bi, NULL, &skin_vbo);
+    }
     if (r == VK_SUCCESS) r = eng_render_alloc_dev_mem(device, dev, vbo, &vmem);
     if (r == VK_SUCCESS) r = eng_render_alloc_dev_mem(device, dev, ibo, &imem);
     if (r == VK_SUCCESS && wf_count > 0) {
         r = eng_render_alloc_dev_mem(device, dev, wf_ibo, &wf_mem);
     }
     if (r == VK_SUCCESS) r = eng_render_alloc_dev_mem(device, dev, bnd_ibo, &bnd_mem);
+    if (r == VK_SUCCESS && skinbytes > 0) {
+        r = eng_render_alloc_dev_mem(device, dev, skin_vbo, &skin_mem);
+    }
 
     if (r == VK_SUCCESS) {
         vkResetCommandBuffer(st->cb, 0);
@@ -5786,7 +5887,8 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
         vkCmdCopyBuffer(st->cb, st->buf, vbo, 1, &c);
         memset(&c, 0, sizeof(c));
         // indices sit after the verts AND the AABB corners (M2-T6's
-        // staging layout: [verts | corners | indices | wf | bnd]).
+        // staging layout: [verts | corners | indices | wf | bnd],
+        // M3-T2 appends the skin attributes).
         c.srcOffset = (VkDeviceSize)(vbytes + cbytes);
         c.size = (VkDeviceSize)ibytes;
         vkCmdCopyBuffer(st->cb, st->buf, ibo, 1, &c);
@@ -5800,6 +5902,13 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
         c.srcOffset = (VkDeviceSize)(vbytes + cbytes + ibytes + wfbytes);
         c.size = (VkDeviceSize)bndbytes;
         vkCmdCopyBuffer(st->cb, st->buf, bnd_ibo, 1, &c);
+        if (skinbytes > 0) {
+            memset(&c, 0, sizeof(c));
+            c.srcOffset = (VkDeviceSize)(vbytes + cbytes + ibytes +
+                                         wfbytes + bndbytes);
+            c.size = (VkDeviceSize)skinbytes;
+            vkCmdCopyBuffer(st->cb, st->buf, skin_vbo, 1, &c);
+        }
         r = vkEndCommandBuffer(st->cb);
     }
 
@@ -5821,10 +5930,12 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
         if (vbo != VK_NULL_HANDLE) vkDestroyBuffer(dev, vbo, NULL);
         if (bnd_ibo != VK_NULL_HANDLE) vkDestroyBuffer(dev, bnd_ibo, NULL);
         if (wf_ibo != VK_NULL_HANDLE) vkDestroyBuffer(dev, wf_ibo, NULL);
+        if (skin_vbo != VK_NULL_HANDLE) vkDestroyBuffer(dev, skin_vbo, NULL);
         if (imem != VK_NULL_HANDLE) vkFreeMemory(dev, imem, NULL);
         if (vmem != VK_NULL_HANDLE) vkFreeMemory(dev, vmem, NULL);
         if (bnd_mem != VK_NULL_HANDLE) vkFreeMemory(dev, bnd_mem, NULL);
         if (wf_mem != VK_NULL_HANDLE) vkFreeMemory(dev, wf_mem, NULL);
+        if (skin_mem != VK_NULL_HANDLE) vkFreeMemory(dev, skin_mem, NULL);
         char msg[160];
         snprintf(msg, sizeof(msg), "mesh upload: %s",
                  eng_render_result_str(r));
@@ -5855,7 +5966,29 @@ uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
     m->wf_index_count = wf_count;
     m->bnd_ibo = bnd_ibo;
     m->bnd_ibo_mem = bnd_mem;
+    // M3-T2 skin attributes (VK_NULL_HANDLE for the plain mesh_create).
+    m->skin_vbo = skin_vbo;
+    m->skin_mem = skin_mem;
     return (uint64_t)(slot + 1);
+}
+
+uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
+                                int64_t vert_count, EngU32Slice indices,
+                                int64_t index_count) {
+    EngF32Slice none;
+    none.data = NULL;
+    none.len = 0;
+    return eng_render_mesh_create_impl(device, verts, vert_count, indices,
+                                       index_count, none);
+}
+
+uint64_t eng_render_mesh_create_skin(uint64_t device, EngF32Slice verts,
+                                     int64_t vert_count,
+                                     EngU32Slice indices,
+                                     int64_t index_count,
+                                     EngF32Slice skin) {
+    return eng_render_mesh_create_impl(device, verts, vert_count, indices,
+                                       index_count, skin);
 }
 
 int32_t eng_render_mesh_wait(uint64_t mesh) {
@@ -6079,6 +6212,9 @@ void eng_render_mesh_destroy(uint64_t mesh) {
     vkFreeMemory(m->dev, m->wf_ibo_mem, NULL);
     vkDestroyBuffer(m->dev, m->bnd_ibo, NULL);
     vkFreeMemory(m->dev, m->bnd_ibo_mem, NULL);
+    // M3-T2 skin attributes (NULL-safe for the plain mesh_create).
+    vkDestroyBuffer(m->dev, m->skin_vbo, NULL);
+    vkFreeMemory(m->dev, m->skin_mem, NULL);
     memset(m, 0, sizeof(*m));
 }
 

@@ -131,6 +131,14 @@ void eng_render_pipeline_destroy(uint64_t pipeline);
 // padded, from render_bindings' *_UNIFORMS_SIZE) and 0 for
 // texture/sampler bindings.
 //
+// `vertex_input` selects the vertex layout: 0 = none (SV_VertexID-
+// style passes), 1 = the engine mesh layout (binding 0: the 48-byte
+// interleaved {pos3, nrm3, tan4, uv2} format), 2 = mesh + skin
+// attributes (M3-T2, R-ANIM-2: binding 1 adds the 32-byte interleaved
+// {joints4, weights4} format eng_render_mesh_create_skin uploads — a
+// draw of a skin-input pipeline on a mesh without skin data fails with
+// ENG_ERR_BAD_ARG).
+//
 // Fallbacks are created with it: a 1x1 white (sRGB) texture for empty
 // texture slots and a 1x1 flat-normal (0.5, 0.5, 1) texture for
 // `normal_binding` — glTF-multiplication semantics make both
@@ -517,6 +525,15 @@ void eng_render_staging_destroy(uint64_t device);
 
 #define ENG_RENDER_MESH_VERTEX_FLOATS 12 // interleaved floats per vertex
 
+// M3-T2 (R-ANIM-2): the skin-attribute format eng_render_mesh_create_skin
+// uploads — ENG_RENDER_MESH_SKIN_FLOATS floats per vertex, interleaved
+// {joints:4, weights:4}. Joint indices are plain floats (the glTF
+// loader's dense-float attribute copy resolves JOINTS_0's ubyte/ushort
+// components without normalizing them); the skinning vertex stage
+// clamps them into the palette's bone budget. Vertex binding 1 of a
+// vertex_input == 2 pipeline (32-byte stride).
+#define ENG_RENDER_MESH_SKIN_FLOATS 8 // interleaved floats per vertex
+
 // Create a mesh: `verts` = vert_count * ENG_RENDER_MESH_VERTEX_FLOATS
 // interleaved floats, `indices` = index_count u32s (every index must be
 // < vert_count — validated here). Async upload on the staging ring;
@@ -526,6 +543,22 @@ void eng_render_staging_destroy(uint64_t device);
 uint64_t eng_render_mesh_create(uint64_t device, EngF32Slice verts,
                                 int64_t vert_count, EngU32Slice indices,
                                 int64_t index_count);
+
+// M3-T2 (R-ANIM-2): the skinned variant — eng_render_mesh_create plus
+// `skin` = vert_count * ENG_RENDER_MESH_SKIN_FLOATS interleaved floats
+// {joints:4, weights:4} (empty/zero-length = the plain mesh_create, so
+// one call site can serve both). The upload appends 8 zero-filled
+// skin entries for the AABB-corner vertices mesh_create adds to the
+// vertex buffer, keeping the debug draws (eng_render_draw_mesh_ex
+// modes 1/2) in bounds; their zero weights trip the skinning stage's
+// bind-pose fallback. Same async staging-ring contract as mesh_create
+// (wait with eng_render_mesh_wait before drawing). The mesh is only
+// drawable through a vertex_input == 2 pipeline.
+uint64_t eng_render_mesh_create_skin(uint64_t device, EngF32Slice verts,
+                                     int64_t vert_count,
+                                     EngU32Slice indices,
+                                     int64_t index_count,
+                                     EngF32Slice skin);
 
 // Block until the mesh's upload fence signals (idempotent; the ring
 // slot is reusable afterwards). ENG_OK / ENG_ERR_BAD_ARG.
