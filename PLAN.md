@@ -1149,6 +1149,39 @@ Milestone overview:
 - **Test:** Unit: weight 0/0.5/1 poses match reference blends;
   crossfade at midpoint ≈ average pose (tolerance); GPU render of
   blend midpoint matches CPU pose pipeline (readback).
+- **State (2026-12-17 — done):** anim.goose: `pose_mix(a, b, w)` —
+  weighted pose composition in the pose_at layout (position/scale lerp
+  per component, rotation slerp — the stdlib's sign-corrected slerp,
+  nlerp near-parallel); w clamps to [0, 1] and the endpoints return
+  the input pose BIT-exactly (no interpolate-then-round-trip); clean
+  errors on mismatched lengths / a length that isn't a multiple of 10
+  / non-finite w. `Crossfade` + the crossfade API (slot handles like
+  playbacks, freed slots reused): `crossfade_new(skel, clipA, clipB,
+  duration)` — both playheads at 0, weight 0 (fully A) ramping to 1
+  (fully B); `crossfade_update(xf, dt)` advances BOTH playheads (each
+  clamped into its clip's duration; negative dt plays the fade
+  backward) and ramps the weight by dt/duration (duration 0 jumps);
+  the clips keep advancing after the fade completes;
+  `crossfade_set_weight` (direct control — the handle M3-T5's blend
+  transitions ride), `crossfade_pose` (pose_mix of the two evaluated
+  poses), weight/done/time/clip/skeleton/duration accessors,
+  delete/valid, clean errors throughout. Crossfades do NOT fire
+  markers (playbacks own that). Additive playback and layered body
+  masks (R-ANIM-4's other halves) are v1.1 — noted in the module
+  header, deliberately stubbed. Test `test/unit/160_blend`: pose_mix
+  endpoints bit-exact + clamps + hand-computed midpoints (the fixture
+  rigs share a node layout, so cubic.glb's CUBICSPLINE clip rides
+  anim.glb's skeleton by node index — no new fixture; slerp
+  midpoints land on exact half-angle quaternions: 45°/22.5° about Y);
+  the crossfade state machine (ramp, both playheads, post-fade
+  advance, clamping, reverse, set_weight, instant duration, slot
+  reuse, bad handles) with the midpoint pose equal to an independent
+  pose_mix BIT-exactly; the GPU readback half (150's harness): the
+  crossfade-midpoint palette renders BYTE-IDENTICALLY to the
+  independent-mix palette (GPU blend == CPU pose pipeline) and
+  differs from BOTH endpoint renders past a pixel floor (a real
+  intermediate). Gates: 32/32 goose tests + 13/13 ctest +
+  shader-drift check green.
 
 #### M3-T5 · Animation state machine
 - **Deps:** M3-T4 · **Covers:** R-ANIM-5

@@ -26,6 +26,13 @@
 // marker-crossing events queued per playback for the game to drain
 // (the scene event bus that consumes them is M3-T7, DESIGN §5.3).
 //
+// M3-T4 (R-ANIM-4): blending — pose_mix (weighted pose composition:
+// position/scale lerp, rotation slerp, bit-exact endpoints) and the
+// crossfade (two clips with a time-varying weight, DESIGN §12; the
+// weight ramp is what the state machine's blend transitions ride).
+// Layered upper/lower body masks and additive playback (bone offsets
+// on top of the skeleton) are v1.1 and deliberately stubbed out.
+//
 // Storage follows scene.goose's arena pattern: append-only module
 // arrays, 1-based handles (0 = invalid), accessors hand out owned
 // copies. There is deliberately no destroy API — skeletons and clips
@@ -136,6 +143,24 @@ struct PlaybackEvent {
     time:   f32 = 0.0,
 }
 
+/// One crossfade (M3-T4, R-ANIM-4): two clips on one skeleton with a
+/// weight ramping 0 (fully clip A) -> 1 (fully clip B) over `duration`
+/// seconds; crossfade_pose mixes the two evaluated poses at the current
+/// weight. Handles are 1-based indices into g_crossfades (0 = invalid);
+/// freed slots are reused. Both playheads keep advancing past the end
+/// of the fade (clamped at each clip's duration). Crossfades do NOT
+/// fire markers — playbacks own that (M3-T3). Additive playback and
+/// layered body masks are v1.1 (R-ANIM-4).
+struct Crossfade {
+    skel:     u32 = 0,   // bound skeleton (0 = slot free)
+    clip_a:   u32 = 0,   // the outgoing clip
+    clip_b:   u32 = 0,   // the incoming clip
+    time_a:   f32 = 0.0, // playhead A (clamped to [0, duration of A])
+    time_b:   f32 = 0.0, // playhead B (clamped to [0, duration of B])
+    weight:   f32 = 0.0, // blend weight toward B, clamped to [0, 1]
+    duration: f32 = 0.0, // ramp time (0 = the first update jumps to 1)
+}
+
 // === Arenas (append-only; scene.goose pattern) =================================
 
 // M3-T3: pending marker events, keyed by playback slot (the pool is
@@ -153,16 +178,17 @@ var g_parents:     i32[>..]      = []; // parent joint index per joint (-1 = roo
 var g_ibms:        f32[>..]      = []; // inverse bind matrices, 16 floats each
 var g_binds:       f32[>..]      = []; // M3-T2: bind-pose TRS per joint
 // (10 floats: t3 q4 s3 — the decomposed joint-node local transform)
-var g_names:        u8[>..]       = []; // NUL-terminated joint names, concatenated
-var g_clips:        Clip[>..]     = [];
-var g_tracks:       Track[>..]    = [];
-var g_times:        f32[>..]      = []; // keyframe times, per-track runs
-var g_values:       f32[>..]      = []; // keyframe values, per-track runs
-var g_markers:      Marker[>..]   = []; // M3-T3: per-clip marker runs
-var g_marker_names: u8[>..]       = []; // M3-T3: NUL-terminated marker names
-var g_playbacks:    Playback[>..] = []; // M3-T3: playback instances
-var g_pb_events:    PBEvent[>..]  = [];
-var g_last_error:   u8[>..]       = [];
+var g_names:        u8[>..]        = []; // NUL-terminated joint names, concatenated
+var g_clips:        Clip[>..]      = [];
+var g_tracks:       Track[>..]     = [];
+var g_times:        f32[>..]       = []; // keyframe times, per-track runs
+var g_values:       f32[>..]       = []; // keyframe values, per-track runs
+var g_markers:      Marker[>..]    = []; // M3-T3: per-clip marker runs
+var g_marker_names: u8[>..]        = []; // M3-T3: NUL-terminated marker names
+var g_playbacks:    Playback[>..]  = []; // M3-T3: playback instances
+var g_pb_events:    PBEvent[>..]   = [];
+var g_crossfades:   Crossfade[>..] = []; // M3-T4: crossfade instances
+var g_last_error:   u8[>..]        = [];
 
 /// The last failure reason (empty when the last call succeeded).
 fn last_error() -> u8[>..] {
@@ -1438,4 +1464,252 @@ fn playback_pose(pb: u32) -> f32[>..] {
     }
     let p = g_playbacks[(pb - 1) as i64];
     return pose_at(p.skel, p.clip, p.time);
+}
+
+// === Blending (M3-T4, R-ANIM-4) ==================================================
+
+/// Mix two poses (each joint_count * 10 TRS floats, the pose_at layout)
+/// at weight `w`: position and scale lerp per component, rotation
+/// slerps (shortest path; near-parallel pairs nlerp — the stdlib's
+/// slerp). `w` clamps to [0, 1]; the endpoints return the input pose
+/// BIT-EXACTLY (w <= 0 copies a, w >= 1 copies b — no interpolate-
+/// then-round-trip). Empty + last_error() on mismatched lengths, a
+/// length that is not a multiple of 10, or a non-finite weight.
+/// Example:
+///     var pose = anim::pose_mix(pose_a, pose_b, 0.5);
+fn pose_mix(a: f32[:], b: f32[:], w: f32) -> f32[>..] {
+    if a.len != b.len {
+        set_error(str("pose lengths differ: ", a.len, " vs ", b.len));
+        return [];
+    }
+    if a.len % 10 != 0 {
+        set_error(str("pose length ", a.len, " is not a multiple of 10"));
+        return [];
+    }
+    if is_nan(w) || is_inf(w) {
+        set_error(str("mix weight is not a finite number"));
+        return [];
+    }
+    var out: f32[>..] = [];
+    out.resize(a.len, 0.0);
+    var t = w;
+    if t < 0.0 { t = 0.0; }
+    if t > 1.0 { t = 1.0; }
+    if t == 0.0 {
+        for i in 0..a.len { out[i] = a[i]; }
+        return out;
+    }
+    if t == 1.0 {
+        for i in 0..a.len { out[i] = b[i]; }
+        return out;
+    }
+    for j in 0..a.len / 10 {
+        let o = j * 10;
+        // Position + scale: per-component lerp.
+        for i in 0..3 { out[o + i] = a[o + i] + (b[o + i] - a[o + i]) * t; }
+        for i in 0..3 {
+            out[o + 7 + i] = a[o + 7 + i] + (b[o + 7 + i] - a[o + 7 + i]) * t;
+        }
+        // Rotation: slerp (sign-corrected, nlerp fallback near-parallel).
+        let q0 = quat<f32> { a[o + 3], a[o + 4], a[o + 5], a[o + 6] };
+        let q1 = quat<f32> { b[o + 3], b[o + 4], b[o + 5], b[o + 6] };
+        let q = slerp(q0, q1, t);
+        out[o + 3] = q.x;
+        out[o + 4] = q.y;
+        out[o + 5] = q.z;
+        out[o + 6] = q.w;
+    }
+    return out;
+}
+
+/// True when `xf` names a live crossfade slot (handle = slot + 1).
+/// Slots freed by crossfade_delete are reused, so a stale handle may
+/// name a NEW instance — delete crossfades you're done with.
+fn crossfade_valid(xf: u32) -> bool {
+    if xf < 1 || xf > g_crossfades.len { return false; }
+    let x = g_crossfades[(xf - 1) as i64];
+    return x.skel != 0 && x.clip_a != 0 && x.clip_b != 0;
+}
+
+/// Start a crossfade from clip `ca` to clip `cb` on skeleton `s`: both
+/// playheads at 0, weight 0 (fully A), ramping to 1 (fully B) over
+/// `duration` seconds of crossfade_update time (0 = the first update
+/// with dt >= 0 jumps straight to B). The crossfade does not start
+/// playing anything by itself — drive it with crossfade_update each
+/// frame. 0 + last_error() on invalid handles or a negative/NaN
+/// duration. Freed slots are reused.
+/// Example:
+///     var xf = anim::crossfade_new(skel, idle, walk, 0.25);
+///     // per frame:
+///     anim::crossfade_update(xf, dt);
+///     var pose = anim::crossfade_pose(xf);
+fn crossfade_new(s: u32, ca: u32, cb: u32, duration: f32) -> u32 {
+    if !skeleton_valid(s) {
+        set_error(str("invalid skeleton handle ", s));
+        return 0;
+    }
+    if !clip_valid(ca) {
+        set_error(str("invalid clip handle ", ca));
+        return 0;
+    }
+    if !clip_valid(cb) {
+        set_error(str("invalid clip handle ", cb));
+        return 0;
+    }
+    if is_nan(duration) || duration < 0.0 {
+        set_error(str("crossfade duration must be >= 0"));
+        return 0;
+    }
+    var x = Crossfade {
+        skel:   s, clip_a: ca, clip_b: cb, time_a: 0.0, time_b: 0.0,
+        weight: 0.0, duration: duration,
+    };
+    var slot: i64 = -1;
+    for i in 0..g_crossfades.len {
+        if g_crossfades[i].skel == 0 { slot = i; break; }
+    }
+    if slot >= 0 {
+        g_crossfades[slot] = x;
+    } else {
+        g_crossfades.push(x);
+        slot = g_crossfades.len - 1;
+    }
+    return (slot + 1) as u32;
+}
+
+/// Free a crossfade slot. False + last_error() on an invalid handle;
+/// the slot is reusable.
+fn crossfade_delete(xf: u32) -> bool {
+    if !crossfade_valid(xf) {
+        set_error(str("invalid crossfade handle ", xf));
+        return false;
+    }
+    let slot = (xf - 1) as i64;
+    g_crossfades[slot].skel = 0;
+    g_crossfades[slot].clip_a = 0;
+    g_crossfades[slot].clip_b = 0;
+    return true;
+}
+
+/// Advance the crossfade by `dt` seconds: both playheads move by dt
+/// (each clamped into its clip's [0, duration]; negative dt plays the
+/// fade backward), and the weight ramps by dt / duration, clamped to
+/// [0, 1] (duration 0 with dt >= 0 jumps to 1). Both clips keep
+/// advancing after the fade completes — clip B becomes the current
+/// animation. False + last_error() on an invalid handle or non-finite
+/// dt.
+fn crossfade_update(xf: u32, dt: f32) -> bool {
+    if !crossfade_valid(xf) {
+        set_error(str("invalid crossfade handle ", xf));
+        return false;
+    }
+    if is_nan(dt) || is_inf(dt) {
+        set_error(str("crossfade dt is not a finite number"));
+        return false;
+    }
+    let slot = (xf - 1) as i64;
+    var x = g_crossfades[slot];
+    var ta = x.time_a + dt;
+    let da = g_clips[(x.clip_a - 1) as i64].duration;
+    if ta < 0.0 { ta = 0.0; }
+    if ta > da { ta = da; }
+    var tb = x.time_b + dt;
+    let db = g_clips[(x.clip_b - 1) as i64].duration;
+    if tb < 0.0 { tb = 0.0; }
+    if tb > db { tb = db; }
+    var w = x.weight;
+    if x.duration <= 0.0 {
+        if dt >= 0.0 { w = 1.0; }
+    } else {
+        w = w + dt / x.duration;
+    }
+    if w < 0.0 { w = 0.0; }
+    if w > 1.0 { w = 1.0; }
+    x.time_a = ta;
+    x.time_b = tb;
+    x.weight = w;
+    g_crossfades[slot] = x;
+    return true;
+}
+
+/// Set the blend weight directly (clamped to [0, 1]) — the handle the
+/// state machine's blend-in/out transitions ride (M3-T5). False +
+/// last_error() on an invalid handle or a non-finite weight.
+fn crossfade_set_weight(xf: u32, w: f32) -> bool {
+    if !crossfade_valid(xf) {
+        set_error(str("invalid crossfade handle ", xf));
+        return false;
+    }
+    if is_nan(w) || is_inf(w) {
+        set_error(str("crossfade weight is not a finite number"));
+        return false;
+    }
+    var t = w;
+    if t < 0.0 { t = 0.0; }
+    if t > 1.0 { t = 1.0; }
+    g_crossfades[(xf - 1) as i64].weight = t;
+    return true;
+}
+
+/// The blend weight toward clip B: 0 = fully A, 1 = fully B (-1.0 for
+/// an invalid handle).
+fn crossfade_weight(xf: u32) -> f32 {
+    if !crossfade_valid(xf) { return -1.0; }
+    return g_crossfades[(xf - 1) as i64].weight;
+}
+
+/// True when the fade has reached clip B (weight >= 1); false for an
+/// invalid handle.
+fn crossfade_done(xf: u32) -> bool {
+    if !crossfade_valid(xf) { return false; }
+    return g_crossfades[(xf - 1) as i64].weight >= 1.0;
+}
+
+/// A playhead's time: `which` 0 = clip A, 1 = clip B (-1.0 for an
+/// invalid handle / bad `which`).
+fn crossfade_time(xf: u32, which: i32) -> f32 {
+    if !crossfade_valid(xf) || which < 0 || which > 1 { return -1.0; }
+    let x = g_crossfades[(xf - 1) as i64];
+    return if which == 0 { x.time_a } else { x.time_b };
+}
+
+/// A bound clip: `which` 0 = A, 1 = B (0 for an invalid handle / bad
+/// `which`).
+fn crossfade_clip(xf: u32, which: i32) -> u32 {
+    if !crossfade_valid(xf) || which < 0 || which > 1 { return 0; }
+    let x = g_crossfades[(xf - 1) as i64];
+    return if which == 0 { x.clip_a } else { x.clip_b };
+}
+
+/// The bound skeleton (0 for an invalid handle).
+fn crossfade_skeleton(xf: u32) -> u32 {
+    if !crossfade_valid(xf) { return 0; }
+    return g_crossfades[(xf - 1) as i64].skel;
+}
+
+/// The ramp duration in seconds (0.0 for an invalid handle).
+fn crossfade_duration(xf: u32) -> f32 {
+    if !crossfade_valid(xf) { return 0.0; }
+    return g_crossfades[(xf - 1) as i64].duration;
+}
+
+/// The mixed pose at the current playheads and weight: pose_mix of
+/// pose_at(A, time_a) and pose_at(B, time_b). Empty on failure (the
+/// pose_mix/pose_at errors).
+/// Example:
+///     anim::crossfade_update(xf, dt);
+///     var pose = anim::crossfade_pose(xf);
+///     anim::skeleton_palette(skel, pose, pal);
+fn crossfade_pose(xf: u32) -> f32[>..] {
+    var empty: f32[>..] = [];
+    if !crossfade_valid(xf) {
+        set_error(str("invalid crossfade handle ", xf));
+        return empty;
+    }
+    let x = g_crossfades[(xf - 1) as i64];
+    let pa = pose_at(x.skel, x.clip_a, x.time_a);
+    if pa.len == 0 { return empty; }
+    let pb = pose_at(x.skel, x.clip_b, x.time_b);
+    if pb.len == 0 { return empty; }
+    return pose_mix(pa, pb, x.weight);
 }
