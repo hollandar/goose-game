@@ -1192,6 +1192,45 @@ Milestone overview:
 - **Test:** Unit: scripted input/event sequence → state trace matches
   expected table (transition conditions, blend durations); no
   infinite-transition loops (cycle guard test).
+- **State (2026-12-17 — done):** anim.goose: the machine API —
+  `machine_new(skel)` (one machine per animated entity; slot handles
+  with reuse), `machine_add_state(name, clip, loop_mode, speed)` (the
+  state owns an internal playback; machine-LOCAL indices, copy-to-tail
+  runs so interleaved construction across machines can't interleave
+  their runs — the append-only marker pattern), `machine_set_entry`,
+  `machine_add_transition(from, to, cond, threshold, event, blend)`
+  (from -1 = ANY state; COND_ANY/TIMER/SPEED/SLOW/EVENT — the SPEED/
+  SLOW pair gives hysteresis; insertion order IS the priority),
+  `machine_start` (re-entrant restart), `machine_post_event(id)`
+  (events live until the next update, fired or not), `machine_update
+  (dt, speed)` — the per-frame evaluation: state clock + current
+  playback advance, active blend advances (dropped when complete),
+  then transitions evaluate in insertion order and AT MOST ONE fires
+  per update (the structural cycle guard — an ANY-cycle alternates one
+  step per frame instead of chaining inside one update); a blended
+  transition rides an internal crossfade (both clips restart from the
+  top for the fade — documented; the incoming state's playback starts
+  in step with it), `machine_pose` (the blend's mix while a crossfade
+  runs, else the state's playback pose — feeds skeleton_palette
+  directly), the full accessor set (state name/clip/loop/speed/
+  playback, transition data as plain structs — the editor-serializable
+  definition M6-T15's list view reads; the graph editor is v1.1), and
+  clean errors throughout. Marker events stay reachable through
+  `machine_state_playback`'s drain_events (the scene bus is M3-T7).
+  Test `test/unit/165_statemachine` (pure CPU): scripted speed
+  sequence → exact trace [0,0,0,1,1,1,0,0] with the hysteresis
+  blends' poses checked bit-exactly against independent pose_mix
+  references (the firing frame, mid-blend weight 0.4, blend-complete
+  in-step with the playback, return transition); COND_TIMER
+  boundary-inclusive immediate transition; COND_EVENT firing +
+  consumption (an event posted before its transition exists is gone);
+  the ANY-cycle alternation trace (a chained implementation would not
+  alternate); insertion-order priority (ANY beats a later matching
+  EVENT); from = -1 any-state transitions; the marker channel (the
+  state playback drains the clip's 0.25 marker; machine_delete frees
+  the playbacks); restart, slot reuse, and the bad-handle/bad-input
+  matrix. Gates: 33/33 goose tests + 13/13 ctest + shader-drift check
+  green.
 
 #### M3-T6 · Skeleton sharing & instancing
 - **Deps:** M3-T2, M3-T3 · **Covers:** R-ANIM-6

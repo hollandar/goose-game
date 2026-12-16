@@ -33,6 +33,16 @@
 // Layered upper/lower body masks and additive playback (bone offsets
 // on top of the skeleton) are v1.1 and deliberately stubbed out.
 //
+// M3-T5 (R-ANIM-5): the animation state machine — data-driven states
+// (named clip + loop + speed, each owning a playback) and ordered
+// transitions (conditions on normalized speed / state timer / posted
+// event ids; blend-in via an internal crossfade or immediate), the
+// per-animated-entity evaluation unit (machine_update), with at most
+// one transition per update (the structural cycle guard). The
+// definitions are plain queryable data (the editor's list view is
+// M6-T15, R-EDIT-8); marker events reach the machine's state
+// playbacks (the scene bus is M3-T7).
+//
 // Storage follows scene.goose's arena pattern: append-only module
 // arrays, 1-based handles (0 = invalid), accessors hand out owned
 // copies. There is deliberately no destroy API — skeletons and clips
@@ -161,6 +171,73 @@ struct Crossfade {
     duration: f32 = 0.0, // ramp time (0 = the first update jumps to 1)
 }
 
+/// Transition conditions (machine_update evaluates them in the
+/// transition's insertion order — insertion order IS the priority).
+/// COND_ANY always fires; COND_TIMER fires once the state has been
+/// current for >= threshold seconds; COND_SPEED fires when the
+/// normalized speed input is >= threshold; COND_SLOW fires when it is
+/// < threshold (the pair gives hysteresis); COND_EVENT fires when a
+/// pending posted event (machine_post_event) carries the transition's
+/// event id.
+const COND_ANY:   i32 = 0;
+const COND_TIMER: i32 = 1;
+const COND_SPEED: i32 = 2;
+const COND_SLOW:  i32 = 3;
+const COND_EVENT: i32 = 4;
+
+/// One state of an animation state machine (M3-T5, R-ANIM-5): a named
+/// clip with its loop mode and playback speed. The state owns an
+/// internal playback (the handle); entering a state restarts its
+/// playback from the top.
+struct AnimState {
+    name_off:  i64 = 0,   // g_anim_names run start (NUL-terminated)
+    clip:      u32 = 0,   // the clip the state plays
+    loop_mode: i32 = 0,   // LOOP_ONCE/LOOP_WRAP/LOOP_PINGPONG
+    speed:     f32 = 1.0, // the playback's speed multiplier
+    playback:  u32 = 0,   // the state's internal playback handle
+}
+
+/// One transition: from state `from` (or -1 = ANY state) to state `to`
+/// when `cond` holds, blending over `blend` seconds (0 = immediate).
+/// `threshold` is the TIMER/SPEED/COND_SLOW parameter; `event` is the
+/// COND_EVENT id. Plain data — the editor reads definitions back
+/// through the machine_transition accessor (R-EDIT-8's list view is
+/// M6-T15; the graph editor is v1.1).
+struct AnimTransition {
+    from:      i32 = -1,  // source state (-1 = any state)
+    to:        i32 = 0,   // target state
+    cond:      i32 = 0,   // COND_*
+    threshold: f32 = 0.0, // TIMER seconds / SPEED threshold
+    event:     i32 = 0,   // COND_EVENT id
+    blend:     f32 = 0.0, // blend-in seconds (0 = immediate)
+}
+
+/// One animation state machine (M3-T5): the per-animated-entity
+/// evaluation unit — a game entity owns one machine handle and calls
+/// machine_update once per frame. States/transitions live in the
+/// g_anim_states/g_anim_trans runs named by the offsets; `current` is
+/// the live state (-1 = not started); an active blend rides an
+/// internal crossfade handle (0 = none).
+struct AnimMachine {
+    skel:        u32 = 0,   // bound skeleton (0 = slot free)
+    entry:       i32 = -1,  // entry state (-1 = unset)
+    current:     i32 = -1,  // current state (-1 = not started)
+    state_off:   i64 = 0,   // g_anim_states run start
+    state_count: i32 = 0,
+    trans_off:   i64 = 0,   // g_anim_transitions run start
+    trans_count: i32 = 0,
+    state_time:  f32 = 0.0, // seconds the current state has been current
+    xfade:       u32 = 0,   // active crossfade (0 = none)
+}
+
+/// A posted event id awaiting the machine's next update (the pool is
+/// keyed by machine slot; events live only until that update, fired
+/// or not).
+struct MEvent {
+    machine: i32 = 0,
+    id:      i32 = 0,
+}
+
 // === Arenas (append-only; scene.goose pattern) =================================
 
 // M3-T3: pending marker events, keyed by playback slot (the pool is
@@ -178,17 +255,22 @@ var g_parents:     i32[>..]      = []; // parent joint index per joint (-1 = roo
 var g_ibms:        f32[>..]      = []; // inverse bind matrices, 16 floats each
 var g_binds:       f32[>..]      = []; // M3-T2: bind-pose TRS per joint
 // (10 floats: t3 q4 s3 — the decomposed joint-node local transform)
-var g_names:        u8[>..]        = []; // NUL-terminated joint names, concatenated
-var g_clips:        Clip[>..]      = [];
-var g_tracks:       Track[>..]     = [];
-var g_times:        f32[>..]       = []; // keyframe times, per-track runs
-var g_values:       f32[>..]       = []; // keyframe values, per-track runs
-var g_markers:      Marker[>..]    = []; // M3-T3: per-clip marker runs
-var g_marker_names: u8[>..]        = []; // M3-T3: NUL-terminated marker names
-var g_playbacks:    Playback[>..]  = []; // M3-T3: playback instances
-var g_pb_events:    PBEvent[>..]   = [];
-var g_crossfades:   Crossfade[>..] = []; // M3-T4: crossfade instances
-var g_last_error:   u8[>..]        = [];
+var g_names:          u8[>..]             = []; // NUL-terminated joint names, concatenated
+var g_clips:          Clip[>..]           = [];
+var g_tracks:         Track[>..]          = [];
+var g_times:          f32[>..]            = []; // keyframe times, per-track runs
+var g_values:         f32[>..]            = []; // keyframe values, per-track runs
+var g_markers:        Marker[>..]         = []; // M3-T3: per-clip marker runs
+var g_marker_names:   u8[>..]             = []; // M3-T3: NUL-terminated marker names
+var g_playbacks:      Playback[>..]       = []; // M3-T3: playback instances
+var g_pb_events:      PBEvent[>..]        = [];
+var g_crossfades:     Crossfade[>..]      = []; // M3-T4: crossfade instances
+var g_anim_states:    AnimState[>..]      = []; // M3-T5: per-machine state runs
+var g_anim_trans:     AnimTransition[>..] = []; // M3-T5: per-machine transition runs
+var g_anim_names:     u8[>..]             = []; // M3-T5: NUL-terminated state names
+var g_machines:       AnimMachine[>..]    = []; // M3-T5: state machine instances
+var g_machine_events: MEvent[>..]         = []; // M3-T5: pending posted event ids
+var g_last_error:     u8[>..]             = [];
 
 /// The last failure reason (empty when the last call succeeded).
 fn last_error() -> u8[>..] {
@@ -1712,4 +1794,506 @@ fn crossfade_pose(xf: u32) -> f32[>..] {
     let pb = pose_at(x.skel, x.clip_b, x.time_b);
     if pb.len == 0 { return empty; }
     return pose_mix(pa, pb, x.weight);
+}
+
+// === Animation state machine (M3-T5, R-ANIM-5) ===================================
+//
+// One machine per animated entity: states (named clip + loop + speed,
+// each owning an internal playback), ordered transitions (the
+// insertion order IS the priority), and per-frame evaluation
+// (machine_update). At most ONE transition fires per update — the
+// structural cycle guard: an always-true cycle alternates one step per
+// frame instead of looping forever inside a single update. A blended
+// transition rides an internal crossfade (both clips restart from the
+// top for the fade — the state machine's clips are not synced); the
+// incoming state's playback starts with the fade so the two stay in
+// step. Posted events (machine_post_event) live until the next update;
+// marker events stay reachable through machine_state_playback's
+// drain_events (the scene-bus routing is M3-T7).
+
+/// True when `m` names a live machine slot (handle = slot + 1). Slots
+/// freed by machine_delete are reused, so a stale handle may name a
+/// NEW instance — delete machines you're done with.
+fn machine_valid(m: u32) -> bool {
+    if m < 1 || m > g_machines.len { return false; }
+    return g_machines[(m - 1) as i64].skel != 0;
+}
+
+/// Create an empty machine on skeleton `s`: no states, no transitions,
+/// not started. Add states/transitions, set the entry (machine_set_
+/// entry), then machine_start. 0 + last_error() on an invalid
+/// skeleton. Freed slots are reused.
+/// Example:
+///     var m = anim::machine_new(skel);
+///     var idle = anim::machine_add_state(m, "idle", idle_clip, anim::LOOP_WRAP, 1.0);
+///     anim::machine_set_entry(m, idle);
+///     anim::machine_start(m);
+fn machine_new(s: u32) -> u32 {
+    if !skeleton_valid(s) {
+        set_error(str("invalid skeleton handle ", s));
+        return 0;
+    }
+    var mac = AnimMachine {
+        skel:      s, entry: -1, current: -1,
+        state_off: g_anim_states.len, trans_off: g_anim_trans.len,
+    };
+    var slot: i64 = -1;
+    for i in 0..g_machines.len {
+        if g_machines[i].skel == 0 { slot = i; break; }
+    }
+    if slot >= 0 {
+        g_machines[slot] = mac;
+    } else {
+        g_machines.push(mac);
+        slot = g_machines.len - 1;
+    }
+    return (slot + 1) as u32;
+}
+
+/// Free a machine: its state playbacks and any active blend go with
+/// it (the state/transition definitions stay in the append-only arena
+/// — harmless, the process-lifetime bump pattern). False +
+/// last_error() on an invalid handle; the slot is reusable.
+fn machine_delete(m: u32) -> bool {
+    if !machine_valid(m) {
+        set_error(str("invalid machine handle ", m));
+        return false;
+    }
+    let slot = (m - 1) as i64;
+    let mac = g_machines[slot];
+    for i in 0..mac.state_count {
+        let st = g_anim_states[mac.state_off + i];
+        playback_delete(st.playback);
+    }
+    if mac.xfade != 0 { crossfade_delete(mac.xfade); }
+    // Drop any pending events (they belong to the freed slot).
+    var kept: MEvent[>..] = [];
+    for i in 0..g_machine_events.len {
+        if g_machine_events[i].machine != (m - 1) as i32 {
+            kept.push(g_machine_events[i]);
+        }
+    }
+    g_machine_events = copy(kept);
+    g_machines[slot].skel = 0;
+    g_machines[slot].entry = -1;
+    g_machines[slot].current = -1;
+    g_machines[slot].state_count = 0;
+    g_machines[slot].trans_count = 0;
+    g_machines[slot].xfade = 0;
+    return true;
+}
+
+/// Add a state: the named clip with `loop_mode` and playback `speed`.
+/// Returns the state index (0-based, insertion order) or -1 +
+/// last_error() on an invalid handle, an empty name, an unknown loop
+/// mode, a non-finite speed, or an invalid clip.
+/// Example:
+///     var run = anim::machine_add_state(m, "run", run_clip, anim::LOOP_WRAP, 1.5);
+fn machine_add_state(m: u32, name: const u8[:], clip: u32,
+                     loop_mode: i32, speed: f32) -> i32 {
+    if !machine_valid(m) {
+        set_error(str("invalid machine handle ", m));
+        return -1;
+    }
+    if name.len == 0 {
+        set_error(str("state name is empty"));
+        return -1;
+    }
+    if !clip_valid(clip) {
+        set_error(str("invalid clip handle ", clip));
+        return -1;
+    }
+    if loop_mode != LOOP_ONCE && loop_mode != LOOP_WRAP
+        && loop_mode != LOOP_PINGPONG {
+        set_error(str("unknown loop mode ", loop_mode));
+        return -1;
+    }
+    if is_nan(speed) || is_inf(speed) {
+        set_error(str("state speed must be a finite number"));
+        return -1;
+    }
+    let slot = (m - 1) as i64;
+    let mac = g_machines[slot];
+    // The state's internal playback (both handles are live, so the
+    // creation cannot fail).
+    let pb = playback_new(mac.skel, clip);
+    playback_set_loop(pb, loop_mode);
+    playback_set_speed(pb, speed);
+    // The name into the blob arena, NUL-terminated (the established
+    // joint/marker name pattern; names are immutable, so the copied
+    // states' name_off values stay valid).
+    let name_off = g_anim_names.len;
+    for i in 0..name.len { g_anim_names.push(name[i]); }
+    g_anim_names.push(0);
+    // Copy the machine's state run to the arena tail, then append —
+    // the append-only pattern (Goose forbids resizable fields in
+    // array-element structs; same as clip markers; adds are
+    // author-time, so the copy is negligible). Without it, interleaved
+    // construction across machines would interleave their runs.
+    let base = g_anim_states.len;
+    for i in 0..mac.state_count {
+        let st = g_anim_states[mac.state_off + i];
+        g_anim_states.push(st);
+    }
+    g_anim_states.push(AnimState {
+        name_off: name_off, clip: clip, loop_mode: loop_mode,
+        speed:    speed, playback: pb,
+    });
+    // The return is the MACHINE-LOCAL index (0-based within this
+    // machine's run — the editor iterates states as 0..count).
+    let idx = mac.state_count;
+    g_machines[slot].state_off = base;
+    g_machines[slot].state_count = idx + 1;
+    return idx;
+}
+
+/// Set the entry state (the state machine_start enters). True on
+/// success; false + last_error() on an invalid handle or state index.
+fn machine_set_entry(m: u32, state: i32) -> bool {
+    if !machine_valid(m) {
+        set_error(str("invalid machine handle ", m));
+        return false;
+    }
+    let mac = g_machines[(m - 1) as i64];
+    if state < 0 || state >= mac.state_count {
+        set_error(str("state index out of range ", state));
+        return false;
+    }
+    g_machines[(m - 1) as i64].entry = state;
+    return true;
+}
+
+/// Add a transition from `from` (or -1 = ANY state) to `to`, firing
+/// when `cond` holds (COND_ANY/TIMER/SPEED/SLOW/EVENT; `threshold` is
+/// the TIMER/SPEED/SLOW parameter, `event` the COND_EVENT id),
+/// blending over `blend` seconds (0 = immediate). Returns the
+/// transition index (insertion order = priority) or -1 + last_error()
+/// on an invalid handle, state, condition, or non-finite/negative
+/// parameter.
+/// Example:
+///     anim::machine_add_transition(m, idle, run, anim::COND_SPEED,
+///                                  0.5, 0, 0.25);
+fn machine_add_transition(m: u32, from: i32, to: i32, cond: i32,
+                          threshold: f32, event: i32, blend: f32) -> i32 {
+    if !machine_valid(m) {
+        set_error(str("invalid machine handle ", m));
+        return -1;
+    }
+    let mac = g_machines[(m - 1) as i64];
+    if from != -1 && (from < 0 || from >= mac.state_count) {
+        set_error(str("transition source out of range ", from));
+        return -1;
+    }
+    if to < 0 || to >= mac.state_count {
+        set_error(str("transition target out of range ", to));
+        return -1;
+    }
+    if cond != COND_ANY && cond != COND_TIMER && cond != COND_SPEED
+        && cond != COND_SLOW && cond != COND_EVENT {
+        set_error(str("unknown condition ", cond));
+        return -1;
+    }
+    if is_nan(threshold) || is_inf(threshold) {
+        set_error(str("transition threshold must be a finite number"));
+        return -1;
+    }
+    if is_nan(blend) || is_inf(blend) || blend < 0.0 {
+        set_error(str("transition blend must be >= 0"));
+        return -1;
+    }
+    let slot = (m - 1) as i64;
+    let mac = g_machines[slot];
+    // Copy the machine's transition run to the arena tail, then
+    // append (the append-only pattern — machine_add_state's note).
+    let base = g_anim_trans.len;
+    for i in 0..mac.trans_count {
+        let tr = g_anim_trans[mac.trans_off + i];
+        g_anim_trans.push(tr);
+    }
+    g_anim_trans.push(AnimTransition {
+        from:  from, to: to, cond: cond, threshold: threshold,
+        event: event, blend: blend,
+    });
+    // The return is the MACHINE-LOCAL index (insertion order =
+    // priority).
+    let idx = mac.trans_count;
+    g_machines[slot].trans_off = base;
+    g_machines[slot].trans_count = idx + 1;
+    return idx;
+}
+
+/// Start (or restart) the machine: enter the entry state — its
+/// playback restarts from the top, any active blend is dropped,
+/// pending events cleared. False + last_error() on an invalid handle
+/// or no entry state set.
+fn machine_start(m: u32) -> bool {
+    if !machine_valid(m) {
+        set_error(str("invalid machine handle ", m));
+        return false;
+    }
+    let slot = (m - 1) as i64;
+    var mac = g_machines[slot];
+    if mac.entry < 0 || mac.entry >= mac.state_count {
+        set_error(str("machine has no entry state"));
+        return false;
+    }
+    if mac.current >= 0 {
+        playback_stop(g_anim_states[mac.state_off + mac.current].playback);
+    }
+    if mac.xfade != 0 {
+        crossfade_delete(mac.xfade);
+        mac.xfade = 0;
+    }
+    var kept: MEvent[>..] = [];
+    for i in 0..g_machine_events.len {
+        if g_machine_events[i].machine != (m - 1) as i32 {
+            kept.push(g_machine_events[i]);
+        }
+    }
+    g_machine_events = copy(kept);
+    let st = g_anim_states[mac.state_off + mac.entry];
+    playback_seek(st.playback, 0.0);
+    playback_play(st.playback);
+    mac.current = mac.entry;
+    mac.state_time = 0.0;
+    g_machines[slot] = mac;
+    return true;
+}
+
+/// Post an event id for the next update: COND_EVENT transitions whose
+/// `event` matches fire on the next machine_update (events live only
+/// until then, fired or not). False + last_error() on an invalid
+/// handle.
+/// Example:
+///     anim::machine_post_event(m, 7); // "attack" fired
+fn machine_post_event(m: u32, id: i32) -> bool {
+    if !machine_valid(m) {
+        set_error(str("invalid machine handle ", m));
+        return false;
+    }
+    g_machine_events.push(MEvent { machine: (m - 1) as i32, id: id });
+    return true;
+}
+
+/// The per-frame evaluation: advance the state clock and the current
+/// state's playback, advance (and drop when complete) an active blend,
+/// then evaluate the transitions in insertion order — the first whose
+/// condition holds fires (at most ONE per update: the cycle guard),
+/// blending via an internal crossfade when its blend > 0 (the outgoing
+/// state's playback stops; both clips restart from the top for the
+/// fade). `speed` is the entity's normalized speed input (the
+/// COND_SPEED/COND_SLOW parameter). Pending events are consumed.
+/// False + last_error() on an invalid handle, non-finite dt/speed, or
+/// a machine that has not started.
+/// Example:
+///     anim::machine_update(m, 1.0 / 60.0, move_speed);
+fn machine_update(m: u32, dt: f32, speed: f32) -> bool {
+    if !machine_valid(m) {
+        set_error(str("invalid machine handle ", m));
+        return false;
+    }
+    if !is_finite(dt) {
+        set_error(str("dt is not a finite number"));
+        return false;
+    }
+    if !is_finite(speed) {
+        set_error(str("speed is not a finite number"));
+        return false;
+    }
+    let slot = (m - 1) as i64;
+    var mac = g_machines[slot];
+    if mac.current < 0 {
+        set_error(str("machine not started"));
+        return false;
+    }
+    // The state clock + the current state's playback.
+    mac.state_time = mac.state_time + dt;
+    let cur = g_anim_states[mac.state_off + mac.current];
+    playback_advance(cur.playback, dt);
+    // An in-progress blend advances; a completed one is dropped.
+    if mac.xfade != 0 {
+        crossfade_update(mac.xfade, dt);
+        if crossfade_done(mac.xfade) {
+            crossfade_delete(mac.xfade);
+            mac.xfade = 0;
+        }
+    }
+    // Transitions in insertion order; the first match fires (the
+    // cycle guard: exactly one transition per update, never a chain).
+    var fired: i32 = -1;
+    for ti in 0..mac.trans_count {
+        let tr = g_anim_trans[mac.trans_off + ti];
+        if tr.from != -1 && tr.from != mac.current { continue; }
+        var hit = false;
+        if tr.cond == COND_ANY {
+            hit = true;
+        } else if tr.cond == COND_TIMER {
+            hit = mac.state_time >= tr.threshold;
+        } else if tr.cond == COND_SPEED {
+            hit = speed >= tr.threshold;
+        } else if tr.cond == COND_SLOW {
+            hit = speed < tr.threshold;
+        } else if tr.cond == COND_EVENT {
+            for ei in 0..g_machine_events.len {
+                if g_machine_events[ei].machine == (m - 1) as i32
+                    && g_machine_events[ei].id == tr.event {
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if hit { fired = ti; break; }
+    }
+    if fired >= 0 {
+        let tr = g_anim_trans[mac.trans_off + fired];
+        let old = g_anim_states[mac.state_off + mac.current];
+        playback_stop(old.playback);
+        if mac.xfade != 0 {
+            crossfade_delete(mac.xfade);
+            mac.xfade = 0;
+        }
+        let nxt = g_anim_states[mac.state_off + tr.to];
+        if tr.blend > 0.0 {
+            // Both handles are live, so the creation cannot fail; a 0
+            // would degrade to an immediate switch.
+            mac.xfade = crossfade_new(mac.skel, old.clip, nxt.clip, tr.blend);
+        }
+        // The incoming state restarts from the top, in step with the
+        // blend (which also starts now and advances next update).
+        playback_seek(nxt.playback, 0.0);
+        playback_play(nxt.playback);
+        mac.current = tr.to;
+        mac.state_time = 0.0;
+    }
+    // Consume this machine's pending events (fired or not).
+    var kept: MEvent[>..] = [];
+    for i in 0..g_machine_events.len {
+        if g_machine_events[i].machine != (m - 1) as i32 {
+            kept.push(g_machine_events[i]);
+        }
+    }
+    g_machine_events = copy(kept);
+    g_machines[slot] = mac;
+    return true;
+}
+
+/// The current state index (-1 for an invalid handle or a machine
+/// that has not started).
+fn machine_state(m: u32) -> i32 {
+    if !machine_valid(m) { return -1; }
+    return g_machines[(m - 1) as i64].current;
+}
+
+/// Seconds the current state has been current (-1.0 for an invalid
+/// handle; the clock resets on every transition and machine_start).
+fn machine_state_time(m: u32) -> f32 {
+    if !machine_valid(m) { return -1.0; }
+    return g_machines[(m - 1) as i64].state_time;
+}
+
+/// The entry state index (-1 when unset / invalid handle).
+fn machine_entry(m: u32) -> i32 {
+    if !machine_valid(m) { return -1; }
+    return g_machines[(m - 1) as i64].entry;
+}
+
+/// The state count (-1 for an invalid handle).
+fn machine_state_count(m: u32) -> i32 {
+    if !machine_valid(m) { return -1; }
+    return g_machines[(m - 1) as i64].state_count;
+}
+
+/// A state's name (empty for an invalid handle/index).
+fn machine_state_name(m: u32, i: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if !machine_valid(m) || i < 0 { return out; }
+    let mac = g_machines[(m - 1) as i64];
+    if i >= mac.state_count { return out; }
+    let st = g_anim_states[mac.state_off + i];
+    var at = st.name_off;
+    while at < g_anim_names.len && g_anim_names[at] != 0 {
+        out.push(g_anim_names[at]);
+        at += 1;
+    }
+    return out;
+}
+
+/// A state's clip handle (0 for an invalid handle/index).
+fn machine_state_clip(m: u32, i: i32) -> u32 {
+    if !machine_valid(m) || i < 0 { return 0; }
+    let mac = g_machines[(m - 1) as i64];
+    if i >= mac.state_count { return 0; }
+    return g_anim_states[mac.state_off + i].clip;
+}
+
+/// A state's loop mode (-1 for an invalid handle/index).
+fn machine_state_loop(m: u32, i: i32) -> i32 {
+    if !machine_valid(m) || i < 0 { return -1; }
+    let mac = g_machines[(m - 1) as i64];
+    if i >= mac.state_count { return -1; }
+    return g_anim_states[mac.state_off + i].loop_mode;
+}
+
+/// A state's playback speed (-1.0 for an invalid handle/index).
+fn machine_state_speed(m: u32, i: i32) -> f32 {
+    if !machine_valid(m) || i < 0 { return -1.0; }
+    let mac = g_machines[(m - 1) as i64];
+    if i >= mac.state_count { return -1.0; }
+    return g_anim_states[mac.state_off + i].speed;
+}
+
+/// A state's internal playback handle (0 for an invalid handle/index)
+/// — the marker-event channel: playback_drain_events on it yields the
+/// clip's fired markers (the scene-bus routing is M3-T7).
+fn machine_state_playback(m: u32, i: i32) -> u32 {
+    if !machine_valid(m) || i < 0 { return 0; }
+    let mac = g_machines[(m - 1) as i64];
+    if i >= mac.state_count { return 0; }
+    return g_anim_states[mac.state_off + i].playback;
+}
+
+/// The transition count (-1 for an invalid handle).
+fn machine_transition_count(m: u32) -> i32 {
+    if !machine_valid(m) { return -1; }
+    return g_machines[(m - 1) as i64].trans_count;
+}
+
+/// Transition `i` as plain data (zeroed for an invalid handle/index —
+/// the editor reads definitions back through this).
+fn machine_transition(m: u32, i: i32) -> AnimTransition {
+    var zero = AnimTransition { from: -1 };
+    if !machine_valid(m) || i < 0 { return zero; }
+    let mac = g_machines[(m - 1) as i64];
+    if i >= mac.trans_count { return zero; }
+    return g_anim_trans[mac.trans_off + i];
+}
+
+/// The bound skeleton (0 for an invalid handle).
+fn machine_skeleton(m: u32) -> u32 {
+    if !machine_valid(m) { return 0; }
+    return g_machines[(m - 1) as i64].skel;
+}
+
+/// The current pose (the pose_at layout): the active blend's mixed
+/// pose while a transition's crossfade runs, else the current state's
+/// playback pose. Empty + last_error() on an invalid handle or a
+/// machine that has not started.
+/// Example:
+///     anim::machine_update(m, dt, speed);
+///     var pose = anim::machine_pose(m);
+///     anim::skeleton_palette(skel, pose, pal);
+fn machine_pose(m: u32) -> f32[>..] {
+    var empty: f32[>..] = [];
+    if !machine_valid(m) {
+        set_error(str("invalid machine handle ", m));
+        return empty;
+    }
+    let mac = g_machines[(m - 1) as i64];
+    if mac.current < 0 {
+        set_error(str("machine not started"));
+        return empty;
+    }
+    if mac.xfade != 0 { return crossfade_pose(mac.xfade); }
+    let st = g_anim_states[mac.state_off + mac.current];
+    return playback_pose(st.playback);
 }
