@@ -117,6 +117,29 @@ Ground truth for test/unit/155_playback:
        CUBICSPLINE, comps 9/12; pose_at(0.5) Spine x == 0.5, Head ==
        22.5deg Y; pose_at(2) Spine x == 2.0.
 
+M3-T8 (char.glb) — the M3 demo fixture (examples/03_anim): skin.glb's
+rig + quad + Walk channels VERBATIM, plus an "Idle" clip:
+
+  anims (2):   0 "Walk" — exactly skin.glb's Walk (the engine's
+               skinned-draw ground truth, unchanged).
+               1 "Idle" — 1 channel: node 2 "Spine" translation
+                  LINEAR, 5 keys: times [0, 0.5, 1.0, 1.5, 2.0],
+                  values (0,0,0)(0,0.12,0)(0,0,0)(0,0.12,0)(0,0,0)
+                  — a 1 Hz breath, exactly 0 at t=0 and every whole
+                  second. Duration 2.0 (the last key).
+
+  Why the zeros matter: the demo's state machine cuts Idle<->Walk
+  immediately (blend 0), and both clips hold the bind pose at t=0 —
+  the demo schedules its speed changes so every cut lands on a zero
+  (Idle@1.0 -> Walk@0, Walk@2.0 -> Idle@0), making the cuts invisible
+  and the golden frames (bind / walk peak / idle breath) hand-
+  computable.
+
+  Accessor order: 0 ibm, 1-8 Walk times/values (skin.glb's), 9-10
+  Idle times/values, 11 pos, 12 nrm, 13 joints (VEC4 ubyte),
+  14 weights (VEC4 float), 15 indices (u32). The mesh + weights are
+  skin.glb's, so the bind-pose render is skin.glb's ground truth.
+
 Run:  python3 tools/gen_anim_fixtures.py   (from the repo root)
 """
 
@@ -399,6 +422,57 @@ def skin_json(bin_len, layout):
     return doc
 
 
+# The Idle clip (M3-T8): Spine translation, a 1 Hz breath that is
+# exactly 0 at t=0 and every whole second — the demo's Idle<->Walk cuts
+# land on those zeros (both clips hold the bind pose there), so they are
+# invisible and the golden frames stay hand-computable.
+IDLE_TIMES = f32([0, 0.5, 1.0, 1.5, 2.0])
+IDLE_VALUES = f32([0, 0, 0,  0, 0.12, 0,
+                   0, 0, 0,  0, 0.12, 0,
+                   0, 0, 0])
+
+
+def char_segments():
+    """char.glb's buffer (M3-T8's demo fixture): skin.glb's segments
+    verbatim + the Idle channel between the Walk channels and the mesh
+    attributes (accessors 9-10; the mesh attributes shift to 11-15)."""
+    segs = skin_segments()
+    segs[9:9] = [(IDLE_TIMES, 4), (IDLE_VALUES, 4)]
+    return segs
+
+
+def char_json(bin_len, layout):
+    """The char.glb document: skin_json's document + the Idle animation
+    (index 1 — Walk stays index 0, the fixtures' convention) and the
+    mesh attribute accessors shifted by the two inserted Idle ones."""
+    doc = skin_json(bin_len, layout)
+    doc["animations"].append({
+        "name": "Idle",
+        "samplers": [
+            {"input": 9, "output": 10, "interpolation": "LINEAR"},
+        ],
+        "channels": [
+            {"sampler": 0, "target": {"node": 2, "path": "translation"}},
+        ],
+    })
+    acc = doc["accessors"]
+    acc[9:9] = [
+        {"bufferView": 9, "byteOffset": 0, "componentType": 5126,
+         "count": 5, "type": "SCALAR"},
+        {"bufferView": 10, "byteOffset": 0, "componentType": 5126,
+         "count": 5, "type": "VEC3"},
+    ]
+    # skin_json's mesh accessors (pos 9, nrm 10, joints 11, weights 12,
+    # indices 13) shift by the two inserted ones.
+    for a in acc[11:]:
+        a["bufferView"] += 2
+    prim = doc["meshes"][0]["primitives"][0]
+    prim["attributes"] = {"POSITION": 11, "NORMAL": 12,
+                          "JOINTS_0": 13, "WEIGHTS_0": 14}
+    prim["indices"] = 15
+    return doc
+
+
 def stress_segments():
     """stress64.glb's buffer: 64 identity IBMs + the quad. No animation."""
     return [
@@ -581,6 +655,13 @@ def main() -> int:
     cbuf, clayout = build_bin_mixed(cubic_segments())
     write(os.path.join(OUT, "cubic.glb"),
           build_glb(dumps(cubic_json(len(cbuf), clayout)), cbuf))
+
+    # M3-T8: the demo fixture — skin.glb's rig + quad + Walk verbatim,
+    # plus the Idle clip (examples/03_anim's state machine drives
+    # Idle/Walk from a scripted speed signal; see the module docstring).
+    hbuf, hlayout = build_bin_mixed(char_segments())
+    write(os.path.join(OUT, "char.glb"),
+          build_glb(dumps(char_json(len(hbuf), hlayout)), hbuf))
     return 0
 
 

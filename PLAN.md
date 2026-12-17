@@ -1315,6 +1315,49 @@ Milestone overview:
   driven by movement speed), walking in place or around a loop.
 - **Test:** Golden frames at t=0/mid/late animation; state machine
   trace logged and asserted in CI run; validation clean.
+- **State (2026-12-17 — done):** `examples/03_anim` (game.goose +
+  config.json) is the M3 milestone-exit demo. **Fixture:** the new
+  `char.glb` (gen_anim_fixtures.py) — skin.glb's rig + quad + Walk
+  channels VERBATIM + an "Idle" clip (node 2 Spine translation LINEAR,
+  5 keys [0,0.5,1.0,1.5,2.0], values [0,0.12,0,0.12,0] — a 1 Hz breath,
+  exactly zero at t=0 and every whole second). A new fixture rather
+  than touching skin.glb/anim.glb (both are byte-identical ground
+  truths T2 pinned); Walk stays clip index 0, Idle index 1. **The
+  character walks in place** (the spec's allowed shape): the speed
+  signal is scripted by frame count and the machine advances at a FIXED
+  1/60 step — the render loop's real dt drives nothing but the
+  informational fps — so every frame's pose is a pure function of its
+  frame number and the run is byte-deterministic (verified: identical
+  goldens across runs). Timeline: idle 0..59 → **idle→walk at 60**
+  (COND_SPEED ≥ 0.5) → walk 60..179 → **walk→idle at 180** (COND_SLOW <
+  0.25) — the hysteresis pair — with blend 0.0 (immediate switch; both
+  clips hold the bind pose at t=0 and the cuts land on zeros: Idle@1.0 →
+  Walk@0, Walk@2.0 → Idle@0, so both are invisible; a crossfade would
+  suppress the markers anyway). **Markers:** "step" at **0.24/1.24** —
+  not the quarter/half boundaries: the f32 playhead accumulates dt with
+  rounding (75 steps land a hair BELOW 1.25), so a boundary-exact marker
+  fired a frame late in bring-up (footstep #2 at 136, not 135); 0.01 of
+  margin (>> the ~1e-7 drift) keeps the crossings at the hand-computed
+  75/135 exactly. The markers ride M3-T7's wiring (playback drain →
+  `scene::event_emit(EV_ANIM_MARKER, entity, ...)` → the bus →
+  `footstep_hook`, the placeholder sound point). **Render:** 150's
+  framing — `mesh_pipeline_skin`, the palette in draw_mesh's `lights`
+  slot (binding 14, 1024 floats), identity world push, the 48-float
+  frame block's fixed light (NoL = 1 on the quad's face), white albedo
+  on black; the engine's pinned NDC puts the world +Y shear toward the
+  frame BOTTOM (the 02_lit orientation note). **Goldens:** t0 = frame 0
+  (bind), mid = frame 90 (Walk@0.5 — the bounce peak), late = frame 210
+  (Idle@0.5 — the breath peak; NOT 240 — idle@1.0 is a zero crossing of
+  the key layout, which bring-up caught as a 239-pixel diff instead of
+  the breath shear). **CI:** run headless (windowless branch, FRAME_CAP
+  270) → `tools/verify_anim_golden.py` (3 valid P6 1280x720; the quad's
+  grey count in [50000, 300000] — measured 141615/159236/143636; four
+  pure-black corner blocks; pairwise diffs ≥ 3000/3000/400 — measured
+  17621/15600/2021, ≥ 4x headroom; the trace EXACTLY four lines: state
+  cuts at 60/180, footsteps at 75/135) → `--validation` re-run (02_lit's
+  verr0-delta gate) → three goldens uploaded (`anim-golden` artifact).
+  Suite 35/35 goose + 13/13 ctest green, shader drift `--check` clean.
+  **M3 (T1..T8) complete.**
 
 ---
 

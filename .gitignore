@@ -11,6 +11,13 @@ examples/*/game
 # is test/native/golden/ (tracked).
 /golden.ppm
 
+# The M3 demo's three golden frames (t=0 bind / mid walk peak / late idle
+# breath — examples/03_anim) + its captured stdout (the trace assertion).
+/golden_t0.ppm
+/golden_mid.ppm
+/golden_late.ppm
+/anim_run.log
+
 # Scene file written by examples/01_scene (rebuilt byte-identically every
 # run from the glTF fixture; not a reviewed artifact yet).
 examples/01_scene/room.scene

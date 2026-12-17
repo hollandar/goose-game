@@ -178,6 +178,34 @@ jobs:
           path: golden.ppm
           if-no-files-found: error
 
+      - name: M3 demo — headless anim render + golden verify + trace assert + validation-clean (03_anim)
+        # M3-T8 exit criterion (the M3 milestone gate): CI builds + runs the
+        # animated-character demo (char.glb's Idle/Walk clips on a state
+        # machine driven by a scripted speed signal — the COND_SPEED/
+        # COND_SLOW hysteresis pair), structurally verifies the three golden
+        # frames (t=0 bind / mid walk peak / late idle breath), asserts the
+        # stdout trace — the machine advances at a fixed 1/60 step keyed to
+        # the frame count, so every frame number is exact (state cuts at
+        # 60/180, footsteps at 75/135) — then re-runs it under --validation.
+        # Same windowless branch as the M0/M1/M2 demos (no xvfb-run:
+        # glfwInit fails -> engine::init falls back to VK_EXT_headless_
+        # surface, so the demo caps at FRAME_CAP frames and saves the three
+        # goldens; the run is byte-deterministic — same device, same pixels).
+        run: |
+          goose run examples/03_anim/game.goose > anim_run.log
+          python3 tools/verify_anim_golden.py golden_t0.ppm golden_mid.ppm golden_late.ppm anim_run.log --width 1280 --height 720
+          goose run examples/03_anim/game.goose -- --validation
+
+      - name: Upload anim golden screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: anim-golden
+          path: |
+            golden_t0.ppm
+            golden_mid.ppm
+            golden_late.ppm
+          if-no-files-found: error
+
       - name: Upload test results
         if: failure()
         uses: actions/upload-artifact@v4
