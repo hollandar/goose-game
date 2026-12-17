@@ -81,15 +81,16 @@ Jolt's own `Build/` CMake); this ADR decides what is built on top of it.
 
 | Surface | Jolt v5.7.0 API | Task |
 |---|---|---|
-| init: allocator, types, factory | `RegisterDefaultAllocator`, `RegisterTypes`, `Factory` | T2 spike ✓ |
+| init: allocator, types, factory | `RegisterDefaultAllocator`, `RegisterTypes`, `Factory` | T2 spike ✓; job-thread config T3 ✓ |
 | job system + per-step scratch | `JobSystemThreadPool`, `TempAllocatorImpl` | T2 spike ✓ |
-| world create/step/teardown | `PhysicsSystem::Init/Update/OptimizeBroadPhase` | T2 spike ✓ |
+| world create/step/teardown | `PhysicsSystem::Init/Update/OptimizeBroadPhase` | T2 spike ✓; gravity setter T3 ✓ |
 | bodies: static/kinematic/dynamic | `BodyInterface::CreateAndAddBody/Remove/Destroy` | T2 spike ✓ (box + sphere) |
-| mass/inertia, damping | `BodyCreationSettings` fields | T3 |
-| shapes: capsule/convex/trimesh | `ShapeSettings` family | T3 |
-| friction/restitution | `PhysicsMaterial` on settings | T3 |
-| layers/masks + filters (configurable) | table filters (HelloWorld's baked in at T2) | T3 |
-| user-data (entity id) round-trip | `mUserData` / `Body::GetUserData` | set at T2; gated in T3 |
+| mass/inertia, damping | `EOverrideMassProperties` + `MassProperties`; damping settings fields | T3 ✓ |
+| shapes: capsule/convex/trimesh | `CapsuleShape` direct; hull/mesh via `ShapeSettings` family | T3 ✓ |
+| friction/restitution | per-body `mFriction`/`mRestitution` (per-shape `PhysicsMaterial` regions deferred until a consumer needs them) | T3 ✓ |
+| layers/masks + filters (configurable) | per-world `eng_jolt_filter_config` at creation (table filters; HelloWorld's config is the default), per-body `params.layer` | T3 ✓ |
+| user-data (entity id) round-trip | `mUserData` / `BodyInterface::GetUserData` | set at T2; gated in T3 ✓ |
+| impulses, state getters | `BodyInterface::AddImpulse`, velocity/rotation getters, lock-read material getters | T3 ✓ |
 | character controller | `CharacterBody`/`CharacterBase` | T6 |
 | ray & shape casts | `BodyInterface::CastRay/CastShape` | T7 |
 | constraints/joints (hinged/slider/cone…) | `TwoBodyConstraint` family | T8 |

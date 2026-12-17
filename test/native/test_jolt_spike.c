@@ -38,15 +38,19 @@ static int run_hello_world(uint64_t system, float *final_y)
     static const float half[3]       = { 100.0f, 1.0f, 100.0f };
     static const float floor_pos[3]  = { 0.0f, -1.0f, 0.0f };
     const uint64_t floor = eng_jolt_body_create_box(world, half, floor_pos,
-                                                    ENG_JOLT_MOTION_STATIC, 0);
+                                                    ENG_JOLT_MOTION_STATIC, NULL);
     CHECK(floor != 0);
 
     // Sphere: radius 0.5 at (0, 2, 0), dynamic, user data = 42 (the
-    // entity-id bridge — round-trip is asserted in M4-T3, set here so the
-    // creation path is exercised).
+    // entity-id bridge — round-trip is asserted in M4-T3's core test, set
+    // here so the creation path is exercised).
     static const float sphere_pos[3] = { 0.0f, 2.0f, 0.0f };
+    eng_jolt_body_params sphere_params;
+    eng_jolt_body_params_init(&sphere_params);
+    sphere_params.user_data = 42;
     const uint64_t sphere = eng_jolt_body_create_sphere(world, 0.5f, sphere_pos,
-                                                        ENG_JOLT_MOTION_DYNAMIC, 42);
+                                                        ENG_JOLT_MOTION_DYNAMIC,
+                                                        &sphere_params);
     CHECK(sphere != 0);
     static const float vel[3] = { 0.0f, -5.0f, 0.0f };
     eng_jolt_body_set_linear_velocity(world, sphere, vel);

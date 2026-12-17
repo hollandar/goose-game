@@ -521,4 +521,11 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_jolt_spike test/native/test_jolt_spike.c)
   target_link_libraries(test_jolt_spike PRIVATE engine_native)
   add_test(NAME jolt_spike COMMAND test_jolt_spike)
+
+  # Shim core gate (M4-T3): gravity vs analytic, trimesh rest stability,
+  # determinism state hash, params round-trips, layers/filters (R-PHY-8),
+  # input validation. Pure CPU, runs everywhere.
+  add_executable(test_jolt_core test/native/test_jolt_core.c)
+  target_link_libraries(test_jolt_core PRIVATE engine_native)
+  add_test(NAME jolt_core COMMAND test_jolt_core)
 endif()
