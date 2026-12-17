@@ -1370,14 +1370,18 @@ Milestone overview:
 - **Test:** CI builds Jolt in dev/ci/asan presets; `eng_jolt_version()`
   returns expected major.
 
-#### M4-T2 · Jolt C shim spike (JoltC vs custom)
+#### M4-T2 · Jolt C shim spike (custom shim; JoltC dropped)
 - **Deps:** M4-T1 · **Covers:** R-PHY-1, risk §18.1
-- **Work:** Evaluate JoltC coverage vs needed surface (bodies, shapes,
-  character controller, casts, constraints, filters, contact
-  notifications); port Jolt HelloWorld through the candidate; ADR
-  decision.
-- **Test:** Spike binary simulates HelloWorld scenario via chosen
-  shim; ADR committed with coverage table.
+- **Work:** Port Jolt HelloWorld through a custom `eng_jolt_*` shim on
+  T1's raw-Jolt foundation; ADR decision. **Decision 2026-12-18:**
+  JoltC dropped — no tags/releases (pin by SHA only), API still
+  churning (breaking change Nov 2026 removed `JPH_Init`/`JPH_Shutdown`),
+  sponsor-gated features; its CMake strategy (FetchContent
+  `SOURCE_SUBDIR Build`) is what M4-T1 adopted. Shim surface = the
+  needed list: bodies, shapes, character controller, casts,
+  constraints, filters, contact notifications.
+- **Test:** Spike binary simulates HelloWorld scenario via the shim;
+  ADR committed with the surface table.
 
 #### M4-T3 · Shim core: system, world, bodies, shapes
 - **Deps:** M4-T2 · **Covers:** R-PHY-3, R-PHY-8
@@ -1798,7 +1802,7 @@ Milestone overview:
 | ADR-03 | M1-T3 | cgltf shim vs Goose glTF port |
 | ADR-04 | M1-T5 | glTF node → draw strategy (bake vs per-node) |
 | ADR-05 | M1-T6 | Material data layout & the .mat sidecar schema |
-| ADR-06 | M4-T2 | JoltC vs custom Jolt C shim |
+| ADR-06 | M4-T2 | Custom Jolt C shim design (JoltC dropped 2026-12-18 — see M4-T2 note) |
 | ADR-07 | M5-T2 | Generic per-type component stores vs side tables |
 | ADR-08 | M5-T10 | Game reload workflow feasibility |
 | ADR-09 | M6-T1 | cimgui vs hand-rolled ImGui shim |

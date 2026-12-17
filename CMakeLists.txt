@@ -25,6 +25,7 @@ option(ENGINE_WERROR       "Compile shims with -Wall -Wextra -Werror (R-NF-3)" O
 # --- Pinned dependency versions (DESIGN.md §6.4) ----------------------------
 set(ENGINE_GLFW_TAG       "3.5.1"               CACHE STRING "GLFW git tag")
 set(ENGINE_VULKAN_SDK_TAG "vulkan-sdk-1.4.363.0" CACHE STRING "Vulkan-Headers git tag")
+set(ENGINE_JOLT_TAG       "v5.7.0"              CACHE STRING "Jolt Physics git tag")
 
 include(FetchContent)
 
@@ -119,6 +120,34 @@ if(ENGINE_GLFW_FULL)
     GIT_SHALLOW    TRUE)
   FetchContent_MakeAvailable(glfw) # provides the glfw target
 endif()
+
+# --- Jolt Physics -------------------------------------------------------------
+# R-PHY-1: the physics engine. Built from the pinned tag via Jolt's own
+# CMake (Build/CMakeLists.txt — the same path JoltC's FetchContent uses
+# internally; no hand-rolled source globbing). Static by default
+# (BUILD_SHARED_LIBS=OFF), and the options below are pinned OFF so Jolt's
+# optional extras never leak into our build graph or toolchain:
+#   * INTERPROCEDURAL_OPTIMIZATION: Jolt's Build sets it PARENT_SCOPE, so
+#     an ON default here would silently LTO the whole engine.
+#   * ENABLE_INSTALL: no install-tree side effects from a dependency.
+#   * ENABLE_ALL_WARNINGS: Jolt's -Werror treatment must not couple to ours.
+#   * JPH_USE_*_COMPUTE: Vulkan/DX12/Metal/CPU compute paths are for
+#     Jolt's hair simulation — nothing here needs them (and they would drag
+#     find_package(Vulkan)/dxc into every configure).
+set(JPH_BUILD_SHARED_LIBS        OFF CACHE BOOL "" FORCE)
+set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+set(ENABLE_INSTALL               OFF CACHE BOOL "" FORCE)
+set(ENABLE_ALL_WARNINGS          OFF CACHE BOOL "" FORCE)
+set(JPH_USE_DX12                 OFF CACHE BOOL "" FORCE)
+set(JPH_USE_VK                   OFF CACHE BOOL "" FORCE)
+set(JPH_USE_MTL                  OFF CACHE BOOL "" FORCE)
+set(JPH_USE_CPU_COMPUTE          OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(jolt
+  GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
+  GIT_TAG        ${ENGINE_JOLT_TAG}
+  GIT_SHALLOW    TRUE
+  SOURCE_SUBDIR  Build)
+FetchContent_MakeAvailable(jolt) # provides the Jolt target (alias Jolt::Jolt)
 
 # --- Shim object libraries ----------------------------------------------------
 # M0-T1: core (version) + window (lifecycle stubs). Further shims join per
@@ -228,8 +257,20 @@ else()
   target_compile_options(cgltf_impl PRIVATE -w)
 endif()
 
+# Jolt physics shim (M4-T1): version probe over the pinned Jolt build —
+# static_assert on JPH_VERSION_MAJOR (R-PHY-1) + eng_jolt_version(). The
+# full shim surface (system/world/body/shape/step, character controller,
+# casts, constraints) grows here in M4-T2/T3. Pure CPU — builds and
+# tests everywhere. Jolt's headers come through Jolt's own PUBLIC include
+# dir (plain -I); v5.7.0 is warning-clean under -Wall -Wextra -Werror, so
+# the ENGINE_WERROR gate below passes. If a pin bump makes them noisy,
+# follow the stb_impl pattern: a warnings-off TU for the Jolt-facing code.
+add_library(eng_jolt OBJECT src/physics/eng_jolt.cpp)
+target_include_directories(eng_jolt PUBLIC src/include)
+target_link_libraries(eng_jolt PUBLIC Jolt)
+
 # --- Shim-wide compile flags ------------------------------------------------------
-set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render eng_assets eng_gltf)
+set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render eng_assets eng_gltf eng_jolt)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   if(MSVC)
     # /Gy: function-level linking — MSVC's equivalent of
@@ -259,7 +300,8 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_assets>
   $<TARGET_OBJECTS:stb_impl>
   $<TARGET_OBJECTS:eng_gltf>
-  $<TARGET_OBJECTS:cgltf_impl>)
+  $<TARGET_OBJECTS:cgltf_impl>
+  $<TARGET_OBJECTS:eng_jolt>)
 # stb_image's HDR path calls pow() (M1-T2): libm on ELF platforms; MSVC's
 # CRT has it built in. PUBLIC so every consumer (tests, the Goose
 # sidecar) inherits it.
@@ -288,6 +330,12 @@ if(ENGINE_VULKAN_LIB)
 endif()
 if(TARGET glfw)
   target_link_libraries(engine_native PUBLIC glfw)
+endif()
+# eng_jolt.o references Jolt's symbols the moment the shim grows past the
+# version probe — propagate the static lib through the archive now, so
+# consumers never have to know Jolt exists (DESIGN.md §6.4).
+if(TARGET Jolt)
+  target_link_libraries(engine_native PUBLIC Jolt)
 endif()
 # Same $<TARGET_OBJECTS> trap for includes: the shims' Vulkan-header
 # includes do not propagate through the archive, so anything that links
@@ -444,4 +492,12 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_readback test/native/test_readback.c)
   target_link_libraries(test_readback PRIVATE engine_native)
   add_test(NAME readback COMMAND test_readback)
+
+  # Jolt build integration (M4-T1): eng_jolt_version() reports the pinned
+  # Jolt Physics major/minor/patch of the library engine_native built, and
+  # the major must be 5 (R-PHY-1). Pure CPU — runs under every preset
+  # (dev/ci/asan), which is also where the ASan compile check lives.
+  add_executable(test_jolt test/native/test_jolt.c)
+  target_link_libraries(test_jolt PRIVATE engine_native)
+  add_test(NAME jolt COMMAND test_jolt)
 endif()

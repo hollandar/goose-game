@@ -402,7 +402,7 @@ slice types (`EngStr` for Goose `const u8[:]`, `EngU8Slice` for
 |---|---|---|---|
 | GLFW | 3.5.1 (tag) | window | vendored via FetchContent; without X11/Wayland headers the headless window stub stands in (§6.1) |
 | Vulkan-Headers + vulkan-loader | latest release | vulkan/render | loader dynamic on Linux, static-ish elsewhere |
-| Jolt Physics | 5.x tag | physics | submodule or FetchContent; MIT |
+| Jolt Physics | v5.7.0 (tag) | physics | FetchContent via Jolt's own `Build/` CMake (`SOURCE_SUBDIR Build`); static; IPO/install/compute backends off; MIT |
 | Dear ImGui | docking branch tag | editor | + our Vulkan/GLFW backend wiring |
 | cgltf | latest release | assets | single-header glTF parser, MIT |
 | stb_image | latest | assets | single-header, public domain |
@@ -840,6 +840,6 @@ expected output either way (§6.1).
 | 5 | cgltf shim vs porting a minimal glTF parser to Goose | M1-T3 spike |
 | 6 | Per-type generic component stores (upgrade path for §10.3) | M5-T2 spike |
 | 7 | Slang runtime hot-reload shim feasibility & size | M6-T14 spike |
-| 8 | JoltC vs custom Jolt shim coverage | M4-T2 spike |
+| 8 | ~~JoltC vs custom Jolt shim coverage~~ — **JoltC dropped 2026-12-18** (no tags/releases, churning API, sponsor-gated features; its FetchContent `SOURCE_SUBDIR Build` strategy is what M4-T1 adopted); T2 spikes the custom shim surface | M4-T2 spike |
 | 9 | ~~SPIR-V target version & Vulkan memory model (GLSL450 default vs Vulkan MM opt-in)~~ — **closed by ADR-02**: slangc default (SPIR-V 1.5, `Logical GLSL450`) is valid Vulkan and the only option (no CLI switch exists); pinned via sha256-pinned slangc release + `--check` drift gate | M0-T9 ✓ |
 | 10 | Sparse-set vs dense-only ECS storage per component density | M5 profiling |
