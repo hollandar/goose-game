@@ -1238,6 +1238,38 @@ Milestone overview:
   per-entity palette state; no GPU buffer duplication.
 - **Test:** Load 10 instances of one rigged mesh → GPU memory counter
   shows single skeleton/mesh allocation; draw calls == 10.
+- **State (2026-12-17 — done):** the architecture already carries the
+  sharing contract — skeletons are CPU-only resources (zero GPU
+  buffers; the per-entity palette rides each draw's binding-14
+  payload) and a mesh is shared by uploading it once and drawing the
+  handle N times — so T6 landed the observability + documentation the
+  contract needs: `anim::skeleton_live_count()` (the live-count
+  diagnostic pattern; counts RESOURCE allocations — N entities over
+  one skeleton show one entry) and the instancing note on
+  `skeleton_palette`: entity PLACEMENT rides the palette too (skinned
+  draws ignore the world push — the palette carries the world-space
+  joint transforms), so an instance transform is baked into every
+  joint slot (for a translation: add x/y/z to floats 12/13/14 — exact
+  for an affine P). The test caught the trap for real: ten draws with
+  per-instance WORLD translations stack all instances at the origin
+  (the shader never reads the world push) — 72 pixels of one central
+  blob before the fix. Test `test/unit/170_instancing` (150's GPU
+  harness shape): CPU half — ten machines over ONE skin.glb skeleton
+  (every machine reports the shared skeleton/clip handles;
+  skeleton_live_count stays 1), each advanced to its own playhead
+  (dt = i * 0.1), the ten palettes differ per entity (each vs the
+  bind pose; the spine translation anchors machine 5 at t=0.5's
+  (0,1,0) and machine 9 on the descending leg at 0.2). GPU half —
+  the skin quad uploaded ONCE (mesh_live_count 0 -> 1), one frame of
+  TEN draws of the SAME mesh handle with the identity world push and
+  ten placement-baked palettes: stats draw_calls == 10 / triangles
+  == 20 / vertices == 60 (the per-frame draw budget is 32 per slot —
+  ten fit), mesh_live_count STILL 1 (drawing allocates nothing) plus
+  the honesty contrast (a second upload of the same data DOES count —
+  2 slots — until destroyed), and per-instance pixel coverage (all
+  ten quads rasterize at their ten screen positions); machine slot
+  reuse + cleanup. Gates: 34/34 goose tests + 13/13 ctest +
+  shader-drift check green.
 
 #### M3-T7 · Animation events → gameplay hooks
 - **Deps:** M3-T3, M0-T8 (event queue in scene) · **Covers:** R-ANIM-3

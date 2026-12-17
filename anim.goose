@@ -567,6 +567,19 @@ fn skeleton_valid(s: u32) -> bool {
     return s >= 1 && (s - 1) < g_skeletons.len;
 }
 
+/// Live skeletons in the arena (diagnostic, the mesh/texture/image
+/// live-count pattern in assets). Skeletons are CPU-only resources —
+/// no GPU buffers ever exist for them (the per-entity palette rides
+/// each draw's binding-14 payload) — so this counts RESOURCE
+/// allocations: N animated entities sharing one skeleton (R-ANIM-6)
+/// show one entry. The arena is append-only (no skeleton_delete in
+/// v1; resources live for the process), so the count only grows.
+/// Example:
+///     let before = anim::skeleton_live_count();
+///     let skel = anim::skeleton_load(doc, 0);
+///     assert(anim::skeleton_live_count() == before + 1);
+fn skeleton_live_count() -> i32 { return g_skeletons.len as i32; }
+
 /// Joint count (-1 for an invalid handle).
 fn skeleton_joint_count(s: u32) -> i32 {
     if !skeleton_valid(s) { return -1; }
@@ -1056,6 +1069,14 @@ const PALETTE_BONES: i64 = 64;
 /// NON-joint ancestors (e.g. an animated Armature node) are not part
 /// of the palette — scene integration (M3-T8) draws skinned meshes
 /// under the rig root and the palette carries the rest.
+///
+/// Instancing (R-ANIM-6, M3-T6): N entities sharing one skeleton +
+/// mesh draw the SAME mesh handle with per-entity palettes — and the
+/// entity's PLACEMENT rides the palette too (skinned draws ignore the
+/// world push): bake an instance transform T into the palette by
+/// multiplying it into every slot (for a translation, that is adding
+/// its x/y/z to each 16-float slot's floats 12/13/14 — exact for an
+/// affine P). test/unit/170_instancing pins the pattern.
 /// Example:
 ///     var pose = anim::pose_at(skel, clip, t);
 ///     var pal: f32[>..] = []; pal.resize(1024, 0.0);
