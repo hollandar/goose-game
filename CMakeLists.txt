@@ -268,6 +268,19 @@ endif()
 add_library(eng_jolt OBJECT src/physics/eng_jolt.cpp)
 target_include_directories(eng_jolt PUBLIC src/include)
 target_link_libraries(eng_jolt PUBLIC Jolt)
+# Match Jolt's own build config (CPP_RTTI_ENABLED=OFF / CPP_EXCEPTIONS_ENABLED
+# =OFF -> -fno-rtti -fno-exceptions on GCC/Clang, /GR- on MSVC): this TU
+# instantiates Jolt's inline header code. Compiled with RTTI it emits
+# references to typeinfo for Jolt's polymorphic classes — which libJolt.a
+# (built -fno-rtti) never emits — so linking fails (UBSan's vptr data under
+# the asan preset makes the references explicit). The engine shim style is
+# clean error returns anyway; nothing here wants exceptions. Any future
+# Jolt-facing TU needs the same flags.
+if(MSVC)
+  target_compile_options(eng_jolt PRIVATE /GR-)
+else()
+  target_compile_options(eng_jolt PRIVATE -fno-rtti -fno-exceptions)
+endif()
 
 # --- Shim-wide compile flags ------------------------------------------------------
 set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render eng_assets eng_gltf eng_jolt)
@@ -500,4 +513,12 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_jolt test/native/test_jolt.c)
   target_link_libraries(test_jolt PRIVATE engine_native)
   add_test(NAME jolt COMMAND test_jolt)
+
+  # Jolt HelloWorld spike (M4-T2): the shim's first end-to-end scenario —
+  # floor + dropped sphere stepped until sleep, twice for bit-identical
+  # determinism, invalid handles as no-ops. Pure CPU, runs everywhere
+  # (asan preset exercises the shim + Jolt under ASan/UBSan).
+  add_executable(test_jolt_spike test/native/test_jolt_spike.c)
+  target_link_libraries(test_jolt_spike PRIVATE engine_native)
+  add_test(NAME jolt_spike COMMAND test_jolt_spike)
 endif()

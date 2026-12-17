@@ -840,6 +840,6 @@ expected output either way (§6.1).
 | 5 | cgltf shim vs porting a minimal glTF parser to Goose | M1-T3 spike |
 | 6 | Per-type generic component stores (upgrade path for §10.3) | M5-T2 spike |
 | 7 | Slang runtime hot-reload shim feasibility & size | M6-T14 spike |
-| 8 | ~~JoltC vs custom Jolt shim coverage~~ — **JoltC dropped 2026-12-18** (no tags/releases, churning API, sponsor-gated features; its FetchContent `SOURCE_SUBDIR Build` strategy is what M4-T1 adopted); T2 spikes the custom shim surface | M4-T2 spike |
+| 8 | ~~JoltC vs custom Jolt shim coverage~~ — **closed by ADR-06**: custom `eng_jolt_*` shim over raw Jolt v5.7.0; JoltC dropped (no tags, churning API, both repos); HelloWorld spike ported through the shim (`jolt_spike` ctest), surface table in the ADR | M4-T2 ✓ |
 | 9 | ~~SPIR-V target version & Vulkan memory model (GLSL450 default vs Vulkan MM opt-in)~~ — **closed by ADR-02**: slangc default (SPIR-V 1.5, `Logical GLSL450`) is valid Vulkan and the only option (no CLI switch exists); pinned via sha256-pinned slangc release + `--check` drift gate | M0-T9 ✓ |
 | 10 | Sparse-set vs dense-only ECS storage per component density | M5 profiling |

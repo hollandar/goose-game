@@ -1802,7 +1802,7 @@ Milestone overview:
 | ADR-03 | M1-T3 | cgltf shim vs Goose glTF port |
 | ADR-04 | M1-T5 | glTF node → draw strategy (bake vs per-node) |
 | ADR-05 | M1-T6 | Material data layout & the .mat sidecar schema |
-| ADR-06 | M4-T2 | Custom Jolt C shim design (JoltC dropped 2026-12-18 — see M4-T2 note) |
+| ADR-06 | M4-T2 | Custom `eng_jolt_*` shim over raw Jolt v5.7.0 — JoltC rejected (no tags, churning API, both repos); HelloWorld spike ported through the shim, surface table in `docs/decisions/ADR-06-joltc-vs-custom-jolt-c-shim.md` |
 | ADR-07 | M5-T2 | Generic per-type component stores vs side tables |
 | ADR-08 | M5-T10 | Game reload workflow feasibility |
 | ADR-09 | M6-T1 | cimgui vs hand-rolled ImGui shim |
