@@ -276,6 +276,18 @@ struct TexPath {
     path: u8[..256] = "",
 }
 
+/// Placeholder sound hook (M3-T7, R-ANIM-3): an animation marker
+/// event reached the scene bus. The full game plays the footstep
+/// sound at the entity's position here (audio is out of v1's scope —
+/// the hook point IS the integration surface). This demo is static
+/// (no animated entities), so the bus stays empty and the hook never
+/// fires — the wiring is the example; examples/03_anim (M3-T8) is
+/// where the markers actually flow.
+fn footstep_hook(entity: u32, marker: i32, time: f32) {
+    print("footstep: entity ", entity, " marker ", marker,
+          " at ", time);
+}
+
 fn main() {
     var v: u8[>..] = [];
     engine::version(v);
@@ -651,6 +663,15 @@ fn main() {
                     }
                 },
                 _ => {},
+            }
+        }
+        // Gameplay events (M3-T7): the scene bus polls once per frame
+        // — clip markers routed here by the entity's animation code
+        // reach their hooks (footstep -> placeholder sound hook).
+        // Static demo: nothing animates, so the drain stays empty.
+        for gev in scene::event_drain() {
+            if gev.kind == scene::EV_ANIM_MARKER {
+                footstep_hook(gev.entity, gev.tag, gev.value);
             }
         }
         // Axes from the held state (WASD + fly up/down, sprint on Shift).

@@ -41,6 +41,14 @@
 //   light's slot index (the record's spot_dir.w) always matches the
 //   tile spot_shadow_pack fitted for it.
 //
+// - The event bus (M3-T7, DESIGN §5.3, R-LOOP-3): typed flat events
+//   in one FIFO queue (kind-tagged; per-kind FIFO is the subsequence
+//   property), polled once per frame — no callbacks (§5.1). The
+//   animation family opens it (clip markers routed from the game's
+//   playback queues; anim stays pure); M5-T7 completes the typed kind
+//   set + pooling. Transient: never serialized, cleared with the
+//   world.
+//
 // Conventions (pinned by test/unit/110_scene against hand-computed values):
 // - Transform local = compose(pos, rot, scale) (quat::compose: scale,
 //   then rotate, then translate); world = parent_world * local, roots
@@ -1365,6 +1373,98 @@ fn environment_set(env: Environment) -> i32 {
     return 0;
 }
 
+// === Event bus (M3-T7, DESIGN §5.3, R-LOOP-3) ====================================
+//
+// Typed, flat events, polled once per frame — no callbacks, no
+// observer registries (§5.1). One FIFO queue of flat Event structs;
+// events carry a kind id, so per-kind FIFO is the subsequence
+// property (emit order is the ground truth; draining one kind never
+// touches the others — kinds stay independent). M3-T7 opens the
+// animation family: the game code routes clip markers from the
+// playback queues it owns (playback_drain_events) into the bus with
+// its entity id — anim stays pure (no scene import). M5-T7 completes
+// the typed kind set (entity/physics/action/asset events) and adds
+// pooling (no steady-state allocation).
+//
+// Events are transient: never serialized (save()/load() don't touch
+// them) and scene::clear() drops them with the world.
+
+/// Event kind ids (flat u32). 0 is invalid; the animation family
+/// opens here — M5-T7 completes the typed set (R-LOOP-3).
+const EV_ANIM_MARKER: u32 = 1; // a clip marker fired: tag = marker index, value = clip time
+
+/// One bus event — flat, copyable, no pointers (§5.3). The payload
+/// slots are kind-specific: EV_ANIM_MARKER carries the clip's marker
+/// index in `tag` (resolve the name with anim::clip_marker_name) and
+/// the marker's authored clip time in `value`.
+/// Example:
+///     for ev in scene::event_drain() {
+///         if ev.kind == scene::EV_ANIM_MARKER { footstep_hook(ev.entity); }
+///     }
+struct Event {
+    kind:   u32 = 0,
+    entity: u32 = 0,   // source entity (ENTITY_NONE = unattributed)
+    tag:    i32 = 0,
+    value:  f32 = 0.0,
+}
+
+var g_events: Event[>..] = [];
+
+/// Emit one event (0 = ok, ERR_BAD_ARG on an unknown kind — the v1
+/// kind set is the animation family; M5-T7 extends it). `entity` is
+/// taken as-is (ENTITY_NONE = unattributed; stale ids are the caller's
+/// problem — the bus is dumb). The animation wiring (the game code
+/// owns the playbacks, so anim never imports scene):
+///     for ev in anim::playback_drain_events(pb) {
+///         scene::event_emit(scene::EV_ANIM_MARKER, entity,
+///                           ev.marker, ev.time);
+///     }
+/// Example:
+///     scene::event_emit(scene::EV_ANIM_MARKER, e, 0, 0.25);
+fn event_emit(kind: u32, entity: u32, tag: i32, value: f32) -> i32 {
+    if kind != EV_ANIM_MARKER { return ERR_BAD_ARG; }
+    g_events.push(Event {
+        kind: kind, entity: entity, tag: tag, value: value,
+    });
+    return 0;
+}
+
+/// Pending events (all kinds) — diagnostic (the live-count pattern).
+fn event_count() -> i32 { return g_events.len as i32; }
+
+/// Drain ALL pending events (emit order) and clear the queue — the
+/// once-per-frame poll (§5.3). Empty when nothing is pending.
+/// Example:
+///     var evs = scene::event_drain();
+fn event_drain() -> Event[>..] {
+    var out: Event[>..] = copy(g_events);
+    g_events = [];
+    return out;
+}
+
+/// Drain one kind's events (FIFO — the subsequence of the emit order)
+/// and leave the other kinds' events in place (kinds are independent).
+/// An unknown kind drains nothing (emit rejects it anyway).
+/// Example:
+///     var steps = scene::event_drain_kind(scene::EV_ANIM_MARKER);
+fn event_drain_kind(kind: u32) -> Event[>..] {
+    var out: Event[>..] = [];
+    if kind != EV_ANIM_MARKER { return out; }
+    var kept: Event[>..] = [];
+    for i in 0..g_events.len {
+        if g_events[i].kind == kind {
+            out.push(g_events[i]);
+        } else {
+            kept.push(g_events[i]);
+        }
+    }
+    g_events = copy(kept);
+    return out;
+}
+
+/// Drop all pending events (with the world — clear() calls this).
+fn event_clear() { g_events = []; }
+
 // === Scene file format v2 (DESIGN §10.5) ==========================================
 //
 // Versioned little-endian binary (the std binary module; floats keep
@@ -1687,4 +1787,5 @@ fn clear() {
     g_next_sibling = [];
     g_assets = [];
     g_env = Environment { .. };
+    event_clear(); // transient: the bus resets with the world
 }

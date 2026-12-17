@@ -1278,6 +1278,36 @@ Milestone overview:
 - **Test:** Integration: playing a clip with markers produces exactly
   the expected event sequence on the bus (timestamps within one
   frame).
+- **State (2026-12-17 — done):** the dep note named an in-scene event
+  queue that did not exist yet (M0-T8 is the frame loop), so T7 landed
+  the v1 bus core in scene.goose: a flat `Event` struct
+  (kind/entity/tag/value — the payload slots are kind-specific), ONE
+  FIFO queue (kind-tagged: per-kind FIFO is the subsequence property,
+  draining one kind never touches the others), `event_emit` (unknown
+  kind → ERR_BAD_ARG), `event_count`, `event_drain` /
+  `event_drain_kind`, `event_clear`, and `scene::clear()` resets the
+  bus with the world. Transient — never serialized. anim stays pure
+  (no scene import): routing is game code (`playback_drain_events` →
+  `event_emit` with the entity id — the pattern pinned in the bus docs
+  and the test). M5-T7 completes the typed kind set
+  (entity/physics/action/asset events) + pooling. Example:
+  examples/01_scene polls the bus each frame and dispatches
+  EV_ANIM_MARKER → `footstep_hook` — the placeholder sound hook
+  (audio is out of v1's scope; the demo is static so the hook never
+  fires there — the wiring is the example, the marker flow is the
+  test's proof; the animated showcase is M3-T8's 03_anim). Test
+  `test/unit/175_anim_events` (pure CPU): bus basics (emit/drain
+  order, unknown-kind rejection, ENTITY_NONE attribution, drain_kind,
+  clear semantics) + the spec's integration in BOTH shapes —
+  skin.glb's Walk with markers heel@0.27/toe@0.71 (off the 1/60 frame
+  grid on purpose, so no crossing lands on a frame boundary), raw
+  playback and machine-state playback, 90 frames each: the EXACT
+  sequence (heel → toe, nothing extra) with every event within one
+  frame, asserted against the engine's own playhead readback
+  (t_prev < m <= t_cur — the markers' (a, b] convention; no
+  re-derived clock). 01_scene's golden re-verified (the render is
+  unchanged). Gates: 35/35 goose tests + 13/13 ctest + shader-drift
+  check green.
 
 #### M3-T8 · M3 demo: `examples/03_anim`
 - **Deps:** M3-T1..T7 · **Covers:** milestone exit
