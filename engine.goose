@@ -6,7 +6,7 @@
 // pump). M0-T8 (this revision) adds the frame loop: engine::run() with
 // its per-frame block (Goose §7.6 trailing-block sugar), the time
 // services (frame count, time scale, pause), the fixed-step accumulator
-// (60 Hz default, interpolation hook for M4 physics), and the clean
+// (60 Hz default, the alpha physics::tick interpolates with), and the clean
 // init -> run -> shutdown lifecycle over window + swapchain (DESIGN.md
 // §4/§5).
 //
@@ -744,10 +744,10 @@ fn window_term() { eng_window_term(); }
 // Simulation runs on a fixed step (60 Hz default) while rendering runs at
 // the display rate: acc_advance() converts elapsed (scaled) time into a
 // whole number of steps and keeps the remainder as interpolation carry.
-// M4 physics plugs its ticks into run()'s step hook and interpolates
-// render transforms with interp_alpha(); until then the steps are only
-// counted. Pure functions over plain state: unit-testable without a
-// window or Vulkan (test/unit/40_accumulator).
+// M4-T5: the game block calls physics::tick(world, last_fixed_steps(),
+// fixed_alpha()) at its top — the engine never imports physics; the
+// wiring is explicit. Pure functions over plain state: unit-testable
+// without a window or Vulkan (test/unit/40_accumulator).
 //
 // Declared before the frame-loop state below: g_fixed's initializer runs
 // at module init, and globals initialize in declaration order (§11.1).
@@ -803,6 +803,18 @@ fn acc_alpha(a: Accumulator&) -> f64 {
 
 /// Interpolation alpha of the most recent frame (0 outside a run).
 fn interp_alpha() -> f64 { g_interp_alpha }
+
+/// Interpolation alpha of the CURRENT frame: the live accumulator's
+/// carry/step, valid from the moment acc_advance ran (run()'s step 5)
+/// through the block — interp_alpha() only updates after the block, so
+/// it would still hold the previous frame's value here. The M4 physics
+/// tick reads this from inside the block.
+/// Example:
+///     engine::run() { dt => {
+///         physics::tick(world, engine::last_fixed_steps(),
+///                       engine::fixed_alpha());
+///     } };
+fn fixed_alpha() -> f64 { return acc_alpha(g_fixed); }
 
 /// Fixed steps the most recent frame consumed (0 outside a run). The M4
 /// physics hook runs exactly this many ticks.
@@ -982,8 +994,9 @@ fn run<F: fn(f64)>() {
         // 4. Window framebuffer moved -> recreate the swapchain to match.
         check_resize();
 
-        // 5. Fixed step BEFORE the block (DESIGN §4). M4 physics ticks
-        //    run here; until then the steps are counted only.
+        // 5. Fixed step BEFORE the block (DESIGN §4): the game block's
+        //    first call reads these (last_fixed_steps / fixed_alpha) and
+        //    hands them to physics::tick.
         g_last_steps = acc_advance(g_fixed, sdt);
 
         // 6. Frame boundary: acquire before the block so M9 records draws

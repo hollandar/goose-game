@@ -12,19 +12,26 @@
 // 1:1, with the body handle stored in the component and the pose written
 // back to the entity's Transform every sync.
 //
+// M4-T5 landed the frame-loop integration (R-PHY-2): tick() runs the
+// engine accumulator's fixed 60 Hz steps and writes interpolated render
+// poses (lerp/slerp between the last two physics states) into the
+// Transforms — smooth at any frame rate, physics decoupled from render.
+//
 // The split of responsibilities (DESIGN §13):
 //   - scene owns the RigidBody component (the description + the handle
 //     field) and the Transform (the pose). Scene never calls physics.
 //   - physics owns the Jolt bodies and the registry that maps them to
 //     entities. The bridge id: every created body carries the entity
 //     handle as its Jolt user_data.
-//   - the games drive the loop: body_add on component add, sync after
-//     each world_step, body_remove on component remove, world_reset on
-//     stop. M4-T5 wires the fixed-step accumulator into engine::run.
+//   - the games drive the loop: body_add on component add, tick() once
+//     per frame at the top of the block (fixed steps + interpolation),
+//     body_remove on component remove, world_reset on stop. The engine
+//     owns the accumulator (engine::run); tick consumes its step count
+//     and alpha — engine never imports physics, the wiring is explicit.
 //
 // Precision note: Jolt integrates in double, the shim boundary is f32
-// (the eng_jolt_* slices), so synced poses carry f32 rounding. M4-T5's
-// interpolation may revisit the width.
+// (the eng_jolt_* slices), so synced poses carry f32 rounding; tick's
+// interpolation runs at that same width (documented there).
 //
 // Parented entities: v0 physics treats the entity's LOCAL Transform as
 // the body's world pose — correct for root entities, and the parent
@@ -34,7 +41,8 @@ namespace physics;
 
 import scene;  // the RigidBody component + Transform (R-PHY-7's storage)
 import vec;    // vec3<f64> (gravity)
-import engine; // log facade for failure diagnostics (scene's pattern)
+import quat;   // slerp (render-rotation interpolation, M4-T5)
+import engine; // log facade + the frame-loop accumulator (M4-T5)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "physics" }
@@ -45,6 +53,11 @@ fn name() -> u8[:] { "physics" }
 // refusal in body_add and a 0 no-op in body_remove.
 const ERR_NO_ENTITY: i32 = -1; // stale or unknown entity handle
 const ERR_BAD_ARG:   i32 = -3; // bad argument (the shim refused the rotation)
+
+/// The fixed simulation step rate (R-PHY-2; matches the engine's
+/// DEFAULT_FIXED_STEP_HZ — the accumulator in engine::run produces the
+/// step count, physics::tick consumes it at this period).
+const FIXED_STEP_HZ: f64 = 60.0;
 
 /// Default Jolt pool sizes for physics::world_create — Jolt's own
 /// "real project" sample scale (SamplesApp: 65536 pairs / 20480
@@ -146,6 +159,17 @@ var g_reg_entity: u32[>..] = [];
 var g_reg_body:   u64[>..] = [];
 var g_reg_motion: i32[>..] = [];
 
+// The interpolation bookkeeping (M4-T5, R-PHY-2): the last two physics
+// poses of every registered body, so tick() can lerp/slerp the render
+// pose between them. Flat f32 arrays at the shim's boundary width:
+// stride 3 for positions, 4 for rotations (x, y, z, w), indexed by the
+// registry slot. prev = the pose before the most recent step, cur =
+// the pose after it; the render pose is lerp(prev, cur, alpha).
+var g_reg_ppos: f32[>..] = [];
+var g_reg_prot: f32[>..] = [];
+var g_reg_cpos: f32[>..] = [];
+var g_reg_crot: f32[>..] = [];
+
 /// The registry index of (world, entity), or -1 when unregistered.
 fn reg_find(world: u64, e: u32) -> i64 {
     var i: i64 = 0;
@@ -165,12 +189,72 @@ fn reg_remove_at(i: i64) {
         g_reg_entity[j] = g_reg_entity[j + 1];
         g_reg_body[j] = g_reg_body[j + 1];
         g_reg_motion[j] = g_reg_motion[j + 1];
+        g_reg_ppos[j] = g_reg_ppos[j + 1];
+        g_reg_prot[j] = g_reg_prot[j + 1];
+        g_reg_cpos[j] = g_reg_cpos[j + 1];
+        g_reg_crot[j] = g_reg_crot[j + 1];
         j += 1;
     }
     g_reg_world.pop();
     g_reg_entity.pop();
     g_reg_body.pop();
     g_reg_motion.pop();
+    g_reg_ppos.pop();
+    g_reg_prot.pop();
+    g_reg_cpos.pop();
+    g_reg_crot.pop();
+}
+
+/// Push a fresh registry entry for (world, e, body, motion) with zeroed
+/// poses; the caller snapshots the spawn pose into prev/cur.
+fn reg_push(world: u64, e: u32, body: u64, motion: i32) {
+    g_reg_world.push(world);
+    g_reg_entity.push(e);
+    g_reg_body.push(body);
+    g_reg_motion.push(motion);
+    g_reg_ppos.push(0.0); g_reg_ppos.push(0.0); g_reg_ppos.push(0.0);
+    g_reg_prot.push(0.0); g_reg_prot.push(0.0);
+    g_reg_prot.push(0.0); g_reg_prot.push(1.0);
+    g_reg_cpos.push(0.0); g_reg_cpos.push(0.0); g_reg_cpos.push(0.0);
+    g_reg_crot.push(0.0); g_reg_crot.push(0.0);
+    g_reg_crot.push(0.0); g_reg_crot.push(1.0);
+}
+
+/// Read `world`'s body at registry slot `i` into the entry's cur pose.
+fn snap_cur(world: u64, i: i64) {
+    var pos: f32[3] = [0.0, 0.0, 0.0];
+    var rot: f32[4] = [0.0, 0.0, 0.0, 1.0];
+    eng_jolt_body_get_position(world, g_reg_body[i], pos);
+    eng_jolt_body_get_rotation(world, g_reg_body[i], rot);
+    let b = i * 3;
+    g_reg_cpos[b] = pos[0]; g_reg_cpos[b + 1] = pos[1]; g_reg_cpos[b + 2] = pos[2];
+    let q = i * 4;
+    g_reg_crot[q] = rot[0]; g_reg_crot[q + 1] = rot[1];
+    g_reg_crot[q + 2] = rot[2]; g_reg_crot[q + 3] = rot[3];
+}
+
+/// Copy registry slot `i`'s cur pose into its prev pose (a pose edit
+/// snaps both brackets: interpolation must not slide from the old pose).
+fn snap_prev_one(i: i64) {
+    let b = i * 3;
+    g_reg_ppos[b] = g_reg_cpos[b];
+    g_reg_ppos[b + 1] = g_reg_cpos[b + 1];
+    g_reg_ppos[b + 2] = g_reg_cpos[b + 2];
+    let q = i * 4;
+    g_reg_prot[q] = g_reg_crot[q];
+    g_reg_prot[q + 1] = g_reg_crot[q + 1];
+    g_reg_prot[q + 2] = g_reg_crot[q + 2];
+    g_reg_prot[q + 3] = g_reg_crot[q + 3];
+}
+
+/// Copy every registered body of `world`'s cur pose into its prev pose
+/// (tick's per-step snapshot: prev brackets the render time with cur).
+fn snap_prev_all(world: u64) {
+    var i: i64 = 0;
+    while i < g_reg_world.len {
+        if g_reg_world[i] == world { snap_prev_one(i); }
+        i += 1;
+    }
 }
 
 /// Zero the component's body field (the handle died with the world /
@@ -250,8 +334,9 @@ fn world_set_gravity(world: u64, g: vec3<f64>) {
 /// Advance the world by dt seconds (Jolt's Update: broadphase, collision
 /// detection, solving, integration). Returns 0 on a clean step, a
 /// nonzero Jolt warning bit if a cache was full, -1 on an invalid handle.
-/// M4-T5 feeds this from engine's fixed-step accumulator; until then
-/// games step it directly (tests do).
+/// The frame loop goes through tick() instead (fixed 60 Hz steps +
+/// interpolation, driven by engine's accumulator); this stays for
+/// direct/manual stepping — tests and editor code.
 /// Example:
 ///     physics::world_step(world, 1.0 / 60.0);
 fn world_step(world: u64, dt: f64) -> i32 {
@@ -373,10 +458,14 @@ fn body_add(world: u64, e: u32) -> u64 {
 
     rb.body = handle;
     scene::rigid_body_set(e, rb); // re-validates; the write cannot fail here
-    g_reg_world.push(world);
-    g_reg_entity.push(e);
-    g_reg_body.push(handle);
-    g_reg_motion.push(rb.motion);
+    reg_push(world, e, handle, rb.motion);
+    // prev = cur = the body's authoritative spawn pose: interpolation
+    // starts bracketed at the spawn (the first tick step snapshots it
+    // into prev). Reading the body back captures any normalization the
+    // shim applied to the rotation.
+    let i = g_reg_world.len - 1;
+    snap_cur(world, i);
+    snap_prev_one(i);
     return handle;
 }
 
@@ -434,6 +523,11 @@ fn body_apply_transform(world: u64, e: u32) -> i32 {
     if eng_jolt_body_set_transform(world, g_reg_body[i], pos, rot) != 1 {
         return ERR_BAD_ARG;
     }
+    // Snap the interpolation brackets to the new pose: without this,
+    // tick() would slide the render pose from the old position for one
+    // frame (the brackets still held the pre-edit poses).
+    snap_cur(world, i);
+    snap_prev_one(i);
     return 0;
 }
 
@@ -512,4 +606,79 @@ fn body_get_restitution(world: u64, body: u64) -> f32, bool {
     var r: f32 = 0.0;
     if eng_jolt_body_get_restitution(world, body, r) != 1 { return 0.0, false; }
     return r, true;
+}
+
+// === The frame loop: fixed stepping + interpolation (M4-T5, R-PHY-2) =========
+
+/// Advance the world by the fixed steps this frame produced and write
+/// interpolated render poses into the entities' Transforms. Runs `steps`
+/// world_step calls — snapshotting each step's pose beforehand, so the
+/// last two physics states bracket the render time — then lerps/slerps
+/// between prev and cur with `alpha`, the engine accumulator's carry
+/// fraction (inside run(): engine::last_fixed_steps() and
+/// engine::fixed_alpha(); time_scale/pause scale the step count through
+/// the accumulator's scaled dt automatically).
+///
+/// Call once per frame, at the TOP of the game block, before game logic
+/// reads Transforms: physics steps precede game logic (the step-order
+/// determinism the hash gates check), and the render poses track sim
+/// time with the classic one-step interpolation lag — smooth at any
+/// frame rate, never jumping further than the sim time that elapsed.
+/// Static bodies keep their authored pose; a 0-step frame still writes
+/// the (advanced-alpha) render pose, which is what keeps slow frames
+/// smooth instead of stuttering.
+///
+/// sync() stays the exact-pose write (current body poses, no
+/// interpolation) for direct/manual stepping — tests and editor code —
+/// while tick() is the frame-loop path. Mixing them is fine: tick's
+/// snapshots are per-step, so it self-corrects after any manual step.
+/// Example (the canonical frame block):
+///     engine::run() { dt => {
+///         physics::tick(world, engine::last_fixed_steps(),
+///                       engine::fixed_alpha());
+///         ... game logic ...
+///     } };
+fn tick(world: u64, steps: i32, alpha: f64) {
+    if world == 0 { return; }
+    let a = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha };
+    let af = a as f32; // the interpolation happens at the boundary width
+    var s: i32 = 0;
+    while s < steps {
+        snap_prev_all(world);
+        eng_jolt_world_step(world, 1.0 / FIXED_STEP_HZ);
+        var i: i64 = 0;
+        while i < g_reg_world.len {
+            if g_reg_world[i] == world { snap_cur(world, i); }
+            i += 1;
+        }
+        s += 1;
+    }
+    var i: i64 = 0;
+    while i < g_reg_world.len {
+        if g_reg_world[i] == world && g_reg_motion[i] != scene::MOTION_STATIC
+           && scene::entity_valid(g_reg_entity[i]) {
+            let e = g_reg_entity[i];
+            var t, has = scene::transform_get(e);
+            if has {
+                let b = i * 3;
+                t.pos.x = g_reg_ppos[b] + af * (g_reg_cpos[b] - g_reg_ppos[b]);
+                t.pos.y = g_reg_ppos[b + 1]
+                          + af * (g_reg_cpos[b + 1] - g_reg_ppos[b + 1]);
+                t.pos.z = g_reg_ppos[b + 2]
+                          + af * (g_reg_cpos[b + 2] - g_reg_ppos[b + 2]);
+                let q = i * 4;
+                let pq = quat<f32> { g_reg_prot[q], g_reg_prot[q + 1],
+                                     g_reg_prot[q + 2], g_reg_prot[q + 3] };
+                let cq = quat<f32> { g_reg_crot[q], g_reg_crot[q + 1],
+                                     g_reg_crot[q + 2], g_reg_crot[q + 3] };
+                let rq = slerp(pq, cq, af);
+                t.rot.x = rq.x;
+                t.rot.y = rq.y;
+                t.rot.z = rq.z;
+                t.rot.w = rq.w;
+                scene::transform_set(e, t);
+            }
+        }
+        i += 1;
+    }
 }
