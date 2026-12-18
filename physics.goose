@@ -29,6 +29,15 @@
 // (like the character): characters have no body of their own, so casts
 // pass through the player's own capsule.
 //
+// M4-T8 landed constraints & joints (R-PHY-4): point-to-point and
+// hinge constraints between two entities' bodies (constraint_add_*),
+// the optional break force (constraint_set_break_force) and the hinge
+// angle readout (hinge_angle), plus the body momentum inputs the
+// constraints are driven with (body_apply_impulse, the velocity
+// setters). The lifecycle is tied to entities: a constraint dies with
+// either of its bodies (body_remove) or on world_reset — the shim's
+// cascade never leaves one holding a dangling Body*.
+//
 // The split of responsibilities (DESIGN §13):
 //   - scene owns the RigidBody component (the description + the handle
 //     field) and the Transform (the pose). Scene never calls physics.
@@ -142,6 +151,9 @@ extern fn eng_jolt_body_set_linear_velocity(world: u64, body: u64,
 extern fn eng_jolt_body_set_angular_velocity(world: u64, body: u64,
                                              velocity: const f32[:])
     = "eng_jolt_body_set_angular_velocity";
+extern fn eng_jolt_body_apply_impulse(world: u64, body: u64,
+                                      impulse: const f32[:])
+    = "eng_jolt_body_apply_impulse";
 extern fn eng_jolt_body_set_transform(world: u64, body: u64, position: const f32[:],
                                       rotation: const f32[:]) -> i32
     = "eng_jolt_body_set_transform";
@@ -670,6 +682,33 @@ fn body_get_restitution(world: u64, body: u64) -> f32, bool {
     return r, true;
 }
 
+/// Set a body's linear velocity (m/s) — the momentum input (kicks,
+/// launches, the constraint-driven orbit). No-op on an invalid handle.
+/// Example:
+///     physics::body_set_linear_velocity(world, body, vec3<f64> { 0.0, 8.0, 0.0 });
+fn body_set_linear_velocity(world: u64, body: u64, v: vec3<f64>) {
+    var vv: f32[3] = [v.x as f32, v.y as f32, v.z as f32];
+    eng_jolt_body_set_linear_velocity(world, body, vv);
+}
+
+/// Set a body's angular velocity (rad/s) — the spin input. No-op on an
+/// invalid handle. Example:
+///     physics::body_set_angular_velocity(world, body, vec3<f64> { 0.0, 3.0, 0.0 });
+fn body_set_angular_velocity(world: u64, body: u64, w: vec3<f64>) {
+    var ww: f32[3] = [w.x as f32, w.y as f32, w.z as f32];
+    eng_jolt_body_set_angular_velocity(world, body, ww);
+}
+
+/// Apply an impulse (N*s) at the body's center of mass, waking it if
+/// asleep (Jolt applies it at the next step: dv = J/m for a dynamic
+/// body). Dynamic bodies only — the push, the kick, the jump. No-op on
+/// an invalid handle. Example:
+///     physics::body_apply_impulse(world, box, vec3<f64> { 2000.0, 0.0, 0.0 });
+fn body_apply_impulse(world: u64, body: u64, impulse: vec3<f64>) {
+    var j: f32[3] = [impulse.x as f32, impulse.y as f32, impulse.z as f32];
+    eng_jolt_body_apply_impulse(world, body, j);
+}
+
 // === The frame loop: fixed stepping + interpolation (M4-T5, R-PHY-2) =========
 
 /// Advance the world by the fixed steps this frame produced and write
@@ -1142,4 +1181,151 @@ fn point_overlaps(world: u64, point: vec3<f64>) -> u32, bool {
     var ud: u64 = 0;
     if eng_jolt_point_overlaps(world, p, ud) != 1 { return 0, false; }
     return ud as u32, true;
+}
+
+// === Constraints & joints (M4-T8; R-PHY-4) =======================================
+//
+// Two-body constraints over the world's bodies: point-to-point (the
+// anchor point locked — 3 DOF removed) and hinge (the anchor point
+// locked + one free rotation axis). v1 minimum per R-PHY-4 (slider /
+// cone / six-dof are later additions); limits, motors and friction are
+// future work — v1 hinges are free-spinning and unlimited.
+//
+// The lifecycle is tied to entities (R-PHY-4): a constraint is created
+// between two entities' bodies (constraint_add_* resolves the registry)
+// and dies with them — destroying either body (body_remove) or
+// resetting the world (world_reset) auto-destroys every constraint
+// attached to it (the shim's cascade: a constraint holds raw Body*
+// pointers, so none is ever left dangling). The optional break force
+// snaps a constraint when a step's constraint impulse exceeds
+// force * dt (Newton-seconds).
+//
+// Handles are per-world slots (never reused): a stale handle is a safe
+// no-op everywhere (constraint_valid says false, the setters do
+// nothing). constraint_count is the shim's live count — the reset/leak
+// gate (0 after world_reset).
+
+extern fn eng_jolt_constraint_create_point(world: u64, body1: u64,
+                                           body2: u64, anchor: const f32[:]) -> u64
+    = "eng_jolt_constraint_create_point";
+extern fn eng_jolt_constraint_create_hinge(world: u64, body1: u64,
+                                           body2: u64, anchor: const f32[:],
+                                           axis: const f32[:]) -> u64
+    = "eng_jolt_constraint_create_hinge";
+extern fn eng_jolt_constraint_destroy(world: u64, constraint: u64)
+    = "eng_jolt_constraint_destroy";
+extern fn eng_jolt_constraint_is_valid(world: u64, constraint: u64) -> i32
+    = "eng_jolt_constraint_is_valid";
+extern fn eng_jolt_constraint_count(world: u64) -> u32
+    = "eng_jolt_constraint_count";
+extern fn eng_jolt_constraint_set_break_force(world: u64, constraint: u64,
+                                              force: f32)
+    = "eng_jolt_constraint_set_break_force";
+extern fn eng_jolt_hinge_get_angle(world: u64, constraint: u64) -> f32
+    = "eng_jolt_hinge_get_angle";
+
+// Resolve (e1, e2) to this world's body handles; (0, 0) when either
+// entity has no body here (logged — the creation is refused).
+fn constraint_resolve(world: u64, e1: u32, e2: u32) -> u64, u64 {
+    if world == 0 { return 0, 0; }
+    let i1 = reg_find(world, e1);
+    let i2 = reg_find(world, e2);
+    if i1 < 0 || i2 < 0 {
+        engine::log("physics: constraint with an entity that has no body in this world",
+                    engine::LOG_ERROR, "physics");
+        return 0, 0;
+    }
+    return g_reg_body[i1], g_reg_body[i2];
+}
+
+/// Point-to-point constraint (R-PHY-4): pin e1's and e2's bodies so
+/// their constraint points coincide at `anchor` (world space) — 3 DOF
+/// removed, the bodies keep the placement they have. The usual choice
+/// is the contact point. Both entities must have bodies in this world.
+/// Returns the constraint handle, or 0 on refusal (logged: unregistered
+/// entity, same entity twice, dead body).
+/// Example:
+///     let c = physics::constraint_add_point(world, anchor_e, ball_e,
+///                                           vec3<f64> { 3.0, 4.0, 0.0 });
+fn constraint_add_point(world: u64, e1: u32, e2: u32, anchor: vec3<f64>) -> u64 {
+    let b1, b2 = constraint_resolve(world, e1, e2);
+    if b1 == 0 || b2 == 0 { return 0; }
+    var a: f32[3] = [anchor.x as f32, anchor.y as f32, anchor.z as f32];
+    let c = eng_jolt_constraint_create_point(world, b1, b2, a);
+    if c == 0 {
+        engine::log("physics: point constraint refused (bad world/body pair)",
+                    engine::LOG_ERROR, "physics");
+    }
+    return c;
+}
+
+/// Hinge constraint (R-PHY-4): the point lock plus one free rotation
+/// axis (`axis`, any nonzero length — normalized inside). The angle
+/// zero is the relative orientation at creation, so hinge_angle reads
+/// the swing from the spawn pose. v1 hinges are free-spinning and
+/// unlimited (limits/motors: future work).
+/// Example:
+///     let c = physics::constraint_add_hinge(world, plank_e, wall_e,
+///                                           hinge_pos, vec3<f64> { 0.0, 1.0, 0.0 });
+fn constraint_add_hinge(world: u64, e1: u32, e2: u32, anchor: vec3<f64>,
+                        axis: vec3<f64>) -> u64 {
+    let b1, b2 = constraint_resolve(world, e1, e2);
+    if b1 == 0 || b2 == 0 { return 0; }
+    var a: f32[3] = [anchor.x as f32, anchor.y as f32, anchor.z as f32];
+    var x: f32[3] = [axis.x as f32, axis.y as f32, axis.z as f32];
+    let c = eng_jolt_constraint_create_hinge(world, b1, b2, a, x);
+    if c == 0 {
+        engine::log("physics: hinge constraint refused (bad world/body/axis)",
+                    engine::LOG_ERROR, "physics");
+    }
+    return c;
+}
+
+/// Destroy a constraint (the handle goes stale — safe no-ops
+/// everywhere). No-op on an invalid handle. Constraints also die with
+/// their bodies (body_remove) and on world_reset — this is the
+/// explicit, early removal.
+/// Example:
+///     physics::constraint_remove(world, c);
+fn constraint_remove(world: u64, c: u64) {
+    eng_jolt_constraint_destroy(world, c);
+}
+
+/// True while `c` is a live constraint of this world. False after
+/// constraint_remove / world_reset, or when either body died (the
+/// cascade), or for any handle that never existed.
+/// Example:
+///     if !physics::constraint_valid(world, c) { /* it broke */ }
+fn constraint_valid(world: u64, c: u64) -> bool {
+    return eng_jolt_constraint_is_valid(world, c) == 1;
+}
+
+/// Live constraint count of `world` (the reset/leak gate: 0 after
+/// world_reset). 0 on an invalid handle.
+/// Example:
+///     assert(physics::constraint_count(world) == 2);
+fn constraint_count(world: u64) -> u32 {
+    return eng_jolt_constraint_count(world);
+}
+
+/// The break force (the optional flag; R-PHY-4's breakable joints):
+/// the constraint snaps — auto-destroyed after the step that exceeds
+/// it — when a step's linear constraint impulse exceeds `force * dt`
+/// (Newton-seconds; the solved Lagrange multiplier's length). `force`
+/// <= 0 (the default) makes the constraint unbreakable. A broken
+/// constraint's handle goes stale (safe no-ops); the bodies fly free
+/// from the step it broke.
+/// Example:
+///     physics::constraint_set_break_force(world, c, 5000.0); // 5 kN
+fn constraint_set_break_force(world: u64, c: u64, force: f64) {
+    eng_jolt_constraint_set_break_force(world, c, force as f32);
+}
+
+/// The hinge's rotation angle from the rest position (radians; the
+/// angle zero is the creation orientation). 0 for point constraints
+/// and invalid handles.
+/// Example:
+///     if physics::hinge_angle(world, c) > 1.0 { /* swung past ~57 deg */ }
+fn hinge_angle(world: u64, c: u64) -> f64 {
+    return eng_jolt_hinge_get_angle(world, c);
 }

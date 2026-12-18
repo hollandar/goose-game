@@ -53,6 +53,8 @@ static_assert(JPH_VERSION_MAJOR == ENG_JOLT_REQUIRED_MAJOR,
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayerInterfaceTable.h>
 #include <Jolt/Physics/Collision/BroadPhase/ObjectVsBroadPhaseLayerFilterTable.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
+#include <Jolt/Physics/Constraints/PointConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
@@ -209,7 +211,39 @@ struct World {
         float stick_down = 0.0f; // stick-to-floor probe distance (0 disables)
     };
     std::vector<std::unique_ptr<CharacterRec>> characters;
+    // Live constraints (M4-T8): one record per slot, handle = slot + 1,
+    // destroy nulls the slot (never reused — the world-handle rule). The
+    // record owns the constraint (Jolt's ConstraintManager unlinks on
+    // Remove but does not delete — the caller owns); the body handles
+    // record the cascade: destroying a body destroys its constraints
+    // (a constraint holds raw Body* pointers, Jolt's contract).
+    struct ConstraintRec {
+        // Raw, NON-owning: after AddConstraint Jolt owns the constraint
+        // (the ConstraintManager stores a Ref<Constraint> that AddRefs;
+        // RemoveConstraint Release's it, and RefTarget::Release deletes at
+        // zero). The record only tracks it for the cascade + readouts.
+        JPH::Constraint *constraint = nullptr;
+        uint64_t body1 = 0;          // the shim handles (cascade + docs)
+        uint64_t body2 = 0;
+        float    break_force = 0.0f; // N; <= 0 = unbreakable (the default)
+        bool     hinge = false;      // the angle readout + lambda downcast
+    };
+    std::vector<std::unique_ptr<ConstraintRec>> constraints;
 };
+
+// Unlink the constraint in slot i and null the slot (handles are never
+// reused). Jolt owns it: RemoveConstraint Release's the ConstraintManager's
+// Ref, and RefTarget::Release deletes the constraint at zero — so this must
+// NOT delete it again. Only the bookkeeping record is freed here.
+void constraint_remove_at(World *w, size_t i)
+{
+    std::unique_ptr<World::ConstraintRec> &slot = w->constraints[i];
+    if (slot == nullptr)
+        return;
+    // Release's Jolt's reference, which deletes the constraint at zero.
+    w->physics->RemoveConstraint(slot->constraint);
+    slot.reset(); // free the bookkeeping record only (no constraint delete)
+}
 
 // Process-wide singleton state. RegisterTypes/Factory are process-global
 // in Jolt, so the system is too (DESIGN.md §13: eng_jolt_init creates the
@@ -528,6 +562,32 @@ int eng_jolt_world_step(uint64_t world, double dt)
 
     const JPH::EPhysicsUpdateError err = w->physics->Update(
         (float)dt, collision_steps, w->temp_allocator.get(), g_system.jobs.get());
+
+    // Break forces (M4-T8, the optional flag): after the solve, a
+    // constraint whose linear Lagrange multiplier (the impulse the
+    // solver applied this update — Jolt exposes it per constraint)
+    // exceeded break_force * dt snaps: unlink + free, the handle goes
+    // stale (safe no-ops), the bodies fly free from here. Point and
+    // hinge both expose the point part's lambda; the rotation parts'
+    // impulses are v1-out (the linear load is what snaps joints).
+    if (!w->constraints.empty()) {
+        const float budget = (float)dt; // impulse budget per Newton-second
+        for (size_t i = 0; i < w->constraints.size(); ) {
+            World::ConstraintRec *rec = w->constraints[i].get();
+            if (rec == nullptr) { ++i; continue; } // a destroyed slot
+            if (rec->break_force > 0.0f) {
+                JPH::Vec3 lambda = rec->hinge
+                    ? ((JPH::HingeConstraint *)rec->constraint)->GetTotalLambdaPosition()
+                    : ((JPH::PointConstraint *)rec->constraint)->GetTotalLambdaPosition();
+                const float limit = rec->break_force * budget;
+                if (lambda.LengthSq() > limit * limit) {
+                    constraint_remove_at(w, i);
+                    continue; // the slot nulled; the handle is stale now
+                }
+            }
+            ++i;
+        }
+    }
     return (int)err; // 0 = clean; nonzero bits = Jolt warnings (caches full)
 }
 
@@ -542,6 +602,11 @@ void eng_jolt_world_reset(uint64_t world)
     World *w = world_resolve(world);
     if (w == nullptr)
         return;
+    // Constraints first (R-PHY-9): they hold raw Body* pointers (Jolt's
+    // contract), so every one of them must go before any body does.
+    for (size_t i = 0; i < w->constraints.size(); ++i)
+        constraint_remove_at(w, i);
+    w->constraints.clear();
     // Snapshot: body_destroy mutates live_bodies as it goes. Jolt's
     // teardown order is remove-then-destroy (HelloWorld), kept per body.
     const std::vector<uint64_t> snapshot = w->live_bodies;
@@ -938,6 +1003,14 @@ void eng_jolt_body_destroy(uint64_t world, uint64_t body)
     const JPH::BodyID id = body_resolve(body);
     if (w == nullptr || !body_id_valid(id))
         return;
+    // Cascade (M4-T8): a constraint holds a raw Body* (Jolt's contract) —
+    // never let one dangle. Every constraint on this body dies with it
+    // (the handles go stale: safe no-ops everywhere).
+    for (size_t i = 0; i < w->constraints.size(); ++i) {
+        World::ConstraintRec *rec = w->constraints[i].get();
+        if (rec != nullptr && (rec->body1 == body || rec->body2 == body))
+            constraint_remove_at(w, i);
+    }
     w->physics->GetBodyInterface().DestroyBody(id);
     // Drop the tracking entry (is_valid/body_count/world_reset read it) and
     // flag the broadphase: a destroyed body must leave the DBV on the next
@@ -1397,4 +1470,160 @@ int eng_jolt_point_overlaps(uint64_t world, EngF32Slice point,
             *out_user_data = lock.GetBody().GetUserData();
     }
     return 1;
+}
+
+// --- Constraints & joints (M4-T8; R-PHY-4) -----------------------------------
+
+// Resolve a constraint handle to its record; nullptr on anything stale
+// (slot nulled on destroy, handles never reused — the world-handle rule).
+World::ConstraintRec *constraint_resolve(World *w, uint64_t constraint)
+{
+    if (w == nullptr || constraint == 0 || constraint > w->constraints.size())
+        return nullptr;
+    return w->constraints[constraint - 1].get();
+}
+
+// The creators' shared validation: both handles live in THIS world
+// (handles are world-scoped — a foreign handle would resolve to a valid
+// BodyID naming another world's body) and are distinct. The BodyIDs come
+// back for the locks.
+bool constraint_bodies_ok(World *w, uint64_t body1, uint64_t body2,
+                          JPH::BodyID *out1, JPH::BodyID *out2)
+{
+    const JPH::BodyID id1 = body_resolve(body1);
+    const JPH::BodyID id2 = body_resolve(body2);
+    if (!body_id_valid(id1) || !body_id_valid(id2) || id1 == id2)
+        return false;
+    if (std::find(w->live_bodies.begin(), w->live_bodies.end(), body1) ==
+            w->live_bodies.end() ||
+        std::find(w->live_bodies.begin(), w->live_bodies.end(), body2) ==
+            w->live_bodies.end())
+        return false;
+    *out1 = id1;
+    *out2 = id2;
+    return true;
+}
+
+uint64_t eng_jolt_constraint_create_point(uint64_t world, uint64_t body1,
+                                          uint64_t body2, EngF32Slice anchor)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || !f32_slice_ok(anchor, 3))
+        return 0;
+    JPH::BodyID id1, id2;
+    if (!constraint_bodies_ok(w, body1, body2, &id1, &id2))
+        return 0;
+
+    // BodyInterface::CreateConstraint is Jolt's sanctioned construction
+    // path: it takes the two body write locks itself via a single
+    // BodyLockMultiWrite (a deadlock-free ordering — two separate
+    // BodyLockWrite's of the same priority trip Jolt's lock-order
+    // assert) and hands back the constructed constraint. The constraint
+    // stores Body* pointers (Jolt's contract); the body_destroy cascade
+    // keeps them from dangling. The caller adds it to the system.
+    JPH::PointConstraintSettings settings; // WorldSpace (the default)
+    settings.mPoint1 = JPH::RVec3(anchor.data[0], anchor.data[1], anchor.data[2]);
+    settings.mPoint2 = settings.mPoint1; // coincident: the anchor IS the joint
+    JPH::TwoBodyConstraint *c =
+        w->physics->GetBodyInterface().CreateConstraint(&settings, id1, id2);
+    w->physics->AddConstraint(c);
+
+    auto rec = std::make_unique<World::ConstraintRec>();
+    rec->constraint = c; // Jolt owns it now (AddConstraint AddRefs a Ref)
+    rec->body1 = body1;
+    rec->body2 = body2;
+    w->constraints.push_back(std::move(rec));
+    return (uint64_t)w->constraints.size(); // slot + 1; 0 stays invalid
+}
+
+uint64_t eng_jolt_constraint_create_hinge(uint64_t world, uint64_t body1,
+                                          uint64_t body2, EngF32Slice anchor,
+                                          EngF32Slice axis)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || !f32_slice_ok(anchor, 3) || !f32_slice_ok(axis, 3))
+        return 0;
+    JPH::BodyID id1, id2;
+    if (!constraint_bodies_ok(w, body1, body2, &id1, &id2))
+        return 0;
+    JPH::Vec3 a(axis.data[0], axis.data[1], axis.data[2]);
+    const float len = a.Length();
+    if (!(len > 0.0f))
+        return 0; // zero/NaN axis: no hinge without an axis
+    a = a / len;
+
+    // The angle-zero reference: Jolt needs a normal axis perpendicular to
+    // the hinge axis (both bodies' normals align at angle 0). Take the
+    // world axis least aligned with the hinge axis — the cross is then
+    // far from degenerate (|a| components <= 1/sqrt(3) each) — and cross.
+    const float ax = fabsf(a.GetX()), ay = fabsf(a.GetY()), az = fabsf(a.GetZ());
+    const JPH::Vec3 ref = (ax <= ay && ax <= az) ? JPH::Vec3::sAxisX()
+                        : (ay <= az)             ? JPH::Vec3::sAxisY()
+                                                 : JPH::Vec3::sAxisZ();
+    JPH::Vec3 n = a.Cross(ref);
+    n = n / n.Length();
+
+    // CreateConstraint like the point creator (single deadlock-free
+    // multi-lock, constructed constraint handed back).
+    JPH::HingeConstraintSettings settings; // WorldSpace (the default)
+    const JPH::RVec3 p(anchor.data[0], anchor.data[1], anchor.data[2]);
+    settings.mPoint1 = settings.mPoint2 = p;
+    settings.mHingeAxis1 = settings.mHingeAxis2 = a;
+    settings.mNormalAxis1 = settings.mNormalAxis2 = n;
+    // Limits default free (-pi..pi), motor off, friction 0: v1 hinges are
+    // free-spinning and unlimited (limits/motors are Jolt-side future work).
+    JPH::TwoBodyConstraint *c =
+        w->physics->GetBodyInterface().CreateConstraint(&settings, id1, id2);
+    w->physics->AddConstraint(c);
+
+    auto rec = std::make_unique<World::ConstraintRec>();
+    rec->constraint = c; // Jolt owns it now (AddConstraint AddRefs a Ref)
+    rec->body1 = body1;
+    rec->body2 = body2;
+    rec->hinge = true;
+    w->constraints.push_back(std::move(rec));
+    return (uint64_t)w->constraints.size(); // slot + 1; 0 stays invalid
+}
+
+void eng_jolt_constraint_destroy(uint64_t world, uint64_t constraint)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || constraint == 0 || constraint > w->constraints.size())
+        return;
+    if (w->constraints[constraint - 1] == nullptr)
+        return; // already destroyed (or broken): stale handles are no-ops
+    constraint_remove_at(w, constraint - 1);
+}
+
+int eng_jolt_constraint_is_valid(uint64_t world, uint64_t constraint)
+{
+    return constraint_resolve(world_resolve(world), constraint) != nullptr ? 1 : 0;
+}
+
+uint32_t eng_jolt_constraint_count(uint64_t world)
+{
+    const World *w = world_resolve(world);
+    if (w == nullptr)
+        return 0;
+    uint32_t n = 0;
+    for (const auto &rec : w->constraints)
+        if (rec != nullptr)
+            ++n;
+    return n;
+}
+
+void eng_jolt_constraint_set_break_force(uint64_t world, uint64_t constraint,
+                                         float force)
+{
+    World::ConstraintRec *rec = constraint_resolve(world_resolve(world), constraint);
+    if (rec != nullptr)
+        rec->break_force = force; // <= 0: unbreakable (the default)
+}
+
+float eng_jolt_hinge_get_angle(uint64_t world, uint64_t constraint)
+{
+    World::ConstraintRec *rec = constraint_resolve(world_resolve(world), constraint);
+    if (rec == nullptr || !rec->hinge)
+        return 0.0f; // point constraints and stale handles read 0
+    return ((JPH::HingeConstraint *)rec->constraint)->GetCurrentAngle();
 }

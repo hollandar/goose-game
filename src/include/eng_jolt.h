@@ -639,6 +639,81 @@ int eng_jolt_cast_capsule(uint64_t world, EngF32Slice center, float radius,
 int eng_jolt_point_overlaps(uint64_t world, EngF32Slice point,
                             uint64_t *out_user_data);
 
+// --- Constraints & joints (M4-T8; R-PHY-4) ------------------------------------
+//
+// Two-body constraints over the world's bodies: point-to-point (the
+// anchor point locked — 3 DOF removed) and hinge (the anchor point
+// locked + one free rotation axis). v1 minimum per R-PHY-4 (slider /
+// cone / six-dof are later additions); limits, motors and friction are
+// Jolt-side future work — v1 hinges are free-spinning and unlimited.
+//
+// Handles are per-world slots (slot + 1, never reused — the world-
+// handle rule): stale handles are safe no-ops everywhere. Constraints
+// live in the same allow-all world as casts and the character.
+//
+// Lifecycle (R-PHY-9): world_reset destroys every constraint. A
+// constraint holds raw Body* pointers (Jolt's contract), so the shim
+// never lets one dangle: destroying a body auto-destroys every
+// constraint attached to it. Both bodies must be live handles of
+// `world` and distinct; a constraint between two statics is inert
+// (Jolt's IsActive needs at least one dynamic body) but legal.
+
+// Point constraint: body1's and body2's constraint points coincide at
+// `anchor` (world space — set both to the same point and the bodies
+// stay placed how you want them; the usual choice is the contact
+// point). Returns the constraint handle, or 0 on refusal (bad world /
+// body / slice, same body twice).
+//
+//   uint64_t c = eng_jolt_constraint_create_point(world, anchor_body,
+//                                                 ball, (EngF32Slice){ p, 3 });
+uint64_t eng_jolt_constraint_create_point(uint64_t world, uint64_t body1,
+                                          uint64_t body2, EngF32Slice anchor);
+
+// Hinge constraint: same anchor lock as the point constraint, plus one
+// free rotation axis (`axis`, any nonzero length — normalized
+// internally; the angle-zero reference is derived perpendicular to it,
+// so the rest angle is the relative orientation at creation). Returns
+// the handle, or 0 on refusal (as above, plus a zero/degenerate axis).
+//
+//   uint64_t c = eng_jolt_constraint_create_hinge(world, plank, wall,
+//                                                 (EngF32Slice){ p, 3 },
+//                                                 (EngF32Slice){ axis, 3 });
+uint64_t eng_jolt_constraint_create_hinge(uint64_t world, uint64_t body1,
+                                          uint64_t body2, EngF32Slice anchor,
+                                          EngF32Slice axis);
+
+// Destroy a constraint (unlink from Jolt + free; the handle goes stale —
+// safe no-ops everywhere). No-op on an invalid handle.
+//
+//   eng_jolt_constraint_destroy(world, c);
+void eng_jolt_constraint_destroy(uint64_t world, uint64_t constraint);
+
+// True when `constraint` is a live handle of `world` (0/1).
+int eng_jolt_constraint_is_valid(uint64_t world, uint64_t constraint);
+
+// Live constraint count of `world` (world_reset drops them all).
+uint32_t eng_jolt_constraint_count(uint64_t world);
+
+// Break force (the optional flag; R-PHY-4's breakable joints): the
+// constraint snaps — auto-destroyed after the step that exceeds it —
+// when a step's linear constraint impulse exceeds `force * dt`
+// (Newton-seconds; Jolt exposes the solved Lagrange multiplier, the
+// shim compares its length). `force` <= 0 (the default) = unbreakable.
+// A broken constraint's handle goes stale (safe no-ops); the bodies
+// fly free from the step it broke.
+//
+//   eng_jolt_constraint_set_break_force(world, c, 5000.0f); // 5 kN
+void eng_jolt_constraint_set_break_force(uint64_t world, uint64_t constraint,
+                                         float force);
+
+// The hinge's rotation angle from the rest position (radians; the
+// angle-zero reference is the creation orientation). 0 for point
+// constraints and invalid handles. The gate for "hinge rotates about
+// the expected axis".
+//
+//   float angle = eng_jolt_hinge_get_angle(world, c);
+float eng_jolt_hinge_get_angle(uint64_t world, uint64_t constraint);
+
 #ifdef __cplusplus
 }
 #endif

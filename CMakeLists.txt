@@ -558,4 +558,15 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_jolt_casts test/native/test_jolt_casts.c)
   target_link_libraries(test_jolt_casts PRIVATE engine_native)
   add_test(NAME jolt_casts COMMAND test_jolt_casts)
+
+  # Shim constraint gate (M4-T8; R-PHY-4): point-to-point + hinge over the
+  # fixture pair — the constrained body stays attached under gravity +
+  # impulse (the PLAN distance probe), the hinge rotates about its axis
+  # (angle readout + orbit plane + angular-velocity component), the break
+  # force snaps loaded constraints (point AND hinge lambda paths), and the
+  # lifecycle (destroy/reset/body_destroy cascade, refusals, static-static
+  # inert). Pure CPU, runs everywhere.
+  add_executable(test_jolt_constraints test/native/test_jolt_constraints.c)
+  target_link_libraries(test_jolt_constraints PRIVATE engine_native)
+  add_test(NAME jolt_constraints COMMAND test_jolt_constraints)
 endif()
