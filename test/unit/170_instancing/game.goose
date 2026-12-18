@@ -19,7 +19,7 @@
 // each carrying its entity's playhead AND placement (the instance
 // translation baked into every joint slot) — then:
 //   - stats: draw_calls == 10, triangles == 20, vertices == 60 (the
-//     per-frame draw budget is 32 per slot — ten fit);
+//     per-frame draw budget is 64 per slot — ten fit);
 //   - mesh_live_count STILL 1 (drawing allocates nothing) and a second
 //     upload DOES count (2) until destroyed — the counter is honest,
 //     the sharing contract is what keeps it at one;

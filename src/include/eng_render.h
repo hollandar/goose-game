@@ -121,8 +121,10 @@ void eng_render_pipeline_destroy(uint64_t pipeline);
 // ENG_RENDER_MAX_DRAW_SETS per slot, and a slot's state is only reused
 // after eng_vk's begin_frame waited its fence. A frame exceeding the
 // budget fails the draw with a clear error rather than wrapping onto
-// in-flight sets.
-#define ENG_RENDER_MAX_DRAW_SETS 32
+// in-flight sets. 64: the M4 demo's worst case is ~40 (8 solid draws +
+// the debug overlay's per-body wireframes, contact crosses and anchor
+// lines share the same per-pipeline budget); 32 left it no headroom.
+#define ENG_RENDER_MAX_DRAW_SETS 64
 
 // Create a mesh pipeline. The binding spec is a flat (binding, kind,
 // size) i64 triple array — Goose marshals slices as { data, len }
