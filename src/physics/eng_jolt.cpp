@@ -45,12 +45,16 @@ static_assert(JPH_VERSION_MAJOR == ENG_JOLT_REQUIRED_MAJOR,
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/ShapeFilter.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/ObjectLayerPairFilterTable.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayerInterfaceTable.h>
 #include <Jolt/Physics/Collision/BroadPhase/ObjectVsBroadPhaseLayerFilterTable.h>
+#include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Math/Mat44.h>
+#include <Jolt/Math/Math.h>
 
 #include <algorithm>
 #include <cmath>
@@ -188,6 +192,17 @@ struct World {
     // body_count / world_reset / is_valid (R-PHY-9). Linear search is fine
     // at editor scale; revisit only if profiling says otherwise.
     std::vector<uint64_t> live_bodies;
+    // Live characters (M4-T6): one record per slot, handle = slot + 1,
+    // destroy nulls the slot (never reused — stale handles resolve to
+    // null, the world-handle rule). The capsule shape is refcounted by
+    // the CharacterVirtual itself; the rec carries the per-update
+    // ExtendedUpdateSettings the create params pinned.
+    struct CharacterRec {
+        std::unique_ptr<JPH::CharacterVirtual> character;
+        float step_up   = 0.0f; // auto-step max height (0 disables)
+        float stick_down = 0.0f; // stick-to-floor probe distance (0 disables)
+    };
+    std::vector<std::unique_ptr<CharacterRec>> characters;
 };
 
 // Process-wide singleton state. RegisterTypes/Factory are process-global
@@ -533,6 +548,10 @@ void eng_jolt_world_reset(uint64_t world)
     }
     w->live_bodies.clear();
     w->broadphase_dirty = true; // the next step re-optimizes an empty DBV
+    // Characters too (R-PHY-9: reset clears everything). They are
+    // query-only — no system registration to unwind, just drop them.
+    for (auto &rec : w->characters)
+        rec.reset();
 }
 
 void eng_jolt_body_params_init(eng_jolt_body_params *p)
@@ -921,4 +940,240 @@ void eng_jolt_body_destroy(uint64_t world, uint64_t body)
     if (it != w->live_bodies.end())
         w->live_bodies.erase(it);
     w->broadphase_dirty = true;
+}
+
+// --- Character controller (M4-T6; R-PHY-5) ---------------------------------
+
+// Resolve a character handle to its record; nullptr on anything stale
+// (slot nulled on destroy, handles never reused — the world-handle rule).
+World::CharacterRec *character_resolve(World *w, uint64_t character)
+{
+    if (w == nullptr || character == 0 || character > w->characters.size())
+        return nullptr;
+    return w->characters[character - 1].get();
+}
+
+// The character object behind a handle (nullptr when stale).
+JPH::CharacterVirtual *character_of(World *w, uint64_t character)
+{
+    World::CharacterRec *rec = character_resolve(w, character);
+    return rec != nullptr ? rec->character.get() : nullptr;
+}
+
+void eng_jolt_character_params_init(eng_jolt_character_params *p)
+{
+    if (p == nullptr)
+        return;
+    p->radius        = 0.4f;   // a 0.8 m-wide capsule
+    p->half_height   = 0.6f;   // 2.0 m tall in total
+    p->max_slope_deg = 40.0f;
+    p->step_up       = 0.4f;
+    p->stick_down    = 0.5f;
+    p->mass          = 70.0f;  // Jolt's CharacterVirtualSettings default
+    p->user_data     = 0;
+}
+
+uint64_t eng_jolt_character_create(uint64_t world, EngF32Slice position,
+                                   EngF32Slice rotation,
+                                   const eng_jolt_character_params *params)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || params == nullptr)
+        return 0;
+    if (!f32_slice_ok(position, 3) || !f32_slice_ok(rotation, 4))
+        return 0;
+    if (!quat_normalized(rotation))
+        return 0; // same normalization gate as body set_transform
+    if (params->radius <= 0.0f || params->mass <= 0.0f)
+        return 0;
+    if (params->half_height < 0.0f || params->step_up < 0.0f ||
+        params->stick_down < 0.0f)
+        return 0;
+    if (params->max_slope_deg < 0.0f || params->max_slope_deg > 89.0f)
+        return 0;
+
+    // The capsule's bottom at the character position (Jolt's samples'
+    // convention — spawn at ground level): wrap it in an up-translation
+    // of radius + half-height. The RotatedTranslatedShapeSettings refs
+    // the capsule; the CharacterVirtual refs the wrapper (its
+    // CharacterBase::mShape is a RefConst), so nobody dangles.
+    JPH::RotatedTranslatedShapeSettings wrapped(
+        JPH::Vec3(0.0f, params->radius + params->half_height, 0.0f),
+        JPH::Quat::sIdentity(),
+        new JPH::CapsuleShape(params->half_height, params->radius));
+    const auto result = wrapped.Create();
+    if (result.HasError())
+        return 0; // identity rotation + positive dims cannot fail; refuse anyway
+    const JPH::RefConst<JPH::Shape> shape = result.Get();
+
+    JPH::CharacterVirtualSettings settings;
+    settings.mShape = shape;
+    settings.mMass = params->mass;
+    settings.mMaxSlopeAngle = JPH::DegreesToRadians(params->max_slope_deg);
+
+    auto rec = std::make_unique<World::CharacterRec>();
+    rec->character = std::make_unique<JPH::CharacterVirtual>(
+        &settings,
+        JPH::RVec3(position.data[0], position.data[1], position.data[2]),
+        quat_of(rotation), params->user_data, w->physics.get());
+    rec->step_up = params->step_up;
+    rec->stick_down = params->stick_down;
+    w->characters.push_back(std::move(rec));
+    return (uint64_t)w->characters.size(); // slot + 1; 0 stays invalid
+}
+
+void eng_jolt_character_destroy(uint64_t world, uint64_t character)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || character == 0 || character > w->characters.size())
+        return;
+    w->characters[character - 1].reset(); // null the slot; never reused
+}
+
+int eng_jolt_character_is_valid(uint64_t world, uint64_t character)
+{
+    return character_resolve(world_resolve(world), character) != nullptr ? 1 : 0;
+}
+
+uint32_t eng_jolt_character_count(uint64_t world)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr)
+        return 0;
+    uint32_t n = 0;
+    for (const auto &rec : w->characters)
+        if (rec != nullptr)
+            ++n;
+    return n;
+}
+
+void eng_jolt_character_get_velocity(uint64_t world, uint64_t character,
+                                     EngF32SliceMut out)
+{
+    JPH::CharacterVirtual *c =
+        character_of(world_resolve(world), character);
+    float v[3] = { 0.0f, 0.0f, 0.0f };
+    if (c != nullptr) {
+        const JPH::Vec3 vel = c->GetLinearVelocity();
+        v[0] = vel.GetX(); v[1] = vel.GetY(); v[2] = vel.GetZ();
+    }
+    f32_fill(out, 3, v);
+}
+
+void eng_jolt_character_set_velocity(uint64_t world, uint64_t character,
+                                     EngF32Slice velocity)
+{
+    JPH::CharacterVirtual *c =
+        character_of(world_resolve(world), character);
+    if (c == nullptr || !f32_slice_ok(velocity, 3))
+        return;
+    c->SetLinearVelocity(vec3_of(velocity));
+}
+
+void eng_jolt_character_get_position(uint64_t world, uint64_t character,
+                                     EngF32SliceMut out)
+{
+    JPH::CharacterVirtual *c =
+        character_of(world_resolve(world), character);
+    float p[3] = { 0.0f, 0.0f, 0.0f };
+    if (c != nullptr) {
+        const JPH::RVec3 pos = c->GetPosition();
+        p[0] = (float)pos.GetX(); p[1] = (float)pos.GetY(); p[2] = (float)pos.GetZ();
+    }
+    f32_fill(out, 3, p);
+}
+
+void eng_jolt_character_set_position(uint64_t world, uint64_t character,
+                                     EngF32Slice position)
+{
+    JPH::CharacterVirtual *c =
+        character_of(world_resolve(world), character);
+    if (c == nullptr || !f32_slice_ok(position, 3))
+        return;
+    c->SetPosition(JPH::RVec3(position.data[0], position.data[1],
+                              position.data[2]));
+}
+
+void eng_jolt_character_get_rotation(uint64_t world, uint64_t character,
+                                     EngF32SliceMut out)
+{
+    JPH::CharacterVirtual *c =
+        character_of(world_resolve(world), character);
+    float r[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    if (c != nullptr) {
+        const JPH::Quat q = c->GetRotation();
+        r[0] = q.GetX(); r[1] = q.GetY(); r[2] = q.GetZ(); r[3] = q.GetW();
+    }
+    f32_fill(out, 4, r);
+}
+
+void eng_jolt_character_set_rotation(uint64_t world, uint64_t character,
+                                     EngF32Slice rotation)
+{
+    JPH::CharacterVirtual *c =
+        character_of(world_resolve(world), character);
+    if (c == nullptr || !f32_slice_ok(rotation, 4) || !quat_normalized(rotation))
+        return; // rotation edits are not error paths: silent refusal
+    c->SetRotation(quat_of(rotation));
+}
+
+uint64_t eng_jolt_character_get_user_data(uint64_t world, uint64_t character)
+{
+    JPH::CharacterVirtual *c =
+        character_of(world_resolve(world), character);
+    return c != nullptr ? c->GetUserData() : 0;
+}
+
+int eng_jolt_character_get_ground_state(uint64_t world, uint64_t character)
+{
+    JPH::CharacterVirtual *c =
+        character_of(world_resolve(world), character);
+    if (c == nullptr)
+        return ENG_JOLT_GROUND_IN_AIR;
+    return (int)c->GetGroundState();
+}
+
+void eng_jolt_character_get_ground_normal(uint64_t world, uint64_t character,
+                                          EngF32SliceMut out)
+{
+    JPH::CharacterVirtual *c =
+        character_of(world_resolve(world), character);
+    float n[3] = { 0.0f, 0.0f, 0.0f };
+    if (c != nullptr) {
+        const JPH::Vec3 gn = c->GetGroundNormal();
+        n[0] = gn.GetX(); n[1] = gn.GetY(); n[2] = gn.GetZ();
+    }
+    f32_fill(out, 3, n);
+}
+
+int eng_jolt_character_update(uint64_t world, uint64_t character,
+                              double dt, EngF32Slice gravity)
+{
+    World *w = world_resolve(world);
+    World::CharacterRec *rec = character_resolve(w, character);
+    if (rec == nullptr || !f32_slice_ok(gravity, 3))
+        return -1;
+    if (dt <= 0.0)
+        return 0;
+
+    // ExtendedUpdate: slide at the current velocity (slope limit enforced
+    // internally via CancelVelocityTowardsSteepSlopes), then WalkStairs
+    // over obstacles up to step_up, then StickToFloor down to stick_down.
+    // The zero-vector settings disable the respective phase (Jolt's
+    // documented "can be zero to turn off").
+    JPH::CharacterVirtual::ExtendedUpdateSettings settings;
+    settings.mStickToFloorStepDown = JPH::Vec3(0.0f, -rec->stick_down, 0.0f);
+    settings.mWalkStairsStepUp = JPH::Vec3(0.0f, rec->step_up, 0.0f);
+
+    // Allow-all queries (documented at the declaration): the character is
+    // the client-side mover, outside the simulation's layer scheme. The
+    // default-constructed filters collide with everything.
+    JPH::BroadPhaseLayerFilter bp_all;
+    JPH::ObjectLayerFilter    obj_all;
+    JPH::BodyFilter           body_all;
+    JPH::ShapeFilter          shape_all;
+    rec->character->ExtendedUpdate((float)dt, vec3_of(gravity), settings,
+                                   bp_all, obj_all, body_all, shape_all,
+                                   *w->temp_allocator);
+    return 0;
 }

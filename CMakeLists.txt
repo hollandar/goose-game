@@ -537,4 +537,14 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_jolt_world test/native/test_jolt_world.c)
   target_link_libraries(test_jolt_world PRIVATE engine_native)
   add_test(NAME jolt_world COMMAND test_jolt_world)
+
+  # Shim character gate (M4-T6): CharacterVirtual creation + params, the
+  # velocity/position/ground-state round trips, the behaviors the Goose
+  # layer builds on (slope limit, auto-step, no wall penetration), the
+  # reset lifecycle (R-PHY-9 clears characters too) and the slice-boundary
+  # refusals; the padding-free params layout is pinned with
+  # static_asserts. Pure CPU, runs everywhere.
+  add_executable(test_jolt_character test/native/test_jolt_character.c)
+  target_link_libraries(test_jolt_character PRIVATE engine_native)
+  add_test(NAME jolt_character COMMAND test_jolt_character)
 endif()

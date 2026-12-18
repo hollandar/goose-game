@@ -4,7 +4,11 @@
 // yaw/pitch with clamped pitch, sensitivity/invert-Y/FOV configuration, and
 // the capture-mode plumbing R-INP-5 needs (captured = cursor hidden+locked,
 // look deltas only flow while captured). Fly/no-clip is the default movement
-// mode; gravity/jump and the Jolt character body swap in at M4-T6 (R-CAM-3).
+// mode; M4-T6 added the physics mode (R-CAM-2/3): bind a Jolt character
+// (fp_bind_physics) and update() drives it — gravity/jump/fly toggles, the
+// camera riding the controller's feet plus the eye offset. With no character
+// bound the controller falls back to direct movement (the M1-T8 no-clip
+// path — runs without physics behave exactly as before).
 //
 // Conventions (pinned by test/unit/98_fp_camera against hand-computed values):
 // - Right-handed, y up (same as geometry/render): yaw 0 looks down -z,
@@ -29,6 +33,7 @@ import std;   // clamp
 import math;  // radians
 import vec;   // vec3, length
 import mat;   // look_at, perspective, ortho, mul
+import physics; // the character controller (M4-T6 physics mode; optional)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "camera" }
@@ -135,8 +140,9 @@ extern fn eng_window_get_cursor_mode(handle: u64) -> i32 = "eng_window_get_curso
 
 /// Controller tuning. `look_sensitivity` is radians per pixel of mouse
 /// motion; `pitch_limit_deg` is the look clamp (keep in (0, 90)); fly is
-/// the no-clip default — M4-T6 swaps the movement source to the Jolt
-/// character body (R-CAM-3 gravity/jump arrive with it).
+/// the no-clip default — with a bound character (M4-T6 physics mode)
+/// fly means gravity-off flight that still collides, and the
+/// gravity/jump/eye-offset knobs below apply (R-CAM-3).
 struct FpConfig {
     move_speed:       f64  = 4.0,    // m/s base (walk) speed
     sprint_mult:      f64  = 2.0,    // speed multiplier while sprinting
@@ -145,18 +151,26 @@ struct FpConfig {
     invert_y:         bool = false,  // true = mouse down looks up
     pitch_limit_deg:  f64  = 89.0,
     fly:              bool = true,   // no-clip movement (default per PLAN M1-T8)
+    gravity:          bool = true,   // R-CAM-3: gravity on (physics mode; fly
+                                     // takes precedence when both are set)
+    jump_speed:       f64  = 5.0,    // m/s jump velocity (physics mode)
+    eye_offset:       f64  = 0.0,    // camera height above the character's
+                                     // feet (physics mode; the character is
+                                     // the feet — set ~1.6 for a human eye)
 }
 
 /// One frame of controller input — plain data, the shape M5-T4's action
 /// layer will fill from the window event snapshot (R-INP-7: one snapshot
-/// per frame). Axes run -1..1; the capture toggle is an edge (the bind
-/// action fired this frame), mouse deltas are pixels since the last frame.
+/// per frame). Axes run -1..1; the capture toggle and the jump are edges
+/// (the bind actions fired this frame), mouse deltas are pixels since the
+/// last frame.
 struct FrameInput {
     forward:         f64  = 0.0,  // -1..1 (back..forward, S..W)
     right:           f64  = 0.0,  // -1..1 (left..right, A..D)
     up:              f64  = 0.0,  // -1..1 (fly: down..up, C..Space)
     sprint:          bool = false,
     crouch:          bool = false,
+    jump:            bool = false, // edge (physics mode: grounded jump)
     mouse_dx:        f64  = 0.0,
     mouse_dy:        f64  = 0.0,
     capture_pressed: bool = false,
@@ -164,11 +178,27 @@ struct FrameInput {
 
 /// Controller state: whether the cursor is captured (R-INP-5), the window
 /// whose cursor mode is mirrored (0 = headless — no shim side effects, the
-/// unit tests' mode), and the tuning.
+/// unit tests' mode), the tuning, and the M4-T6 physics binding (the
+/// world + character handles; character 0 = the direct-movement fallback).
 struct FpState {
     window:   u64      = 0,
     captured: bool     = false,
     cfg:      FpConfig = FpConfig { .. },
+    world:     u64     = 0,
+    character: u64     = 0,
+}
+
+/// Bind the controller to a physics character (M4-T6 physics mode): from
+/// the next update() on, movement drives the Jolt character (gravity/jump/
+/// fly per cfg) and the camera rides its feet plus cfg.eye_offset. Pass
+/// character 0 to fall back to direct movement (the M1-T8 no-clip path).
+/// The binding is not validated here — update() checks character_valid
+/// per frame and falls back when the character died (e.g. world_reset).
+/// Example:
+///     camera::fp_bind_physics(st, world, physics::character_create(...));
+fn fp_bind_physics(st: FpState&, world: u64, character: u64) {
+    st.world = world;
+    st.character = character;
 }
 
 /// Controller state for `window`, starting `captured` and applying it to
@@ -214,9 +244,16 @@ fn cursor_mode(handle: u64) -> i32 {
 ///    even when dt is 0.
 /// 3. Movement (dt-scaled, skipped for dt <= 0): yaw-relative WASD
 ///    (R-CAM-2) with sprint/crouch multipliers; the wish direction is
-///    length-clamped so diagonals are not faster; fly mode adds the up
-///    axis along world y. Non-fly ignores `up` for now — gravity/jump
-///    land with the physics body at M4-T6.
+///    length-clamped so diagonals are not faster.
+///    - **Physics mode** (a live bound character, M4-T6): the wish becomes
+///      the character's target velocity (fly adds the up axis) and
+///      physics::character_move steps it — gravity/jump per cfg (R-CAM-3);
+///      then the camera rides the character's feet + cfg.eye_offset (this
+///      runs even at dt 0, so a paused view still tracks). Fly here is
+///      gravity-off flight that still collides; true no-clip is the
+///      fallback path.
+///    - **Fallback** (no character): direct position integration — the
+///      M1-T8 no-clip movement, unchanged (fly adds the up axis).
 /// Movement is not gated on capture (the action layer's contexts decide
 /// what reaches FrameInput; R-INP-4).
 /// Example:
@@ -236,7 +273,35 @@ fn update(cam: Camera&, st: FpState&, inp: FrameInput, dt: f64) {
         cam.pitch = clamp(cam.pitch + ydir * inp.mouse_dy * s, -lim, lim);
     }
 
-    // 3. Movement: yaw-relative, dt-scaled.
+    // 3a. Physics mode: drive the character, ride its feet (M4-T6).
+    if st.character != 0 && physics::character_valid(st.world, st.character) {
+        if dt > 0.0 {
+            var speed = st.cfg.move_speed;
+            if inp.sprint { speed = speed * st.cfg.sprint_mult; }
+            if inp.crouch { speed = speed * st.cfg.crouch_mult; }
+            var wish = right(cam) * inp.right + forward_flat(cam) * inp.forward;
+            let l = length(wish);
+            if l > 1.0 { wish = wish / l; } // clamp the diagonal, not per-axis
+            wish = wish * speed;
+            if st.cfg.fly {
+                wish = wish + vec3<f64> { 0.0, inp.up * speed, 0.0 };
+            }
+            let mp = physics::MoveParams {
+                gravity_on: st.cfg.gravity,
+                jump:       inp.jump,
+                jump_speed: st.cfg.jump_speed,
+                fly:        st.cfg.fly,
+            };
+            physics::character_move(st.world, st.character, dt, wish, mp);
+        }
+        // The camera rides the character even on dt-0 frames (the view
+        // tracks while paused); feet + the configured eye offset.
+        let feet = physics::character_get_position(st.world, st.character);
+        cam.pos = feet + vec3<f64> { 0.0, st.cfg.eye_offset, 0.0 };
+        return;
+    }
+
+    // 3b. Fallback: direct movement (the M1-T8 no-clip path).
     if dt > 0.0 {
         var speed = st.cfg.move_speed;
         if inp.sprint { speed = speed * st.cfg.sprint_mult; }

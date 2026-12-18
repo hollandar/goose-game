@@ -17,6 +17,11 @@
 // poses (lerp/slerp between the last two physics states) into the
 // Transforms — smooth at any frame rate, physics decoupled from render.
 //
+// M4-T6 landed the character controller (R-PHY-5): Jolt's CharacterVirtual
+// — a query-driven kinematic capsule (slope limit, auto-step,
+// stick-to-floor) with the caller-owned velocity policy
+// (character_move). The FP camera binds one (camera::fp_bind_physics).
+//
 // The split of responsibilities (DESIGN §13):
 //   - scene owns the RigidBody component (the description + the handle
 //     field) and the Transform (the pose). Scene never calls physics.
@@ -145,6 +150,54 @@ extern fn eng_jolt_body_get_restitution(world: u64, body: u64, out: f32&) -> i32
     = "eng_jolt_body_get_restitution";
 extern fn eng_jolt_body_remove(world: u64, body: u64) = "eng_jolt_body_remove";
 extern fn eng_jolt_body_destroy(world: u64, body: u64) = "eng_jolt_body_destroy";
+
+// Mirrors C's eng_jolt_character_params field-for-field, padding-free
+// (six f32s, then the u64 bridge at offset 24; total 32) — the layout
+// contract test_jolt_character.c pins with static_asserts. All scalars:
+// no arrays, so the f32[..k] metadata trap (above) cannot bite here.
+// The defaults match eng_jolt_character_params_init's.
+struct JoltCharacterParamsRaw {
+    radius:        f32 = 0.4,
+    half_height:   f32 = 0.6,
+    max_slope_deg: f32 = 40.0,
+    step_up:       f32 = 0.4,
+    stick_down:    f32 = 0.5,
+    mass:          f32 = 70.0,
+    user_data:     u64 = 0,
+}
+
+extern fn eng_jolt_character_create(world: u64, position: const f32[:],
+                                    rotation: const f32[:],
+                                    params: const JoltCharacterParamsRaw&) -> u64
+    = "eng_jolt_character_create";
+extern fn eng_jolt_character_destroy(world: u64, character: u64)
+    = "eng_jolt_character_destroy";
+extern fn eng_jolt_character_is_valid(world: u64, character: u64) -> i32
+    = "eng_jolt_character_is_valid";
+extern fn eng_jolt_character_count(world: u64) -> u32
+    = "eng_jolt_character_count";
+extern fn eng_jolt_character_get_velocity(world: u64, character: u64,
+                                          out: f32[:])
+    = "eng_jolt_character_get_velocity";
+extern fn eng_jolt_character_set_velocity(world: u64, character: u64,
+                                          velocity: const f32[:])
+    = "eng_jolt_character_set_velocity";
+extern fn eng_jolt_character_get_position(world: u64, character: u64,
+                                          out: f32[:])
+    = "eng_jolt_character_get_position";
+extern fn eng_jolt_character_set_position(world: u64, character: u64,
+                                          position: const f32[:])
+    = "eng_jolt_character_set_position";
+extern fn eng_jolt_character_get_user_data(world: u64, character: u64) -> u64
+    = "eng_jolt_character_get_user_data";
+extern fn eng_jolt_character_get_ground_state(world: u64, character: u64) -> i32
+    = "eng_jolt_character_get_ground_state";
+extern fn eng_jolt_character_get_ground_normal(world: u64, character: u64,
+                                               out: f32[:])
+    = "eng_jolt_character_get_ground_normal";
+extern fn eng_jolt_character_update(world: u64, character: u64, dt: f64,
+                                    gravity: const f32[:]) -> i32
+    = "eng_jolt_character_update";
 
 // === The registry ================================================================
 //
@@ -354,8 +407,10 @@ fn world_body_count(world: u64) -> u32 {
 /// Destroy every body in the world (R-PHY-9 — the editor "stop playing"
 /// / level-restart reset) and unregister it: the registry loses the
 /// world's entries and the affected components' body fields go back to 0
-/// (descriptions survive; body_add re-creates). The world itself
-/// survives (gravity, filters, pools). No-op on an invalid handle.
+/// (descriptions survive; body_add re-creates). Characters die with the
+/// reset too (the shim drops them; their handles go stale — safe no-ops).
+/// The world itself survives (gravity, filters, pools). No-op on an
+/// invalid handle.
 /// Example:
 ///     physics::world_reset(world);
 fn world_reset(world: u64) {
@@ -681,4 +736,241 @@ fn tick(world: u64, steps: i32, alpha: f64) {
         }
         i += 1;
     }
+}
+
+// === Character controller (M4-T6, R-PHY-5) =====================================
+//
+// Jolt's CharacterVirtual: a query-driven kinematic capsule — no rigid
+// body, not part of the body simulation. It slides through the world
+// with shape casts (slope limit enforced internally), walks stairs up
+// to step_up and sticks to floors down to stick_down. The position is
+// the FEET: the capsule's bottom sits at it, so a game spawns the
+// character at ground level and the camera adds the eye offset.
+//
+// The velocity policy is the CALLER's (Jolt's documented pattern —
+// character_move below implements it): gravity integrates while
+// airborne, grounded frames jump or push gently into the ground. The
+// world's own gravity (world_set_gravity) drives dynamic bodies only;
+// the character's gravity lives in the move params.
+//
+// Characters are not registered (no entity binding in v0): handles are
+// opaque and stale-safe, world_reset drops them all (R-PHY-9), and the
+// FP camera (camera::fp_bind_physics) is the intended consumer.
+
+/// Ground states (mirror the shim's ENG_JOLT_GROUND_* values).
+const GROUND_ON_GROUND:     i32 = 0; // supported by walkable ground
+const GROUND_ON_STEEP:      i32 = 1; // on a slope too steep to walk
+const GROUND_NOT_SUPPORTED: i32 = 2; // touching something, not supported
+const GROUND_IN_AIR:        i32 = 3; // touching nothing
+
+/// Character creation params: the capsule (radius + cylinder
+/// half-height; total height 2*(radius + half_height)), the movement
+/// limits (slope degrees, auto-step meters, stick-to-floor meters) and
+/// the mass the ground-reaction impulse uses. character_create refuses
+/// out-of-range values (the shim's rules: radius/mass > 0, the rest
+/// >= 0, slope 0..89) and returns 0. Example:
+///     let ch = physics::character_create(world, feet,
+///                 quat<f64> { 0, 0, 0, 1 },
+///                 physics::CharacterParams { .. });
+struct CharacterParams {
+    radius:        f64 = 0.4,   // m (> 0)
+    half_height:   f64 = 0.6,   // m (>= 0; 0 = sphere-ish)
+    max_slope_deg: f64 = 40.0,  // deg (0..89)
+    step_up:       f64 = 0.4,   // m (>= 0; 0 disables auto-step)
+    stick_down:    f64 = 0.5,   // m (>= 0; 0 disables stick-to-floor)
+    mass:          f64 = 70.0,  // kg (> 0)
+    user_data:     u64 = 0,     // the entity-id bridge (as bodies')
+}
+
+/// Create a character in `world`: a capsule with its bottom at `pos`
+/// (the FEET), rotated by `rot` (usually identity or yaw-only). Returns
+/// the character handle, or 0 on refusal (bad world/params — logged).
+/// Example:
+///     let ch = physics::character_create(world,
+///                 vec3<f64> { 0.0, 0.0, 0.0 }, quat<f64> { 0, 0, 0, 1 },
+///                 physics::CharacterParams { .. });
+fn character_create(world: u64, pos: vec3<f64>, rot: quat<f64>,
+                    p: CharacterParams) -> u64 {
+    if world == 0 {
+        engine::log("physics: character_create on world 0", engine::LOG_ERROR, "physics");
+        return 0;
+    }
+    var raw = JoltCharacterParamsRaw {
+        radius:        p.radius        as f32,
+        half_height:   p.half_height   as f32,
+        max_slope_deg: p.max_slope_deg as f32,
+        step_up:       p.step_up       as f32,
+        stick_down:    p.stick_down    as f32,
+        mass:          p.mass          as f32,
+        user_data:     p.user_data,
+    };
+    var pp: f32[3] = [pos.x as f32, pos.y as f32, pos.z as f32];
+    var rr: f32[4] = [rot.x as f32, rot.y as f32, rot.z as f32, rot.w as f32];
+    let h = eng_jolt_character_create(world, pp, rr, raw);
+    if h == 0 {
+        engine::log("physics: character_create refused (bad world or params)",
+                    engine::LOG_ERROR, "physics");
+    }
+    return h;
+}
+
+/// Destroy a character; its handle goes stale (safe no-ops everywhere).
+/// No-op on an invalid handle. Example:
+///     physics::character_destroy(world, ch);
+fn character_destroy(world: u64, character: u64) {
+    eng_jolt_character_destroy(world, character);
+}
+
+/// True when `character` is a live handle of `world`. False after
+/// destroy or world_reset. Example:
+///     if physics::character_valid(world, ch) { ... }
+fn character_valid(world: u64, character: u64) -> bool {
+    return eng_jolt_character_is_valid(world, character) == 1;
+}
+
+/// Live character count of `world` (world_reset drops them all).
+/// Example:
+///     assert(physics::character_count(world) == 1);
+fn character_count(world: u64) -> u32 {
+    return eng_jolt_character_count(world);
+}
+
+/// The character's position (the FEET). Zeros on an invalid handle.
+/// Example:
+///     let feet = physics::character_get_position(world, ch);
+fn character_get_position(world: u64, character: u64) -> vec3<f64> {
+    var p: f32[3] = [0.0, 0.0, 0.0];
+    eng_jolt_character_get_position(world, character, p);
+    return vec3<f64> { p[0], p[1], p[2] };
+}
+
+/// Teleport: move to `pos` (the FEET) and zero the velocity (the
+/// character_teleport counterpart of body_teleport — a teleport must
+/// not carry momentum). The ground state is refreshed too (Jolt's
+/// SetPosition leaves the previous update's state): a zero-velocity
+/// update recomputes it from fresh contacts, so a teleport into
+/// mid-air reads InAir — not a stale OnGround that would allow a
+/// mid-air jump — and stick-to-floor settles the character onto any
+/// surface it was placed near. The refresh dt (1 ms) must stay above
+/// Jolt's mMinTimeRemaining (0.1 ms) or MoveShape early-outs and the
+/// stale contacts survive; velocity is zero, so it moves nothing, and
+/// the standard gravity only feeds the (static-body no-op) ground
+/// impulse over the window. No-op on an invalid handle. Example:
+///     physics::character_teleport(world, ch, vec3<f64> { 0.0, 5.0, 0.0 });
+fn character_teleport(world: u64, character: u64, pos: vec3<f64>) {
+    if !character_valid(world, character) { return; }
+    var pp: f32[3] = [pos.x as f32, pos.y as f32, pos.z as f32];
+    eng_jolt_character_set_position(world, character, pp);
+    var zero: f32[3] = [0.0, 0.0, 0.0];
+    eng_jolt_character_set_velocity(world, character, zero);
+    var g: f32[3] = [0.0, -9.81, 0.0];
+    eng_jolt_character_update(world, character, 1.0e-3, g);
+}
+
+/// The character's linear velocity (m/s). Zeros on an invalid handle.
+/// Example:
+///     let v = physics::character_get_velocity(world, ch);
+fn character_get_velocity(world: u64, character: u64) -> vec3<f64> {
+    var v: f32[3] = [0.0, 0.0, 0.0];
+    eng_jolt_character_get_velocity(world, character, v);
+    return vec3<f64> { v[0], v[1], v[2] };
+}
+
+/// Set the character's linear velocity (m/s) — the policy input
+/// character_update consumes. No-op on an invalid handle. Example:
+///     physics::character_set_velocity(world, ch, vec3<f64> { 3.0, 0.0, 0.0 });
+fn character_set_velocity(world: u64, character: u64, v: vec3<f64>) {
+    var vv: f32[3] = [v.x as f32, v.y as f32, v.z as f32];
+    eng_jolt_character_set_velocity(world, character, vv);
+}
+
+/// The ground state (a GROUND_* constant) of the character's last
+/// update. GROUND_IN_AIR on an invalid handle. Example:
+///     if physics::character_get_ground_state(world, ch) == physics::GROUND_ON_GROUND { ... }
+fn character_get_ground_state(world: u64, character: u64) -> i32 {
+    return eng_jolt_character_get_ground_state(world, character);
+}
+
+/// The ground normal under the character (zeroes without contact).
+/// Example:
+///     let n = physics::character_get_ground_normal(world, ch);
+fn character_get_ground_normal(world: u64, character: u64) -> vec3<f64> {
+    var n: f32[3] = [0.0, 0.0, 0.0];
+    eng_jolt_character_get_ground_normal(world, character, n);
+    return vec3<f64> { n[0], n[1], n[2] };
+}
+
+/// One movement update: slide at the current velocity (the slope limit
+/// is enforced inside Jolt), walk stairs up to step_up, stick to floors
+/// down to stick_down. `gravity` is used for the ground-reaction impulse
+/// and steep-slope sliding only — the caller owns the velocity
+/// integration (character_move implements the standard policy). dt <= 0
+/// is a no-op. Returns 0, or -1 on an invalid handle. Example:
+///     physics::character_update(world, ch, 1.0 / 60.0,
+///                              vec3<f64> { 0.0, -9.81, 0.0 });
+fn character_update(world: u64, character: u64, dt: f64,
+                    gravity: vec3<f64>) -> i32 {
+    var g: f32[3] = [gravity.x as f32, gravity.y as f32, gravity.z as f32];
+    return eng_jolt_character_update(world, character, dt, g);
+}
+
+/// The per-step movement policy knobs (character_move). `gravity` is
+/// the character's own gravity (m/s^2 — the world's gravity drives
+/// dynamic bodies; the character's lives here); `gravity_on`/`fly` are
+/// the R-CAM-3 toggles; `jump` is the input edge (grounded only).
+/// Example:
+///     let mp = physics::MoveParams { gravity_on: true, jump: pressed, .. };
+struct MoveParams {
+    gravity:    vec3<f64> = vec3<f64> { 0.0, -9.81, 0.0 },
+    gravity_on: bool      = true,
+    jump:       bool      = false,
+    jump_speed: f64       = 5.0,  // m/s
+    fly:        bool      = false, // no gravity; wish is full 3-axis velocity
+}
+
+/// The frame's movement step: Jolt's documented velocity pattern —
+/// supported frames (OnGround *or* OnSteepGround, Jolt's IsSupported)
+/// jump from walkable ground (jump edge) or push gently into the ground
+/// (gravity * dt, no accumulation — keeping stick-to-floor contact and
+/// keeping steep slopes from racking up downward speed); unsupported
+/// frames integrate gravity ballistically; fly mode takes the wish as
+/// the full velocity (no gravity). `wish` is the target horizontal
+/// velocity (m/s — the camera's yaw-relative WASD * speed; fly uses its
+/// y too). On steep slopes the horizontal-toward-slope cancellation is
+/// Jolt's (CancelVelocityTowardsSteepSlopes inside character_update);
+/// deliberate slide-down-steep is v1.
+///
+/// This is the function the FP camera calls per frame (camera::update
+/// with a bound character) and the one the character tests drive.
+/// Returns character_update's code (0 / -1 invalid). Example:
+///     physics::character_move(world, ch, dt, wish, physics::MoveParams { .. });
+fn character_move(world: u64, character: u64, dt: f64, wish: vec3<f64>,
+                  mp: MoveParams) -> i32 {
+    if !character_valid(world, character) { return -1; }
+    if dt <= 0.0 { return 0; }
+    var vel = character_get_velocity(world, character);
+    if mp.fly {
+        vel = wish; // full 3-axis control, no gravity
+    } else {
+        vel.x = wish.x;
+        vel.z = wish.z;
+        let st = character_get_ground_state(world, character);
+        if st == GROUND_ON_GROUND || st == GROUND_ON_STEEP {
+            // Supported: the push keeps ground contact (a steep slope's
+            // accumulated fall speed would slam the capsule into it);
+            // the jump edge only fires from walkable ground (Jolt's
+            // CharacterTest pattern).
+            if st == GROUND_ON_GROUND && mp.jump {
+                vel.y = mp.jump_speed;
+            } else if mp.gravity_on {
+                vel.y = mp.gravity.y * dt;
+            } else {
+                vel.y = 0.0;
+            }
+        } else if mp.gravity_on {
+            vel.y = vel.y + mp.gravity.y * dt; // airborne: ballistic
+        }
+    }
+    character_set_velocity(world, character, vel);
+    return character_update(world, character, dt, mp.gravity);
 }

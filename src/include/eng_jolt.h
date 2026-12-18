@@ -13,9 +13,8 @@
 // eng_jolt_body_params is reordered padding-free so a Goose struct mirror
 // is layout-identical, and world management grows set_transform /
 // is_valid / body_count / world_reset (R-PHY-7/9).
-// The rest of the surface (character controller, casts, constraints,
-// contact notifications) lands per PLAN.md M4-T5..T9; ADR-06 tracks the
-// full plan.
+// The rest of the surface (casts, constraints, contact notifications)
+// lands per PLAN.md M4-T7..T9; ADR-06 tracks the full plan.
 //
 // Handles: 0 is invalid everywhere. System handles come from eng_jolt_init;
 // world handles from eng_jolt_world_create[_ex]; body handles from the
@@ -411,6 +410,147 @@ void eng_jolt_body_remove(uint64_t world, uint64_t body);
 // handles. (Jolt requires remove before destroy — HelloWorld's teardown
 // order, kept as two calls.)
 void eng_jolt_body_destroy(uint64_t world, uint64_t body);
+
+// --- Character controller (M4-T6; R-PHY-5) ---------------------------------
+//
+// Jolt's CharacterVirtual: a query-driven kinematic capsule (no rigid
+// body — it is not part of the body simulation, it slides through the
+// world with shape casts, walks stairs and sticks to floors). The
+// application owns the velocity policy; eng_jolt_character_update runs
+// Jolt's ExtendedUpdate (move + slide + WalkStairs + StickToFloor) and
+// enforces the slope limit internally. Character handles are per-world
+// slot handles (slot + 1, 0 = invalid; never reused — a stale handle
+// resolves to nothing, the same rule as world handles).
+//
+// The character's position is its FEET: the capsule is wrapped so its
+// bottom sits at the position (Jolt's samples' convention — a game
+// spawns the character at ground level, and the camera module adds the
+// eye offset on top).
+
+// Ground states (mirrors JPH::CharacterBase::EGroundState; the numeric
+// values are the enum's).
+#define ENG_JOLT_GROUND_ON_GROUND      0 // supported by walkable ground
+#define ENG_JOLT_GROUND_ON_STEEP       1 // on a slope too steep to walk (sliding)
+#define ENG_JOLT_GROUND_NOT_SUPPORTED  2 // touching something, not supported (falling)
+#define ENG_JOLT_GROUND_IN_AIR         3 // touching nothing
+
+// Character creation params. Reordered padding-free like
+// eng_jolt_body_params so a Goose struct mirror is layout-identical
+// (pinned by test_jolt_character's static_asserts). Every field is a
+// plain value — no sentinels: the defaults below are what
+// eng_jolt_character_params_init writes, and create REFUSES anything
+// out of range (no silent clamping).
+typedef struct eng_jolt_character_params {
+    float     radius;        // offset 0:  capsule radius (m, > 0 required)
+    float     half_height;   // 4:         capsule cylinder half-height (m, >= 0; 0 = sphere)
+    float     max_slope_deg; // 8:         slope limit (deg, 0..89; contacts steeper than
+                             //            this do not support the character)
+    float     step_up;       // 12:        auto-step max height (m, >= 0; 0 disables
+                             //            WalkStairs — ledges block instead)
+    float     stick_down;    // 16:        stick-to-floor probe distance (m, >= 0; 0
+                             //            disables — the character leaves the ground
+                             //            at crests instead of following it)
+    float     mass;          // 20:        mass (kg, > 0): the ground-reaction impulse
+                             //            the character applies to what it stands on
+    uint64_t  user_data;     // 24:        the entity-id bridge (as body params)
+} eng_jolt_character_params; // size 32, no padding anywhere
+
+// Fill `p` with the sane defaults: radius 0.4, half-height 0.6 (a 2 m
+// capsule), 40-degree slope limit, 0.4 m auto-step, 0.5 m stick-down,
+// 70 kg (Jolt's CharacterVirtualSettings defaults, degrees for the
+// slope), user data 0.
+//
+//   eng_jolt_character_params p;
+//   eng_jolt_character_params_init(&p);
+//   p.user_data = entity_id;
+void eng_jolt_character_params_init(eng_jolt_character_params *p);
+
+// Create a character in `world`: a capsule (radius, half_height) with
+// its bottom at `position` (3-float slice), rotated by `rotation`
+// (4-float slice, { x, y, z, w }, normalized within 1e-3 like bodies —
+// usually identity or yaw-only). Returns a character handle, or 0 on
+// any refusal (bad world/pointer/short slice, out-of-range params —
+// radius/mass <= 0, half-height/step/stick < 0, slope outside 0..89).
+//
+//   eng_jolt_character_params p;
+//   eng_jolt_character_params_init(&p);
+//   uint64_t player = eng_jolt_character_create(world,
+//       (EngF32Slice){ pos, 3 }, (EngF32Slice){ ident, 4 }, &p);
+uint64_t eng_jolt_character_create(uint64_t world, EngF32Slice position,
+                                   EngF32Slice rotation,
+                                   const eng_jolt_character_params *params);
+
+// Destroy a character; its handle is no longer valid. No-op on invalid
+// handles. (CharacterVirtual is query-only — no remove-before-destroy
+// dance like bodies.)
+void eng_jolt_character_destroy(uint64_t world, uint64_t character);
+
+// 1 when `character` is a live handle of `world`, 0 otherwise.
+int eng_jolt_character_is_valid(uint64_t world, uint64_t character);
+
+// Live character count of `world` (world_reset drops them all —
+// R-PHY-9's "reset clears everything").
+uint32_t eng_jolt_character_count(uint64_t world);
+
+// Write the character's linear velocity (m/s; 3 floats) into `out`.
+// Invalid handles leave the slice zeroed.
+void eng_jolt_character_get_velocity(uint64_t world, uint64_t character,
+                                     EngF32SliceMut out);
+
+// Write the character's velocity (3 floats). No-op on invalid handles.
+void eng_jolt_character_set_velocity(uint64_t world, uint64_t character,
+                                     EngF32Slice velocity);
+
+// Write the character's position (feet; 3 floats) into `out`. Invalid
+// handles leave the slice zeroed.
+void eng_jolt_character_get_position(uint64_t world, uint64_t character,
+                                     EngF32SliceMut out);
+
+// Teleport: set the position (3 floats), keep the velocity (zero it at
+// the caller for teleport semantics — physics::character_teleport does).
+// No-op on invalid handles.
+void eng_jolt_character_set_position(uint64_t world, uint64_t character,
+                                     EngF32Slice position);
+
+// Write the character's rotation into `out` (4 floats, { x, y, z, w }).
+// Invalid handles leave the slice zeroed.
+void eng_jolt_character_get_rotation(uint64_t world, uint64_t character,
+                                     EngF32SliceMut out);
+
+// Set the character's rotation (4 floats, normalized within 1e-3 like
+// bodies — refusals are silent no-ops here: rotation edits are not
+// error paths). No-op on invalid handles.
+void eng_jolt_character_set_rotation(uint64_t world, uint64_t character,
+                                     EngF32Slice rotation);
+
+// Read the character's user data (the entity-id bridge). 0 on invalid
+// handles.
+uint64_t eng_jolt_character_get_user_data(uint64_t world, uint64_t character);
+
+// The ground state (an ENG_JOLT_GROUND_* value) of the character's last
+// update. Invalid handles read ENG_JOLT_GROUND_IN_AIR.
+int eng_jolt_character_get_ground_state(uint64_t world, uint64_t character);
+
+// Write the ground normal under the character (3 floats; zero when there
+// is no ground contact) into `out`. Invalid handles leave it zeroed.
+void eng_jolt_character_get_ground_normal(uint64_t world, uint64_t character,
+                                          EngF32SliceMut out);
+
+// One movement update: Jolt's ExtendedUpdate — slide through the world
+// at the current velocity (CancelVelocityTowardsSteepSlopes enforces
+// the slope limit), WalkStairs over obstacles up to step_up, StickToFloor
+// down to stick_down. `gravity` (3 floats) is used for the ground-
+// reaction impulse and steep-slope sliding only: the CALLER owns the
+// velocity integration (Jolt's documented pattern — physics::
+// character_move implements it: gravity while airborne, jump-or-push
+// while grounded). dt <= 0 is a no-op returning 0. Returns 0, or -1 on
+// an invalid handle.
+//
+// Collision filtering: the character collides with EVERY body in the
+// world (allow-all queries) — it is the client-side mover, outside the
+// simulation's layer-filter scheme (R-PHY-8 governs body-vs-body).
+int eng_jolt_character_update(uint64_t world, uint64_t character,
+                              double dt, EngF32Slice gravity);
 
 #ifdef __cplusplus
 }
