@@ -206,15 +206,26 @@ int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
 //   mode 2 (ENG_DRAW_BOUNDS):  the mesh's axis-aligned bounding box as
 //       12 line segments (the 8 AABB corners mesh_create appends to the
 //       vertex buffer + the box edge index buffer). Same twin.
+//   mode 3 (ENG_DRAW_LINES):   the mesh's OWN index buffer drawn
+//       verbatim as LINE_LIST pairs — the raw debug_lines primitive
+//       (M4-T9): the caller uploads line-segment geometry (each segment
+//       = one index pair) and draws it with the mesh's world transform.
+//       Unlike mode 1 this derives no edges from triangles: an odd
+//       trailing index is simply not drawn (the twin rasterizes pairs).
+//       The mesh's triangle interpretation (mode 0) is meaningless for
+//       such a mesh — only the line modes apply. Same twin, same
+//       vertex state.
 // The material/frame/light blocks, texture lists and world push apply
-// exactly as in draw_mesh (a bounds draw usually passes an emissive
-// material so the box reads as a flat debug color). Counted by
-// eng_render_stats_get like every other draw. ENG_OK /
+// exactly as in draw_mesh (a bounds/line draw usually passes an
+// emissive material so the overlay reads as a flat debug color).
+// Counted by eng_render_stats_get like every other draw (the line
+// modes contribute draw calls + vertices, no triangles). ENG_OK /
 // ENG_ERR_BAD_ARG (bad handles/sizes, bad mode, outside the frame
 // window, ...).
 #define ENG_DRAW_SOLID     0
 #define ENG_DRAW_WIREFRAME 1
 #define ENG_DRAW_BOUNDS    2
+#define ENG_DRAW_LINES     3
 int32_t eng_render_draw_mesh_ex(uint64_t swapchain, uint64_t pipeline,
                                 uint64_t mesh, int32_t mode,
                                 EngF32Slice material, EngF32Slice frame,

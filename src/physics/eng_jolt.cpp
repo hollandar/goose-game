@@ -53,6 +53,7 @@ static_assert(JPH_VERSION_MAJOR == ENG_JOLT_REQUIRED_MAJOR,
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayerInterfaceTable.h>
 #include <Jolt/Physics/Collision/BroadPhase/ObjectVsBroadPhaseLayerFilterTable.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Constraints/PointConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
@@ -68,7 +69,9 @@ static_assert(JPH_VERSION_MAJOR == ENG_JOLT_REQUIRED_MAJOR,
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -187,6 +190,47 @@ bool filter_config_valid(const eng_jolt_filter_config *cfg,
     return true;
 }
 
+struct World;
+
+// M4-T9 contact capture: the shim's per-world ContactListener. Jolt
+// fires OnContactAdded / OnContactPersisted for every ACTIVE manifold
+// during PhysicsSystem::Update — from multiple job threads at once
+// (serialized per body pair, concurrent across pairs; Jolt's documented
+// contract), so the capture list is mutex-guarded. world_step clears the
+// list before each Update and the callbacks refill it: after the step it
+// holds exactly the step's active manifolds ("what collided in the last
+// step"). OnContactRemoved is deliberately NOT overridden — the rebuild
+// makes removal bookkeeping unnecessary (a manifold missing from the
+// next step's callbacks is gone), and contacts of fully-slept pairs
+// stop being reported (Jolt stops callbacking inactive pairs).
+// capture() is defined below World (it needs the full type).
+struct ShimContactListener : public JPH::ContactListener {
+    World *world; // the owning world (outlives the listener — ~World detaches)
+
+    explicit ShimContactListener(World *inWorld) : world(inWorld) {}
+
+    // The settings parameter is Jolt's out-param for contact overrides;
+    // the capture listener accepts every contact as-is (unnamed: it is
+    // deliberately untouched).
+    void OnContactAdded(const JPH::Body &inBody1, const JPH::Body &inBody2,
+                        const JPH::ContactManifold &inManifold,
+                        JPH::ContactSettings &) override
+    {
+        capture(inBody1, inBody2, inManifold);
+    }
+
+    void OnContactPersisted(const JPH::Body &inBody1, const JPH::Body &inBody2,
+                            const JPH::ContactManifold &inManifold,
+                            JPH::ContactSettings &) override
+    {
+        capture(inBody1, inBody2, inManifold);
+    }
+
+private:
+    void capture(const JPH::Body &inBody1, const JPH::Body &inBody2,
+                 const JPH::ContactManifold &inManifold);
+};
+
 // One physics world = one PhysicsSystem + its filters + per-step scratch
 // allocator. Declaration order matters at destruction: temp_allocator and
 // physics go away before layers (PhysicsSystem::Init stored references).
@@ -229,6 +273,38 @@ struct World {
         bool     hinge = false;      // the angle readout + lambda downcast
     };
     std::vector<std::unique_ptr<ConstraintRec>> constraints;
+
+    // M4-T9 contact capture (R-EDIT-9's overlay readout): the last
+    // step's active manifolds, rebuilt every step (world_step clears
+    // before Update; the ShimContactListener refills from Jolt's
+    // callbacks — which come from job threads, hence the mutex).
+    // Declared last so it (and the listener) die before the
+    // PhysicsSystem; ~World detaches the listener regardless.
+    struct ContactRec {
+        uint64_t body1 = 0;          // shim handles (BodyID + 1)
+        uint64_t body2 = 0;
+        uint64_t user_data1 = 0;     // the entity-id bridge
+        uint64_t user_data2 = 0;
+        float    normal[3] = { 0.0f, 0.0f, 0.0f }; // world space (1 -> 2)
+        float    penetration_depth = 0.0f;
+        float    points[ENG_JOLT_CONTACT_MAX_POINTS][3] = {}; // world, on body1
+        uint32_t num_points = 0;
+    };
+    std::mutex              contact_mutex;
+    std::vector<ContactRec> contacts;
+    std::unique_ptr<ShimContactListener> listener;
+
+    ~World()
+    {
+        // Detach the contact listener BEFORE the PhysicsSystem dies:
+        // Jolt stores a raw pointer. Callbacks only fire during Update
+        // (which never runs on a dying world), but a dangling listener
+        // pointer inside a destroyed system is one stray Update away
+        // from UB — the detach is free insurance for both teardown
+        // paths (world_destroy and shutdown's worlds.clear()).
+        if (physics != nullptr)
+            physics->SetContactListener(nullptr);
+    }
 };
 
 // Unlink the constraint in slot i and null the slot (handles are never
@@ -243,6 +319,45 @@ void constraint_remove_at(World *w, size_t i)
     // Release's Jolt's reference, which deletes the constraint at zero.
     w->physics->RemoveConstraint(slot->constraint);
     slot.reset(); // free the bookkeeping record only (no constraint delete)
+}
+
+// ShimContactListener::capture — one active manifold of the step in
+// flight. Runs on a Jolt job thread (several at once, serialized per
+// body pair): the mutex guards the capture list; the body reads are
+// Jolt's documented callback-legal ones (GetID/GetUserData, no locking
+// interface). The world-space points are the manifold's base offset +
+// the body1-relative points (Jolt's GetWorldSpaceContactPointOn1),
+// capped at ENG_JOLT_CONTACT_MAX_POINTS — the overlay's readout, and
+// real manifolds carry <= 4 points.
+void ShimContactListener::capture(const JPH::Body &inBody1,
+                                  const JPH::Body &inBody2,
+                                  const JPH::ContactManifold &inManifold)
+{
+    std::lock_guard<std::mutex> lock(world->contact_mutex);
+    World::ContactRec r;
+    // Shim body handle = the packed BodyID + 1 (body_resolve's inverse;
+    // the broadphase bit is never set on simulated bodies).
+    r.body1 = (uint64_t)inBody1.GetID().GetIndexAndSequenceNumber() + 1;
+    r.body2 = (uint64_t)inBody2.GetID().GetIndexAndSequenceNumber() + 1;
+    r.user_data1 = inBody1.GetUserData();
+    r.user_data2 = inBody2.GetUserData();
+    const JPH::Vec3 n = inManifold.mWorldSpaceNormal;
+    r.normal[0] = n.GetX();
+    r.normal[1] = n.GetY();
+    r.normal[2] = n.GetZ();
+    r.penetration_depth = inManifold.mPenetrationDepth;
+    const uint32_t cap = ENG_JOLT_CONTACT_MAX_POINTS;
+    const uint32_t npts =
+        (uint32_t)inManifold.mRelativeContactPointsOn1.size();
+    r.num_points = npts < cap ? npts : cap;
+    for (uint32_t i = 0; i < r.num_points; ++i) {
+        const JPH::RVec3 p =
+            inManifold.mBaseOffset + inManifold.mRelativeContactPointsOn1[i];
+        r.points[i][0] = (float)p.GetX();
+        r.points[i][1] = (float)p.GetY();
+        r.points[i][2] = (float)p.GetZ();
+    }
+    world->contacts.push_back(std::move(r));
 }
 
 // Process-wide singleton state. RegisterTypes/Factory are process-global
@@ -514,6 +629,12 @@ uint64_t eng_jolt_world_create_ex(uint64_t system, uint32_t max_bodies,
     world->temp_allocator =
         std::make_unique<JPH::TempAllocatorImpl>((size_t)scratch);
 
+    // M4-T9: the contact-capture listener (the debug overlay's manifold
+    // readout). Jolt stores a raw pointer — ~World detaches it before
+    // the PhysicsSystem dies.
+    world->listener = std::make_unique<ShimContactListener>(world.get());
+    world->physics->SetContactListener(world->listener.get());
+
     g_system.worlds.push_back(std::move(world));
     return (uint64_t)g_system.worlds.size();
 }
@@ -559,6 +680,14 @@ int eng_jolt_world_step(uint64_t world, double dt)
     // larger deltas need more steps to stay stable). M4-T5 owns the
     // fixed-step accumulator that feeds this.
     const int collision_steps = dt >= 1.0 / 60.0 ? (int)(dt * 60.0 + 0.5) : 1;
+
+    // M4-T9: the contact readout is per-step — drop the last step's
+    // capture; the listener refills it during Update (OnContactAdded /
+    // OnContactPersisted fire per active manifold).
+    {
+        std::lock_guard<std::mutex> lock(w->contact_mutex);
+        w->contacts.clear();
+    }
 
     const JPH::EPhysicsUpdateError err = w->physics->Update(
         (float)dt, collision_steps, w->temp_allocator.get(), g_system.jobs.get());
@@ -623,6 +752,12 @@ void eng_jolt_world_reset(uint64_t world)
     // query-only — no system registration to unwind, just drop them.
     for (auto &rec : w->characters)
         rec.reset();
+    // M4-T9: the contact readout clears with everything else (the last
+    // step's manifolds name bodies that no longer exist).
+    {
+        std::lock_guard<std::mutex> lock(w->contact_mutex);
+        w->contacts.clear();
+    }
 }
 
 void eng_jolt_body_params_init(eng_jolt_body_params *p)
@@ -1626,4 +1761,131 @@ float eng_jolt_hinge_get_angle(uint64_t world, uint64_t constraint)
     if (rec == nullptr || !rec->hinge)
         return 0.0f; // point constraints and stale handles read 0
     return ((JPH::HingeConstraint *)rec->constraint)->GetCurrentAngle();
+}
+
+// --- Constraint readouts (M4-T9; R-EDIT-9) -----------------------------------
+
+int eng_jolt_constraint_get_handle(uint64_t world, uint32_t index,
+                                   uint64_t *out_handle)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || out_handle == nullptr)
+        return 0;
+    // Creation order, dead slots skipped (handles are slot + 1 and
+    // never reused — a nulled slot simply isn't enumerated).
+    uint32_t seen = 0;
+    for (size_t i = 0; i < w->constraints.size(); ++i) {
+        if (w->constraints[i] == nullptr)
+            continue;
+        if (seen == index) {
+            *out_handle = (uint64_t)i + 1;
+            return 1;
+        }
+        ++seen;
+    }
+    return 0; // index beyond the live count
+}
+
+int eng_jolt_constraint_get_anchor(uint64_t world, uint64_t constraint,
+                                   eng_jolt_constraint_anchor *out)
+{
+    if (out == nullptr)
+        return 0;
+    memset(out, 0, sizeof(*out)); // refusals leave the readout zeroed
+    World *w = world_resolve(world);
+    World::ConstraintRec *rec = constraint_resolve(w, constraint);
+    if (w == nullptr || rec == nullptr)
+        return 0;
+
+    out->body1 = rec->body1;
+    out->body2 = rec->body2;
+    out->hinge = rec->hinge ? 1u : 0u;
+
+    // Jolt's own debug-draw readout (PointConstraint/HingeConstraint::
+    // DrawConstraint): the world anchor = body1's center-of-mass
+    // transform applied to the constraint's body1-local point — the
+    // joint's CURRENT world position (it rides the bodies). The body
+    // is alive by construction (the destroy cascade never leaves a
+    // constraint holding a dead body).
+    const JPH::BodyID id1 = body_resolve(rec->body1);
+    if (!body_id_valid(id1))
+        return 0;
+    const JPH::RMat44 t1 =
+        w->physics->GetBodyInterface().GetCenterOfMassTransform(id1);
+
+    JPH::Vec3 local_point;
+    JPH::Vec3 local_axis(0.0f, 0.0f, 0.0f);
+    if (rec->hinge) {
+        JPH::HingeConstraint *c = (JPH::HingeConstraint *)rec->constraint;
+        local_point = c->GetLocalSpacePoint1();
+        local_axis  = c->GetLocalSpaceHingeAxis1();
+    } else {
+        local_point =
+            ((JPH::PointConstraint *)rec->constraint)->GetLocalSpacePoint1();
+    }
+
+    const JPH::RVec3 anchor = t1 * local_point;
+    out->anchor[0] = (float)anchor.GetX();
+    out->anchor[1] = (float)anchor.GetY();
+    out->anchor[2] = (float)anchor.GetZ();
+
+    if (rec->hinge) {
+        // The axis endpoint method (Jolt's DrawConstraint): a point
+        // half a meter along the local axis, through the same
+        // transform; the world axis = the normalized difference (the
+        // transform's translation cancels — this is its rotation part).
+        const JPH::RVec3 end = t1 * (local_point + 0.5f * local_axis);
+        JPH::Vec3 d((float)(end.GetX() - anchor.GetX()),
+                    (float)(end.GetY() - anchor.GetY()),
+                    (float)(end.GetZ() - anchor.GetZ()));
+        const float len = d.Length();
+        if (len > 1e-9f) {
+            d = d / len;
+            out->axis[0] = d.GetX();
+            out->axis[1] = d.GetY();
+            out->axis[2] = d.GetZ();
+        }
+    }
+    return 1;
+}
+
+// --- Contacts (M4-T9; R-EDIT-9) ------------------------------------------------
+
+uint32_t eng_jolt_contact_count(uint64_t world)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr)
+        return 0;
+    std::lock_guard<std::mutex> lock(w->contact_mutex);
+    return (uint32_t)w->contacts.size();
+}
+
+int eng_jolt_contact_get(uint64_t world, uint32_t index,
+                         eng_jolt_contact *out)
+{
+    if (out == nullptr)
+        return 0;
+    memset(out, 0, sizeof(*out)); // refusals leave the readout zeroed
+    World *w = world_resolve(world);
+    if (w == nullptr)
+        return 0;
+    std::lock_guard<std::mutex> lock(w->contact_mutex);
+    if (index >= w->contacts.size())
+        return 0;
+    const World::ContactRec &r = w->contacts[index];
+    out->body1 = r.body1;
+    out->body2 = r.body2;
+    out->user_data1 = r.user_data1;
+    out->user_data2 = r.user_data2;
+    out->normal[0] = r.normal[0];
+    out->normal[1] = r.normal[1];
+    out->normal[2] = r.normal[2];
+    out->penetration_depth = r.penetration_depth;
+    for (uint32_t i = 0; i < r.num_points; ++i) {
+        out->points[i][0] = r.points[i][0];
+        out->points[i][1] = r.points[i][1];
+        out->points[i][2] = r.points[i][2];
+    }
+    out->num_points = r.num_points;
+    return 1;
 }

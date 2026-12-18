@@ -13,8 +13,9 @@
 // eng_jolt_body_params is reordered padding-free so a Goose struct mirror
 // is layout-identical, and world management grows set_transform /
 // is_valid / body_count / world_reset (R-PHY-7/9).
-// The rest of the surface (constraints, contact notifications) lands
-// per PLAN.md M4-T8..T9; ADR-06 tracks the full plan.
+// M4-T8 added constraints & joints; M4-T9 the contact readout (the
+// debug overlay's manifolds) + the constraint anchor/enumeration
+// readouts (R-EDIT-9). ADR-06 tracks the full plan.
 //
 // Handles: 0 is invalid everywhere. System handles come from eng_jolt_init;
 // world handles from eng_jolt_world_create[_ex]; body handles from the
@@ -713,6 +714,107 @@ void eng_jolt_constraint_set_break_force(uint64_t world, uint64_t constraint,
 //
 //   float angle = eng_jolt_hinge_get_angle(world, c);
 float eng_jolt_hinge_get_angle(uint64_t world, uint64_t constraint);
+
+// --- Constraint readouts (M4-T9; R-EDIT-9) ------------------------------------
+//
+// The debug overlay's constraint surface: enumerate the live handles
+// (the shim is the single source of truth — physics.goose keeps no
+// constraint registry) and read each one's world-space anchor + hinge
+// axis. The anchor is Jolt's own debug-draw readout: body1's
+// center-of-mass transform applied to the constraint's body1-local
+// point — the joint's CURRENT world position (it rides the bodies).
+
+// One constraint's anchor readout. Field order is padding-free (the
+// u64 handles lead; everything after is 4 bytes — offsets pinned by
+// test_jolt_debug's static_asserts; the 4-byte tail pad to the 8-byte
+// alignment never carries data). `anchor` is the world-space constraint
+// point, `axis` the hinge's world-space rotation axis (zero for point
+// constraints), `hinge` 1 for hinges / 0 for points.
+typedef struct eng_jolt_constraint_anchor {
+    uint64_t body1;      // offset 0:  the constraint's body handles
+    uint64_t body2;      // 8:
+    float    anchor[3];  // 16:        world-space anchor point
+    float    axis[3];    // 28:        world hinge axis (zero = point)
+    uint32_t hinge;      // 40:        1 = hinge, 0 = point
+} eng_jolt_constraint_anchor; // 44 bytes of data (+4 tail pad)
+
+// Write the `index`-th live constraint's handle (creation order, dead
+// slots skipped) into *out_handle. 1 on success, 0 on an invalid world/
+// pointer or an index beyond the live count (eng_jolt_constraint_count).
+//
+//   uint64_t h = 0;
+//   uint32_t n = eng_jolt_constraint_count(world);
+//   for (uint32_t i = 0; i < n; i++) {
+//       if (eng_jolt_constraint_get_handle(world, i, &h)) { /* h */ }
+//   }
+int eng_jolt_constraint_get_handle(uint64_t world, uint32_t index,
+                                   uint64_t *out_handle);
+
+// Write `constraint`'s anchor readout into `out` (zeroed on refusal).
+// 1 on success, 0 on an invalid world/handle/pointer. The readout is
+// the joint's current world position — step the world first to see a
+// moving constraint's anchor follow its bodies.
+//
+//   eng_jolt_constraint_anchor a;
+//   if (eng_jolt_constraint_get_anchor(world, c, &a) == 1)
+//       draw_marker(a.anchor, a.hinge ? a.axis : zero);
+int eng_jolt_constraint_get_anchor(uint64_t world, uint64_t constraint,
+                                   eng_jolt_constraint_anchor *out);
+
+// --- Contacts (M4-T9; R-EDIT-9) ------------------------------------------------
+//
+// The contact manifolds Jolt reported during the LAST world_step, read
+// back for the debug overlay: the contact points, the entity-id bridge
+// (user data) and the manifold normal. Captured through a ContactListener
+// the shim installs per world — Jolt fires OnContactAdded /
+// OnContactPersisted for every ACTIVE manifold during Update, so the
+// readout is "what collided in the last step". Two consequences of
+// Jolt's listener contract, both documented here because the overlay
+// shows them: contacts of fully-slept body pairs are not reported (an
+// inactive pair stops producing callbacks), and the list is rebuilt
+// every step (a manifold missing from the next step's callbacks is
+// gone — no removal bookkeeping).
+//
+// Per-manifold point cap: ENG_JOLT_CONTACT_MAX_POINTS — the first N
+// points of a wider manifold are kept (the simulation is unaffected;
+// this is the overlay's readout, and real manifolds carry <= 4).
+
+#define ENG_JOLT_CONTACT_MAX_POINTS 8
+
+// One contact manifold of the last step. `body1`/`body2` are the shim
+// body handles (BodyID + 1; Jolt sorts a pair by BodyID — body1's ID <
+// body2's ID, manifold swapped along with it, so the normal/points stay
+// consistent with the handles), `user_data1/2` the entity-id bridge, `normal` the world-
+// space manifold normal (direction 1 -> 2), `penetration_depth` Jolt's
+// penetration depth (negative = speculative), `points` the first
+// `num_points` world-space contact points on body1's surface, and
+// `num_points` how many are valid (<= ENG_JOLT_CONTACT_MAX_POINTS).
+// Offsets pinned by test_jolt_debug's static_asserts.
+typedef struct eng_jolt_contact {
+    uint64_t body1;             // offset 0:  shim body handle
+    uint64_t body2;             // 8:
+    uint64_t user_data1;        // 16:        body1's user data
+    uint64_t user_data2;        // 24:        body2's user data
+    float    normal[3];         // 32:        world-space normal (1 -> 2)
+    float    penetration_depth; // 44:
+    float    points[ENG_JOLT_CONTACT_MAX_POINTS][3]; // 48: world points
+    uint32_t num_points;        // 144:
+} eng_jolt_contact;             // 148 bytes of data (+4 tail pad)
+
+// Contact manifolds captured in `world`'s last step: 0 before the
+// first step, after a world_reset, or on an invalid handle.
+uint32_t eng_jolt_contact_count(uint64_t world);
+
+// Write contact `index` into `out` (zeroed on refusal). 1 on success,
+// 0 on an invalid world/pointer or an index beyond the count.
+//
+//   eng_jolt_contact c;
+//   uint32_t n = eng_jolt_contact_count(world);
+//   for (uint32_t i = 0; i < n; i++)
+//       if (eng_jolt_contact_get(world, i, &c) == 1)
+//           draw_crosses(c.points, c.num_points);
+int eng_jolt_contact_get(uint64_t world, uint32_t index,
+                         eng_jolt_contact *out);
 
 #ifdef __cplusplus
 }

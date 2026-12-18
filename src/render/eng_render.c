@@ -2913,9 +2913,9 @@ static int32_t eng_render_draw_mesh_mode(uint64_t swapchain,
                                          EngF32Slice world,
                                          EngF32Slice lights) {
     if (mode != ENG_DRAW_SOLID && mode != ENG_DRAW_WIREFRAME &&
-        mode != ENG_DRAW_BOUNDS) {
+        mode != ENG_DRAW_BOUNDS && mode != ENG_DRAW_LINES) {
         eng__set_last_error("draw mode out of range "
-                            "(ENG_DRAW_SOLID/WIREFRAME/BOUNDS)");
+                            "(ENG_DRAW_SOLID/WIREFRAME/BOUNDS/LINES)");
         return ENG_ERR_BAD_ARG;
     }
     const char* why = NULL;
@@ -3174,8 +3174,10 @@ static int32_t eng_render_draw_mesh_mode(uint64_t swapchain,
     // Record the draw. The debug modes rasterize lines through the
     // pipeline's LINE_LIST twin (created lazily; the shader modules it
     // needs stayed alive from pipeline_mesh); the geometry is the
-    // wireframe edge list (mode 1) or the AABB box (mode 2) — both over
-    // the same vertex buffer, so the vertex state is untouched.
+    // wireframe edge list (mode 1), the AABB box (mode 2) or the mesh's
+    // own index list as line pairs (mode 3, the raw debug_lines
+    // primitive) — all over the same vertex buffer, so the vertex state
+    // is untouched.
     VkPipeline pipe = p->pipe;
     if (mode != ENG_DRAW_SOLID) {
         VkResult tr = eng_render_wire_twin(p);

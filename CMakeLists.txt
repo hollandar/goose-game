@@ -569,4 +569,15 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_jolt_constraints test/native/test_jolt_constraints.c)
   target_link_libraries(test_jolt_constraints PRIVATE engine_native)
   add_test(NAME jolt_constraints COMMAND test_jolt_constraints)
+
+  # Shim debug-draw readout gate (M4-T9; R-EDIT-9): the contact capture
+  # (per-step manifold readout — points, handles, user-data bridge,
+  # normal, penetration; clears on step/reset; no-contact world reads 0)
+  # and the constraint readouts (live-handle enumeration, the world anchor
+  # riding the bodies, the hinge axis) the physics debug overlay draws
+  # from — plus the mirror struct layouts pinned with _Static_asserts.
+  # Pure CPU, runs everywhere.
+  add_executable(test_jolt_debug test/native/test_jolt_debug.c)
+  target_link_libraries(test_jolt_debug PRIVATE engine_native)
+  add_test(NAME jolt_debug COMMAND test_jolt_debug)
 endif()

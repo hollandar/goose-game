@@ -1264,18 +1264,24 @@ struct RenderStats {
 
 // draw_mesh_ex's modes (C's ENG_DRAW_*): the mesh's triangles (==
 // draw_mesh), the mesh as wireframe (every triangle's edges as lines),
-// or the mesh's AABB box (12 line segments over the 8 corners). The
-// debug modes rasterize through the pipeline's lazy LINE_LIST twin —
-// the material/frame/light blocks and world push apply exactly as in
-// draw_mesh (a bounds draw usually passes an emissive material so the
-// box reads as a flat debug color).
+// the mesh's AABB box (12 line segments over the 8 corners), or the
+// mesh's own index list drawn verbatim as line pairs (DRAW_LINES — the
+// raw debug_lines primitive M4-T9 landed: upload line-segment geometry,
+// each segment one index pair, and draw it with the mesh's world
+// transform; physics::debug_draw's wireframes ride it). The debug modes
+// rasterize through the pipeline's lazy LINE_LIST twin — the
+// material/frame/light blocks and world push apply exactly as in
+// draw_mesh (a bounds/line draw usually passes an emissive material so
+// the overlay reads as a flat debug color).
 const DRAW_SOLID:     i32 = 0;
 const DRAW_WIREFRAME: i32 = 1;
 const DRAW_BOUNDS:    i32 = 2;
+const DRAW_LINES:     i32 = 3;
 
 /// Debug-draw variant of draw_mesh (mode: DRAW_SOLID / DRAW_WIREFRAME
-/// / DRAW_BOUNDS). Same checks, same descriptor writes — only the
-/// rasterized geometry differs. Counted by stats_get like every draw.
+/// / DRAW_BOUNDS / DRAW_LINES). Same checks, same descriptor writes —
+/// only the rasterized geometry differs. Counted by stats_get like
+/// every draw.
 /// Example:
 ///     let mode = if s.wireframe { render::DRAW_WIREFRAME } else { render::DRAW_SOLID };
 ///     render::draw_mesh_ex(sc, pipe, mesh, mode, mat, frame, tex, samp, world, lights);

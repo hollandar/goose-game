@@ -38,6 +38,16 @@
 // either of its bodies (body_remove) or on world_reset — the shim's
 // cascade never leaves one holding a dangling Body*.
 //
+// M4-T9 landed the debug overlay (R-EDIT-9): the contact readout (the
+// last step's manifolds — contact_count/contact_get), the constraint
+// anchor/enumeration readouts (constraint_anchor/constraint_handle_at)
+// and debug_draw — body shape wireframes, contact crosses and
+// constraint anchors drawn through render's DRAW_LINES pass, behind the
+// debug_draw_set cvar. The shim is the single source of truth for
+// constraints (no Goose-side registry); the wireframe meshes are
+// persistent unit shapes drawn per item (the Jolt DebugRenderer
+// pattern).
+//
 // The split of responsibilities (DESIGN §13):
 //   - scene owns the RigidBody component (the description + the handle
 //     field) and the Transform (the pose). Scene never calls physics.
@@ -62,7 +72,11 @@ namespace physics;
 
 import scene;  // the RigidBody component + Transform (R-PHY-7's storage)
 import vec;    // vec3<f64> (gravity)
-import quat;   // slerp (render-rotation interpolation, M4-T5)
+import quat;   // slerp (render-rotation interpolation, M4-T5) + compose/
+               // rotation (the debug overlay's world matrices, M4-T9)
+import math;   // PI/cos/sin (the debug wireframe meshes, M4-T9)
+import render; // the debug overlay's draw path (M4-T9; render never
+               // imports physics — no cycle, the camera::physics precedent)
 import engine; // log facade + the frame-loop accumulator (M4-T5)
 
 /// Module name, for import verification and diagnostics.
@@ -1328,4 +1342,564 @@ fn constraint_set_break_force(world: u64, c: u64, force: f64) {
 ///     if physics::hinge_angle(world, c) > 1.0 { /* swung past ~57 deg */ }
 fn hinge_angle(world: u64, c: u64) -> f64 {
     return eng_jolt_hinge_get_angle(world, c);
+}
+
+// === Contacts (M4-T9; R-EDIT-9) ===================================================
+//
+// The contact manifolds Jolt reported during the LAST world_step — the
+// debug overlay's point source and the game's impact-event feed (the
+// shim's per-world ContactListener captures Added + Persisted every
+// step; see eng_jolt.h for the listener contract: sleeping pairs stop
+// reporting, the list rebuilds each step). Pure readout: the
+// simulation is unaffected.
+
+// Mirrors C's eng_jolt_contact field-for-field, padding-free (the u64s
+// lead, then 4-byte fields; points is the flat f32[24] = C's
+// points[8][3]; total 148) — test_jolt_debug.c pins the layout with
+// _Static_asserts. Fixed arrays only (the f32[..k] metadata trap).
+struct JoltContactRaw {
+    body1: u64 = 0, // shim body handle (BodyID + 1)
+    body2: u64 = 0,
+    user_data1: u64 = 0, // the entity-id bridge
+    user_data2: u64 = 0,
+    normal: f32[3] = [0.0, 0.0, 0.0], // world space (1 -> 2)
+    penetration_depth: f32 = 0.0,     // < 0 = speculative
+    points: f32[24] = [0.0; 24],      // world, on body1; stride 3
+    num_points: u32 = 0,              // <= 8 valid
+}
+
+extern fn eng_jolt_contact_count(world: u64) -> u32 = "eng_jolt_contact_count";
+extern fn eng_jolt_contact_get(world: u64, index: u32, out: JoltContactRaw&)
+    -> i32
+    = "eng_jolt_contact_get";
+
+/// One contact manifold of the world's last step (the readout below).
+/// `body1`/`body2` are the Jolt body handles (Jolt sorts a pair by
+/// BodyID); `entity1`/`entity2` the entity-id bridge (the user data
+/// physics::body_add wrote — 0 when the body carries none); `normal`
+/// the world-space manifold normal (direction body1 -> body2, the
+/// direction that moves body 2 out of the collision); `points` the
+/// first `num_points` world-space contact points on body 1's surface
+/// (stride 3; the remaining slots are zero).
+struct Contact {
+    body1: u64 = 0,
+    body2: u64 = 0,
+    entity1: u32 = 0,
+    entity2: u32 = 0,
+    normal: vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 },
+    penetration_depth: f64 = 0.0,
+    num_points: i32 = 0,
+    points: f32[24] = [0.0; 24],
+}
+
+/// Contact manifolds captured in `world`'s last step: 0 before the
+/// first step, after a world_reset, or on an invalid handle. (Sleeping
+/// body pairs are not reported — Jolt stops callbacking inactive
+/// pairs.)
+/// Example:
+///     var n = physics::contact_count(world);
+fn contact_count(world: u64) -> i32 {
+    if world == 0 { return 0; }
+    return eng_jolt_contact_count(world) as i32;
+}
+
+/// Copy contact `index` of the last step into `out`. False on an
+/// invalid world/index or a refused read (the shim zeroes the readout
+/// on refusal).
+/// Example:
+///     var c = physics::Contact { .. };
+///     if physics::contact_get(world, 0, c) { /* c.points, c.normal */ }
+fn contact_get(world: u64, index: i32, out: Contact&) -> bool {
+    if world == 0 || index < 0 { return false; }
+    var raw = JoltContactRaw { .. };
+    if eng_jolt_contact_get(world, index as u32, raw) != 1 { return false; }
+    out.body1 = raw.body1;
+    out.body2 = raw.body2;
+    out.entity1 = raw.user_data1 as u32;
+    out.entity2 = raw.user_data2 as u32;
+    out.normal = vec3<f64> { raw.normal[0], raw.normal[1], raw.normal[2] };
+    out.penetration_depth = raw.penetration_depth;
+    out.num_points = raw.num_points as i32;
+    var k: i64 = 0;
+    while k < 24 {
+        out.points[k] = raw.points[k];
+        k += 1;
+    }
+    return true;
+}
+
+// === Constraint readouts (M4-T9; R-EDIT-9) ========================================
+//
+// The shim is the single source of truth for constraints (physics keeps
+// no constraint registry — T8's decision): these readouts enumerate the
+// live handles and read each one's world anchor + hinge axis, for the
+// editor's constraint gizmos and the debug overlay. The anchor is
+// Jolt's own debug-draw readout — body 1's center-of-mass transform
+// applied to the constraint's body-1-local point — so it rides the
+// bodies (no step needed to see a moved body's anchor follow).
+
+// Mirrors C's eng_jolt_constraint_anchor field-for-field, padding-free
+// (the u64s lead, then 4-byte fields; 44 bytes of data) — pinned by
+// test_jolt_debug.c.
+struct JoltConstraintAnchorRaw {
+    body1: u64 = 0,
+    body2: u64 = 0,
+    anchor: f32[3] = [0.0, 0.0, 0.0], // world space
+    axis: f32[3] = [0.0, 0.0, 0.0],   // world hinge axis (zero = point)
+    hinge: u32 = 0,                   // 1 = hinge, 0 = point
+}
+
+extern fn eng_jolt_constraint_get_handle(world: u64, index: u32, out: u64&)
+    -> i32
+    = "eng_jolt_constraint_get_handle";
+extern fn eng_jolt_constraint_get_anchor(world: u64, constraint: u64,
+                                         out: JoltConstraintAnchorRaw&) -> i32
+    = "eng_jolt_constraint_get_anchor";
+
+/// One constraint's world anchor readout: `anchor` the joint's current
+/// world position (body 1's COM transform x its body-1-local point —
+/// it rides the bodies), `axis` the hinge's world-space rotation axis
+/// (zero for point constraints), `hinge` the kind, `body1`/`body2` the
+/// constraint's body handles.
+struct ConstraintAnchor {
+    body1: u64 = 0,
+    body2: u64 = 0,
+    anchor: vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 },
+    axis: vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 },
+    hinge: bool = false,
+}
+
+/// The `index`-th live constraint's handle (creation order, dead slots
+/// skipped), or 0 when the index is beyond the live count
+/// (constraint_count) or the world is invalid.
+/// Example:
+///     var i: i32 = 0;
+///     while i < physics::constraint_count(world) {
+///         let h = physics::constraint_handle_at(world, i);
+///         i += 1;
+///     }
+fn constraint_handle_at(world: u64, index: i32) -> u64 {
+    if world == 0 || index < 0 { return 0; }
+    var h: u64 = 0;
+    if eng_jolt_constraint_get_handle(world, index as u32, h) != 1 { return 0; }
+    return h;
+}
+
+/// Copy `c`'s anchor readout into `out`. False on an invalid world/
+/// handle (the shim zeroes the readout on refusal).
+/// Example:
+///     var a = physics::ConstraintAnchor { .. };
+///     if physics::constraint_anchor(world, c, a) { /* a.anchor */ }
+fn constraint_anchor(world: u64, c: u64, out: ConstraintAnchor&) -> bool {
+    if world == 0 { return false; }
+    var raw = JoltConstraintAnchorRaw { .. };
+    if eng_jolt_constraint_get_anchor(world, c, raw) != 1 { return false; }
+    out.body1 = raw.body1;
+    out.body2 = raw.body2;
+    out.anchor = vec3<f64> { raw.anchor[0], raw.anchor[1], raw.anchor[2] };
+    out.axis = vec3<f64> { raw.axis[0], raw.axis[1], raw.axis[2] };
+    out.hinge = raw.hinge == 1;
+    return true;
+}
+
+// === Debug draw (M4-T9; R-EDIT-9) ===================================================
+//
+// The physics debug overlay: body shape wireframes, the last step's
+// contact points and the constraint anchors — drawn through render's
+// debug_lines path (render::DRAW_LINES: the mesh's own index list as
+// line pairs). The Jolt DebugRenderer pattern: persistent unit
+// wireframe meshes created once per device, one draw per item with a
+// world = compose(pos, rot, scale) push constant. No per-frame mesh
+// churn: the engine's mesh pool is a fixed budget with no update path,
+// so per-frame batched line meshes are a dead end here — per-item
+// draws are the sanctioned pattern (the draw-set budget note below).
+//
+// What is drawn, per live body of the registry:
+//   - box      -> unit cube edges, scaled by the half-extents
+//   - sphere   -> three orthogonal great circles, scaled by the radius
+//   - capsule  -> rim circles + cylinder lines, scaled by (r, hh, r)
+// plus a cross marker at every contact point (the manifold's body-1
+// points) and at every constraint anchor (+ the hinge axis line).
+// Characters get nothing (query-only — no body of their own).
+//
+// The draw poses come from the scene Transforms — tick()'s
+// interpolated render poses — so the wireframes line up with the
+// rendered meshes. Entity scale is NOT applied (v0 physics shapes are
+// absolute meters; a scaled entity's wireframe traces the physics
+// shape, not the visual mesh).
+//
+// Draw-set budget: one draw set per body, per contact point and per
+// constraint (+ the hinge axis lines) against the pipeline's
+// ENG_RENDER_MAX_DRAW_SETS (32 per frame per slot). Fixture/test scale
+// is fine; a dense demo may need the budget raised (M4-T10's concern).
+// A draw that hits the budget is refused by C (last_error set) and
+// skipped — the overlay degrades, it never crashes the frame.
+
+// The cvar (PLAN M4-T9's "enable/disable"): module state, set once by
+// the game's console/config layer; world_reset does NOT touch it (a
+// view setting, not simulation state).
+var g_debug_draw: bool = false;
+
+/// Enable/disable the physics debug overlay (the cvar; debug_draw is a
+/// no-op while disabled — zero draws, the frame stats do not move).
+/// Example:
+///     physics::debug_draw_set(true);
+fn debug_draw_set(enabled: bool) {
+    g_debug_draw = enabled;
+}
+
+/// True while the debug overlay is enabled.
+/// Example:
+///     if physics::debug_draw_enabled() { /* the console toggled it */ }
+fn debug_draw_enabled() -> bool {
+    return g_debug_draw;
+}
+
+// The render externs for the wireframe meshes (the assets.goose
+// procedural-upload precedent: create + fence-wait before first use;
+// destroy exists but the meshes live for the process — a few KB each).
+extern fn eng_render_mesh_create(device: u64, verts: f32[:],
+                                 vert_count: i64, indices: u32[:],
+                                 index_count: i64) -> u64
+    = "eng_render_mesh_create";
+extern fn eng_render_mesh_wait(mesh: u64) -> i32 = "eng_render_mesh_wait";
+extern fn eng_render_mesh_destroy(mesh: u64) = "eng_render_mesh_destroy";
+
+// One debug-mesh vertex: pos + a +Y normal (the shader normalizes
+// i.nrm — a zero normal would NaN) + zero tangent (the degenerate-
+// tangent fallback keeps the normal) + zero uv. 12 floats =
+// MESH_VERTEX_FLOATS; the resize fill zeroes the rest. The dynamic
+// array binds by reference (§4.1: never copied implicitly) — the
+// writes land in the caller's buffer.
+fn dbg_vert(out: f32[>..]&, i: i64, x: f64, y: f64, z: f64) {
+    let o = i * 12;
+    out[o]     = x as f32;
+    out[o + 1] = y as f32;
+    out[o + 2] = z as f32;
+    out[o + 4] = 1.0; // the normal's y
+}
+
+// Upload one debug mesh (create + wait — the async staging ring must
+// fence before the first draw; the assets::mesh_wait precedent). 0 on
+// refusal (the cache logs once). The arrays bind as slices (views —
+// §4.1: a dynamic array is never copied implicitly).
+fn dbg_upload(device: u64, verts: f32[:], vert_count: i64,
+              idx: u32[:], index_count: i64) -> u64 {
+    let h = eng_render_mesh_create(device, verts, vert_count, idx,
+                                   index_count);
+    if h == 0 { return 0; }
+    if eng_render_mesh_wait(h) != 0 { return 0; }
+    return h;
+}
+
+// The unit box: 8 corners at +/-1, the 12 edges as index pairs (the
+// corner pairs differing in exactly one bit). Scaled by the half-
+// extents it traces any box.
+fn dbg_mesh_box(device: u64) -> u64 {
+    var verts: f32[>..] = [];
+    verts.resize(8 * 12, 0.0);
+    let px: f64[8] = [-1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0];
+    let py: f64[8] = [-1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0,  1.0];
+    let pz: f64[8] = [-1.0, -1.0, -1.0, -1.0,  1.0,  1.0,  1.0,  1.0];
+    var v: i64 = 0;
+    while v < 8 {
+        dbg_vert(verts, v, px[v], py[v], pz[v]);
+        v += 1;
+    }
+    var idx: u32[>..] = [0, 1,  2, 3,  4, 5,  6, 7,
+                         0, 2,  1, 3,  4, 6,  5, 7,
+                         0, 4,  1, 5,  2, 6,  3, 7];
+    return dbg_upload(device, verts, 8, idx, 24);
+}
+
+// The unit sphere: three orthogonal great circles (XY, XZ, YZ), 16
+// segments each — the classic debug-sphere read at any size. Every
+// segment carries its own vertex pair (LINE_LIST pairs; no sharing to
+// get wrong). Scaled by the radius.
+fn dbg_mesh_sphere(device: u64) -> u64 {
+    var verts: f32[>..] = [];
+    verts.resize(96 * 12, 0.0);
+    var idx: u32[>..] = [];
+    var v: i64 = 0;
+    var c: i64 = 0;
+    while c < 3 {
+        var s: i64 = 0;
+        while s < 16 {
+            let a = s as f64 * 2.0 * PI / 16.0;
+            let b = (s + 1) as f64 * 2.0 * PI / 16.0;
+            let ca = cos(a);
+            let sa = sin(a);
+            let cb = cos(b);
+            let sb = sin(b);
+            var p0 = vec3<f64> { 0.0, 0.0, 0.0 };
+            var p1 = vec3<f64> { 0.0, 0.0, 0.0 };
+            if c == 0 {
+                p0 = vec3<f64> { ca, sa, 0.0 };
+                p1 = vec3<f64> { cb, sb, 0.0 };
+            } else if c == 1 {
+                p0 = vec3<f64> { ca, 0.0, sa };
+                p1 = vec3<f64> { cb, 0.0, sb };
+            } else {
+                p0 = vec3<f64> { 0.0, ca, sa };
+                p1 = vec3<f64> { 0.0, cb, sb };
+            }
+            dbg_vert(verts, v, p0.x, p0.y, p0.z);
+            dbg_vert(verts, v + 1, p1.x, p1.y, p1.z);
+            idx.push(v as u32);
+            idx.push((v + 1) as u32);
+            v += 2;
+            s += 1;
+        }
+        c += 1;
+    }
+    return dbg_upload(device, verts, 96, idx, 96);
+}
+
+// The unit capsule (radius 1, cylinder half-height 1): the two rim
+// circles (16 segments each) + 4 cylinder lines at the cardinal
+// points. Scaled (r, hh, r) it traces any capsule's rims and silhouette
+// lines (the cap hemispheres read from the rims).
+fn dbg_mesh_capsule(device: u64) -> u64 {
+    var verts: f32[>..] = [];
+    verts.resize(72 * 12, 0.0);
+    var idx: u32[>..] = [];
+    var v: i64 = 0;
+    var ring: i64 = 0;
+    while ring < 2 {
+        let y = if ring == 0 { 1.0 } else { -1.0 };
+        var s: i64 = 0;
+        while s < 16 {
+            let a = s as f64 * 2.0 * PI / 16.0;
+            let b = (s + 1) as f64 * 2.0 * PI / 16.0;
+            dbg_vert(verts, v, cos(a), y, sin(a));
+            dbg_vert(verts, v + 1, cos(b), y, sin(b));
+            idx.push(v as u32);
+            idx.push((v + 1) as u32);
+            v += 2;
+            s += 1;
+        }
+        ring += 1;
+    }
+    let vx: f64[4] = [1.0, 0.0, -1.0, 0.0];
+    let vz: f64[4] = [0.0, 1.0,  0.0, -1.0];
+    var k: i64 = 0;
+    while k < 4 {
+        dbg_vert(verts, v, vx[k], -1.0, vz[k]);
+        dbg_vert(verts, v + 1, vx[k], 1.0, vz[k]);
+        idx.push(v as u32);
+        idx.push((v + 1) as u32);
+        v += 2;
+        k += 1;
+    }
+    return dbg_upload(device, verts, 72, idx, 72);
+}
+
+// The 3-axis marker (Jolt's DrawMarker): unit segments along each axis
+// through the origin; scaled by the marker size. Contact crosses +
+// constraint anchors.
+fn dbg_mesh_cross(device: u64) -> u64 {
+    var verts: f32[>..] = [];
+    verts.resize(6 * 12, 0.0);
+    dbg_vert(verts, 0, -1.0, 0.0, 0.0);
+    dbg_vert(verts, 1,  1.0, 0.0, 0.0);
+    dbg_vert(verts, 2, 0.0, -1.0, 0.0);
+    dbg_vert(verts, 3, 0.0,  1.0, 0.0);
+    dbg_vert(verts, 4, 0.0, 0.0, -1.0);
+    dbg_vert(verts, 5, 0.0, 0.0,  1.0);
+    var idx: u32[>..] = [0, 1, 2, 3, 4, 5];
+    return dbg_upload(device, verts, 6, idx, 6);
+}
+
+// The unit +X segment (the hinge-axis line): origin to (1, 0, 0);
+// drawn scaled (len, 1, 1) and rotated X -> the world axis.
+fn dbg_mesh_axis(device: u64) -> u64 {
+    var verts: f32[>..] = [];
+    verts.resize(2 * 12, 0.0);
+    dbg_vert(verts, 0, 0.0, 0.0, 0.0);
+    dbg_vert(verts, 1, 1.0, 0.0, 0.0);
+    var idx: u32[>..] = [0, 1];
+    return dbg_upload(device, verts, 2, idx, 2);
+}
+
+// The mesh cache: created lazily on first use, per device. A device
+// change recreates them (the old handles are destroyed — the meshes
+// live for the process otherwise; a few KB each).
+var g_dbg_device:  u64 = 0;
+var g_dbg_box:     u64 = 0;
+var g_dbg_sphere:  u64 = 0;
+var g_dbg_capsule: u64 = 0;
+var g_dbg_cross:   u64 = 0;
+var g_dbg_axis:    u64 = 0;
+var g_dbg_logged:  bool = false;
+
+/// True when all five unit wireframe meshes are live for `device`
+/// (creating them on first use — the upload fences before the return).
+fn dbg_meshes_ready(device: u64) -> bool {
+    if g_dbg_device == device && g_dbg_box != 0 && g_dbg_sphere != 0 &&
+        g_dbg_capsule != 0 && g_dbg_cross != 0 && g_dbg_axis != 0 {
+        return true;
+    }
+    if g_dbg_device != 0 {
+        // A device change: drop the old handles (safe no-ops on an
+        // invalid handle; the stub build's destroy is a no-op too).
+        eng_render_mesh_destroy(g_dbg_box);
+        eng_render_mesh_destroy(g_dbg_sphere);
+        eng_render_mesh_destroy(g_dbg_capsule);
+        eng_render_mesh_destroy(g_dbg_cross);
+        eng_render_mesh_destroy(g_dbg_axis);
+    }
+    g_dbg_box     = dbg_mesh_box(device);
+    g_dbg_sphere  = dbg_mesh_sphere(device);
+    g_dbg_capsule = dbg_mesh_capsule(device);
+    g_dbg_cross   = dbg_mesh_cross(device);
+    g_dbg_axis    = dbg_mesh_axis(device);
+    if g_dbg_box == 0 || g_dbg_sphere == 0 || g_dbg_capsule == 0 ||
+        g_dbg_cross == 0 || g_dbg_axis == 0 {
+        g_dbg_box = 0;
+        g_dbg_sphere = 0;
+        g_dbg_capsule = 0;
+        g_dbg_cross = 0;
+        g_dbg_axis = 0;
+        if !g_dbg_logged {
+            engine::log("physics: debug wireframe mesh upload failed",
+                        engine::LOG_ERROR, "physics");
+            g_dbg_logged = true;
+        }
+        return false;
+    }
+    g_dbg_device = device;
+    return true;
+}
+
+// Column-major f32 world matrix (the draw_mesh_ex push constant): the
+// 02_lit pattern — compose returns the columns, the push is
+// column-major.
+fn mat4_f32(m: vec4<f64>[4]) -> f32[16] {
+    return [m[0].x as f32, m[0].y as f32, m[0].z as f32, m[0].w as f32,
+            m[1].x as f32, m[1].y as f32, m[1].z as f32, m[1].w as f32,
+            m[2].x as f32, m[2].y as f32, m[2].z as f32, m[2].w as f32,
+            m[3].x as f32, m[3].y as f32, m[3].z as f32, m[3].w as f32];
+}
+
+/// Draw the physics debug overlay for `world` (M4-T9, R-EDIT-9): body
+/// shape wireframes, the last step's contact points and the constraint
+/// anchors, through render's DRAW_LINES pass. No-op (0) while the cvar
+/// is off; ERR_BAD_ARG on a bad world/handle or a failed mesh upload
+/// (logged once).
+///
+/// Call once per frame inside the scene pass, AFTER tick() — the draw
+/// poses are the Transforms' interpolated render poses, so the
+/// wireframes line up with the rendered meshes. `device` is the render
+/// device (render::init's return) the wireframe meshes live on. The
+/// material/frame/texture/sampler/light blocks are the scene
+/// pipeline's (the same ones draw_mesh_ex takes) — pass an emissive
+/// material so the overlay reads as a flat debug color (the 145
+/// wireframe/bounds pattern); per-category colors = several calls with
+/// different materials.
+/// Example:
+///     physics::debug_draw_set(true);
+///     // ...in the scene pass, after tick():
+///     physics::debug_draw(sc, pipe, device, world, mat, frame48,
+///                         tex, samp, lights);
+fn debug_draw(sc: render::Swapchain&, p: render::Pipeline&, device: u64,
+              world: u64, material: const f32[:], frame: const f32[:],
+              textures: const u64[:], samplers: const u64[:],
+              lights: const f32[:]) -> i32 {
+    if !g_debug_draw { return 0; }
+    if world == 0 || sc.handle == 0 || p.handle == 0 { return ERR_BAD_ARG; }
+    if !dbg_meshes_ready(device) { return ERR_BAD_ARG; }
+
+    // Body shape wireframes: the registry's live bodies of this world,
+    // posed by the scene Transform (tick's interpolated render pose).
+    var i: i64 = 0;
+    while i < g_reg_world.len {
+        if g_reg_world[i] == world {
+            let e = g_reg_entity[i];
+            let rb, has_rb = scene::rigid_body_get(e);
+            let t, has_t = scene::transform_get(e);
+            if has_rb && has_t {
+                var mesh: u64 = 0;
+                var s = vec3<f64> { 1.0, 1.0, 1.0 };
+                if rb.shape == scene::SHAPE_BOX {
+                    mesh = g_dbg_box;
+                    s = vec3<f64> { rb.dims.x, rb.dims.y, rb.dims.z };
+                } else if rb.shape == scene::SHAPE_SPHERE {
+                    mesh = g_dbg_sphere;
+                    s = vec3<f64> { rb.dims.x, rb.dims.x, rb.dims.x };
+                } else if rb.shape == scene::SHAPE_CAPSULE {
+                    mesh = g_dbg_capsule;
+                    s = vec3<f64> { rb.dims.x, rb.dims.y, rb.dims.x };
+                }
+                if mesh != 0 {
+                    let w = mat4_f32(compose(t.pos, t.rot, s));
+                    render::draw_mesh_ex(sc, p, mesh, render::DRAW_LINES,
+                                         material, frame, textures, samplers,
+                                         w, lights);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Contacts: a cross marker at every point of every manifold of the
+    // last step (Jolt's DrawState pattern).
+    let idq = quat<f64> { 0.0, 0.0, 0.0, 1.0 };
+    var n = eng_jolt_contact_count(world);
+    var ci: i64 = 0;
+    while ci < n {
+        var raw = JoltContactRaw { .. };
+        if eng_jolt_contact_get(world, ci as u32, raw) == 1 {
+            var k: i64 = 0;
+            while k < raw.num_points {
+                let pos = vec3<f64> { raw.points[k * 3],
+                                      raw.points[k * 3 + 1],
+                                      raw.points[k * 3 + 2] };
+                let w = mat4_f32(compose(pos, idq,
+                                         vec3<f64> { 0.08, 0.08, 0.08 }));
+                render::draw_mesh_ex(sc, p, g_dbg_cross, render::DRAW_LINES,
+                                     material, frame, textures, samplers,
+                                     w, lights);
+                k += 1;
+            }
+        }
+        ci += 1;
+    }
+
+    // Constraints: a cross marker at each anchor (+ the hinge axis
+    // line — Jolt's DrawConstraint pattern).
+    var nc = eng_jolt_constraint_count(world);
+    var zi: i64 = 0;
+    while zi < nc {
+        var h: u64 = 0;
+        if eng_jolt_constraint_get_handle(world, zi as u32, h) == 1 {
+            var raw = JoltConstraintAnchorRaw { .. };
+            if eng_jolt_constraint_get_anchor(world, h, raw) == 1 {
+                let pos = vec3<f64> { raw.anchor[0], raw.anchor[1],
+                                      raw.anchor[2] };
+                let w = mat4_f32(compose(pos, idq,
+                                         vec3<f64> { 0.1, 0.1, 0.1 }));
+                render::draw_mesh_ex(sc, p, g_dbg_cross, render::DRAW_LINES,
+                                     material, frame, textures, samplers,
+                                     w, lights);
+                if raw.hinge == 1 {
+                    let axis = vec3<f64> { raw.axis[0], raw.axis[1],
+                                           raw.axis[2] };
+                    // The axis is unit by construction (the shim
+                    // normalizes); the length gate is belt-and-braces.
+                    if axis.x * axis.x + axis.y * axis.y +
+                        axis.z * axis.z > 0.25 {
+                        let q = rotation(vec3<f64> { 1.0, 0.0, 0.0 }, axis);
+                        let w2 = mat4_f32(compose(pos, q,
+                                                  vec3<f64> { 0.3, 1.0, 1.0 }));
+                        render::draw_mesh_ex(sc, p, g_dbg_axis,
+                                             render::DRAW_LINES, material,
+                                             frame, textures, samplers,
+                                             w2, lights);
+                    }
+                }
+            }
+        }
+        zi += 1;
+    }
+    return 0;
 }
