@@ -132,7 +132,7 @@ struct LayerConfig {
             const uint32_t bp = (cfg != nullptr && cfg->object_to_broadphase != nullptr)
                 ? cfg->object_to_broadphase[i] : i; // identity
             bp_layers.MapObjectToBroadPhaseLayer(JPH::ObjectLayer(i),
-                                                 JPH::BroadPhaseLayer(bp));
+                                                 JPH::BroadPhaseLayer(JPH::BroadPhaseLayer::Type(bp)));
         }
         if (cfg != nullptr && cfg->can_collide != nullptr) {
             for (uint32_t a = 0; a < num_obj; ++a)
