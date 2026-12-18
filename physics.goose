@@ -22,6 +22,13 @@
 // stick-to-floor) with the caller-owned velocity policy
 // (character_move). The FP camera binds one (camera::fp_bind_physics).
 //
+// M4-T7 landed ray & shape casts (R-PHY-6): ray_cast / cast_sphere /
+// cast_box / cast_capsule and the point-overlap query, each returning a
+// CastHit (hit, entity, distance, fraction, normal, position) — the
+// interaction / camera-collision / editor surface. Allow-all queries
+// (like the character): characters have no body of their own, so casts
+// pass through the player's own capsule.
+//
 // The split of responsibilities (DESIGN §13):
 //   - scene owns the RigidBody component (the description + the handle
 //     field) and the Transform (the pose). Scene never calls physics.
@@ -973,4 +980,166 @@ fn character_move(world: u64, character: u64, dt: f64, wish: vec3<f64>,
     }
     character_set_velocity(world, character, vel);
     return character_update(world, character, dt, mp.gravity);
+}
+
+// === Ray & shape casts (M4-T7, R-PHY-6) ========================================
+//
+// Narrow-phase queries against the world's bodies: rays and swept convex
+// shapes, plus a point-overlap test. Every hit carries the body handle,
+// the user-data entity bridge, the hit fraction + distance, the
+// world-space surface normal and the hit point — everything interaction,
+// camera collision and editor gizmos need.
+//
+// Casts see EVERY body in the world (allow-all queries, like the
+// character controller): R-PHY-8's layer scheme governs body-vs-body
+// collision, not queries. Characters have no body of their own
+// (CharacterVirtual is query-only), so casts pass through them — a
+// camera's sphere cast never collides with the player's own character.
+//
+// JoltCastResultRaw mirrors C's eng_jolt_cast_result field-for-field,
+// padding-free (two u64s, two f32s, then two f32[3]s; total 48) — the
+// layout contract test_jolt_casts.c pins with static_asserts. The
+// arrays are fixed f32[3], never f32[..3] (the length-metadata trap —
+// see JoltBodyParamsRaw above).
+
+struct JoltCastResultRaw {
+    body:      u64    = 0,                    // the shim body handle; 0 = miss
+    user_data: u64    = 0,                    // the hit body's user data
+    fraction:  f32    = 0.0,                  // [0, 1] along the cast
+    distance:  f32    = 0.0,                  // meters
+    normal:    f32[3] = [0.0, 0.0, 0.0],      // world-space surface normal
+    position:  f32[3] = [0.0, 0.0, 0.0],      // world-space hit point
+}
+
+extern fn eng_jolt_ray_cast(world: u64, origin: const f32[:], direction: const f32[:],
+                            max_distance: f32, out: JoltCastResultRaw&) -> i32
+    = "eng_jolt_ray_cast";
+extern fn eng_jolt_cast_sphere(world: u64, center: const f32[:], radius: f32,
+                               direction: const f32[:], max_distance: f32,
+                               out: JoltCastResultRaw&) -> i32
+    = "eng_jolt_cast_sphere";
+extern fn eng_jolt_cast_box(world: u64, center: const f32[:], rotation: const f32[:],
+                            half_extents: const f32[:], direction: const f32[:],
+                            max_distance: f32, out: JoltCastResultRaw&) -> i32
+    = "eng_jolt_cast_box";
+extern fn eng_jolt_cast_capsule(world: u64, center: const f32[:], radius: f32,
+                                half_height: f32, direction: const f32[:],
+                                max_distance: f32, out: JoltCastResultRaw&) -> i32
+    = "eng_jolt_cast_capsule";
+extern fn eng_jolt_point_overlaps(world: u64, point: const f32[:],
+                                  out_user_data: u64&) -> i32
+    = "eng_jolt_point_overlaps";
+
+/// One cast hit — or the zeroed miss (hit = false, everything else 0).
+/// `entity` is the hit body's user-data bridge (the scene entity id for
+/// bodies made by body_add); `body` is the shim handle. For rays,
+/// `position` is the surface point; for shape casts it is the cast
+/// shape's CENTER at contact — where a camera, for instance, should
+/// stop. `normal` is the hit surface's world-space normal (mesh hits:
+/// the triangle normal). `distance` = fraction * cast length.
+/// Example:
+///     let h = physics::ray_cast(world, eye, look, 100.0);
+///     if h.hit { spawn_decals(h.position, h.normal, h.entity); }
+struct CastHit {
+    hit:      bool      = false,
+    body:     u64       = 0,
+    entity:   u32       = 0,
+    distance: f64       = 0.0,
+    fraction: f64       = 0.0,
+    normal:   vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 },
+    position: vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 },
+}
+
+// Build the public hit from the shim result. Only r == 1 fills one;
+// 0 (miss) and -1 (refused: bad world/args) both give the zeroed miss —
+// a refused cast never blocks, which is what camera collision wants.
+fn cast_hit_of(raw: JoltCastResultRaw, r: i32) -> CastHit {
+    if r != 1 { return CastHit { .. }; }
+    return CastHit {
+        hit:      true,
+        body:     raw.body,
+        entity:   raw.user_data as u32,
+        distance: raw.distance,
+        fraction: raw.fraction,
+        normal:   vec3<f64> { raw.normal[0], raw.normal[1], raw.normal[2] },
+        position: vec3<f64> { raw.position[0], raw.position[1], raw.position[2] },
+    };
+}
+
+/// Ray cast: from `origin` along `dir` (any nonzero length — normalized
+/// inside), up to `max_dist` meters. The closest hit wins. Convex shapes
+/// are solid: a ray starting inside one hits at distance 0. Mesh hits
+/// report the triangle normal. Example:
+///     let h = physics::ray_cast(world,
+///                 vec3<f64> { 0.0, 1.0, 0.0 },
+///                 vec3<f64> { 1.0, 0.0, 0.0 }, 10.0);
+fn ray_cast(world: u64, origin: vec3<f64>, dir: vec3<f64>, max_dist: f64) -> CastHit {
+    if world == 0 { return CastHit { .. }; }
+    var o: f32[3] = [origin.x as f32, origin.y as f32, origin.z as f32];
+    var d: f32[3] = [dir.x as f32, dir.y as f32, dir.z as f32];
+    var raw = JoltCastResultRaw { .. };
+    let r = eng_jolt_ray_cast(world, o, d, max_dist as f32, raw);
+    return cast_hit_of(raw, r);
+}
+
+/// Sphere cast: a sphere of `radius` (> 0) centered at `center`, swept
+/// along `dir` up to `max_dist` meters — the camera-collision shape.
+/// `hit.position` is the sphere's CENTER at contact (stop the camera
+/// there). Example:
+///     let h = physics::cast_sphere(world, eye, 0.3, look, 2.0);
+fn cast_sphere(world: u64, center: vec3<f64>, radius: f64, dir: vec3<f64>,
+               max_dist: f64) -> CastHit {
+    if world == 0 { return CastHit { .. }; }
+    var c: f32[3] = [center.x as f32, center.y as f32, center.z as f32];
+    var d: f32[3] = [dir.x as f32, dir.y as f32, dir.z as f32];
+    var raw = JoltCastResultRaw { .. };
+    let r = eng_jolt_cast_sphere(world, c, radius as f32, d, max_dist as f32, raw);
+    return cast_hit_of(raw, r);
+}
+
+/// Box cast: an oriented box (`half_extents` all > 0, `rot` normalized
+/// like bodies) centered at `center`, swept along `dir`. Example:
+///     let h = physics::cast_box(world, center, quat<f64> { 0, 0, 0, 1 },
+///                 vec3<f64> { 0.5, 0.5, 0.5 }, dir, 5.0);
+fn cast_box(world: u64, center: vec3<f64>, rot: quat<f64>,
+            half_extents: vec3<f64>, dir: vec3<f64>, max_dist: f64) -> CastHit {
+    if world == 0 { return CastHit { .. }; }
+    var c: f32[3] = [center.x as f32, center.y as f32, center.z as f32];
+    var q: f32[4] = [rot.x as f32, rot.y as f32, rot.z as f32, rot.w as f32];
+    var h: f32[3] = [half_extents.x as f32, half_extents.y as f32,
+                     half_extents.z as f32];
+    var d: f32[3] = [dir.x as f32, dir.y as f32, dir.z as f32];
+    var raw = JoltCastResultRaw { .. };
+    let r = eng_jolt_cast_box(world, c, q, h, d, max_dist as f32, raw);
+    return cast_hit_of(raw, r);
+}
+
+/// Capsule cast: a capsule (`radius` > 0, `half_height` > 0) centered at
+/// `center` (the cylinder's middle — the capsule's center of mass), axis
+/// along world +Y, swept along `dir`. Example:
+///     let h = physics::cast_capsule(world, center, 0.4, 0.6, dir, 5.0);
+fn cast_capsule(world: u64, center: vec3<f64>, radius: f64, half_height: f64,
+                dir: vec3<f64>, max_dist: f64) -> CastHit {
+    if world == 0 { return CastHit { .. }; }
+    var c: f32[3] = [center.x as f32, center.y as f32, center.z as f32];
+    var d: f32[3] = [dir.x as f32, dir.y as f32, dir.z as f32];
+    var raw = JoltCastResultRaw { .. };
+    let r = eng_jolt_cast_capsule(world, c, radius as f32, half_height as f32,
+                                  d, max_dist as f32, raw);
+    return cast_hit_of(raw, r);
+}
+
+/// Point overlap (the close-overlap query): does any body's shape contain
+/// `point`? All shapes are treated as solid. Returns the first overlapping
+/// body's entity id (its user-data bridge) and true, or (0, false) —
+/// nothing there, or a refused query (bad world/args never overlaps).
+/// The editor's "what is under the cursor" and trigger-volume checks.
+/// Example:
+///     let e, inside = physics::point_overlaps(world, cursor);
+fn point_overlaps(world: u64, point: vec3<f64>) -> u32, bool {
+    if world == 0 { return 0, false; }
+    var p: f32[3] = [point.x as f32, point.y as f32, point.z as f32];
+    var ud: u64 = 0;
+    if eng_jolt_point_overlaps(world, p, ud) != 1 { return 0, false; }
+    return ud as u32, true;
 }

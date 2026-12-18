@@ -547,4 +547,15 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_jolt_character test/native/test_jolt_character.c)
   target_link_libraries(test_jolt_character PRIVATE engine_native)
   add_test(NAME jolt_character COMMAND test_jolt_character)
+
+  # Shim cast gate (M4-T7): ray + shape casts against fixture bodies — hit
+  # fraction/distance, surface normal, the user-data entity bridge, the
+  # inside/miss/max-distance cases, unnormalized-direction handling, the
+  # sphere/box/capsule casts and the point-overlap query, plus the reset
+  # lifecycle and slice-boundary refusals; the padding-free result layout
+  # the Goose mirror depends on is pinned with static_asserts. Pure CPU,
+  # runs everywhere.
+  add_executable(test_jolt_casts test/native/test_jolt_casts.c)
+  target_link_libraries(test_jolt_casts PRIVATE engine_native)
+  add_test(NAME jolt_casts COMMAND test_jolt_casts)
 endif()

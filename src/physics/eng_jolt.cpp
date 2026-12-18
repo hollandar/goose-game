@@ -53,6 +53,12 @@ static_assert(JPH_VERSION_MAJOR == ENG_JOLT_REQUIRED_MAJOR,
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayerInterfaceTable.h>
 #include <Jolt/Physics/Collision/BroadPhase/ObjectVsBroadPhaseLayerFilterTable.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/CollidePointResult.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Math/Mat44.h>
 #include <Jolt/Math/Math.h>
 
@@ -1176,4 +1182,219 @@ int eng_jolt_character_update(uint64_t world, uint64_t character,
                                    bp_all, obj_all, body_all, shape_all,
                                    *w->temp_allocator);
     return 0;
+}
+
+// --- Ray & shape casts (M4-T7; R-PHY-6) -------------------------------------
+
+// Zero a cast result (the miss contract: every field cleared).
+static void cast_result_zero(eng_jolt_cast_result *out)
+{
+    out->body = 0;
+    out->user_data = 0;
+    out->fraction = 0.0f;
+    out->distance = 0.0f;
+    out->normal[0] = out->normal[1] = out->normal[2] = 0.0f;
+    out->position[0] = out->position[1] = out->position[2] = 0.0f;
+}
+
+// RVec3 from a checked 3-float slice (the shim's double-precision
+// position convention — Jolt's R* types).
+static JPH::RVec3 rvec3_of(EngF32Slice s)
+{
+    return JPH::RVec3(s.data[0], s.data[1], s.data[2]);
+}
+
+// Unit direction from a checked slice; false on a zero/NaN direction
+// (`!(len > 0)` catches both — a degenerate direction has no cast).
+static bool cast_dir_unit(EngF32Slice s, JPH::Vec3 *out)
+{
+    if (!f32_slice_ok(s, 3))
+        return false;
+    const JPH::Vec3 v(s.data[0], s.data[1], s.data[2]);
+    const float len = v.Length();
+    if (!(len > 0.0f))
+        return false;
+    *out = v / len;
+    return true;
+}
+
+// Run a shape cast with allow-all filters (the character controller's
+// rule: casts see every body; R-PHY-8 governs body-vs-body, not queries)
+// and report the closest hit into *out. `shape` must outlive the call
+// (the cast does not retain it). base_offset is zero, so Jolt's results
+// are world-space (its documented "zero to get results in world
+// position"). Returns 1 (hit) / 0 (miss); arg validation is the
+// callers' job.
+static int shape_cast_run(World *w, const JPH::Shape *shape,
+                          const JPH::RMat44 &start, const JPH::Vec3 &full,
+                          float max_distance, eng_jolt_cast_result *out)
+{
+    const JPH::RShapeCast cast(shape, JPH::Vec3::sOne(), start, full);
+    const JPH::ShapeCastSettings settings; // defaults: no shadow faces, no shallow mode
+    JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> collector;
+    const JPH::BroadPhaseLayerFilter bp_all;
+    const JPH::ObjectLayerFilter    obj_all;
+    const JPH::BodyFilter           body_all;
+    const JPH::ShapeFilter          shape_all;
+    w->physics->GetNarrowPhaseQuery().CastShape(
+        cast, settings, JPH::RVec3::sZero(), collector,
+        bp_all, obj_all, body_all, shape_all);
+    if (!collector.HadHit())
+        return 0;
+
+    const JPH::ShapeCastResult &r = collector.mHit;
+    out->body = (uint64_t)r.mBodyID2.GetIndexAndSequenceNumber() + 1;
+    out->fraction = r.mFraction;
+    out->distance = r.mFraction * max_distance;
+    // position: the cast shape's center at contact (start translation +
+    // fraction * direction) — where a camera, for instance, should stop.
+    const JPH::RVec3 center = start.GetTranslation();
+    const JPH::RVec3 pos = center + JPH::RVec3(full) * r.mFraction;
+    out->position[0] = (float)pos.GetX();
+    out->position[1] = (float)pos.GetY();
+    out->position[2] = (float)pos.GetZ();
+    // normal: the hit surface at the contact point on the hit shape.
+    JPH::BodyLockRead lock(w->physics->GetBodyLockInterface(), r.mBodyID2);
+    if (lock.Succeeded()) {
+        out->user_data = lock.GetBody().GetUserData();
+        const JPH::Vec3 n = lock.GetBody().GetWorldSpaceSurfaceNormal(
+            r.mSubShapeID2, JPH::RVec3(r.mContactPointOn2));
+        out->normal[0] = n.GetX();
+        out->normal[1] = n.GetY();
+        out->normal[2] = n.GetZ();
+    }
+    return 1;
+}
+
+int eng_jolt_ray_cast(uint64_t world, EngF32Slice origin, EngF32Slice direction,
+                      float max_distance, eng_jolt_cast_result *out)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || out == nullptr)
+        return -1;
+    cast_result_zero(out);
+    if (!f32_slice_ok(origin, 3) || !(max_distance > 0.0f))
+        return -1;
+    JPH::Vec3 dir;
+    if (!cast_dir_unit(direction, &dir))
+        return -1;
+    const JPH::Vec3 full = dir * max_distance;
+    const JPH::RVec3 o = rvec3_of(origin);
+
+    JPH::RayCastResult hit;
+    hit.Reset(); // fraction = 1 + eps, no body — only better hits are reported
+    const JPH::BroadPhaseLayerFilter bp_all;
+    const JPH::ObjectLayerFilter    obj_all;
+    const JPH::BodyFilter           body_all;
+    if (!w->physics->GetNarrowPhaseQuery().CastRay(
+            JPH::RRayCast(o, full), hit, bp_all, obj_all, body_all))
+        return 0;
+
+    out->body = (uint64_t)hit.mBodyID.GetIndexAndSequenceNumber() + 1;
+    out->fraction = hit.mFraction;
+    out->distance = hit.mFraction * max_distance;
+    const JPH::RVec3 p = o + JPH::RVec3(full) * hit.mFraction;
+    out->position[0] = (float)p.GetX();
+    out->position[1] = (float)p.GetY();
+    out->position[2] = (float)p.GetZ();
+    JPH::BodyLockRead lock(w->physics->GetBodyLockInterface(), hit.mBodyID);
+    if (lock.Succeeded()) {
+        out->user_data = lock.GetBody().GetUserData();
+        const JPH::Vec3 n =
+            lock.GetBody().GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, p);
+        out->normal[0] = n.GetX();
+        out->normal[1] = n.GetY();
+        out->normal[2] = n.GetZ();
+    }
+    return 1;
+}
+
+int eng_jolt_cast_sphere(uint64_t world, EngF32Slice center, float radius,
+                         EngF32Slice direction, float max_distance,
+                         eng_jolt_cast_result *out)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || out == nullptr)
+        return -1;
+    cast_result_zero(out);
+    if (!f32_slice_ok(center, 3) || !(radius > 0.0f) || !(max_distance > 0.0f))
+        return -1;
+    JPH::Vec3 dir;
+    if (!cast_dir_unit(direction, &dir))
+        return -1;
+    const JPH::SphereShape shape(radius);
+    return shape_cast_run(w, &shape, JPH::RMat44::sTranslation(rvec3_of(center)),
+                          dir * max_distance, max_distance, out);
+}
+
+int eng_jolt_cast_box(uint64_t world, EngF32Slice center, EngF32Slice rotation,
+                      EngF32Slice half_extents, EngF32Slice direction,
+                      float max_distance, eng_jolt_cast_result *out)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || out == nullptr)
+        return -1;
+    cast_result_zero(out);
+    if (!f32_slice_ok(center, 3) || !f32_slice_ok(rotation, 4) ||
+        !f32_slice_ok(half_extents, 3) || !quat_normalized(rotation))
+        return -1;
+    if (!(half_extents.data[0] > 0.0f) || !(half_extents.data[1] > 0.0f) ||
+        !(half_extents.data[2] > 0.0f) || !(max_distance > 0.0f))
+        return -1;
+    JPH::Vec3 dir;
+    if (!cast_dir_unit(direction, &dir))
+        return -1;
+    const JPH::BoxShape shape(
+        JPH::Vec3(half_extents.data[0], half_extents.data[1],
+                  half_extents.data[2]));
+    const JPH::RMat44 start = JPH::RMat44::sRotationTranslation(
+        quat_of(rotation), rvec3_of(center));
+    return shape_cast_run(w, &shape, start, dir * max_distance, max_distance,
+                          out);
+}
+
+int eng_jolt_cast_capsule(uint64_t world, EngF32Slice center, float radius,
+                          float half_height, EngF32Slice direction,
+                          float max_distance, eng_jolt_cast_result *out)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || out == nullptr)
+        return -1;
+    cast_result_zero(out);
+    // Jolt's CapsuleShape asserts both dims > 0 — refuse up front.
+    if (!f32_slice_ok(center, 3) || !(radius > 0.0f) ||
+        !(half_height > 0.0f) || !(max_distance > 0.0f))
+        return -1;
+    JPH::Vec3 dir;
+    if (!cast_dir_unit(direction, &dir))
+        return -1;
+    const JPH::CapsuleShape shape(half_height, radius);
+    return shape_cast_run(w, &shape, JPH::RMat44::sTranslation(rvec3_of(center)),
+                          dir * max_distance, max_distance, out);
+}
+
+int eng_jolt_point_overlaps(uint64_t world, EngF32Slice point,
+                            uint64_t *out_user_data)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr || !f32_slice_ok(point, 3))
+        return -1;
+    if (out_user_data != nullptr)
+        *out_user_data = 0;
+    const JPH::BroadPhaseLayerFilter bp_all;
+    const JPH::ObjectLayerFilter    obj_all;
+    const JPH::BodyFilter           body_all;
+    const JPH::ShapeFilter          shape_all;
+    JPH::AnyHitCollisionCollector<JPH::CollidePointCollector> collector;
+    w->physics->GetNarrowPhaseQuery().CollidePoint(
+        rvec3_of(point), collector, bp_all, obj_all, body_all, shape_all);
+    if (!collector.HadHit())
+        return 0;
+    if (out_user_data != nullptr) {
+        JPH::BodyLockRead lock(w->physics->GetBodyLockInterface(),
+                               collector.mHit.mBodyID);
+        if (lock.Succeeded())
+            *out_user_data = lock.GetBody().GetUserData();
+    }
+    return 1;
 }

@@ -13,8 +13,8 @@
 // eng_jolt_body_params is reordered padding-free so a Goose struct mirror
 // is layout-identical, and world management grows set_transform /
 // is_valid / body_count / world_reset (R-PHY-7/9).
-// The rest of the surface (casts, constraints, contact notifications)
-// lands per PLAN.md M4-T7..T9; ADR-06 tracks the full plan.
+// The rest of the surface (constraints, contact notifications) lands
+// per PLAN.md M4-T8..T9; ADR-06 tracks the full plan.
 //
 // Handles: 0 is invalid everywhere. System handles come from eng_jolt_init;
 // world handles from eng_jolt_world_create[_ex]; body handles from the
@@ -551,6 +551,93 @@ void eng_jolt_character_get_ground_normal(uint64_t world, uint64_t character,
 // simulation's layer-filter scheme (R-PHY-8 governs body-vs-body).
 int eng_jolt_character_update(uint64_t world, uint64_t character,
                               double dt, EngF32Slice gravity);
+
+// --- Ray & shape casts (M4-T7; R-PHY-6) -------------------------------------
+//
+// Narrow-phase queries against the world's bodies: rays and swept convex
+// shapes, plus a point-overlap test. Every result carries the hit body's
+// handle, its user data (the entity-id bridge back to the ECS), the hit
+// fraction + distance, the world-space surface normal and the hit point —
+// everything interaction, camera collision and editor gizmos need.
+//
+// Casts see EVERY body in the world (allow-all queries, like the
+// character controller): R-PHY-8's layer scheme governs body-vs-body
+// collision, not queries. Characters have no body of their own
+// (CharacterVirtual is query-only), so casts pass through them — a
+// camera's sphere cast never collides with the player's own character.
+//
+// The result struct is padding-free (48 bytes) so a Goose struct mirror
+// is layout-identical (pinned by test_jolt_casts's static_asserts).
+
+// One cast hit (or the zeroed miss). `body` is the shim body handle
+// (BodyID + 1; 0 = miss), `user_data` the hit body's user data,
+// `fraction` the [0, 1] hit position along the cast, `distance` the hit
+// distance in meters (fraction * cast length), `normal` the hit surface's
+// world-space normal, `position` the world-space hit point (rays: the
+// surface point; shape casts: the cast shape's center at contact — where
+// a camera, for instance, should stop).
+typedef struct eng_jolt_cast_result {
+    uint64_t body;        // offset 0:  body handle; 0 = miss
+    uint64_t user_data;   // 8:         the hit body's user data
+    float    fraction;    // 16:        [0, 1] along the cast
+    float    distance;    // 20:        meters
+    float    normal[3];   // 24:        world-space surface normal
+    float    position[3]; // 36:        world-space hit point
+} eng_jolt_cast_result;   // size 48, no padding anywhere
+
+// Ray cast from `origin` along `direction` (any nonzero length —
+// normalized internally), up to `max_distance` meters. Returns 1 (hit;
+// `out` filled), 0 (miss; `out` zeroed) or -1 (invalid args: bad world /
+// NULL out / short slices / zero direction / max_distance <= 0).
+//
+// Convex shapes are solid: a ray starting inside one hits at fraction 0
+// (Jolt's documented behavior). Mesh hits report the triangle normal.
+//
+//   eng_jolt_cast_result hit;
+//   int r = eng_jolt_ray_cast(world, (EngF32Slice){ origin, 3 },
+//                             (EngF32Slice){ dir, 3 }, 100.0f, &hit);
+//   if (r == 1) { /* hit.body, hit.user_data, hit.distance, hit.normal */ }
+int eng_jolt_ray_cast(uint64_t world, EngF32Slice origin, EngF32Slice direction,
+                      float max_distance, eng_jolt_cast_result *out);
+
+// Sphere cast: a sphere of `radius` (> 0) centered at `center`, swept
+// along `direction` up to `max_distance` meters. Same return rules as
+// eng_jolt_ray_cast; `position` is the sphere's center at contact.
+//
+//   eng_jolt_cast_result hit;
+//   int r = eng_jolt_cast_sphere(world, (EngF32Slice){ eye, 3 }, 0.3f,
+//                                (EngF32Slice){ look, 3 }, 2.0f, &hit);
+int eng_jolt_cast_sphere(uint64_t world, EngF32Slice center, float radius,
+                         EngF32Slice direction, float max_distance,
+                         eng_jolt_cast_result *out);
+
+// Box cast: an oriented box (`half_extents` all > 0, `rotation`
+// normalized within 1e-3 like bodies) centered at `center`, swept along
+// `direction`. Same return rules.
+int eng_jolt_cast_box(uint64_t world, EngF32Slice center, EngF32Slice rotation,
+                      EngF32Slice half_extents, EngF32Slice direction,
+                      float max_distance, eng_jolt_cast_result *out);
+
+// Capsule cast: a capsule (`radius` > 0, `half_height` > 0 — Jolt's
+// CapsuleShape asserts both) centered at `center` (the cylinder's middle,
+// the capsule's center of mass), axis along world +Y, swept along
+// `direction`. Same return rules. (Rotated capsule casts are a future
+// addition; the axis-aligned sweep covers the editor's volume checks.)
+int eng_jolt_cast_capsule(uint64_t world, EngF32Slice center, float radius,
+                          float half_height, EngF32Slice direction,
+                          float max_distance, eng_jolt_cast_result *out);
+
+// Point overlap (the close-overlap query): does any body's shape contain
+// `point`? All shapes are treated as solid (Jolt's CollidePoint). Returns
+// 1 (overlap; `out_user_data`, when not NULL, receives the first
+// overlapping body's user data), 0 (nothing there) or -1 (invalid args).
+// The editor's "what is under the cursor" and trigger-volume checks.
+//
+//   uint64_t entity = 0;
+//   if (eng_jolt_point_overlaps(world, (EngF32Slice){ p, 3 }, &entity) == 1)
+//       ... // entity is the body's user data
+int eng_jolt_point_overlaps(uint64_t world, EngF32Slice point,
+                            uint64_t *out_user_data);
 
 #ifdef __cplusplus
 }
