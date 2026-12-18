@@ -15,6 +15,12 @@
 #include <string.h>
 #include <math.h>
 
+// Goose slice marshaling (eng_types.h): the shim's array parameters are
+// { data, len } slices; these wrap the test's fixed arrays at the call.
+#define F32(a)  ((EngF32Slice){ (a), (int64_t)sizeof(a) / sizeof((a)[0]) })
+#define F32M(a) ((EngF32SliceMut){ (a), (int64_t)sizeof(a) / sizeof((a)[0]) })
+#define U32(a)  ((EngU32ConstSlice){ (a), (int64_t)sizeof(a) / sizeof((a)[0]) })
+
 #define DT (1.0 / 60.0)
 
 // --- FNV-1a state hash (the R-PHY-10 determinism gate) -----------------------
@@ -50,7 +56,7 @@ static void test_gravity_analytic(void)
 
     // Own gravity, so the test doesn't couple to Jolt's default.
     static const float g[3] = { 0.0f, -20.0f, 0.0f };
-    eng_jolt_world_set_gravity(world, g);
+    eng_jolt_world_set_gravity(world, F32(g));
 
     eng_jolt_body_params p;
     eng_jolt_body_params_init(&p);
@@ -60,7 +66,7 @@ static void test_gravity_analytic(void)
     static const float half[3] = { 0.5f, 0.5f, 0.5f };
     static const float pos[3]  = { 0.0f, 50.0f, 0.0f };
     const uint64_t box =
-        eng_jolt_body_create_box(world, half, pos, ENG_JOLT_MOTION_DYNAMIC, &p);
+        eng_jolt_body_create_box(world, F32(half), F32(pos), ENG_JOLT_MOTION_DYNAMIC, &p);
     CHECK(box != 0);
 
     const int n = 30;
@@ -71,9 +77,9 @@ static void test_gravity_analytic(void)
     const float y_expected = 50.0f + (-20.0f) * DT * DT * (float)(n * (n + 1) / 2);
     const float v_expected = -20.0f * n * DT;
     float y[3], v[3];
-    eng_jolt_body_get_position(world, box, y);
+    eng_jolt_body_get_position(world, box, F32M(y));
     CHECK(y[1] > y_expected - 0.01f && y[1] < y_expected + 0.01f);
-    eng_jolt_body_get_linear_velocity(world, box, v);
+    eng_jolt_body_get_linear_velocity(world, box, F32M(v));
     CHECK(v[1] > v_expected - 0.01f && v[1] < v_expected + 0.01f);
 
     eng_jolt_world_destroy(world);
@@ -95,7 +101,7 @@ static void test_trimesh_rest_stable(void)
     static const uint32_t tris[6] = { 0, 2, 1,  0, 3, 2 };
     static const float origin[3] = { 0.0f, 0.0f, 0.0f };
     const uint64_t ground = eng_jolt_body_create_trimesh(
-        world, verts, 4, tris, 2, origin, ENG_JOLT_MOTION_STATIC, NULL);
+        world, F32(verts), 4, U32(tris), 2, F32(origin), ENG_JOLT_MOTION_STATIC, NULL);
     CHECK(ground != 0);
 
     eng_jolt_body_params p;
@@ -106,15 +112,15 @@ static void test_trimesh_rest_stable(void)
     static const float half[3] = { 0.5f, 0.5f, 0.5f };
     static const float bpos[3] = { 0.0f, 3.0f, 0.0f };
     const uint64_t box =
-        eng_jolt_body_create_box(world, half, bpos, ENG_JOLT_MOTION_DYNAMIC, &p);
+        eng_jolt_body_create_box(world, F32(half), F32(bpos), ENG_JOLT_MOTION_DYNAMIC, &p);
     CHECK(box != 0);
 
     float prev[3], cur[3];
-    eng_jolt_body_get_position(world, box, prev);
+    eng_jolt_body_get_position(world, box, F32M(prev));
     float max_jitter_sq = 0.0f;
     for (int i = 1; i <= 300; i++) {
         CHECK(eng_jolt_world_step(world, DT) == 0);
-        eng_jolt_body_get_position(world, box, cur);
+        eng_jolt_body_get_position(world, box, F32M(cur));
         CHECK(cur[1] > -1.0f); // no tunneling through the mesh
         if (i >= 60) {
             // Landing happens around step ~43 (2.5 m of fall); from step
@@ -160,7 +166,7 @@ static uint64_t run_determinism_scenario(uint64_t sys)
     static const float big_half[3] = { 50.0f, 1.0f, 50.0f };
     static const float floor_pos[3] = { 0.0f, -1.0f, 0.0f };
     const uint64_t floor = eng_jolt_body_create_box(
-        world, big_half, floor_pos, ENG_JOLT_MOTION_STATIC, NULL);
+        world, F32(big_half), F32(floor_pos), ENG_JOLT_MOTION_STATIC, NULL);
     CHECK(floor != 0);
 
     // Tumbler: explicit mass + explicit diagonal inertia
@@ -174,12 +180,12 @@ static uint64_t run_determinism_scenario(uint64_t sys)
     bp.inertia[0] = bp.inertia[1] = bp.inertia[2] = 0.25f;
     bp.friction = 0.5f;
     const uint64_t tumbler =
-        eng_jolt_body_create_box(world, box_half, box_pos, ENG_JOLT_MOTION_DYNAMIC, &bp);
+        eng_jolt_body_create_box(world, F32(box_half), F32(box_pos), ENG_JOLT_MOTION_DYNAMIC, &bp);
     CHECK(tumbler != 0);
     static const float spin[3] = { 2.0f, 0.0f, 1.0f };
-    eng_jolt_body_set_angular_velocity(world, tumbler, spin);
+    eng_jolt_body_set_angular_velocity(world, tumbler, F32(spin));
     static const float drift[3] = { 1.0f, 0.0f, 0.0f };
-    eng_jolt_body_set_linear_velocity(world, tumbler, drift);
+    eng_jolt_body_set_linear_velocity(world, tumbler, F32(drift));
 
     // Roller: sphere with horizontal velocity -> friction spins it up.
     static const float sphere_pos[3] = { 3.0f, 3.0f, 0.0f };
@@ -187,15 +193,15 @@ static uint64_t run_determinism_scenario(uint64_t sys)
     eng_jolt_body_params_init(&sp);
     sp.friction = 0.5f;
     const uint64_t roller = eng_jolt_body_create_sphere(
-        world, 0.4f, sphere_pos, ENG_JOLT_MOTION_DYNAMIC, &sp);
+        world, 0.4f, F32(sphere_pos), ENG_JOLT_MOTION_DYNAMIC, &sp);
     CHECK(roller != 0);
     static const float roll_vel[3] = { 2.0f, 0.0f, 1.5f };
-    eng_jolt_body_set_linear_velocity(world, roller, roll_vel);
+    eng_jolt_body_set_linear_velocity(world, roller, F32(roll_vel));
 
     // Capsule: falls, lands on an end cap, may tip.
     static const float capsule_pos[3] = { -3.0f, 4.0f, 0.0f };
     const uint64_t capsule = eng_jolt_body_create_capsule(
-        world, 0.5f, 0.3f, capsule_pos, ENG_JOLT_MOTION_DYNAMIC, NULL);
+        world, 0.5f, 0.3f, F32(capsule_pos), ENG_JOLT_MOTION_DYNAMIC, NULL);
     CHECK(capsule != 0);
 
     // Convex hull (cube points) dropped flat.
@@ -206,17 +212,17 @@ static uint64_t run_determinism_scenario(uint64_t sys)
          0.5f,  0.5f,  0.5f, -0.5f,  0.5f,  0.5f };
     static const float hull_pos[3] = { 2.0f, 6.0f, -3.0f };
     const uint64_t hull = eng_jolt_body_create_convex_hull(
-        world, cube, 8, hull_pos, ENG_JOLT_MOTION_DYNAMIC, NULL);
+        world, F32(cube), 8, F32(hull_pos), ENG_JOLT_MOTION_DYNAMIC, NULL);
     CHECK(hull != 0);
 
     // Kinematic patroller: motion-type mapping + velocity integration.
     static const float small_half[3] = { 0.3f, 0.3f, 0.3f };
     static const float patrol_pos[3] = { 0.0f, 2.0f, -6.0f };
     const uint64_t patroller = eng_jolt_body_create_box(
-        world, small_half, patrol_pos, ENG_JOLT_MOTION_KINEMATIC, NULL);
+        world, F32(small_half), F32(patrol_pos), ENG_JOLT_MOTION_KINEMATIC, NULL);
     CHECK(patroller != 0);
     static const float patrol_vel[3] = { 1.5f, 0.0f, 0.0f };
-    eng_jolt_body_set_linear_velocity(world, patroller, patrol_vel);
+    eng_jolt_body_set_linear_velocity(world, patroller, F32(patrol_vel));
 
     const uint64_t bodies[6] = { floor, tumbler, roller, capsule, hull, patroller };
 
@@ -225,13 +231,13 @@ static uint64_t run_determinism_scenario(uint64_t sys)
         CHECK(eng_jolt_world_step(world, DT) == 0);
         for (int b = 0; b < 6; b++) {
             float v3[3], q4[4];
-            eng_jolt_body_get_position(world, bodies[b], v3);
+            eng_jolt_body_get_position(world, bodies[b], F32M(v3));
             h = hash_floats(h, v3, 3);
-            eng_jolt_body_get_linear_velocity(world, bodies[b], v3);
+            eng_jolt_body_get_linear_velocity(world, bodies[b], F32M(v3));
             h = hash_floats(h, v3, 3);
-            eng_jolt_body_get_angular_velocity(world, bodies[b], v3);
+            eng_jolt_body_get_angular_velocity(world, bodies[b], F32M(v3));
             h = hash_floats(h, v3, 3);
-            eng_jolt_body_get_rotation(world, bodies[b], q4);
+            eng_jolt_body_get_rotation(world, bodies[b], F32M(q4));
             h = hash_floats(h, q4, 4);
         }
     }
@@ -275,7 +281,7 @@ static void test_params_roundtrip(void)
     p.linear_damping  = 0.0f; // the impulse gate below wants exact dv = J/m
     p.angular_damping = 0.0f;
     const uint64_t box =
-        eng_jolt_body_create_box(world, half, pos, ENG_JOLT_MOTION_DYNAMIC, &p);
+        eng_jolt_body_create_box(world, F32(half), F32(pos), ENG_JOLT_MOTION_DYNAMIC, &p);
     CHECK(box != 0);
     CHECK(eng_jolt_body_get_user_data(world, box) == 0xDEADBEEFCAFEULL);
     float f = 0.0f, r = 0.0f;
@@ -287,7 +293,7 @@ static void test_params_roundtrip(void)
     // NULL params -> zeros + Jolt's defaults.
     static const float pos2[3] = { 5.0f, 10.0f, 0.0f };
     const uint64_t box2 =
-        eng_jolt_body_create_box(world, half, pos2, ENG_JOLT_MOTION_DYNAMIC, NULL);
+        eng_jolt_body_create_box(world, F32(half), F32(pos2), ENG_JOLT_MOTION_DYNAMIC, NULL);
     CHECK(box2 != 0);
     CHECK(eng_jolt_body_get_user_data(world, box2) == 0);
     CHECK(eng_jolt_body_get_friction(world, box2, &f) == 1);
@@ -296,12 +302,12 @@ static void test_params_roundtrip(void)
     // Mass gate (R-PHY-3): a center-of-mass impulse on a dynamic body in
     // zero gravity gives dv = J/m exactly — no contacts, no solver slop.
     static const float zero_g[3] = { 0.0f, 0.0f, 0.0f };
-    eng_jolt_world_set_gravity(world, zero_g);
+    eng_jolt_world_set_gravity(world, F32(zero_g));
     static const float impulse[3] = { 8.0f, 0.0f, 0.0f }; // 8 N*s / 4 kg
-    eng_jolt_body_apply_impulse(world, box, impulse);
+    eng_jolt_body_apply_impulse(world, box, F32(impulse));
     CHECK(eng_jolt_world_step(world, DT) == 0);
     float v[3];
-    eng_jolt_body_get_linear_velocity(world, box, v);
+    eng_jolt_body_get_linear_velocity(world, box, F32M(v));
     CHECK(v[0] > 1.999f && v[0] < 2.001f);
 
     eng_jolt_world_destroy(world);
@@ -331,17 +337,17 @@ static void test_layers_filters(void)
     eng_jolt_body_params_init(&fp);
     fp.layer = 0;
     const uint64_t floor_a =
-        eng_jolt_body_create_box(wa, big_half, floor_pos, ENG_JOLT_MOTION_STATIC, &fp);
+        eng_jolt_body_create_box(wa, F32(big_half), F32(floor_pos), ENG_JOLT_MOTION_STATIC, &fp);
     CHECK(floor_a != 0);
     eng_jolt_body_params bp;
     eng_jolt_body_params_init(&bp);
     bp.layer = 1;
     const uint64_t ball_a =
-        eng_jolt_body_create_sphere(wa, 0.5f, sphere_pos, ENG_JOLT_MOTION_DYNAMIC, &bp);
+        eng_jolt_body_create_sphere(wa, 0.5f, F32(sphere_pos), ENG_JOLT_MOTION_DYNAMIC, &bp);
     CHECK(ball_a != 0);
     for (int i = 0; i < 120; i++)
         CHECK(eng_jolt_world_step(wa, DT) == 0);
-    eng_jolt_body_get_position(wa, ball_a, pos);
+    eng_jolt_body_get_position(wa, ball_a, F32M(pos));
     CHECK(pos[1] < -10.0f); // fell through: the mask says no collision
     eng_jolt_world_destroy(wa);
 
@@ -352,15 +358,15 @@ static void test_layers_filters(void)
     CHECK(wb != 0);
     fp.layer = 0;
     const uint64_t floor_b =
-        eng_jolt_body_create_box(wb, big_half, floor_pos, ENG_JOLT_MOTION_STATIC, &fp);
+        eng_jolt_body_create_box(wb, F32(big_half), F32(floor_pos), ENG_JOLT_MOTION_STATIC, &fp);
     CHECK(floor_b != 0);
     bp.layer = 1;
     const uint64_t ball_b =
-        eng_jolt_body_create_sphere(wb, 0.5f, sphere_pos, ENG_JOLT_MOTION_DYNAMIC, &bp);
+        eng_jolt_body_create_sphere(wb, 0.5f, F32(sphere_pos), ENG_JOLT_MOTION_DYNAMIC, &bp);
     CHECK(ball_b != 0);
     for (int i = 0; i < 120; i++)
         CHECK(eng_jolt_world_step(wb, DT) == 0);
-    eng_jolt_body_get_position(wb, ball_b, pos);
+    eng_jolt_body_get_position(wb, ball_b, F32M(pos));
     CHECK(pos[1] > 0.4f && pos[1] < 0.6f); // rested: floor top + radius
 
     // World C: custom broadphase mapping (both object layers -> one
@@ -375,14 +381,14 @@ static void test_layers_filters(void)
     const uint64_t wc = eng_jolt_world_create_ex(sys, 64, 64, 64, &cc);
     CHECK(wc != 0);
     const uint64_t floor_c =
-        eng_jolt_body_create_box(wc, big_half, floor_pos, ENG_JOLT_MOTION_STATIC, &fp);
+        eng_jolt_body_create_box(wc, F32(big_half), F32(floor_pos), ENG_JOLT_MOTION_STATIC, &fp);
     CHECK(floor_c != 0);
     const uint64_t ball_c =
-        eng_jolt_body_create_sphere(wc, 0.5f, sphere_pos, ENG_JOLT_MOTION_DYNAMIC, &bp);
+        eng_jolt_body_create_sphere(wc, 0.5f, F32(sphere_pos), ENG_JOLT_MOTION_DYNAMIC, &bp);
     CHECK(ball_c != 0);
     for (int i = 0; i < 120; i++)
         CHECK(eng_jolt_world_step(wc, DT) == 0);
-    eng_jolt_body_get_position(wc, ball_c, pos);
+    eng_jolt_body_get_position(wc, ball_c, F32M(pos));
     CHECK(pos[1] > 0.4f && pos[1] < 0.6f);
     eng_jolt_world_destroy(wc);
 
@@ -390,7 +396,7 @@ static void test_layers_filters(void)
     eng_jolt_body_params bad;
     eng_jolt_body_params_init(&bad);
     bad.layer = 2; // >= num_object_layers
-    CHECK(eng_jolt_body_create_sphere(wb, 0.5f, sphere_pos,
+    CHECK(eng_jolt_body_create_sphere(wb, 0.5f, F32(sphere_pos),
                                       ENG_JOLT_MOTION_DYNAMIC, &bad) == 0);
 
     // Invalid filter configs refuse the world.
@@ -424,29 +430,29 @@ static void test_validation(void)
     static const float bad_half[3] = { -0.5f, 0.5f, 0.5f };
 
     // Bad shape dimensions / geometry.
-    CHECK(eng_jolt_body_create_box(world, bad_half, pos, ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
-    CHECK(eng_jolt_body_create_sphere(world, 0.0f, pos, ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
-    CHECK(eng_jolt_body_create_capsule(world, 0.0f, 0.3f, pos, ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
-    CHECK(eng_jolt_body_create_capsule(world, 0.5f, -0.3f, pos, ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
+    CHECK(eng_jolt_body_create_box(world, F32(bad_half), F32(pos), ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
+    CHECK(eng_jolt_body_create_sphere(world, 0.0f, F32(pos), ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
+    CHECK(eng_jolt_body_create_capsule(world, 0.0f, 0.3f, F32(pos), ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
+    CHECK(eng_jolt_body_create_capsule(world, 0.5f, -0.3f, F32(pos), ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
     static const float hull3[9] = { 0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f };
-    CHECK(eng_jolt_body_create_convex_hull(world, hull3, 3, pos, ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
+    CHECK(eng_jolt_body_create_convex_hull(world, F32(hull3), 3, F32(pos), ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
     static const float verts3[9] = { 0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f };
     static const uint32_t oob[3] = { 0, 1, 7 }; // 7 >= 3 vertices
-    CHECK(eng_jolt_body_create_trimesh(world, verts3, 3, oob, 1, pos, ENG_JOLT_MOTION_STATIC, NULL) == 0);
-    CHECK(eng_jolt_body_create_trimesh(world, verts3, 2, oob, 1, pos, ENG_JOLT_MOTION_STATIC, NULL) == 0);
+    CHECK(eng_jolt_body_create_trimesh(world, F32(verts3), 3, U32(oob), 1, F32(pos), ENG_JOLT_MOTION_STATIC, NULL) == 0);
+    CHECK(eng_jolt_body_create_trimesh(world, F32(verts3), 2, U32(oob), 1, F32(pos), ENG_JOLT_MOTION_STATIC, NULL) == 0);
 
     // Bad motion type.
-    CHECK(eng_jolt_body_create_box(world, half, pos, 7, NULL) == 0);
+    CHECK(eng_jolt_body_create_box(world, F32(half), F32(pos), 7, NULL) == 0);
 
     // Bad mass/inertia params (R-PHY-3): mixed diagonal, inertia without mass.
     eng_jolt_body_params p;
     eng_jolt_body_params_init(&p);
     p.mass = 5.0f;
     p.inertia[0] = 1.0f; p.inertia[1] = -1.0f; p.inertia[2] = 1.0f;
-    CHECK(eng_jolt_body_create_box(world, half, pos, ENG_JOLT_MOTION_DYNAMIC, &p) == 0);
+    CHECK(eng_jolt_body_create_box(world, F32(half), F32(pos), ENG_JOLT_MOTION_DYNAMIC, &p) == 0);
     eng_jolt_body_params_init(&p);
     p.inertia[0] = p.inertia[1] = p.inertia[2] = 0.1f; // mass unset
-    CHECK(eng_jolt_body_create_box(world, half, pos, ENG_JOLT_MOTION_DYNAMIC, &p) == 0);
+    CHECK(eng_jolt_body_create_box(world, F32(half), F32(pos), ENG_JOLT_MOTION_DYNAMIC, &p) == 0);
 
     // Valid hull + trimesh do exist (the rejects above are about input,
     // not missing shapes).
@@ -455,35 +461,35 @@ static void test_validation(void)
          0.5f, -0.5f,  0.5f, -0.5f, -0.5f,  0.5f,
         -0.5f,  0.5f, -0.5f,  0.5f,  0.5f, -0.5f,
          0.5f,  0.5f,  0.5f, -0.5f,  0.5f,  0.5f };
-    CHECK(eng_jolt_body_create_convex_hull(world, cube, 8, pos, ENG_JOLT_MOTION_DYNAMIC, NULL) != 0);
+    CHECK(eng_jolt_body_create_convex_hull(world, F32(cube), 8, F32(pos), ENG_JOLT_MOTION_DYNAMIC, NULL) != 0);
     static const float quad[12] = {
         -10.0f, 0.0f, -10.0f,  10.0f, 0.0f, -10.0f,
          10.0f, 0.0f,  10.0f, -10.0f, 0.0f,  10.0f };
     static const uint32_t tris[6] = { 0, 2, 1,  0, 3, 2 };
     static const float origin[3] = { 0.0f, 0.0f, 0.0f };
-    CHECK(eng_jolt_body_create_trimesh(world, quad, 4, tris, 2, origin,
+    CHECK(eng_jolt_body_create_trimesh(world, F32(quad), 4, U32(tris), 2, F32(origin),
                                        ENG_JOLT_MOTION_STATIC, NULL) != 0);
 
     // Invalid handles: safe no-ops / zero reads everywhere.
     float v3[3], q4[4], f = 1.0f;
-    eng_jolt_body_get_position(0, 0, v3);
+    eng_jolt_body_get_position(0, 0, F32M(v3));
     CHECK(v3[0] == 0.0f && v3[1] == 0.0f && v3[2] == 0.0f);
-    eng_jolt_body_get_rotation(999, 999, q4);
+    eng_jolt_body_get_rotation(999, 999, F32M(q4));
     CHECK(q4[0] == 0.0f && q4[3] == 0.0f);
     CHECK(eng_jolt_body_get_user_data(0, 0) == 0);
     CHECK(eng_jolt_body_get_friction(0, 0, &f) == 0);
     CHECK(eng_jolt_body_get_restitution(0, 0, &f) == 0);
     CHECK(eng_jolt_body_is_active(999, 999) == 0);
     CHECK(eng_jolt_world_step(0, DT) == -1);
-    eng_jolt_body_apply_impulse(0, 0, v3);
-    eng_jolt_body_set_angular_velocity(0, 0, v3);
-    eng_jolt_world_set_gravity(0, v3);
+    eng_jolt_body_apply_impulse(0, 0, F32(v3));
+    eng_jolt_body_set_angular_velocity(0, 0, F32(v3));
+    eng_jolt_world_set_gravity(0, F32(v3));
 
     // Destroyed worlds invalidate their handles.
     eng_jolt_world_destroy(world);
     CHECK(eng_jolt_world_step(world, DT) == -1);
     CHECK(eng_jolt_body_is_active(world, 1) == 0);
-    CHECK(eng_jolt_body_create_box(world, half, pos, ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
+    CHECK(eng_jolt_body_create_box(world, F32(half), F32(pos), ENG_JOLT_MOTION_DYNAMIC, NULL) == 0);
 
     printf("  validation ok (bad shapes/params/motion refused, stale handles inert)\n");
 }

@@ -91,6 +91,8 @@ Jolt's own `Build/` CMake); this ADR decides what is built on top of it.
 | layers/masks + filters (configurable) | per-world `eng_jolt_filter_config` at creation (table filters; HelloWorld's config is the default), per-body `params.layer` | T3 ✓ |
 | user-data (entity id) round-trip | `mUserData` / `BodyInterface::GetUserData` | set at T2; gated in T3 ✓ |
 | impulses, state getters | `BodyInterface::AddImpulse`, velocity/rotation getters, lock-read material getters | T3 ✓ |
+| Goose-callable boundary | float arrays as eng_types.h `{ data, len }` slices; `eng_jolt_body_params` reordered padding-free for the byte-identical Goose mirror (`JoltBodyParamsRaw`, layout pinned by test_jolt_world's static_asserts) | T4 ✓ (breaking to the T3 surface; C tests take slice macros) |
+| teleport / ECS sync support | `BodyInterface::SetPositionAndRotation` (+ `EActivation::Activate`, quat-normalization gate at the boundary) as `eng_jolt_body_set_transform`; `eng_jolt_body_is_valid` (R-PHY-7 gate); `eng_jolt_world_body_count` + `eng_jolt_world_reset` (R-PHY-9, tracked via the shim's `live_bodies` list) | T4 ✓ |
 | character controller | `CharacterBody`/`CharacterBase` | T6 |
 | ray & shape casts | `BodyInterface::CastRay/CastShape` | T7 |
 | constraints/joints (hinged/slider/cone…) | `TwoBodyConstraint` family | T8 |

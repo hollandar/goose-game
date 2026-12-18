@@ -30,6 +30,11 @@ typedef struct { const float* data; int64_t len; } EngF32Slice;
 typedef struct { uint32_t* data; int64_t len; } EngU32Slice;
 typedef struct { float* data; int64_t len; } EngF32SliceMut;
 
+// A Goose `const u32[:]` (read-only uint32 slice — M4-T4's trimesh index
+// lists; same { data, len } marshaling, the shim never writes through
+// `data`).
+typedef struct { const uint32_t* data; int64_t len; } EngU32ConstSlice;
+
 // A Goose `const u64[:]` (read-only handle slice — M1-T7's per-draw
 // texture/sampler handle lists; same { data, len } marshaling).
 typedef struct { const uint64_t* data; int64_t len; } EngU64Slice;

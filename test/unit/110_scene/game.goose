@@ -182,6 +182,26 @@ fn main() {
     let _, lk = scene::light_get(bare);
     check("light: get after remove -> false", !lk);
 
+    // RigidBody validation (M4-T4): shape/motion enums checked at the
+    // component, not deep inside a body creation.
+    check("rigid body: bad shape -> ERR_BAD_ARG",
+          scene::rigid_body_set(bare, scene::RigidBody { shape: 99 }) == scene::ERR_BAD_ARG);
+    check("rigid body: bad motion -> ERR_BAD_ARG",
+          scene::rigid_body_set(bare, scene::RigidBody { motion: 7 }) == scene::ERR_BAD_ARG);
+    check("rigid body: valid set", scene::rigid_body_set(bare, scene::RigidBody {
+        shape: scene::SHAPE_CAPSULE, dims: vec3<f64> { 0.4, 0.9, 0.0 }, mass: 2.0 }) == 0);
+    check("rigid body: mask carries COMP_RIGID_BODY",
+          scene::has_component(bare, scene::COMP_RIGID_BODY));
+    check("rigid body: stale handle -> ERR_NO_ENTITY",
+          scene::rigid_body_set(scene::ENTITY_NONE, scene::RigidBody { .. }) == scene::ERR_NO_ENTITY);
+    check("rigid body: remove", scene::rigid_body_remove(bare) == 0);
+    check("rigid body: mask cleared",
+          !scene::has_component(bare, scene::COMP_RIGID_BODY));
+    let _, rbk = scene::rigid_body_get(bare);
+    check("rigid body: get after remove -> false", !rbk);
+    check("rigid body: remove missing -> ERR_NO_COMPONENT",
+          scene::rigid_body_remove(bare) == scene::ERR_NO_COMPONENT);
+
     // --- 3-deep hierarchy: golden world matrices (R-ENT-3) --------------------
     let h = build_hierarchy();
     let root = h.root;
@@ -316,6 +336,13 @@ fn main() {
     check("save: e1 transform", scene::transform_set(e1, t1) == 0);
     check("save: e1 mesh renderer",
           scene::mesh_renderer_set(e1, scene::MeshRenderer { mesh: i_box, material: i_mat, flags: 3 }) == 0);
+    // e1 carries a RigidBody (M4-T4): a capsule with a distinctive payload.
+    // The bogus body handle proves the runtime field is not serialized —
+    // it must come back 0 after the load.
+    check("save: e1 rigid body", scene::rigid_body_set(e1, scene::RigidBody {
+        body: 12345, shape: scene::SHAPE_CAPSULE,
+        dims: vec3<f64> { 0.4, 0.9, 0.2 }, motion: scene::MOTION_KINEMATIC,
+        mass: 2.5, friction: 0.6, restitution: 0.4, layer: 2 }) == 0);
     var t2 = scene::Transform { .. };
     t2.pos = vec3<f64> { 0.0, 1.0, 0.0 };
     t2.scale = vec3<f64> { 2.0, 2.0, 2.0 };
@@ -367,6 +394,16 @@ fn main() {
     let lm1, lmok = scene::mesh_renderer_get(e1);
     check("load: e1 mesh renderer restored",
           lmok && lm1.mesh == i_box && lm1.material == i_mat && lm1.flags == 3);
+    let rb1, rbok = scene::rigid_body_get(e1);
+    check("load: e1 rigid body restored (every field)",
+          rbok && rb1.shape == scene::SHAPE_CAPSULE
+          && near3(rb1.dims, vec3<f64> { 0.4, 0.9, 0.2 })
+          && rb1.motion == scene::MOTION_KINEMATIC
+          && near(rb1.mass, 2.5) && near(rb1.friction, 0.6)
+          && near(rb1.restitution, 0.4) && rb1.layer == 2);
+    check("load: rigid body handle is runtime state (comes back 0)", rb1.body == 0);
+    let _, rbok2 = scene::rigid_body_get(e2);
+    check("load: e2 has no rigid body", !rbok2);
     let ll2, ll2ok = scene::light_get(e2);
     check("load: e2 light restored (every field)",
           ll2ok && ll2.kind == scene::LIGHT_SPOT
@@ -398,7 +435,7 @@ fn main() {
 
     // --- load error paths: clear errors, never crashes (R-ENT-4 v0) -----------
     var bad_version = copy_of(bytes1);
-    bad_version[4] = 3; bad_version[5] = 0; bad_version[6] = 0; bad_version[7] = 0;
+    bad_version[4] = 4; bad_version[5] = 0; bad_version[6] = 0; bad_version[7] = 0;
     check("errors: version mismatch -> ERR_VERSION", scene::load(bad_version) == scene::ERR_VERSION);
     check("errors: failed load leaves the scene empty", scene::entity_count() == 0);
     // A v1 file (the M2-T1 predecessor format) is version-rejected too —
@@ -416,9 +453,10 @@ fn main() {
     trailing.push(0);
     check("errors: trailing bytes -> ERR_FORMAT", scene::load(trailing) == scene::ERR_FORMAT);
 
-    // A hand-built file with an unknown component bit (bit 3): strict
+    // A hand-built file with an unknown component bit (bit 4): strict
     // rejects it instead of guessing. (Bit 2 was the unknown bit in v1;
-    // M2-T1 made it COMP_LIGHT, so the test moves to the next bit.)
+    // M2-T1 made it COMP_LIGHT, M4-T4 made bit 3 COMP_RIGID_BODY, so
+    // the test moves to the next free bit.)
     var unknown_bit: u8[>..] = [];
     binary::write_u32le(unknown_bit, scene::SCENE_MAGIC);
     binary::write_u32le(unknown_bit, scene::SCENE_VERSION);
@@ -432,7 +470,7 @@ fn main() {
     binary::write_u32le(unknown_bit, 1); // one entity
     binary::write_u32le(unknown_bit, 0); // slot 0
     binary::write_u32le(unknown_bit, 1); // gen 1
-    binary::write_u32le(unknown_bit, 8); // mask: bit 3 — unknown
+    binary::write_u32le(unknown_bit, 16); // mask: bit 4 — unknown
     binary::write_u32le(unknown_bit, 0); // parent
     check("errors: unknown component bit -> ERR_FORMAT", scene::load(unknown_bit) == scene::ERR_FORMAT);
 
@@ -484,6 +522,55 @@ fn main() {
     binary::write_f64le(trunc_light, 1.0); // color.x — then nothing
     check("errors: truncated light payload -> ERR_FORMAT",
           scene::load(trunc_light) == scene::ERR_FORMAT);
+
+    // A RigidBody record with an out-of-range shape (v3's new validation):
+    // the full payload is present, so the shape check is what fails.
+    var bad_rb: u8[>..] = [];
+    binary::write_u32le(bad_rb, scene::SCENE_MAGIC);
+    binary::write_u32le(bad_rb, scene::SCENE_VERSION);
+    binary::write_u32le(bad_rb, 0); // env tex
+    binary::write_f32le(bad_rb, 0.0);
+    binary::write_f32le(bad_rb, 0.0);
+    binary::write_f32le(bad_rb, 0.0);
+    binary::write_f32le(bad_rb, 1.0);
+    binary::write_u8(bad_rb, 0);
+    binary::write_u32le(bad_rb, 0); // no assets
+    binary::write_u32le(bad_rb, 1); // one entity
+    binary::write_u32le(bad_rb, 0); // slot 0
+    binary::write_u32le(bad_rb, 1); // gen 1
+    binary::write_u32le(bad_rb, 8); // mask: RigidBody only
+    binary::write_u32le(bad_rb, 0); // parent
+    binary::write_i32le(bad_rb, 99); // shape: out of range
+    binary::write_f64le(bad_rb, 0.5);
+    binary::write_f64le(bad_rb, 0.5);
+    binary::write_f64le(bad_rb, 0.5);
+    binary::write_i32le(bad_rb, 2); // motion: dynamic
+    binary::write_f64le(bad_rb, 1.0); // mass
+    binary::write_f64le(bad_rb, 0.2); // friction
+    binary::write_f64le(bad_rb, 0.0); // restitution
+    binary::write_i32le(bad_rb, -1); // layer
+    check("errors: bad rigid body shape -> ERR_FORMAT", scene::load(bad_rb) == scene::ERR_FORMAT);
+
+    // A truncated RigidBody payload (the record stops after dims.x).
+    var trunc_rb: u8[>..] = [];
+    binary::write_u32le(trunc_rb, scene::SCENE_MAGIC);
+    binary::write_u32le(trunc_rb, scene::SCENE_VERSION);
+    binary::write_u32le(trunc_rb, 0); // env tex
+    binary::write_f32le(trunc_rb, 0.0);
+    binary::write_f32le(trunc_rb, 0.0);
+    binary::write_f32le(trunc_rb, 0.0);
+    binary::write_f32le(trunc_rb, 1.0);
+    binary::write_u8(trunc_rb, 0);
+    binary::write_u32le(trunc_rb, 0); // no assets
+    binary::write_u32le(trunc_rb, 1); // one entity
+    binary::write_u32le(trunc_rb, 0); // slot 0
+    binary::write_u32le(trunc_rb, 1); // gen 1
+    binary::write_u32le(trunc_rb, 8); // mask: RigidBody only
+    binary::write_u32le(trunc_rb, 0); // parent
+    binary::write_i32le(trunc_rb, 1); // shape: sphere
+    binary::write_f64le(trunc_rb, 0.5); // dims.x — then nothing
+    check("errors: truncated rigid body payload -> ERR_FORMAT",
+          scene::load(trunc_rb) == scene::ERR_FORMAT);
 
     // A dangling parent handle (slot 5 gen 3 was never saved).
     var dangling: u8[>..] = [];

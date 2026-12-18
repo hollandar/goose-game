@@ -157,10 +157,15 @@ const COMP_MESH_RENDERER: u32 = 2;
 // scene v1 files that carried mask 4 for an unknown bit are version-
 // rejected before the mask check ever sees them.
 const COMP_LIGHT: u32 = 4;
+// M4-T4 (DESIGN §10.2's RigidBody row): the physics body component.
+// Bit 4 (value 8) — scene v2 files predate it and are version-rejected
+// before the mask check ever sees them.
+const COMP_RIGID_BODY: u32 = 8;
 /// Every bit the current format knows how to store and load. A scene
 /// file with other bits set is ERR_FORMAT (strict; typed forward-compat
 /// diagnostics are M5-T3).
-const COMP_ALL: u32 = COMP_TRANSFORM | COMP_MESH_RENDERER | COMP_LIGHT;
+const COMP_ALL: u32 = COMP_TRANSFORM | COMP_MESH_RENDERER | COMP_LIGHT |
+                      COMP_RIGID_BODY;
 
 /// Local transform + hierarchy link + dirty flag (DESIGN §10.2's
 /// Transform row). `parent` is an entity handle (ENTITY_NONE = root);
@@ -228,6 +233,45 @@ struct Light {
     shadows:   bool      = false,   // M2-T3a reads it; stored from here
 }
 
+// RigidBody shape kinds — fixed-size dispatch for physics::body_add
+// (M4-T4). The dims field carries the per-kind geometry (see the struct).
+const SHAPE_BOX:     i32 = 0; // dims = half-extents (Jolt's BoxShape convention)
+const SHAPE_SPHERE:  i32 = 1; // dims.x = radius
+const SHAPE_CAPSULE: i32 = 2; // dims.x = radius, dims.y = cylinder half-height
+
+// RigidBody motion types (R-PHY-3) — mirror the shim's ENG_JOLT_MOTION_*
+// constants; physics.goose maps them 1:1 onto the Jolt body creation.
+const MOTION_STATIC:    i32 = 0; // immovable (level geometry); never simulated
+const MOTION_KINEMATIC: i32 = 1; // velocity/teleport driven; pushes dynamics
+const MOTION_DYNAMIC:   i32 = 2; // fully simulated (forces, impulses, contacts)
+
+/// The physics body description (DESIGN §10.2's RigidBody row: body
+/// handle, mass, shape kind, friction/restitution, layer). Pure data —
+/// scene never calls physics; physics.goose is the system that reads
+/// this + the entity's Transform to create/destroy the Jolt body and
+/// writes the handle back into `body`. Sentinels: mass < 0 = derive from
+/// shape density x volume; friction/restitution < 0 = the shim's Jolt
+/// defaults (0.2 / 0.0); layer < 0 = derive from the motion type
+/// (R-PHY-8's per-body layer). The `body` field is runtime state (a Jolt
+/// handle, 0 = none yet): save/load serializes the description only, so
+/// a loaded scene has body == 0 until physics::body_add runs.
+/// Example:
+///     scene::rigid_body_set(e, scene::RigidBody {
+///         shape: scene::SHAPE_SPHERE,
+///         dims:  vec3<f64> { 0.5, 0.0, 0.0 },   // radius 0.5
+///         mass:  2.0,
+///     });
+struct RigidBody {
+    body:        u64       = 0,         // Jolt body handle (physics-owned; 0 = none)
+    shape:       i32       = SHAPE_BOX, // SHAPE_* above
+    dims:        vec3<f64> = vec3<f64> { 0.5, 0.5, 0.5 },
+    motion:      i32       = MOTION_DYNAMIC, // MOTION_* above
+    mass:        f64       = -1.0,  // kg; < 0 = shape-derived
+    friction:    f64       = -1.0,  // < 0 = Jolt default (0.2)
+    restitution: f64       = -1.0,  // < 0 = Jolt default (0.0)
+    layer:       i32       = -1,    // object layer; < 0 = derive from motion
+}
+
 /// The scene's environment record (DESIGN §10.4/§10.5): the sky
 /// parameters plus the environment texture as an asset-table index.
 /// The runtime sky singleton is sky::Environment (GPU handles); the
@@ -259,6 +303,7 @@ var g_transforms:   Transform[>..]      = [];
 var g_worlds:       WorldTransform[>..] = [];
 var g_meshes:       MeshRenderer[>..]   = [];
 var g_lights:       Light[>..]          = [];
+var g_rigid_bodies: RigidBody[>..]      = [];
 var g_child_head:   u32[>..]            = []; // first child's handle (NONE = none)
 var g_next_sibling: u32[>..]            = []; // next sibling's handle (NONE = last)
 var g_assets:       AssetEntry[>..]     = [];
@@ -276,6 +321,7 @@ fn slot_ensure(i: i64) {
         g_worlds.push(WorldTransform { .. });
         g_meshes.push(MeshRenderer { .. });
         g_lights.push(Light { .. });
+        g_rigid_bodies.push(RigidBody { .. });
         g_child_head.push(ENTITY_NONE);
         g_next_sibling.push(ENTITY_NONE);
     }
@@ -292,6 +338,7 @@ fn slot_assign(i: i64, gen: u32) {
     g_worlds[i] = WorldTransform { .. };
     g_meshes[i] = MeshRenderer { .. };
     g_lights[i] = Light { .. };
+    g_rigid_bodies[i] = RigidBody { .. };
     g_child_head[i] = ENTITY_NONE;
     g_next_sibling[i] = ENTITY_NONE;
 }
@@ -321,7 +368,9 @@ fn entity_new() -> u32 {
 /// generation bumps, so every stale handle fails entity_valid and can
 /// never alias a new entity — all components are cleared, and any
 /// children become roots (their worlds change, so they are marked dirty).
-/// False for an invalid handle.
+/// A deleted RigidBody's Jolt body is NOT destroyed here (scene never
+/// calls physics): remove it first with physics::body_remove, or it
+/// lingers until physics::world_reset. False for an invalid handle.
 /// Example:
 ///     scene::entity_delete(e);
 fn entity_delete(e: u32) -> bool {
@@ -333,6 +382,7 @@ fn entity_delete(e: u32) -> bool {
     g_worlds[i] = WorldTransform { .. };
     g_meshes[i] = MeshRenderer { .. };
     g_lights[i] = Light { .. };
+    g_rigid_bodies[i] = RigidBody { .. };
     g_child_head[i] = ENTITY_NONE;
     g_next_sibling[i] = ENTITY_NONE;
     g_slot_used[i] = false;
@@ -693,6 +743,62 @@ fn light_remove(e: u32) -> i32 {
     if (g_comp_mask[i] & COMP_LIGHT) == 0 { return ERR_NO_COMPONENT; }
     if (g_comp_mask[i] & COMP_LIGHT) != 0 { g_comp_mask[i] -= COMP_LIGHT; }
     g_lights[i] = Light { .. };
+    return 0;
+}
+
+// === RigidBody component (M4-T4, R-PHY-7) ========================================
+//
+// The physics body description (DESIGN §10.2's RigidBody row). Scene is
+// the storage; physics.goose is the system — it reads these components
+// (with the entity's Transform) to create/destroy Jolt bodies and writes
+// the body handle back. Removing the component here does NOT destroy a
+// Jolt body: call physics::body_remove, which does both.
+
+/// The entity's RigidBody (a copy). False = no entity or no such
+/// component.
+/// Example:
+///     let rb, ok = scene::rigid_body_get(e);
+fn rigid_body_get(e: u32) -> RigidBody, bool {
+    if !entity_valid(e) { return RigidBody { .. }, false; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_RIGID_BODY) == 0 { return RigidBody { .. }, false; }
+    return g_rigid_bodies[i], true;
+}
+
+/// Add or replace `e`'s RigidBody. shape/motion must be valid SHAPE_*/
+/// MOTION_* constants (ERR_BAD_ARG otherwise; ERR_NO_ENTITY on a stale
+/// handle) — the enums are checked here so bad descriptions fail at the
+/// component, not deep inside a body creation. `body` is copied as-is:
+/// the get -> modify -> set round-trip preserves the handle physics
+/// wrote; a fresh literal (body = 0) marks the body as needing
+/// (re)creation. Changing shape/mass/motion on an entity that already
+/// has a body: physics::body_remove first, then set + body_add again.
+/// Example:
+///     scene::rigid_body_set(e, scene::RigidBody {
+///         shape: scene::SHAPE_CAPSULE,
+///         dims:  vec3<f64> { 0.4, 0.9, 0.0 },  // radius, half-height
+///     });
+fn rigid_body_set(e: u32, rb: RigidBody) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    if rb.shape < SHAPE_BOX || rb.shape > SHAPE_CAPSULE { return ERR_BAD_ARG; }
+    if rb.motion < MOTION_STATIC || rb.motion > MOTION_DYNAMIC { return ERR_BAD_ARG; }
+    let i = entity_index(e) as i64;
+    g_rigid_bodies[i] = rb;
+    g_comp_mask[i] |= COMP_RIGID_BODY;
+    return 0;
+}
+
+/// Remove the RigidBody component (the description + the handle field).
+/// The Jolt body itself — if one was created — is NOT destroyed here:
+/// physics::body_remove destroys the body and removes the component in
+/// one step. ERR_NO_ENTITY / ERR_NO_COMPONENT on a stale handle /
+/// missing component.
+fn rigid_body_remove(e: u32) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_RIGID_BODY) == 0 { return ERR_NO_COMPONENT; }
+    if (g_comp_mask[i] & COMP_RIGID_BODY) != 0 { g_comp_mask[i] -= COMP_RIGID_BODY; }
+    g_rigid_bodies[i] = RigidBody { .. };
     return 0;
 }
 
@@ -1494,8 +1600,11 @@ fn event_clear() { g_events = []; }
 // parents, out-of-range slots/generations and trailing bytes are
 // ERR_FORMAT (strict; typed loader diagnostics are M5-T3).
 
-const SCENE_MAGIC:   u32 = 0x4E435342; // "BSCN"
-const SCENE_VERSION: u32 = 2;
+const SCENE_MAGIC: u32 = 0x4E435342; // "BSCN"
+// v3 (M4-T4): adds the RigidBody component (COMP_RIGID_BODY, bit 8) and
+// its payload — the description only; the Jolt body handle is runtime
+// state and comes back as 0 after a load. v2 files are version-rejected.
+const SCENE_VERSION: u32 = 3;
 
 /// Serialize the scene to a scene-file image. Cannot fail: every field
 /// has a bounded representation (paths <= 255 bytes, slots < 2^22).
@@ -1565,6 +1674,21 @@ fn save() -> u8[>..] {
             binary::write_f64le(out, lt.inner_deg);
             binary::write_f64le(out, lt.outer_deg);
             binary::write_u8(out, if lt.shadows { 1 } else { 0 });
+        }
+        if (mask & COMP_RIGID_BODY) != 0 {
+            // The description only — `body` is a runtime Jolt handle,
+            // never serialized (a loaded scene re-creates bodies with
+            // physics::body_add; see the RigidBody doc).
+            let rb = g_rigid_bodies[i];
+            binary::write_i32le(out, rb.shape);
+            binary::write_f64le(out, rb.dims.x);
+            binary::write_f64le(out, rb.dims.y);
+            binary::write_f64le(out, rb.dims.z);
+            binary::write_i32le(out, rb.motion);
+            binary::write_f64le(out, rb.mass);
+            binary::write_f64le(out, rb.friction);
+            binary::write_f64le(out, rb.restitution);
+            binary::write_i32le(out, rb.layer);
         }
     }
     return out;
@@ -1722,11 +1846,42 @@ fn load(data: const u8[:]) -> i32 {
             lt.outer_deg = outer;
             lt.shadows = shad == 1;
         }
+        var rb = RigidBody { .. };
+        if (mask & COMP_RIGID_BODY) != 0 {
+            let shape, b1 = binary::read_i32le(r);
+            let dx, b2 = binary::read_f64le(r);
+            let dy, b3 = binary::read_f64le(r);
+            let dz, b4 = binary::read_f64le(r);
+            let motion, b5 = binary::read_i32le(r);
+            let mass, b6 = binary::read_f64le(r);
+            let friction, b7 = binary::read_f64le(r);
+            let restitution, b8 = binary::read_f64le(r);
+            let layer, b9 = binary::read_i32le(r);
+            if !(b1 && b2 && b3 && b4 && b5 && b6 && b7 && b8 && b9) {
+                return load_fail(ERR_FORMAT, "scene file: truncated RigidBody payload");
+            }
+            if shape < SHAPE_BOX || shape > SHAPE_CAPSULE {
+                return load_fail(ERR_FORMAT, "scene file: RigidBody shape out of range");
+            }
+            if motion < MOTION_STATIC || motion > MOTION_DYNAMIC {
+                return load_fail(ERR_FORMAT, "scene file: RigidBody motion out of range");
+            }
+            rb.shape = shape;
+            rb.dims = vec3<f64> { dx, dy, dz };
+            rb.motion = motion;
+            rb.mass = mass;
+            rb.friction = friction;
+            rb.restitution = restitution;
+            rb.layer = layer;
+            // `body` stays 0: the Jolt handle is runtime state (see the
+            // RigidBody doc); physics::body_add (re)creates it.
+        }
         slot_assign(slot, gen);
         g_comp_mask[slot] = mask;
         if (mask & COMP_TRANSFORM) != 0 { g_transforms[slot] = t; }
         if (mask & COMP_MESH_RENDERER) != 0 { g_meshes[slot] = mr; }
         if (mask & COMP_LIGHT) != 0 { g_lights[slot] = lt; }
+        if (mask & COMP_RIGID_BODY) != 0 { g_rigid_bodies[slot] = rb; }
     }
     // Parents must resolve to a loaded entity with a Transform, and the
     // hierarchy must be acyclic (a cycle would spin world_ensure's
@@ -1783,6 +1938,7 @@ fn clear() {
     g_worlds = [];
     g_meshes = [];
     g_lights = [];
+    g_rigid_bodies = [];
     g_child_head = [];
     g_next_sibling = [];
     g_assets = [];

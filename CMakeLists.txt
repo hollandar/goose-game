@@ -528,4 +528,13 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_jolt_core test/native/test_jolt_core.c)
   target_link_libraries(test_jolt_core PRIVATE engine_native)
   add_test(NAME jolt_core COMMAND test_jolt_core)
+
+  # Shim world-management gate (M4-T4): set_transform teleports, is_valid
+  # detects handle invalidation (R-PHY-7), body_count + world_reset clear
+  # every body (R-PHY-9), the Goose slice boundary refuses short inputs,
+  # and the padding-free params layout the Goose mirror depends on is
+  # pinned with static_asserts. Pure CPU, runs everywhere.
+  add_executable(test_jolt_world test/native/test_jolt_world.c)
+  target_link_libraries(test_jolt_world PRIVATE engine_native)
+  add_test(NAME jolt_world COMMAND test_jolt_world)
 endif()

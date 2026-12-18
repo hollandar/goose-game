@@ -24,6 +24,12 @@
 
 #include <stdio.h>
 
+// Goose slice marshaling (eng_types.h): the shim's array parameters are
+// { data, len } slices; these wrap the test's fixed arrays at the call.
+#define F32(a)  ((EngF32Slice){ (a), (int64_t)sizeof(a) / sizeof((a)[0]) })
+#define F32M(a) ((EngF32SliceMut){ (a), (int64_t)sizeof(a) / sizeof((a)[0]) })
+#define U32(a)  ((EngU32ConstSlice){ (a), (int64_t)sizeof(a) / sizeof((a)[0]) })
+
 #define HELLO_WORLD_MAX_STEPS 1000
 
 // One HelloWorld run: returns the step count the sphere needed to sleep;
@@ -37,7 +43,7 @@ static int run_hello_world(uint64_t system, float *final_y)
     // Floor: half-extents (100, 1, 100) at y = -1 -> top face at y = 0.
     static const float half[3]       = { 100.0f, 1.0f, 100.0f };
     static const float floor_pos[3]  = { 0.0f, -1.0f, 0.0f };
-    const uint64_t floor = eng_jolt_body_create_box(world, half, floor_pos,
+    const uint64_t floor = eng_jolt_body_create_box(world, F32(half), F32(floor_pos),
                                                     ENG_JOLT_MOTION_STATIC, NULL);
     CHECK(floor != 0);
 
@@ -48,16 +54,16 @@ static int run_hello_world(uint64_t system, float *final_y)
     eng_jolt_body_params sphere_params;
     eng_jolt_body_params_init(&sphere_params);
     sphere_params.user_data = 42;
-    const uint64_t sphere = eng_jolt_body_create_sphere(world, 0.5f, sphere_pos,
+    const uint64_t sphere = eng_jolt_body_create_sphere(world, 0.5f, F32(sphere_pos),
                                                         ENG_JOLT_MOTION_DYNAMIC,
                                                         &sphere_params);
     CHECK(sphere != 0);
     static const float vel[3] = { 0.0f, -5.0f, 0.0f };
-    eng_jolt_body_set_linear_velocity(world, sphere, vel);
+    eng_jolt_body_set_linear_velocity(world, sphere, F32(vel));
 
     // HelloWorld's loop: step until the body sleeps.
     float pos[3];
-    eng_jolt_body_get_position(world, sphere, pos);
+    eng_jolt_body_get_position(world, sphere, F32M(pos));
     CHECK(pos[1] > 1.9f); // starts at y = 2, before the first step
 
     int steps = 0;
@@ -65,7 +71,7 @@ static int run_hello_world(uint64_t system, float *final_y)
     while (eng_jolt_body_is_active(world, sphere)) {
         CHECK(++steps < HELLO_WORLD_MAX_STEPS); // sleep guard: fail, don't hang
         CHECK(eng_jolt_world_step(world, 1.0 / 60.0) == 0); // clean step
-        eng_jolt_body_get_position(world, sphere, pos);
+        eng_jolt_body_get_position(world, sphere, F32M(pos));
         if (pos[1] < 1.9f)
             fell = 1;
     }

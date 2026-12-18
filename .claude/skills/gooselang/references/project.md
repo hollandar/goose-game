@@ -82,7 +82,14 @@ FFI conventions (see `render.goose` / `engine.goose` for full examples):
    layout field-for-field — see `EngEventRaw` ↔ C `EngEvent` in
    `engine.goose`. Out-params use `&`:
    `extern fn eng_vk_device_info(device: u64, out: VkDeviceInfo&) -> i32`.
-   Fixed inline arrays mirror C arrays: `name: [0; 256]`.
+   Fixed inline arrays mirror C arrays: `name: [0; 256]`. **Array field
+   types must be fixed `T[k]`, never static-capacity `T[..k]`** — the
+   latter stores a length-metadata byte ahead of the elements (reference
+   ch. 5), shifting every later field and corrupting the mirror (M4-T4:
+   `inertia: f32[..3]` made `friction` arrive as `0x333333BF`; the gate
+   is the `JoltBodyParamsRaw` friction/restitution round-trip in
+   `test/unit/180_physics`). Goose structs are packed with no padding,
+   so a padding-free C layout mirrors exactly.
 
 4. **Arrays cross as slices**: `T[:]` arrives at C as `{data, len}`; C
    fills up to `len` and returns how many it produced (the event-pump

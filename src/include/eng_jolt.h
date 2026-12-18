@@ -3,13 +3,18 @@
 // handles, flat C types — Goose code never sees C++ types.
 //
 // M4-T1 landed the version probe; M4-T2 ported Jolt's HelloWorld through
-// the spike surface; M4-T3 (this slice) grows the shim core: capsule /
-// convex-hull / trimesh shapes, mass/inertia (shape-derived or explicit),
-// damping, friction/restitution, configurable collision layers + filters
+// the spike surface; M4-T3 grew the shim core: capsule / convex-hull /
+// trimesh shapes, mass/inertia (shape-derived or explicit), damping,
+// friction/restitution, configurable collision layers + filters
 // (R-PHY-8), user-data (entity id) round-trip, state getters for the
 // determinism gate (R-PHY-10), impulses and per-world gravity.
+// M4-T4 makes the surface Goose-callable (the physics package's first
+// consumer): float arrays cross as the eng_types.h { data, len } slices,
+// eng_jolt_body_params is reordered padding-free so a Goose struct mirror
+// is layout-identical, and world management grows set_transform /
+// is_valid / body_count / world_reset (R-PHY-7/9).
 // The rest of the surface (character controller, casts, constraints,
-// contact notifications) lands per PLAN.md M4-T4..T9; ADR-06 tracks the
+// contact notifications) lands per PLAN.md M4-T5..T9; ADR-06 tracks the
 // full plan.
 //
 // Handles: 0 is invalid everywhere. System handles come from eng_jolt_init;
@@ -21,19 +26,19 @@
 // Example — Jolt's HelloWorld through the shim (the M4-T2 spike scenario):
 //   uint64_t sys   = eng_jolt_init();
 //   uint64_t world = eng_jolt_world_create(sys, 1024, 1024, 1024);
-//   const float half[3] = { 100.0f, 1.0f, 100.0f };  // floor half-extents
-//   const float fpos[3] = { 0.0f, -1.0f, 0.0f };     // top face at y = 0
-//   uint64_t floor = eng_jolt_body_create_box(world, half, fpos,
-//                                              ENG_JOLT_MOTION_STATIC, NULL);
-//   const float spos[3] = { 0.0f, 2.0f, 0.0f };
+//   float half[3] = { 100.0f, 1.0f, 100.0f };  // floor half-extents
+//   float fpos[3] = { 0.0f, -1.0f, 0.0f };     // top face at y = 0
+//   uint64_t floor = eng_jolt_body_create_box(world,
+//       (EngF32Slice){ half, 3 }, (EngF32Slice){ fpos, 3 },
+//       ENG_JOLT_MOTION_STATIC, NULL);
+//   float spos[3] = { 0.0f, 2.0f, 0.0f };
 //   eng_jolt_body_params ball_params;
 //   eng_jolt_body_params_init(&ball_params);
 //   ball_params.user_data = 42;                      // the entity-id bridge
-//   uint64_t ball = eng_jolt_body_create_sphere(world, 0.5f, spos,
-//                                                ENG_JOLT_MOTION_DYNAMIC,
-//                                                &ball_params);
-//   const float vel[3] = { 0.0f, -5.0f, 0.0f };
-//   eng_jolt_body_set_linear_velocity(world, ball, vel);
+//   uint64_t ball = eng_jolt_body_create_sphere(world, 0.5f,
+//       (EngF32Slice){ spos, 3 }, ENG_JOLT_MOTION_DYNAMIC, &ball_params);
+//   float vel[3] = { 0.0f, -5.0f, 0.0f };
+//   eng_jolt_body_set_linear_velocity(world, ball, (EngF32Slice){ vel, 3 });
 //   while (eng_jolt_body_is_active(world, ball))     // until it sleeps
 //       eng_jolt_world_step(world, 1.0 / 60.0);
 //   eng_jolt_body_remove(world, ball);   eng_jolt_body_destroy(world, ball);
@@ -44,6 +49,14 @@
 #define ENG_JOLT_H
 
 #include <stdint.h>
+
+// Goose slice marshaling types (EngF32Slice / EngF32SliceMut /
+// EngU32ConstSlice):
+// a Goose `const f32[:]` / `f32[:]` / `const u32[:]` reaches C as
+// { data, len }, never a bare pointer (eng_types.h, DESIGN.md §6.2-6.3 —
+// the same pattern eng_render_bind_uniform and eng_window_poll_events
+// use).
+#include "eng_types.h"
 
 // C ABI on both sides: this header is included from C (tests, Goose's
 // generated glue) and from the C++ shim TU (src/physics/eng_jolt.cpp),
@@ -143,12 +156,13 @@ uint64_t eng_jolt_world_create(uint64_t system, uint32_t max_bodies,
 void eng_jolt_world_destroy(uint64_t world);
 
 // Set the world's gravity vector (m/s^2). Jolt's default is (0, -9.81, 0);
-// tests and exotic worlds (moon gravity, zero-g) set their own. No-op on
-// invalid handles.
+// tests and exotic worlds (moon gravity, zero-g) set their own. `gravity`
+// is a 3-element slice { x, y, z }; shorter slices are rejected (no-op).
+// No-op on invalid handles.
 //
-//   const float g[3] = { 0.0f, -1.62f, 0.0f };   // the Moon
-//   eng_jolt_world_set_gravity(world, g);
-void eng_jolt_world_set_gravity(uint64_t world, const float gravity[3]);
+//   float g[3] = { 0.0f, -1.62f, 0.0f };         // the Moon
+//   eng_jolt_world_set_gravity(world, (EngF32Slice){ g, 3 });
+void eng_jolt_world_set_gravity(uint64_t world, EngF32Slice gravity);
 
 // Advance the world by dt seconds (this is Jolt's Update: broadphase
 // re-optimization after body changes, collision detection, solving, and
@@ -159,6 +173,20 @@ void eng_jolt_world_set_gravity(uint64_t world, const float gravity[3]);
 // Returns 0 on a clean step, a nonzero Jolt warning bit if a cache was full
 // (contacts/pairs ignored — enlarge the pools), or -1 on an invalid handle.
 int eng_jolt_world_step(uint64_t world, double dt);
+
+// Number of bodies currently alive in the world (created through the shim
+// and not yet destroyed). 0 on an invalid handle. The reset/leak gate:
+// physics.goose's world_reset clears the registry and checks this hits 0
+// (R-PHY-9).
+uint32_t eng_jolt_world_body_count(uint64_t world);
+
+// Destroy every body in the world (remove + destroy each, in creation
+// order) — the editor "stop playing" / level-restart reset (R-PHY-9,
+// DESIGN.md §13). The world itself survives (gravity, filters, pools);
+// the next step re-optimizes an empty broadphase. No-op on invalid
+// handles. Bodies created directly in C outside the shim's creators are
+// not tracked — every engine body goes through eng_jolt_body_create_*.
+void eng_jolt_world_reset(uint64_t world);
 
 // --- Bodies ------------------------------------------------------------------
 
@@ -196,17 +224,23 @@ int eng_jolt_world_step(uint64_t world, double dt);
 //   restitution       dimensionless; < 0 (default) = Jolt's 0.0.
 //   user_data         opaque u64 that round-trips (the entity-id bridge,
 //                     DESIGN.md §13); default 0.
+//
+// Field order is padding-free on every sane ABI (the u64 leads at offset 0,
+// everything after is 4 bytes, total size 48): the Goose physics package
+// mirrors this struct field-for-field (physics.goose JoltBodyParamsRaw) and
+// passes it by reference, so the layouts must be byte-identical with no
+// compiler-inserted padding to disagree about.
 typedef struct eng_jolt_body_params {
-    int32_t   layer;
-    float     mass;
-    float     density;
-    float     inertia[3];
-    float     linear_damping;
-    float     angular_damping;
-    float     friction;
-    float     restitution;
-    uint64_t  user_data;
-} eng_jolt_body_params;
+    uint64_t  user_data;       // offset 0
+    int32_t   layer;           // 8
+    float     mass;            // 12
+    float     density;         // 16
+    float     inertia[3];      // 20..32
+    float     linear_damping;  // 32
+    float     angular_damping; // 36
+    float     friction;        // 40
+    float     restitution;     // 44
+} eng_jolt_body_params;        // size 48, no padding anywhere
 
 // Fill `p` with all-defaults (every field unset). Preferred over a braced
 // initializer: field order is an implementation detail.
@@ -217,109 +251,149 @@ typedef struct eng_jolt_body_params {
 //   p.friction  = 0.8f;
 void eng_jolt_body_params_init(eng_jolt_body_params *p);
 
-// Create a box body. half_extents = the shape's half-sizes (Jolt's BoxShape
-// convention; negative components -> the call returns 0), position = center
-// of mass at creation. Returns a body handle, or 0 on failure (bad world/
-// pointer, unknown motion type, invalid layer/params, or body pool full).
+// Create a box body. half_extents = a 3-element slice with the shape's
+// half-sizes (Jolt's BoxShape convention; negative components -> the call
+// returns 0), position = center of mass at creation (3-element slice).
+// Returns a body handle, or 0 on failure (bad world/pointer/short slice,
+// unknown motion type, invalid layer/params, or body pool full).
 //
-//   const float half[3] = { 0.5f, 0.5f, 0.5f };
-//   const float pos[3]  = { 0.0f, 5.0f, 0.0f };
+//   float half[3] = { 0.5f, 0.5f, 0.5f };
+//   float pos[3]  = { 0.0f, 5.0f, 0.0f };
 //   eng_jolt_body_params p;
 //   eng_jolt_body_params_init(&p);
 //   p.user_data = entity_id;
-//   uint64_t crate = eng_jolt_body_create_box(world, half, pos,
-//                                             ENG_JOLT_MOTION_DYNAMIC, &p);
-uint64_t eng_jolt_body_create_box(uint64_t world, const float half_extents[3],
-                                  const float position[3], uint32_t motion_type,
+//   uint64_t crate = eng_jolt_body_create_box(world,
+//       (EngF32Slice){ half, 3 }, (EngF32Slice){ pos, 3 },
+//       ENG_JOLT_MOTION_DYNAMIC, &p);
+uint64_t eng_jolt_body_create_box(uint64_t world, EngF32Slice half_extents,
+                                  EngF32Slice position, uint32_t motion_type,
                                   const eng_jolt_body_params *params);
 
 // Create a sphere body (same contract as eng_jolt_body_create_box; radius
 // must be > 0).
 uint64_t eng_jolt_body_create_sphere(uint64_t world, float radius,
-                                     const float position[3], uint32_t motion_type,
+                                     EngF32Slice position, uint32_t motion_type,
                                      const eng_jolt_body_params *params);
 
 // Create a capsule body: a cylinder of half-height `half_height_of_cylinder`
 // capped by hemispheres of `radius` (both must be > 0; total height =
 // 2*half_height + 2*radius). The center of mass is the capsule's center.
 uint64_t eng_jolt_body_create_capsule(uint64_t world, float half_height_of_cylinder,
-                                      float radius, const float position[3],
+                                      float radius, EngF32Slice position,
                                       uint32_t motion_type,
                                       const eng_jolt_body_params *params);
 
 // Create a body from a convex hull of `num_points` points (3 floats each,
-// local space). Jolt computes the hull at creation; the points must form a
-// valid 3D hull (>= 4 non-coplanar points — degenerate input traps in
-// Jolt's hull algorithm, same as using Jolt directly).
+// local space; `points` must hold at least num_points*3 floats). Jolt
+// computes the hull at creation; the points must form a valid 3D hull
+// (>= 4 non-coplanar points — degenerate input traps in Jolt's hull
+// algorithm, same as using Jolt directly).
 //
 //   static const float cube[24] = {           // 8 corners, +/- 0.5
 //       -0.5f, -0.5f, -0.5f,  0.5f, -0.5f, -0.5f,
 //        0.5f, -0.5f,  0.5f, -0.5f, -0.5f,  0.5f,
 //       -0.5f,  0.5f, -0.5f,  0.5f,  0.5f, -0.5f,
 //        0.5f,  0.5f,  0.5f, -0.5f,  0.5f,  0.5f };
-//   uint64_t rock = eng_jolt_body_create_convex_hull(world, cube, 8, pos,
-//                                                    ENG_JOLT_MOTION_DYNAMIC, NULL);
-uint64_t eng_jolt_body_create_convex_hull(uint64_t world, const float points[3],
+//   float pos[3] = { 0.0f, 5.0f, 0.0f };
+//   uint64_t rock = eng_jolt_body_create_convex_hull(world,
+//       (EngF32Slice){ cube, 24 }, 8, (EngF32Slice){ pos, 3 },
+//       ENG_JOLT_MOTION_DYNAMIC, NULL);
+uint64_t eng_jolt_body_create_convex_hull(uint64_t world, EngF32Slice points,
                                           uint32_t num_points,
-                                          const float position[3], uint32_t motion_type,
+                                          EngF32Slice position,
+                                          uint32_t motion_type,
                                           const eng_jolt_body_params *params);
 
-// Create a body from a triangle mesh (trimesh): `num_vertices` vertices
-// (3 floats each, local space) and `num_indices` triangles (3 vertex
-// indices each; every index must be < num_vertices, else 0). Winding
-// decides the face normal (counter-clockwise = front). params.density is
-// ignored (meshes carry no volume — give them an explicit mass).
+// Create a body from a triangle mesh (trimesh): `vertices` (3 floats each,
+// local space) and `indices` (3 vertex indices per triangle, u32 slice;
+// every index must be < num_vertices, else 0). Winding decides the face
+// normal (counter-clockwise = front). params.density is ignored (meshes
+// carry no volume — give them an explicit mass).
 //
 //   static const float quad[12] = { -10,0,-10, 10,0,-10, 10,0,10, -10,0,10 };
 //   static const uint32_t tris[6] = { 0, 2, 1,  0, 3, 2 };  // normal +y
-//   uint64_t ground = eng_jolt_body_create_trimesh(world, quad, 4, tris, 2,
-//                              origin, ENG_JOLT_MOTION_STATIC, NULL);
-uint64_t eng_jolt_body_create_trimesh(uint64_t world, const float vertices[3],
+//   float origin[3] = { 0.0f, 0.0f, 0.0f };
+//   uint64_t ground = eng_jolt_body_create_trimesh(world,
+//       (EngF32Slice){ quad, 12 }, 4, (EngU32ConstSlice){ tris, 6 }, 2,
+//       (EngF32Slice){ origin, 3 }, ENG_JOLT_MOTION_STATIC, NULL);
+uint64_t eng_jolt_body_create_trimesh(uint64_t world, EngF32Slice vertices,
                                       uint32_t num_vertices,
-                                      const uint32_t indices[3], uint32_t num_indices,
-                                      const float position[3], uint32_t motion_type,
+                                      EngU32ConstSlice indices, uint32_t num_indices,
+                                      EngF32Slice position, uint32_t motion_type,
                                       const eng_jolt_body_params *params);
 
-// Set a body's linear velocity (m/s). No-op on invalid handles.
+// Set a body's linear velocity (m/s; 3-element slice). No-op on invalid
+// handles or short slices.
 void eng_jolt_body_set_linear_velocity(uint64_t world, uint64_t body,
-                                       const float velocity[3]);
+                                       EngF32Slice velocity);
 
-// Set a body's angular velocity (rad/s). No-op on invalid handles.
+// Set a body's angular velocity (rad/s; 3-element slice). No-op on invalid
+// handles or short slices.
 void eng_jolt_body_set_angular_velocity(uint64_t world, uint64_t body,
-                                        const float velocity[3]);
+                                        EngF32Slice velocity);
+
+// Set a body's center-of-mass position and rotation in one call (the
+// teleport primitive — DESIGN.md §13 "scene -> body for teleports/edits").
+// `position` is 3 floats (meters), `rotation` 4 floats as { x, y, z, w }
+// (Jolt's component order, w last). The rotation must be normalized (the
+// call returns 0 when |‖q‖ - 1| > 1e-3 instead of feeding Jolt a broken
+// quaternion). Non-static bodies are activated, so a teleport wakes a
+// sleeping body (velocities are NOT zeroed — zero them yourself when the
+// teleport semantics call for it; physics.goose's body_teleport does).
+// Works for every motion type (static bodies move without activating).
+// Returns 1 on success, 0 on an invalid handle or bad slice/rotation.
+//
+//   float at[3] = { 3.0f, 2.0f, 0.0f };
+//   float idq[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+//   eng_jolt_body_set_transform(world, crate,
+//       (EngF32Slice){ at, 3 }, (EngF32Slice){ idq, 4 });
+int eng_jolt_body_set_transform(uint64_t world, uint64_t body,
+                                EngF32Slice position, EngF32Slice rotation);
 
 // Apply an impulse (N*s) at the body's center of mass, waking it if asleep
 // (Jolt applies it at the next step: dv = J/m for a dynamic body). Dynamic
 // bodies only — static/kinematic bodies trap in Jolt, same as using Jolt
-// directly. No-op on invalid handles.
+// directly. No-op on invalid handles or short slices.
 //
-//   const float jump[3] = { 0.0f, 42.0f, 0.0f };   // a 2 kg body: +21 m/s
-//   eng_jolt_body_apply_impulse(world, player, jump);
+//   float jump[3] = { 0.0f, 42.0f, 0.0f };   // a 2 kg body: +21 m/s
+//   eng_jolt_body_apply_impulse(world, player,
+//       (EngF32Slice){ jump, 3 });
 void eng_jolt_body_apply_impulse(uint64_t world, uint64_t body,
-                                 const float impulse[3]);
+                                 EngF32Slice impulse);
 
 // Is the body actively simulating (awake)? 1 = yes, 0 = no or invalid
 // handle. HelloWorld's step loop runs `while (is_active)` — bodies sleep
 // once at rest.
 int eng_jolt_body_is_active(uint64_t world, uint64_t body);
 
-// Write the body's center-of-mass position into position[3] (meters).
-// Invalid handles leave the array zeroed.
-void eng_jolt_body_get_position(uint64_t world, uint64_t body, float position[3]);
+// Does the body handle still name a live body of this world? 1 = yes,
+// 0 = no (invalid handle, destroyed body, or wrong world). The ECS-sync
+// gate: physics.goose checks this after body removal / world reset to
+// detect handle invalidation (R-PHY-7).
+int eng_jolt_body_is_valid(uint64_t world, uint64_t body);
 
-// Write the body's linear velocity into velocity[3] (m/s). Invalid handles
-// leave the array zeroed.
+// Write the body's center-of-mass position (meters) into `out` (3 floats;
+// the shim writes min(out.len, 3) and zero-fills the rest). Invalid handles
+// leave the slice zeroed. Jolt stores positions in double precision; the
+// f32 boundary rounds (M4-T5's interpolation may revisit the width).
+void eng_jolt_body_get_position(uint64_t world, uint64_t body,
+                                EngF32SliceMut out);
+
+// Write the body's linear velocity (m/s; 3 floats) into `out`. Invalid
+// handles leave the slice zeroed.
 void eng_jolt_body_get_linear_velocity(uint64_t world, uint64_t body,
-                                       float velocity[3]);
+                                       EngF32SliceMut out);
 
-// Write the body's angular velocity into velocity[3] (rad/s). Invalid
-// handles leave the array zeroed.
+// Write the body's angular velocity (rad/s; 3 floats) into `out`. Invalid
+// handles leave the slice zeroed.
 void eng_jolt_body_get_angular_velocity(uint64_t world, uint64_t body,
-                                        float velocity[3]);
+                                        EngF32SliceMut out);
 
-// Write the body's rotation into quaternion[4] as { x, y, z, w } (Jolt's
-// component order, w last). Invalid handles leave the array zeroed.
-void eng_jolt_body_get_rotation(uint64_t world, uint64_t body, float quaternion[4]);
+// Write the body's rotation into `out` (4 floats) as { x, y, z, w }
+// (Jolt's component order, w last). Invalid handles leave the slice
+// zeroed.
+void eng_jolt_body_get_rotation(uint64_t world, uint64_t body,
+                                EngF32SliceMut out);
 
 // Read the body's user data (the entity-id bridge). 0 on invalid handles.
 uint64_t eng_jolt_body_get_user_data(uint64_t world, uint64_t body);

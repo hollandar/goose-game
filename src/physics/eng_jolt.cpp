@@ -1,8 +1,10 @@
 // Jolt physics shim — M4-T1 version probe, M4-T2 spike surface, M4-T3 shim
 // core (shapes, mass/inertia, damping, friction/restitution, configurable
-// layers + filters, state getters, impulses, gravity). See eng_jolt.h for
-// the API contract and worked examples. PLAN.md M4-T3; DESIGN.md §13;
-// ADR-06 (surface plan).
+// layers + filters, state getters, impulses, gravity), M4-T4 Goose
+// boundary (float arrays as eng_types.h slices, padding-free params struct)
+// + world management (set_transform, is_valid, body_count, world_reset).
+// See eng_jolt.h for the API contract and worked examples. PLAN.md
+// M4-T3/T4; DESIGN.md §13; ADR-06 (surface plan).
 //
 // Jolt's headers arrive through Jolt's own PUBLIC include dir (plain -I —
 // not -isystem). v5.7.0 is warning-clean under -Wall -Wextra -Werror, so
@@ -50,6 +52,8 @@ static_assert(JPH_VERSION_MAJOR == ENG_JOLT_REQUIRED_MAJOR,
 #include <Jolt/Physics/Collision/BroadPhase/ObjectVsBroadPhaseLayerFilterTable.h>
 #include <Jolt/Math/Mat44.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <memory>
@@ -180,6 +184,10 @@ struct World {
     std::unique_ptr<JPH::TempAllocatorImpl>    temp_allocator;
     uint32_t num_object_layers = cNumLayers; // per-body layer validation
     bool     broadphase_dirty  = true;       // bodies added/removed since last step
+    // Live shim-created body handles (BodyID + 1), creation order. Feeds
+    // body_count / world_reset / is_valid (R-PHY-9). Linear search is fine
+    // at editor scale; revisit only if profiling says otherwise.
+    std::vector<uint64_t> live_bodies;
 };
 
 // Process-wide singleton state. RegisterTypes/Factory are process-global
@@ -219,6 +227,55 @@ JPH::BodyID body_resolve(uint64_t body)
 bool body_id_valid(const JPH::BodyID &id)
 {
     return id != JPH::BodyID();
+}
+
+// --- Goose slice marshaling (M4-T4) ---------------------------------------
+//
+// A Goose `const f32[:]` / `f32[:]` arrives as an eng_types.h { data, len }
+// slice. Input convention: the slice must hold at least `n` elements
+// (extras ignored); output convention: zero-fill the caller's whole slice,
+// then write min(len, n) elements. Null/short inputs are refusals, never
+// reads past the end.
+
+// Does `s` carry at least `n` readable floats?
+bool f32_slice_ok(EngF32Slice s, int64_t n)
+{
+    return s.data != nullptr && s.len >= n;
+}
+
+// Read the first 3 floats of `s` as a JPH::Vec3 (caller checked f32_slice_ok).
+JPH::Vec3 vec3_of(EngF32Slice s)
+{
+    return JPH::Vec3(s.data[0], s.data[1], s.data[2]);
+}
+
+// Read the first 4 floats of `s` as { x, y, z, w } (caller checked
+// f32_slice_ok). Jolt's component order, w last.
+JPH::Quat quat_of(EngF32Slice s)
+{
+    return JPH::Quat(s.data[0], s.data[1], s.data[2], s.data[3]);
+}
+
+// Is `q` normalized enough for Jolt's rotation math? SetPositionAndRotation
+// feeds the quaternion straight into the body (no renormalization), so a
+// visibly-off quaternion is refused at the boundary instead.
+bool quat_normalized(EngF32Slice s)
+{
+    const double x = s.data[0], y = s.data[1], z = s.data[2], w = s.data[3];
+    const double len_sq = x * x + y * y + z * z + w * w;
+    // |‖q‖ - 1| <= 1e-3 covers f32 round-trips of authored rotations.
+    return std::fabs(std::sqrt(len_sq) - 1.0) <= 1e-3;
+}
+
+// Zero-fill the caller's whole slice, then copy min(len, n) floats from
+// `src` (the get_* pattern: invalid handles read as zeros).
+void f32_fill(EngF32SliceMut out, int64_t n, const float *src)
+{
+    for (int64_t i = 0; i < out.len; ++i)
+        out.data[i] = 0.0f;
+    const int64_t n_copy = out.len < n ? out.len : n;
+    for (int64_t i = 0; i < n_copy; ++i)
+        out.data[i] = src[i];
 }
 
 bool motion_to_jolt(uint32_t motion_type, JPH::EMotionType *out_motion)
@@ -297,8 +354,10 @@ uint64_t body_finalize(World *w, JPH::BodyCreationSettings &settings,
         w->physics->GetBodyInterface().CreateAndAddBody(settings, activation);
     if (!body_id_valid(id))
         return 0;
+    const uint64_t handle = (uint64_t)id.GetIndexAndSequenceNumber() + 1;
+    w->live_bodies.push_back(handle); // body_count / world_reset / is_valid
     w->broadphase_dirty = true;
-    return (uint64_t)id.GetIndexAndSequenceNumber() + 1;
+    return handle;
 }
 
 } // anonymous namespace
@@ -381,8 +440,24 @@ uint64_t eng_jolt_world_create_ex(uint64_t system, uint32_t max_bodies,
     world->physics->Init(max_bodies, 0, max_body_pairs, max_contacts,
                          world->layers->bp_layers, *world->layers->obj_vs_bp,
                          world->layers->pair_filter);
-    // 10 MB pre-allocated step scratch — HelloWorld's "typical value".
-    world->temp_allocator = std::make_unique<JPH::TempAllocatorImpl>(10 * 1024 * 1024);
+    // Per-step scratch scales with the world's pools. Jolt's dominant
+    // per-step temp allocation is the contact-constraint buffer:
+    // max_contacts x cMaxConstraintSize bytes (ContactConstraintManager::
+    // PrepareConstraintBuffer). cMaxConstraintSize is Jolt-private —
+    // 504 bytes at the v5.7.0 pin — so the per-constraint size is a
+    // documented constant here (rounded up to 512); the 65536-contact
+    // world in test/unit/180_physics is the regression gate if a pin
+    // bump outgrows the headroom. The 3x covers the rest of the step
+    // (the body-pair buffer is 16384 x 8 B, plus island-builder links
+    // and solver scratch — Jolt's own samples run their pools at ~30%
+    // of a fixed 32 MB). The 10 MB floor keeps HelloWorld-scale
+    // worlds at HelloWorld's scratch.
+    constexpr uint64_t c_per_constraint_bytes = 512;
+    const uint64_t scratch = std::max<uint64_t>(
+        10ull * 1024 * 1024,
+        (uint64_t)max_contacts * c_per_constraint_bytes * 3 + (1ull << 20));
+    world->temp_allocator =
+        std::make_unique<JPH::TempAllocatorImpl>((size_t)scratch);
 
     g_system.worlds.push_back(std::move(world));
     return (uint64_t)g_system.worlds.size();
@@ -403,12 +478,12 @@ void eng_jolt_world_destroy(uint64_t world)
     g_system.worlds[world - 1].reset();
 }
 
-void eng_jolt_world_set_gravity(uint64_t world, const float gravity[3])
+void eng_jolt_world_set_gravity(uint64_t world, EngF32Slice gravity)
 {
     World *w = world_resolve(world);
-    if (w == nullptr || gravity == nullptr)
+    if (w == nullptr || !f32_slice_ok(gravity, 3))
         return;
-    w->physics->SetGravity(JPH::Vec3(gravity[0], gravity[1], gravity[2]));
+    w->physics->SetGravity(vec3_of(gravity));
 }
 
 int eng_jolt_world_step(uint64_t world, double dt)
@@ -435,6 +510,31 @@ int eng_jolt_world_step(uint64_t world, double dt)
     return (int)err; // 0 = clean; nonzero bits = Jolt warnings (caches full)
 }
 
+uint32_t eng_jolt_world_body_count(uint64_t world)
+{
+    const World *w = world_resolve(world);
+    return w != nullptr ? (uint32_t)w->live_bodies.size() : 0;
+}
+
+void eng_jolt_world_reset(uint64_t world)
+{
+    World *w = world_resolve(world);
+    if (w == nullptr)
+        return;
+    // Snapshot: body_destroy mutates live_bodies as it goes. Jolt's
+    // teardown order is remove-then-destroy (HelloWorld), kept per body.
+    const std::vector<uint64_t> snapshot = w->live_bodies;
+    for (uint64_t handle : snapshot) {
+        const JPH::BodyID id = body_resolve(handle);
+        if (!body_id_valid(id))
+            continue;
+        w->physics->GetBodyInterface().RemoveBody(id);
+        w->physics->GetBodyInterface().DestroyBody(id);
+    }
+    w->live_bodies.clear();
+    w->broadphase_dirty = true; // the next step re-optimizes an empty DBV
+}
+
 void eng_jolt_body_params_init(eng_jolt_body_params *p)
 {
     if (p == nullptr)
@@ -452,14 +552,15 @@ void eng_jolt_body_params_init(eng_jolt_body_params *p)
     p->user_data       = 0;
 }
 
-uint64_t eng_jolt_body_create_box(uint64_t world, const float half_extents[3],
-                                  const float position[3], uint32_t motion_type,
+uint64_t eng_jolt_body_create_box(uint64_t world, EngF32Slice half_extents,
+                                  EngF32Slice position, uint32_t motion_type,
                                   const eng_jolt_body_params *params)
 {
     World *w = world_resolve(world);
-    if (w == nullptr || half_extents == nullptr || position == nullptr)
+    if (w == nullptr || !f32_slice_ok(half_extents, 3) || !f32_slice_ok(position, 3))
         return 0;
-    if (half_extents[0] < 0.0f || half_extents[1] < 0.0f || half_extents[2] < 0.0f)
+    if (half_extents.data[0] < 0.0f || half_extents.data[1] < 0.0f ||
+        half_extents.data[2] < 0.0f)
         return 0; // Jolt asserts on negative half-extents; refuse instead
     JPH::EMotionType motion;
     if (!motion_to_jolt(motion_type, &motion))
@@ -470,23 +571,23 @@ uint64_t eng_jolt_body_create_box(uint64_t world, const float half_extents[3],
 
     // BodyCreationSettings takes a Ref on the shape — the raw new() is
     // picked up by the settings/body (HelloWorld's pattern, no leak).
-    JPH::BoxShape *shape =
-        new JPH::BoxShape(JPH::Vec3(half_extents[0], half_extents[1], half_extents[2]));
+    JPH::BoxShape *shape = new JPH::BoxShape(JPH::Vec3(
+        half_extents.data[0], half_extents.data[1], half_extents.data[2]));
     if (params != nullptr && params->density >= 0.0f)
         shape->SetDensity(params->density); // convex shapes carry the density
 
     JPH::BodyCreationSettings settings(
-        shape, JPH::RVec3(position[0], position[1], position[2]),
+        shape, JPH::RVec3(position.data[0], position.data[1], position.data[2]),
         JPH::Quat::sIdentity(), motion, layer);
     return body_finalize(w, settings, params, motion);
 }
 
 uint64_t eng_jolt_body_create_sphere(uint64_t world, float radius,
-                                     const float position[3], uint32_t motion_type,
+                                     EngF32Slice position, uint32_t motion_type,
                                      const eng_jolt_body_params *params)
 {
     World *w = world_resolve(world);
-    if (w == nullptr || position == nullptr || radius <= 0.0f)
+    if (w == nullptr || !f32_slice_ok(position, 3) || radius <= 0.0f)
         return 0;
     JPH::EMotionType motion;
     if (!motion_to_jolt(motion_type, &motion))
@@ -500,18 +601,18 @@ uint64_t eng_jolt_body_create_sphere(uint64_t world, float radius,
         shape->SetDensity(params->density);
 
     JPH::BodyCreationSettings settings(
-        shape, JPH::RVec3(position[0], position[1], position[2]),
+        shape, JPH::RVec3(position.data[0], position.data[1], position.data[2]),
         JPH::Quat::sIdentity(), motion, layer);
     return body_finalize(w, settings, params, motion);
 }
 
 uint64_t eng_jolt_body_create_capsule(uint64_t world, float half_height_of_cylinder,
-                                      float radius, const float position[3],
+                                      float radius, EngF32Slice position,
                                       uint32_t motion_type,
                                       const eng_jolt_body_params *params)
 {
     World *w = world_resolve(world);
-    if (w == nullptr || position == nullptr)
+    if (w == nullptr || !f32_slice_ok(position, 3))
         return 0;
     if (half_height_of_cylinder <= 0.0f || radius <= 0.0f)
         return 0; // Jolt asserts on non-positive dims; refuse instead
@@ -527,21 +628,24 @@ uint64_t eng_jolt_body_create_capsule(uint64_t world, float half_height_of_cylin
         shape->SetDensity(params->density);
 
     JPH::BodyCreationSettings settings(
-        shape, JPH::RVec3(position[0], position[1], position[2]),
+        shape, JPH::RVec3(position.data[0], position.data[1], position.data[2]),
         JPH::Quat::sIdentity(), motion, layer);
     return body_finalize(w, settings, params, motion);
 }
 
-uint64_t eng_jolt_body_create_convex_hull(uint64_t world, const float points[3],
+uint64_t eng_jolt_body_create_convex_hull(uint64_t world, EngF32Slice points,
                                           uint32_t num_points,
-                                          const float position[3], uint32_t motion_type,
+                                          EngF32Slice position,
+                                          uint32_t motion_type,
                                           const eng_jolt_body_params *params)
 {
     World *w = world_resolve(world);
-    if (w == nullptr || points == nullptr || position == nullptr)
+    if (w == nullptr || !f32_slice_ok(position, 3))
         return 0;
     if (num_points < 4)
         return 0; // a hull needs >= 4 points; below that Jolt's algorithm degenerates
+    if (!f32_slice_ok(points, int64_t(num_points) * 3))
+        return 0; // the slice must hold every point
     JPH::EMotionType motion;
     if (!motion_to_jolt(motion_type, &motion))
         return 0;
@@ -551,8 +655,8 @@ uint64_t eng_jolt_body_create_convex_hull(uint64_t world, const float points[3],
 
     std::vector<JPH::Vec3> pts(num_points);
     for (uint32_t i = 0; i < num_points; ++i)
-        pts[i] = JPH::Vec3(points[3 * size_t(i)], points[3 * size_t(i) + 1],
-                           points[3 * size_t(i) + 2]);
+        pts[i] = JPH::Vec3(points.data[3 * size_t(i)], points.data[3 * size_t(i) + 1],
+                           points.data[3 * size_t(i) + 2]);
 
     // The settings create the hull lazily (BodyCreationSettings holds the
     // Ref); degenerate input traps in Jolt's hull code, same as using Jolt
@@ -563,25 +667,28 @@ uint64_t eng_jolt_body_create_convex_hull(uint64_t world, const float points[3],
         shape_settings->SetDensity(params->density);
 
     JPH::BodyCreationSettings settings(
-        shape_settings, JPH::RVec3(position[0], position[1], position[2]),
+        shape_settings, JPH::RVec3(position.data[0], position.data[1], position.data[2]),
         JPH::Quat::sIdentity(), motion, layer);
     return body_finalize(w, settings, params, motion);
 }
 
-uint64_t eng_jolt_body_create_trimesh(uint64_t world, const float vertices[3],
+uint64_t eng_jolt_body_create_trimesh(uint64_t world, EngF32Slice vertices,
                                       uint32_t num_vertices,
-                                      const uint32_t indices[3], uint32_t num_indices,
-                                      const float position[3], uint32_t motion_type,
+                                      EngU32ConstSlice indices, uint32_t num_indices,
+                                      EngF32Slice position, uint32_t motion_type,
                                       const eng_jolt_body_params *params)
 {
     World *w = world_resolve(world);
-    if (w == nullptr || vertices == nullptr || indices == nullptr || position == nullptr)
+    if (w == nullptr || !f32_slice_ok(position, 3))
         return 0;
     if (num_vertices < 3 || num_indices == 0)
         return 0;
+    if (!f32_slice_ok(vertices, int64_t(num_vertices) * 3) ||
+        indices.data == nullptr || indices.len < int64_t(num_indices) * 3)
+        return 0; // the slices must hold every vertex / triangle corner
     for (uint32_t t = 0; t < num_indices; ++t)
         for (uint32_t k = 0; k < 3; ++k)
-            if (indices[3 * size_t(t) + k] >= num_vertices)
+            if (indices.data[3 * size_t(t) + k] >= num_vertices)
                 return 0; // out-of-range index; refuse before Jolt reads it
     JPH::EMotionType motion;
     if (!motion_to_jolt(motion_type, &motion))
@@ -594,13 +701,14 @@ uint64_t eng_jolt_body_create_trimesh(uint64_t world, const float vertices[3],
     // std::vector, not Vec3.
     JPH::VertexList verts(num_vertices);
     for (uint32_t i = 0; i < num_vertices; ++i)
-        verts[i] = JPH::Float3(vertices[3 * size_t(i)], vertices[3 * size_t(i) + 1],
-                               vertices[3 * size_t(i) + 2]);
+        verts[i] = JPH::Float3(vertices.data[3 * size_t(i)],
+                               vertices.data[3 * size_t(i) + 1],
+                               vertices.data[3 * size_t(i) + 2]);
     JPH::IndexedTriangleList tris(num_indices);
     for (uint32_t t = 0; t < num_indices; ++t)
-        tris[t] = JPH::IndexedTriangle(indices[3 * size_t(t)],
-                                       indices[3 * size_t(t) + 1],
-                                       indices[3 * size_t(t) + 2],
+        tris[t] = JPH::IndexedTriangle(indices.data[3 * size_t(t)],
+                                       indices.data[3 * size_t(t) + 1],
+                                       indices.data[3 * size_t(t) + 2],
                                        0 /* material index */);
 
     // Density is ignored for meshes (no volume — give them an explicit mass).
@@ -608,44 +716,61 @@ uint64_t eng_jolt_body_create_trimesh(uint64_t world, const float vertices[3],
         new JPH::MeshShapeSettings(verts, tris);
 
     JPH::BodyCreationSettings settings(
-        shape_settings, JPH::RVec3(position[0], position[1], position[2]),
+        shape_settings,
+        JPH::RVec3(position.data[0], position.data[1], position.data[2]),
         JPH::Quat::sIdentity(), motion, layer);
     return body_finalize(w, settings, params, motion);
 }
 
 void eng_jolt_body_set_linear_velocity(uint64_t world, uint64_t body,
-                                       const float velocity[3])
+                                       EngF32Slice velocity)
 {
     World *w = world_resolve(world);
     const JPH::BodyID id = body_resolve(body);
-    if (w == nullptr || velocity == nullptr || !body_id_valid(id))
+    if (w == nullptr || !f32_slice_ok(velocity, 3) || !body_id_valid(id))
         return;
-    w->physics->GetBodyInterface().SetLinearVelocity(
-        id, JPH::Vec3(velocity[0], velocity[1], velocity[2]));
+    w->physics->GetBodyInterface().SetLinearVelocity(id, vec3_of(velocity));
 }
 
 void eng_jolt_body_set_angular_velocity(uint64_t world, uint64_t body,
-                                        const float velocity[3])
+                                        EngF32Slice velocity)
 {
     World *w = world_resolve(world);
     const JPH::BodyID id = body_resolve(body);
-    if (w == nullptr || velocity == nullptr || !body_id_valid(id))
+    if (w == nullptr || !f32_slice_ok(velocity, 3) || !body_id_valid(id))
         return;
-    w->physics->GetBodyInterface().SetAngularVelocity(
-        id, JPH::Vec3(velocity[0], velocity[1], velocity[2]));
+    w->physics->GetBodyInterface().SetAngularVelocity(id, vec3_of(velocity));
+}
+
+int eng_jolt_body_set_transform(uint64_t world, uint64_t body,
+                                EngF32Slice position, EngF32Slice rotation)
+{
+    World *w = world_resolve(world);
+    const JPH::BodyID id = body_resolve(body);
+    if (w == nullptr || !body_id_valid(id))
+        return 0;
+    if (!f32_slice_ok(position, 3) || !f32_slice_ok(rotation, 4) ||
+        !quat_normalized(rotation))
+        return 0; // bad slice or a visibly-off quaternion: refuse, don't guess
+    // One body lock for both halves (SetPositionAndRotation is Jolt's
+    // combined setter); Activate wakes sleeping non-static bodies so a
+    // teleport is observable on the next step (statics move without it).
+    w->physics->GetBodyInterface().SetPositionAndRotation(
+        id, JPH::RVec3(position.data[0], position.data[1], position.data[2]),
+        quat_of(rotation), JPH::EActivation::Activate);
+    return 1;
 }
 
 void eng_jolt_body_apply_impulse(uint64_t world, uint64_t body,
-                                 const float impulse[3])
+                                 EngF32Slice impulse)
 {
     World *w = world_resolve(world);
     const JPH::BodyID id = body_resolve(body);
-    if (w == nullptr || impulse == nullptr || !body_id_valid(id))
+    if (w == nullptr || !f32_slice_ok(impulse, 3) || !body_id_valid(id))
         return;
     // BodyInterface::AddImpulse: center of mass, wakes the body, applied at
     // the next step (dv = J/m). Dynamic bodies only — Jolt asserts otherwise.
-    w->physics->GetBodyInterface().AddImpulse(
-        id, JPH::Vec3(impulse[0], impulse[1], impulse[2]));
+    w->physics->GetBodyInterface().AddImpulse(id, vec3_of(impulse));
 }
 
 int eng_jolt_body_is_active(uint64_t world, uint64_t body)
@@ -657,68 +782,78 @@ int eng_jolt_body_is_active(uint64_t world, uint64_t body)
     return w->physics->GetBodyInterface().IsActive(id) ? 1 : 0;
 }
 
-void eng_jolt_body_get_position(uint64_t world, uint64_t body, float position[3])
+int eng_jolt_body_is_valid(uint64_t world, uint64_t body)
 {
-    if (position == nullptr)
-        return;
-    position[0] = position[1] = position[2] = 0.0f; // invalid handles read as origin
+    const World *w = world_resolve(world);
+    if (w == nullptr || body == 0 || body > 0xffffffffull)
+        return 0;
+    // live_bodies stores public handles (BodyID + 1) — compare as-is.
+    for (uint64_t live : w->live_bodies)
+        if (live == body)
+            return 1;
+    return 0; // never created, already destroyed, or a forged handle
+}
+
+void eng_jolt_body_get_position(uint64_t world, uint64_t body,
+                                EngF32SliceMut out)
+{
+    float xyz[3] = { 0.0f, 0.0f, 0.0f }; // invalid handles read as origin
     World *w = world_resolve(world);
     const JPH::BodyID id = body_resolve(body);
-    if (w == nullptr || !body_id_valid(id))
-        return;
-    const JPH::RVec3 p =
-        w->physics->GetBodyInterface().GetCenterOfMassPosition(id);
-    position[0] = (float)p.GetX();
-    position[1] = (float)p.GetY();
-    position[2] = (float)p.GetZ();
+    if (w != nullptr && body_id_valid(id)) {
+        const JPH::RVec3 p =
+            w->physics->GetBodyInterface().GetCenterOfMassPosition(id);
+        xyz[0] = (float)p.GetX();
+        xyz[1] = (float)p.GetY();
+        xyz[2] = (float)p.GetZ();
+    }
+    f32_fill(out, 3, xyz);
 }
 
 void eng_jolt_body_get_linear_velocity(uint64_t world, uint64_t body,
-                                       float velocity[3])
+                                       EngF32SliceMut out)
 {
-    if (velocity == nullptr)
-        return;
-    velocity[0] = velocity[1] = velocity[2] = 0.0f;
+    float v[3] = { 0.0f, 0.0f, 0.0f };
     World *w = world_resolve(world);
     const JPH::BodyID id = body_resolve(body);
-    if (w == nullptr || !body_id_valid(id))
-        return;
-    const JPH::Vec3 v = w->physics->GetBodyInterface().GetLinearVelocity(id);
-    velocity[0] = v.GetX();
-    velocity[1] = v.GetY();
-    velocity[2] = v.GetZ();
+    if (w != nullptr && body_id_valid(id)) {
+        const JPH::Vec3 lv = w->physics->GetBodyInterface().GetLinearVelocity(id);
+        v[0] = lv.GetX();
+        v[1] = lv.GetY();
+        v[2] = lv.GetZ();
+    }
+    f32_fill(out, 3, v);
 }
 
 void eng_jolt_body_get_angular_velocity(uint64_t world, uint64_t body,
-                                        float velocity[3])
+                                        EngF32SliceMut out)
 {
-    if (velocity == nullptr)
-        return;
-    velocity[0] = velocity[1] = velocity[2] = 0.0f;
+    float v[3] = { 0.0f, 0.0f, 0.0f };
     World *w = world_resolve(world);
     const JPH::BodyID id = body_resolve(body);
-    if (w == nullptr || !body_id_valid(id))
-        return;
-    const JPH::Vec3 v = w->physics->GetBodyInterface().GetAngularVelocity(id);
-    velocity[0] = v.GetX();
-    velocity[1] = v.GetY();
-    velocity[2] = v.GetZ();
+    if (w != nullptr && body_id_valid(id)) {
+        const JPH::Vec3 av = w->physics->GetBodyInterface().GetAngularVelocity(id);
+        v[0] = av.GetX();
+        v[1] = av.GetY();
+        v[2] = av.GetZ();
+    }
+    f32_fill(out, 3, v);
 }
 
-void eng_jolt_body_get_rotation(uint64_t world, uint64_t body, float quaternion[4])
+void eng_jolt_body_get_rotation(uint64_t world, uint64_t body,
+                                EngF32SliceMut out)
 {
-    if (quaternion == nullptr)
-        return;
-    quaternion[0] = quaternion[1] = quaternion[2] = quaternion[3] = 0.0f;
+    float q[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     World *w = world_resolve(world);
     const JPH::BodyID id = body_resolve(body);
-    if (w == nullptr || !body_id_valid(id))
-        return;
-    const JPH::Quat q = w->physics->GetBodyInterface().GetRotation(id);
-    quaternion[0] = q.GetX();
-    quaternion[1] = q.GetY();
-    quaternion[2] = q.GetZ();
-    quaternion[3] = q.GetW(); // Jolt order: { x, y, z, w }
+    if (w != nullptr && body_id_valid(id)) {
+        const JPH::Quat rq = w->physics->GetBodyInterface().GetRotation(id);
+        q[0] = rq.GetX();
+        q[1] = rq.GetY();
+        q[2] = rq.GetZ();
+        q[3] = rq.GetW(); // Jolt order: { x, y, z, w }
+    }
+    f32_fill(out, 4, q);
 }
 
 uint64_t eng_jolt_body_get_user_data(uint64_t world, uint64_t body)
@@ -779,4 +914,11 @@ void eng_jolt_body_destroy(uint64_t world, uint64_t body)
     if (w == nullptr || !body_id_valid(id))
         return;
     w->physics->GetBodyInterface().DestroyBody(id);
+    // Drop the tracking entry (is_valid/body_count/world_reset read it) and
+    // flag the broadphase: a destroyed body must leave the DBV on the next
+    // step's re-optimization.
+    auto it = std::find(w->live_bodies.begin(), w->live_bodies.end(), body);
+    if (it != w->live_bodies.end())
+        w->live_bodies.erase(it);
+    w->broadphase_dirty = true;
 }

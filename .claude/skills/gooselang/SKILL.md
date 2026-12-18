@@ -161,8 +161,11 @@ comments cite these (§6.2, M0-T8, R-LOOP-1) — follow that style: explain
   uses `acc_new`).
 - **FFI structs must mirror C layout exactly** — fixed-size, no pointers,
   same field order/widths (`EngEventRaw` mirrors C's `EngEvent` field for
-  field). Arrays cross the boundary as slices (`T[:]` arrives at C as
-  {data, len}; C fills up to len and returns how many it used).
+  field). Array fields inside mirror structs must be fixed `T[k]`, never
+  static-capacity `T[..k]` (the latter adds a length-metadata byte that
+  shifts every later field). Arrays cross the boundary as slices
+  (`T[:]` arrives at C as {data, len}; C fills up to len and returns how
+  many it used).
 - **Handle convention**: `0` means invalid/absent; every function tolerates
   a zero handle and fails gracefully rather than crashing.
 - **Arithmetic happens at the operands' own width — there is no promotion
