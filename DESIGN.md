@@ -331,6 +331,16 @@ fn main() {
 }
 ```
 
+**Reload workflow (ADR-08, M5-T10).** Game CODE cannot hot-swap in a
+running process — Goose compiles the whole program and function values
+are compile-time entities — so code iteration is a process restart:
+`tools/iterate.sh <game.goose>` wraps `goose run` (the fastest
+measured loop: 0.7–1.6 s end to end; target < 2 s, met). The WORLD
+does hot-swap in process — scene save/load + physics reset/reload +
+`input::load_bindings` + the time resets are shipped and tested; that
+is the editor Play/Stop foundation (M6-T2). Limits and measurements
+live in `docs/decisions/ADR-08-game-reload-workflow.md`.
+
 ### 5.3 Events
 
 A typed, flat event bus (R-LOOP-3, shipped M3-T7 core + M5-T7
