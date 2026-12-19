@@ -263,6 +263,23 @@ theoretical; documented as such. Cumulative clocks are deliberately
 not engine state: games accumulate the dt they are given (saveable
 state; the engine's would not be). Covered by test/unit/203_time.
 
+**M5-T9 contract finalization (R-LOOP-1, R-EXT-1/2/5).** The
+block-callback contract is frozen: `run() { dt => ... }` with dt =
+scaled game time (exactly 0 while paused), 1-based `frame_count()`,
+`request_close()` for exact stops — and the fixed-step hook is a PULL
+(`last_fixed_steps()`/`fixed_alpha()` at the top of the block; Goose
+stores no function values, so there is no fixed-step registration and
+the engine never imports physics). Init order is frozen: stale-state
+close → window → `eng_init` → `render::init` → surface (window's,
+else headless) → swapchain; `shutdown()` reverses it (swapchain →
+surface → device/instance → window → backend) and resets ALL module
+state, so init()/run() cycles cleanly. Error propagation is data:
+`init`'s bool is the all-or-nothing answer (false = exit), every
+partial failure degrades with a log (window-only/headless — the game
+probes `headless()`/`swapchain()` to adapt), and post-init failures
+are i32 codes + `last_error` strings. The checklist in §5.5 signs the
+boundary; `examples/05_game` is the skeleton written against it.
+
 ---
 
 ## 5. Public API & Extension Model
@@ -349,6 +366,43 @@ serialized, dropped by `scene::clear()`.
   Only the root file declares sources; dependencies stay flat and pinned.
 - **Engine releases** are git tags; the native part builds once per C
   compiler under `~/.goose/build` automatically (cmake_target sidecar).
+
+### 5.5 API freeze checklist (M5-T9 — the freeze candidate)
+
+The engine↔game boundary, reviewed against R-EXT-1/2/5/6 and
+R-LOOP-1 (M5-T9; M7 signs the freeze outright):
+
+- [x] **No stored function values** — Goose blocks are generic
+      parameters expanded at the call site (§7.6); no engine API
+      stores, returns or registers a callback. Extension = game code
+      calling module functions from inside `run()`'s block.
+- [x] **Flat data only** (R-EXT-5, C-3) — every boundary value is an
+      array/struct/slice of scalars; no references cross into native
+      code or `thread_fn` queues; handles (u32/u64) are the identity
+      that survives frames.
+- [x] **One entry point** — `engine::run() { dt => ... }` owns the
+      loop; subsystems are PULLED from the block (no hidden threads,
+      no engine→game calls). The fixed-step hook is a pull too:
+      `last_fixed_steps()`/`fixed_alpha()` at the top of the block,
+      `physics::tick` wired by game code (the engine never imports
+      physics).
+- [x] **Layering, no cycles** — engine imports {scene, render,
+      assets, anim, input, physics, camera, editor}; input/assets/anim
+      are leaves (no scene import — game code routes their events);
+      nothing imports a game.
+- [x] **Errors are data** — i32 codes (`ERR_*`) + `last_error`
+      strings; `init` returns bool and logs; `run()` stops cleanly on
+      device loss. Nothing throws, nothing panics across a boundary.
+- [x] **Time is explicit** (R-LOOP-2) — the block gets scaled game
+      dt; `unscaled_dt()` is the editor/render clock; `frame_count()`
+      counts every delivered frame (wrap documented).
+- [x] **Documented like stdlib** (R-EXT-6) — every public function
+      carries a doc comment + example; `goose check` enforces the
+      zero-warning gate over every example.
+
+Reviewed & signed: M5-T9 (2026-12-19) — checklist verified against
+the shipped surface; `examples/05_game` is the skeleton written
+against this shape (M5-T11 grows it into the sample game).
 
 ---
 

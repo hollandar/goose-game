@@ -45,6 +45,17 @@ extern fn eng_now_ns() -> u64 = "eng_now_ns";
 /// to the headless window stub). Returns false only when there is nothing
 /// to run (no window AND no Vulkan device). Call run() after a true,
 /// shutdown() after run() returns.
+///
+/// Init order (finalized M5-T9; DESIGN §4/§9): defensive close of any
+/// stale state -> window -> eng_init -> render::init -> surface (the
+/// window's when one exists and is supported, else VK_EXT_headless_
+/// surface) -> swapchain. Error propagation is DATA: the bool is the
+/// all-or-nothing answer (false = nothing to run — the game exits);
+/// every partial failure degrades with a log and keeps the loop live,
+/// so the game probes headless() / swapchain() to adapt (e.g. picking
+/// a frame cap), and post-init subsystem failures are i32 codes +
+/// last_error strings — nothing throws, nothing panics across the
+/// boundary (R-EXT-5's flat-data rule).
 /// Example:
 ///     guard engine::init(engine::default_config()) else { return; }
 fn init(cfg: Config) -> bool {
@@ -1026,9 +1037,21 @@ fn headless() -> bool { return g_headless; }
 // loop is pure logic + timing — games and tests run identically
 // everywhere.
 
-/// Run the frame loop until the window closes. The block runs once per
-/// frame with the scaled frame delta; engine::frame_count() is 1-based
-/// inside it. Returns when the loop ends; call shutdown() after.
+/// Run the frame loop until the window closes. THE block-callback
+/// contract (finalized M5-T9 — the freeze candidate; R-LOOP-1,
+/// DESIGN §4/§5.1):
+///   - the block runs once per frame with the SCALED game delta
+///     (scaled_dt of the clamped raw frame time: time_scale applies,
+///     paused frames get exactly 0.0);
+///   - engine::frame_count() is 1-based inside it (the current frame
+///     number); request_close() stops the run at an exact count;
+///   - the fixed-step hook is a PULL, not a registration (Goose
+///     stores no function values): read last_fixed_steps() /
+///     fixed_alpha() at the TOP of the block and hand them to
+///     physics::tick — the engine never imports physics;
+///   - pause freezes game time only: frame delivery, presenting and
+///     the unscaled clock (unscaled_dt) keep running (R-LOOP-2).
+/// Returns when the loop ends; call shutdown() after.
 /// Example:
 ///     engine::run() { dt => { my_update(dt); } };
 fn run<F: fn(f64)>() {

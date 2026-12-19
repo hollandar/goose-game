@@ -237,6 +237,16 @@ jobs:
           path: golden.ppm
           if-no-files-found: error
 
+      - name: M5 skeleton — 600-frame headless run (05_game)
+        # M5-T9 exit criterion: the API-freeze skeleton runs the
+        # windowless branch (no xvfb-run, like the demos above) and
+        # delivers exactly FRAME_CAP frames — assert-free by design
+        # (the skeleton IS the API shape; M5-T11 grows it into the
+        # sample game).
+        run: |
+          goose run examples/05_game/game.goose > skeleton_run.log
+          grep -q "600 frames" skeleton_run.log
+
       - name: Upload test results
         if: failure()
         uses: actions/upload-artifact@v4
