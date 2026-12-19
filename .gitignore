@@ -18,6 +18,13 @@ examples/*/game
 /golden_late.ppm
 /anim_run.log
 
+# The M4 demo's + M5 sample game's captured stdout (the hash logs).
+/physics_run.log
+/sample_run.log
+
+# The M5 sample game's golden frame (examples/05_game; CI uploads it).
+/sample_golden.ppm
+
 # Scene file written by examples/01_scene (rebuilt byte-identically every
 # run from the glTF fixture; not a reviewed artifact yet).
 examples/01_scene/room.scene

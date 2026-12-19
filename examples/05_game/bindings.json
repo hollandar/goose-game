@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "bindings": [
+    { "action": "move_forward", "src": "key", "code": 87, "mods": 0 },
+    { "action": "move_forward", "src": "key", "code": 265, "mods": 0 },
+    { "action": "move_back", "src": "key", "code": 83, "mods": 0 },
+    { "action": "move_back", "src": "key", "code": 264, "mods": 0 },
+    { "action": "move_left", "src": "key", "code": 65, "mods": 0 },
+    { "action": "move_left", "src": "key", "code": 263, "mods": 0 },
+    { "action": "move_right", "src": "key", "code": 68, "mods": 0 },
+    { "action": "move_right", "src": "key", "code": 262, "mods": 0 },
+    { "action": "jump", "src": "key", "code": 32, "mods": 0 },
+    { "action": "flashlight", "src": "key", "code": 70, "mods": 0 },
+    { "action": "pause", "src": "key", "code": 80, "mods": 0 },
+    { "action": "slowmo", "src": "key", "code": 342, "mods": 0 }
+  ]
+}

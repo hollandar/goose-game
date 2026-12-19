@@ -237,15 +237,42 @@ jobs:
           path: golden.ppm
           if-no-files-found: error
 
-      - name: M5 skeleton — 600-frame headless run (05_game)
-        # M5-T9 exit criterion: the API-freeze skeleton runs the
-        # windowless branch (no xvfb-run, like the demos above) and
-        # delivers exactly FRAME_CAP frames — assert-free by design
-        # (the skeleton IS the API shape; M5-T11 grows it into the
-        # sample game).
+      - name: M5 sample game — 600-frame headless run + win + determinism hash + golden verify + validation-clean (05_game)
+        # M5-T11 exit criterion (the M5 milestone gate): CI builds + runs
+        # the sample level (FP character over CharacterVirtual, three
+        # collectible pickups, a hinge-seesaw puzzle prop, an
+        # action-driven flashlight) and runs its 600-frame scripted
+        # determinism gauntlet: the director is a pure function of the
+        # frame number, the sim steps at a fixed 1/60 headless, and at
+        # frame 600 the game hashes the plank + marble synced
+        # Transforms, the character's feet, the score byte and the
+        # flashlight bit (FNV-1a over little-endian bytes) and prints
+        # one SAMPLE_HASH line. Jolt's determinism contract (Docs/
+        # Architecture.md): same binary + same API order — the build is
+        # x86-64 baseline, so the hash is machine-independent on this
+        # platform class; tools/verify_sample_golden.py compares it
+        # against the committed examples/05_game/golden_hash.txt and
+        # structurally verifies the frame-600 golden (the scene carries
+        # lights, so the families are hue predicates on the shaded
+        # albedos). The scripted scenario must also WIN: all three
+        # pickups collected (the win: line) before the hash frame.
+        # Then re-runs it under --validation.
+        # Same windowless branch as the M0-M4 demos (no xvfb-run:
+        # glfwInit fails -> engine::init falls back to VK_EXT_headless_
+        # surface, so the game caps at FRAME_CAP and saves
+        # sample_golden.ppm).
         run: |
-          goose run examples/05_game/game.goose > skeleton_run.log
-          grep -q "600 frames" skeleton_run.log
+          goose run examples/05_game/game.goose > sample_run.log
+          grep -q "win: all 3 pickups collected" sample_run.log
+          python3 tools/verify_sample_golden.py sample_golden.ppm sample_run.log examples/05_game/golden_hash.txt --width 1280 --height 720
+          goose run examples/05_game/game.goose -- --validation
+
+      - name: Upload sample game golden screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: sample-golden
+          path: sample_golden.ppm
+          if-no-files-found: error
 
       - name: Upload test results
         if: failure()
