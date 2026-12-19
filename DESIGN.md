@@ -189,8 +189,10 @@ fn version() -> u8[:];
 fn run() { dt => { ... } };           // §7.6 trailing-block sugar; see §5.1
 
 fn time_scale() -> f64;  fn set_time_scale(f64);
-fn pause();              fn unpause();
+fn pause();              fn unpause();   fn is_paused() -> bool;
 fn frame_count() -> u64; fn request_close();   // stop the run at an exact frame
+fn unscaled_dt() -> f64;                 // editor/render clock (R-LOOP-2)
+fn scaled_dt(raw: f64) -> f64;           // the frame dt rule (testable)
 fn interp_alpha() -> f64;                   // fixed-step interpolation hook (§13)
 
 // Fixed-step accumulator (R-PHY-2 harness; M4 physics plugs into run()):
@@ -244,6 +246,22 @@ the block; `request_close()` stops the run at an exact count. `closed`
 is a per-run stop flag: `run()` resets it on entry (a genuinely closed
 window is re-closed by the first pump via the backend's should_close),
 so several run() calls per session work — tests rely on this.
+
+**M5-T8 time-services completion (R-LOOP-2).** Three clocks, one rule:
+game time is the block's dt — `scaled_dt(raw)` = `raw * time_scale`,
+exactly 0 while paused (the single rule `run()` applies per frame,
+exported so the pause/scale matrix is testable without a window; the
+fixed-step accumulator consumes the same value); unscaled time is
+`unscaled_dt()` — the clamped raw delta, no scale, no pause, the
+editor/render clock that keeps advancing while game time is frozen or
+slowed; and the frame counter counts every delivered frame, paused or
+not. `set_time_scale` is the slow-motion knob play mode's hook (M6)
+and the time-scale slider drive; negative scales clamp to 0. The
+frame counter is a wrapping u64 (Goose wraps: `u64::MAX + 1 == 0`) —
+~10 billion years at 60 fps and session-scoped, so wrap is
+theoretical; documented as such. Cumulative clocks are deliberately
+not engine state: games accumulate the dt they are given (saveable
+state; the engine's would not be). Covered by test/unit/203_time.
 
 ---
 

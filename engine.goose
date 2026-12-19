@@ -153,6 +153,7 @@ fn shutdown() {
     g_headless = false;
     g_time_scale = 1.0;
     g_paused = false;
+    g_unscaled_dt = 0.0;
     g_fixed = acc_new(DEFAULT_FIXED_STEP_HZ);
     g_interp_alpha = 0.0;
     g_last_steps = 0;
@@ -846,6 +847,7 @@ var g_frame_count:  u64         = 0;
 var g_frame_index:  i64         = -1; // image the current frame acquired (-1 = none)
 var g_time_scale:   f64         = 1.0;
 var g_paused:       bool        = false;
+var g_unscaled_dt:  f64         = 0.0; // raw dt of the most recent frame (the unscaled clock, R-LOOP-2)
 var g_last_ns:      u64         = 0; // monotonic clock at the previous frame
 var g_fixed:        Accumulator = acc_new(DEFAULT_FIXED_STEP_HZ);
 var g_interp_alpha: f64         = 0.0;
@@ -853,33 +855,97 @@ var g_last_steps:   i32         = 0;  // fixed steps the last frame consumed
 var g_fw:           i32         = -1; // last-seen framebuffer size (resize edge
 var g_fh:           i32         = -1; // detection — see check_resize)
 
-// === Time services (M0-T8; DESIGN §4) ===========================================
+// === Time services (M0-T8 core, M5-T8 completion; DESIGN §4, R-LOOP-2) ============
+//
+// Three clocks, one rule:
+//   - GAME time: the dt the run() block receives — raw dt * time_scale,
+//     frozen at exactly 0 while paused (scaled_dt is the single rule).
+//     The fixed-step accumulator consumes the same value, so physics
+//     and gameplay share one notion of "now".
+//   - UNSCALED time: unscaled_dt() — the clamped raw frame delta, no
+//     scale, no pause. This is the editor/render clock: it keeps
+//     advancing while the game is paused or in slow motion, so editor
+//     UI, debug overlays and real-time effects stay at wall speed
+//     (R-LOOP-2: pause stops game time, editor/render time runs on).
+//   - The FRAME COUNTER: frame_count() — every delivered frame,
+//     paused or not (u64; the wrap behavior is documented on it).
+//
+// Cumulative clocks are deliberately NOT engine state: a game that
+// needs total elapsed time accumulates the dt it is given — that
+// state is saveable, the engine's would not be.
 
-/// Simulation time scale (1.0 = real time). The block receives scaled dt
-/// and the fixed-step accumulator consumes scaled time; negative scales
-/// clamp to 0 (time does not run backwards).
+/// Simulation time scale (1.0 = real time) — the slow-motion knob.
+/// set_time_scale() drives it: play mode's slow-motion hook (M6's
+/// editor) and a time-scale slider both map straight onto it. The
+/// block receives scaled dt and the fixed-step accumulator consumes
+/// scaled time; negative scales clamp to 0 (time does not run
+/// backwards). The unscaled clock (unscaled_dt) ignores it.
 /// Example:
 ///     engine::set_time_scale(0.5);   // half speed
 fn time_scale() -> f64 { g_time_scale }
 
+/// Set the simulation time scale (the slow-motion / time-scale-slider
+/// knob). Negative scales clamp to 0 — time never runs backwards.
+/// Example:
+///     engine::set_time_scale(0.25);  // quarter speed
 fn set_time_scale(s: f64) {
     g_time_scale = if s < 0.0 { 0.0 } else { s };
 }
 
-/// Freeze simulation time: dt becomes 0. The block and presenting keep
-/// running — pause is a simulation state, not a stopped engine.
+/// The frame dt rule (M5-T8; the single source of truth run() applies
+/// per frame): game time = raw * scale, frozen at exactly 0 while
+/// paused. Exported so the pause/scale matrix is testable without a
+/// window (test/unit/203_time); games rarely need it — the block
+/// receives the result directly.
+/// Example:
+///     let dt = engine::scaled_dt(raw);   // what the block would get
+fn scaled_dt(raw: f64) -> f64 {
+    if g_paused { return 0.0; }
+    return raw * g_time_scale;
+}
+
+/// Freeze GAME time: the block receives dt = 0 and the fixed-step
+/// accumulator stops consuming. The engine keeps running — frames are
+/// still delivered (frame_count advances), presenting continues, and
+/// the unscaled clock (unscaled_dt) keeps advancing: pause is a
+/// simulation state, not a stopped engine (R-LOOP-2: editor/render
+/// time keeps running).
 /// Example:
 ///     engine::pause();
 fn pause() { g_paused = true; }
 
-/// Resume after pause().
+/// Resume after pause() (a changed time scale still applies).
 /// Example:
 ///     engine::unpause();
 fn unpause() { g_paused = false; }
 
+/// Is the simulation paused? Game time is frozen while true; the
+/// editor/render clock (unscaled_dt) and frame delivery are not
+/// affected. Game code gates its own UI on it (a PAUSED overlay).
+/// Example:
+///     if engine::is_paused() { draw_paused_overlay(); }
+fn is_paused() -> bool { return g_paused; }
+
+/// The UNSCALED dt of the most recent frame (R-LOOP-2): the clamped
+/// raw frame delta — no time scale, no pause. The editor/render
+/// clock: it keeps advancing while the game is paused or in slow
+/// motion. 0 until the first frame of a run (and after shutdown).
+/// Clamped like the block's dt (MAX_FRAME_DT), so an alt-tab stall
+/// cannot jump it either.
+/// Example:
+///     ui_anim_t = ui_anim_t + engine::unscaled_dt();
+fn unscaled_dt() -> f64 { return g_unscaled_dt; }
+
 /// Frames run() has delivered this session — 1-based, so inside the
-/// block it is the current frame number (a block can stop the run at an
-/// exact count with engine::request_close()). Resets on shutdown().
+/// block it is the current frame number (a block can stop the run at
+/// an exact count with engine::request_close()). Paused frames count:
+/// the counter is the render clock's tick, not the simulation's.
+/// Resets on shutdown().
+///
+/// u64 WRAPS (Goose integer arithmetic wraps: u64::MAX + 1 == 0) — at
+/// 60 fps that is ~10 billion years, and the counter is session-
+/// scoped anyway, so wrap is theoretical; still, don't build logic
+/// that assumes monotonicity across the full u64 range.
 /// Example:
 ///     if engine::frame_count() >= 100 { engine::request_close(); }
 fn frame_count() -> u64 { g_frame_count }
@@ -983,10 +1049,14 @@ fn run<F: fn(f64)>() {
         g_last_ns = now;
         if raw_dt < 0.0 { raw_dt = 0.0; }
         if raw_dt > MAX_FRAME_DT { raw_dt = MAX_FRAME_DT; }
+        // The unscaled clock (M5-T8, R-LOOP-2): raw, no scale, no pause
+        // — the editor/render time that runs on while game time freezes.
+        g_unscaled_dt = raw_dt;
 
         // 2. Scaled dt: pause freezes sim time (the block still runs —
         //    the engine keeps presenting), time_scale stretches it.
-        let sdt = if g_paused { 0.0 } else { raw_dt * g_time_scale };
+        //    scaled_dt() is the single rule (M5-T8; matrix-tested).
+        let sdt = scaled_dt(raw_dt);
 
         // 3. Events: close/resize/key/... (pump sets g_window.closed).
         pump(g_window);
