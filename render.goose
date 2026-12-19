@@ -524,6 +524,17 @@ let SHADOW_DEPTH_VERTEX_SPV: const u8[:] =
 let SHADOW_DEPTH_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/shadow_depth__default.fragment.spv");
 
+// Dear ImGui overlay pass SPIR-V (shaders/passes/imgui.slang, M6-T1,
+// R-EDIT-14, ADR-09): ImGui draw data (screen-space pixels) through the
+// engine's frame graph — a push-constant pixel->NDC transform + font-
+// atlas sample x vertex color (the reference Vulkan backend's shape).
+// eng_imgui_* (imgui.goose) feeds the draw data; the imgui section
+// below records it.
+let IMGUI_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/imgui__default.vertex.spv");
+let IMGUI_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/imgui__default.fragment.spv");
+
 // Binding kinds for the mesh pipeline spec — mirror eng_render.h's
 // ENG_RENDER_BIND_* (C macros do not cross into Goose; these are the
 // same values).
@@ -573,6 +584,9 @@ extern fn eng_render_draw_mesh(swapchain: u64, pipeline: u64, mesh: u64, materia
 // M2-T6: the debug-draw variant (mode 0/1/2 — see draw_mesh_ex) + the
 // frame stats counters (the M6 profiler's data).
 extern fn eng_render_draw_mesh_ex(swapchain: u64, pipeline: u64, mesh: u64, mode: i32, material: const f32[:], frame: const f32[:], textures: const u64[:], samplers: const u64[:], world: const f32[:], lights: const f32[:]) -> i32 = "eng_render_draw_mesh_ex";
+extern fn eng_render_imgui_pipeline_create(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:]) -> u64 = "eng_render_imgui_pipeline_create";
+extern fn eng_render_imgui_pipeline_destroy(pipeline: u64) = "eng_render_imgui_pipeline_destroy";
+extern fn eng_render_imgui_draw(swapchain: u64, pipeline: u64, verts: const u8[:], indices: const u8[:], texture: u64, sampler: u64, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32, vp_w: i32, vp_h: i32) -> i32 = "eng_render_imgui_draw";
 extern fn eng_render_stats_get(out: RenderStats&) = "eng_render_stats_get";
 extern fn eng_render_stats_reset() = "eng_render_stats_reset";
 extern fn eng_render_pipeline_sky(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:]) -> u64 = "eng_render_pipeline_sky";
@@ -1830,6 +1844,72 @@ fn framebuffer_destroy(fb: Framebuffer&) {
         eng_render_framebuffer_destroy(fb.handle);
         fb.handle = 0;
     }
+}
+
+// === Dear ImGui overlay pass (M6-T1, R-EDIT-14, ADR-09) ========================
+//
+// The editor's ImGui draw data rides the engine's frame graph: the
+// imgui.goose shim exports each draw command's vertex/index payload
+// (eng_imgui_draw_cmd_*), the font atlas uploads through
+// assets::texture_create, and imgui_draw records one command after
+// transparents (R-REN-12). The pipeline shape (no uniforms, one
+// texture+sampler pair, ImGui's 20-byte draw vertex, the pixel->NDC
+// push constant, depth off, SRC_ALPHA blend) is eng_render.h's
+// imgui section; the shader is shaders/passes/imgui.slang.
+
+/// Create the Dear ImGui overlay pipeline (the imgui pass). The
+/// pipeline owns its per-frames-in-flight vertex/index buffers (they
+/// grow on demand) + one font-atlas descriptor set per slot — no
+/// fallbacks: every draw needs a waited texture + sampler handle
+/// (the Goose side owns the atlas lifecycle: imgui::font_atlas_* ->
+/// assets::texture_create -> texture_wait). Handle 0 on failure:
+/// error set + logged. Destroy with imgui_pipeline_destroy after
+/// wait_idle (the engine's pipeline-destroy contract).
+/// Example:
+///     var p = render::imgui_pipeline(d, rp);
+fn imgui_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    p.handle = eng_render_imgui_pipeline_create(
+        d.handle, rp.handle, IMGUI_VERTEX_SPV, IMGUI_FRAGMENT_SPV);
+    if p.handle == 0 {
+        p.error = last_error();
+        log("imgui pipeline creation failed", p.error);
+    }
+    return p;
+}
+
+/// Destroy an ImGui overlay pipeline; destroying twice is safe. (The
+/// generic pipeline_destroy targets the mesh/triangle table — this one
+/// targets the imgui table, eng_render.h's separate handle space.)
+/// Example:
+///     render::imgui_pipeline_destroy(p);
+fn imgui_pipeline_destroy(p: Pipeline&) {
+    if p.handle != 0 {
+        eng_render_imgui_pipeline_destroy(p.handle);
+        p.handle = 0;
+    }
+}
+
+/// Record one ImGui draw command (eng_imgui_draw_cmd_*'s export):
+/// verts = the command's payload (20-byte ImGui draw vertices,
+/// screen-space pixels, y down), indices = u16 indices drawn verbatim
+/// against the copied vertex buffer, texture/sampler = the font atlas
+/// + its sampler (both nonzero + waited — no fallbacks), clip = the
+/// command's clip rect in framebuffer pixels (w/h <= 0 skips the draw
+/// — a fully culled command), vp = the framebuffer's pixel dimensions
+/// (the pixel->NDC push constant). Records into the frame command
+/// buffer (invalid outside the begin_frame/end_frame window).
+/// Example:
+///     render::imgui_draw(sc, pipe, cmd_verts, cmd_idxs, atlas_tex, atlas_samp,
+///                        cx, cy, cw, ch, fb_w, fb_h);
+fn imgui_draw(sc: Swapchain&, p: Pipeline&, verts: const u8[:],
+              indices: const u8[:], texture: u64, sampler: u64,
+              clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32,
+              vp_w: i32, vp_h: i32) -> i32 {
+    if sc.handle == 0 || p.handle == 0 { return ERR_BAD_ARG; }
+    return eng_render_imgui_draw(sc.handle, p.handle, verts, indices,
+                                 texture, sampler, clip_x, clip_y,
+                                 clip_w, clip_h, vp_w, vp_h);
 }
 
 // --- Frame recording -------------------------------------------------------

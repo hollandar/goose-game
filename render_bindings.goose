@@ -12,6 +12,24 @@
 // Generated from slangc v2026.24 (pinned).
 namespace render_bindings;
 
+// === pass: imgui (shaders/passes/imgui.slang) ====================
+
+// variant 'default': stages fragment=fragMain, vertex=vertMain.
+const IMGUI_DEFAULT_FRAGMENT_ENTRY: u8[:] = "fragMain";
+const IMGUI_DEFAULT_VERTEX_ENTRY: u8[:] = "vertMain";
+
+// Push constant 'pc' — 16 bytes, all stages (push index 0).
+const IMGUI_DEFAULT_PC_PUSH_BINDING: i32 = 0;
+const IMGUI_DEFAULT_PC_PUSH_SIZE: i64 = 16;
+
+// Texture 'font_tex' (texture2D) — descriptor set 0, binding 0.
+const IMGUI_DEFAULT_FONT_TEX_SET: i32 = 0;
+const IMGUI_DEFAULT_FONT_TEX_BINDING: i32 = 0;
+
+// Sampler 'font_samp' — descriptor set 0, binding 1.
+const IMGUI_DEFAULT_FONT_SAMP_SET: i32 = 0;
+const IMGUI_DEFAULT_FONT_SAMP_BINDING: i32 = 1;
+
 // === pass: material (shaders/passes/material.slang) ====================
 
 // variant 'default': reflection-only (no stages, no SPIR-V).

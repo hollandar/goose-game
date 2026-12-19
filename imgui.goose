@@ -1,0 +1,432 @@
+// imgui — Dear ImGui editor shim bindings (M6-T1, R-EDIT-14, ADR-09).
+//
+// The Goose-side surface over the engine's hand-rolled imgui shim
+// (src/include/eng_imgui.h + src/editor/eng_imgui.cpp — a hand-written
+// extern "C" over the vendored Dear ImGui v1.93.1-docking,
+// vendor/imgui/): context lifecycle, the frame lifecycle, the
+// event-ring input feed, the spike's widget seed, the per-command
+// draw-data export, and the font atlas. Neither upstream ImGui backend
+// is compiled (ADR-09): input rides the engine's event ring
+// (feed_event below), and rendering rides the engine's frame graph —
+// the exported commands draw through render.goose's imgui_pipeline /
+// imgui_draw (the imgui pass, shaders/passes/imgui.slang).
+//
+// Frame lifecycle (once per frame — the editor shell's frame loop or a
+// test):
+//
+//     frame_start(ctx, w, h, dt)    — display size + NewFrame
+//     feed_event(ctx, ev) ...       — pump()'s events, in order
+//     begin/text/button/.../end     — widgets
+//     frame_render(ctx)             — ImGui::Render()
+//     draw_cmd_fetch(ctx, i, info)  — per-command export
+//     render::imgui_draw(...)       — record the command (render.goose)
+//
+// The font atlas bakes once (font_atlas_fetch), uploads through
+// assets::texture_upload_rgba (srgb = false — glyph coverage data, not
+// albedo), and its handle binds to every draw (render::imgui_draw
+// requires a nonzero, waited texture + sampler).
+//
+// Main-thread only (engine.build: main_thread_only = true) — the shim's
+// context table and this module's scratch buffers are single-threaded.
+namespace imgui;
+
+import std;    // min/format (the render.goose log pattern)
+import os;     // write_stderr — the log facade's stderr (render.goose pattern)
+import engine; // Event — feed_event's input (sibling-module pattern, input.goose)
+
+/// Module name, for import verification and diagnostics.
+fn name() -> u8[:] { "imgui" }
+
+// The shim's error codes (eng_window.h; C macros do not cross into
+// Goose — the same values render.goose declares).
+const ERR_OK:      i32 = 0;
+const ERR_BAD_ARG: i32 = -2;
+
+extern fn eng_last_error_into(out: u8[:]) -> i64 = "eng_last_error_into";
+
+// The shim's last error message (the render.goose pattern: C copies up
+// to the buffer's length, returns the full length).
+fn last_error() -> u8[>..] {
+    var text: u8[>..] = [];
+    text.resize(256, 0);
+    let n = eng_last_error_into(text);
+    text.resize(min(n, 256));
+    return text;
+}
+
+// Log an imgui failure reason to stderr (the render.goose pattern —
+// stderr keeps test stdout comparisons clean).
+fn log(prefix: const u8[:], reason: const u8[:]) {
+    var line: u8[>..] = [];
+    format(line, "imgui: ", prefix, reason, "\n");
+    write_stderr(line);
+}
+
+// === Context ============================================================================
+
+/// A Dear ImGui context (IO + default fonts). ctx == 0 means creation
+/// failed; error holds the reason ("" on success). The engine's model
+/// is one context per process (the editor); the shim's table allows a
+/// few (headroom for tests). Destroy after the last frame
+/// (context_destroy); invalid/double-destroy is a safe no-op (the
+/// handle convention).
+/// Example:
+///     var c = imgui::context_create();
+///     if c.ctx == 0 { print("imgui: ", c.error); exit(1); }
+struct Context {
+    ctx:   u64,
+    error: u8[>..],
+}
+
+/// Create an ImGui context (IO + default fonts; no imgui.ini — the
+/// editor shell owns layout persistence, R-EDIT-13/M6-T2).
+/// Example:
+///     var c = imgui::context_create();
+fn context_create() -> Context {
+    var c = Context { ctx: 0, error: [] };
+    c.ctx = eng_imgui_create();
+    if c.ctx == 0 {
+        c.error = last_error();
+        log("context creation failed", c.error);
+    }
+    return c;
+}
+
+/// Destroy a context; destroying twice is safe.
+/// Example:
+///     imgui::context_destroy(c);
+fn context_destroy(c: Context&) {
+    if c.ctx != 0 {
+        eng_imgui_destroy(c.ctx);
+        c.ctx = 0;
+    }
+}
+
+// === Frame lifecycle =======================================================================
+
+/// Begin a frame: sets the display size (pixels) + delta time (seconds)
+/// and calls ImGui::NewFrame. Once per frame, before the widgets; feed
+/// input + build widgets between frame_start and frame_render.
+/// ERR_BAD_ARG on a bad context / non-positive size.
+/// Example:
+///     imgui::frame_start(c, fb_w, fb_h, dt);
+fn frame_start(c: Context&, width: i32, height: i32, dt: f32) -> i32 {
+    return eng_imgui_frame_start(c.ctx, width, height, dt);
+}
+
+/// End a frame: ImGui::Render() — finalizes the draw data (valid until
+/// the next frame_start). The draw_cmd_* export reads it.
+/// Example:
+///     imgui::frame_render(c);
+fn frame_render(c: Context&) -> i32 {
+    return eng_imgui_frame_render(c.ctx);
+}
+
+/// Docking (io.ConfigFlags |= ImGuiConfigFlags_DockingEnable —
+/// R-EDIT-14's dockable panels). Call before the context's first
+/// frame_start (the dock-space structures build on it); on/off both
+/// directions.
+/// Example:
+///     imgui::set_docking(c, 1);
+fn set_docking(c: Context&, on: i32) -> i32 {
+    return eng_imgui_set_docking(c.ctx, on);
+}
+
+/// Next window's position (pixels) — ImGui's SetNextWindowPos,
+/// FirstUseEver condition: the window keeps its user-moved position
+/// afterwards (layout persistence is the editor shell's job,
+/// R-EDIT-13/M6-T2). Call right before begin.
+/// Example:
+///     imgui::set_next_window_pos(c, 10, 10);
+fn set_next_window_pos(c: Context&, x: f32, y: f32) -> i32 {
+    return eng_imgui_set_next_window_pos(c.ctx, x, y);
+}
+
+/// Next window's size (pixels) — SetNextWindowSize, FirstUseEver (the
+/// same persistence rule as set_next_window_pos).
+/// Example:
+///     imgui::set_next_window_size(c, 200, 150);
+fn set_next_window_size(c: Context&, w: f32, h: f32) -> i32 {
+    return eng_imgui_set_next_window_size(c.ctx, w, h);
+}
+
+// === Input feed (the engine's event ring) ================================================
+//
+// The window shim queues GLFW-coded events (eng_window.h's table) and
+// pump() decodes them into engine::Event; feed_event maps each onto
+// ImGui's input queue (io.Add*Event, the 1.91.5+ model — ADR-09: the
+// window shim owns the GLFW callbacks, so imgui_impl_glfw's callback
+// model would fight the engine's input ownership). Call between
+// frame_start and frame_render, in event order. The individual feeders
+// are exported for synthetic input (tests drive sequences directly —
+// the input.goose pattern).
+
+/// Cursor position, window coordinates (CURSOR events).
+/// Example:
+///     imgui::mouse_pos(c, 100.0, 50.0);
+fn mouse_pos(c: Context&, x: f32, y: f32) -> i32 {
+    return eng_imgui_mouse_pos(c.ctx, x, y);
+}
+
+/// Mouse button: `button` = GLFW's (0 left, 1 right, 2 middle; the
+/// shim maps onto ImGuiMouseButton), `down` = GLFW's action (0
+/// release, 1 press, 2 repeat — nonzero = press).
+/// Example:
+///     imgui::mouse_button(c, 0, 1);   // left press
+fn mouse_button(c: Context&, button: i32, down: i32) -> i32 {
+    return eng_imgui_mouse_button(c.ctx, button, down);
+}
+
+/// Key: `glfw_key` = the event ring's GLFW key code (the shim's table
+/// maps it; unmapped codes are ignored — eng_imgui.h), `down` =
+/// GLFW's action (nonzero = press).
+/// Example:
+///     imgui::key(c, 342, 1);          // LeftAlt press
+fn key(c: Context&, glfw_key: i32, down: i32) -> i32 {
+    return eng_imgui_key(c.ctx, glfw_key, down);
+}
+
+/// Text input: a UTF-32 codepoint (CHAR events; out-of-Unicode values
+/// are ignored like unknown keys — input robustness).
+/// Example:
+///     imgui::char(c, 65);             // 'A'
+fn char(c: Context&, codepoint: i32) -> i32 {
+    return eng_imgui_char(c.ctx, codepoint);
+}
+
+/// Scroll deltas (SCROLL events; ImGui's wheel signs match GLFW's).
+/// Example:
+///     imgui::scroll(c, 0.0, -1.0);    // scroll down
+fn scroll(c: Context&, x: f32, y: f32) -> i32 {
+    return eng_imgui_scroll(c.ctx, x, y);
+}
+
+/// Fold one pump() event into the context's ImGui input queue: Cursor
+/// -> mouse_pos, MouseButton/Key -> the button/key feeders (the action
+/// passes through — nonzero = press, repeat included), Char -> char,
+/// Scroll -> scroll. Events with no ImGui counterpart (Closed/Resized/
+/// Unknown) are ignored. ERR_BAD_ARG only from a bad context.
+/// Example (the editor shell's frame loop):
+///     let n = engine::pump(w);
+///     for i in 0..n { imgui::feed_event(c, w.events[i]); }
+fn feed_event(c: Context&, ev: engine::Event) -> i32 {
+    match ev {
+        Cursor cu => { return mouse_pos(c, cu.x, cu.y); },
+        MouseButton b => { return mouse_button(c, b.button, b.action); },
+        Key k => { return key(c, k.key, k.action); },
+        Char ch => { return char(c, ch.codepoint); },
+        Scroll s => { return scroll(c, s.x, s.y); },
+        _ => { return ERR_OK; },
+    }
+}
+
+// === Widgets (the spike's seed; grows with M6-T2+) =========================================
+
+/// Begin a window (`name`). ImGui's Begin contract: 1 = visible (draw
+/// the contents), 0 = collapsed — end must still be called either way
+/// (the pair brackets the frame's widgets). ERR_BAD_ARG on a bad
+/// context / empty name.
+/// Example:
+///     if imgui::begin(c, "Debug") != 0 { imgui::text(c, "hello"); }
+///     imgui::end(c);
+fn begin(c: Context&, name: const u8[:]) -> i32 {
+    return eng_imgui_begin(c.ctx, name);
+}
+
+/// End the current window (balances begin).
+/// Example:
+///     imgui::end(c);
+fn end(c: Context&) {
+    eng_imgui_end(c.ctx);
+}
+
+/// Display text (UTF-8).
+/// Example:
+///     imgui::text(c, "frame budget: 3.2ms");
+fn text(c: Context&, s: const u8[:]) -> i32 {
+    return eng_imgui_text(c.ctx, s);
+}
+
+/// A button; returns 1 when clicked this frame.
+/// Example:
+///     if imgui::button(c, "Reload") != 0 { reload_scene(); }
+fn button(c: Context&, label: const u8[:]) -> i32 {
+    return eng_imgui_button(c.ctx, label);
+}
+
+/// A checkbox bound to `v` (in/out: the checked state); returns 1 when
+/// the user toggled it this frame.
+/// Example:
+///     var show_grid: i32 = 1;
+///     imgui::checkbox(c, "Show grid", show_grid);
+fn checkbox(c: Context&, label: const u8[:], v: i32&) -> i32 {
+    return eng_imgui_checkbox(c.ctx, label, v);
+}
+
+/// A horizontal separator.
+/// Example:
+///     imgui::separator(c);
+fn separator(c: Context&) -> i32 {
+    return eng_imgui_separator(c.ctx);
+}
+
+// === Draw-data export ========================================================================
+//
+// After frame_render, until the next frame_start: the frame's draw
+// commands (ImGui 1.93's model — each ImDrawCmd is one GPU draw call,
+// one per clipped region: a window's pieces, the menu bar, a tooltip).
+// draw_cmd_fetch copies command i's payload (the owning list's full
+// vertex buffer + the command's own index slice — self-contained for
+// the engine's copy-based draw; eng_imgui.cpp's export comment) into
+// the module's buffers, and the draw_cmd_verts/indices views hand them
+// to render::imgui_draw. Commands with a user callback (ImDrawList::
+// AddCallback — ImGui's custom-render-target path) are excluded from
+// the count: the spike draws vertex geometry only.
+
+/// A draw command's payload sizes + clip rect (draw_cmd_fetch's
+/// output). The clip is in framebuffer pixels (floored/ceiled outward —
+/// never cuts a visible pixel; w/h <= 0 = fully culled, skip the
+/// command — render::imgui_draw skips those too).
+struct DrawCmdInfo {
+    vbytes: i64,
+    ibytes: i64,
+    clip_x: i32,
+    clip_y: i32,
+    clip_w: i32,
+    clip_h: i32,
+}
+
+// The module's payload buffers (main-thread only — the shim's
+// single-threaded contract). draw_cmd_fetch resizes them to the
+// command's exact payload; the views hand them out.
+var g_cmd_verts: u8[>..] = [];
+var g_cmd_indices: u8[>..] = [];
+
+/// Number of drawable draw commands in the rendered frame (0 = nothing
+/// to draw; a context that hasn't rendered yet is also a clean 0).
+/// Example:
+///     let n = imgui::draw_cmd_count(c);
+fn draw_cmd_count(c: Context&) -> i32 {
+    return eng_imgui_draw_cmd_count(c.ctx);
+}
+
+/// Fetch draw command i: copy its payload into the module's buffers
+/// (resized to the exact sizes) and fill `out` (sizes + clip rect).
+/// The draw_cmd_verts/indices views are valid until the next fetch —
+/// draw immediately after. ERR_BAD_ARG on a bad context / a context
+/// that hasn't rendered yet / out-of-range i (the needed sizes land in
+/// last_error when the copy side fails).
+/// Example:
+///     var info = DrawCmdInfo { vbytes: 0, ibytes: 0,
+///                              clip_x: 0, clip_y: 0, clip_w: 0, clip_h: 0 };
+///     if imgui::draw_cmd_fetch(c, 0, info) == imgui::ERR_OK {
+///         render::imgui_draw(sc, pipe, imgui::draw_cmd_verts(),
+///                            imgui::draw_cmd_indices(), atlas, samp,
+///                            info.clip_x, info.clip_y, info.clip_w,
+///                            info.clip_h, fb_w, fb_h);
+///     }
+fn draw_cmd_fetch(c: Context&, i: i32, out: DrawCmdInfo&) -> i32 {
+    // Query first (the two-call pattern): sizes + clip rect.
+    var vb: i64 = 0;
+    var ib: i64 = 0;
+    var cx: i32 = 0;
+    var cy: i32 = 0;
+    var cw: i32 = 0;
+    var ch: i32 = 0;
+    var r = eng_imgui_draw_cmd_info(c.ctx, i, vb, ib, cx, cy, cw, ch);
+    if r != ERR_OK { return r; }
+    // Then copy: the buffers to the exact payload, then the bytes.
+    g_cmd_verts.resize(vb, 0);
+    g_cmd_indices.resize(ib, 0);
+    r = eng_imgui_draw_cmd_copy(c.ctx, i, g_cmd_verts, g_cmd_indices);
+    if r != ERR_OK { return r; }
+    out.vbytes = vb;
+    out.ibytes = ib;
+    out.clip_x = cx;
+    out.clip_y = cy;
+    out.clip_w = cw;
+    out.clip_h = ch;
+    return ERR_OK;
+}
+
+/// The fetched command's vertex payload (valid until the next
+/// draw_cmd_fetch): 20-byte ImGui draw vertices (pos2 f32 pixels,
+/// uv2 f32, col u32 RGBA), y down — render::imgui_draw's `verts`.
+/// Example:
+///     render::imgui_draw(sc, pipe, imgui::draw_cmd_verts(), ...);
+fn draw_cmd_verts() -> u8[:] {
+    return g_cmd_verts;
+}
+
+/// The fetched command's index payload (u16, list-relative — drawn
+/// verbatim against the copied vertex buffer; valid until the next
+/// draw_cmd_fetch): render::imgui_draw's `indices`.
+fn draw_cmd_indices() -> u8[:] {
+    return g_cmd_indices;
+}
+
+// === Font atlas ===============================================================================
+//
+// ImGui's baked font atlas (RGBA8, row-major, 4 bytes/texel — the
+// default font + anything added later). Bakes on first fetch (after
+// context create; independent of frames). Upload once through
+// assets::texture_upload_rgba (srgb = false — glyph coverage data, not
+// albedo) + assets::texture_wait, and bind the handle to every draw.
+
+var g_atlas_pixels: u8[>..] = [];
+
+/// Fetch the font atlas: bake if needed, copy into the module's buffer
+/// (resized to the exact size), and report the dimensions (pixels;
+/// bytes = w*h*4). ERR_BAD_ARG on a bad context.
+/// Example:
+///     var aw: i32 = 0;
+///     var ah: i32 = 0;
+///     imgui::font_atlas_fetch(c, aw, ah);
+///     var tex = assets::texture_upload_rgba(d.handle, aw, ah,
+///                                           imgui::font_atlas_pixels(), false);
+fn font_atlas_fetch(c: Context&, out_w: i32&, out_h: i32&) -> i32 {
+    var w: i32 = 0;
+    var h: i32 = 0;
+    var r = eng_imgui_font_atlas_size(c.ctx, w, h);
+    if r != ERR_OK { return r; }
+    g_atlas_pixels.resize((w * h * 4) as i64, 0);
+    r = eng_imgui_font_atlas_copy(c.ctx, g_atlas_pixels);
+    if r != ERR_OK { return r; }
+    out_w = w;
+    out_h = h;
+    return ERR_OK;
+}
+
+/// The fetched atlas's pixels (RGBA8, w*h*4 bytes; valid until the
+/// next font_atlas_fetch).
+fn font_atlas_pixels() -> u8[:] {
+    return g_atlas_pixels;
+}
+
+// === Native externs (src/include/eng_imgui.h — the API contract +
+// the frame/input/export lifecycle live there; the wrappers above are
+// the thin Goose surface over them) ===========================================================
+
+extern fn eng_imgui_create() -> u64 = "eng_imgui_create";
+extern fn eng_imgui_destroy(ctx: u64) = "eng_imgui_destroy";
+extern fn eng_imgui_frame_start(ctx: u64, width: i32, height: i32, dt: f32) -> i32 = "eng_imgui_frame_start";
+extern fn eng_imgui_frame_render(ctx: u64) -> i32 = "eng_imgui_frame_render";
+extern fn eng_imgui_set_docking(ctx: u64, on: i32) -> i32 = "eng_imgui_set_docking";
+extern fn eng_imgui_set_next_window_pos(ctx: u64, x: f32, y: f32) -> i32 = "eng_imgui_set_next_window_pos";
+extern fn eng_imgui_set_next_window_size(ctx: u64, w: f32, h: f32) -> i32 = "eng_imgui_set_next_window_size";
+extern fn eng_imgui_mouse_pos(ctx: u64, x: f32, y: f32) -> i32 = "eng_imgui_mouse_pos";
+extern fn eng_imgui_mouse_button(ctx: u64, button: i32, down: i32) -> i32 = "eng_imgui_mouse_button";
+extern fn eng_imgui_key(ctx: u64, glfw_key: i32, down: i32) -> i32 = "eng_imgui_key";
+extern fn eng_imgui_char(ctx: u64, codepoint: i32) -> i32 = "eng_imgui_char";
+extern fn eng_imgui_scroll(ctx: u64, x: f32, y: f32) -> i32 = "eng_imgui_scroll";
+extern fn eng_imgui_begin(ctx: u64, name: const u8[:]) -> i32 = "eng_imgui_begin";
+extern fn eng_imgui_end(ctx: u64) = "eng_imgui_end";
+extern fn eng_imgui_text(ctx: u64, text: const u8[:]) -> i32 = "eng_imgui_text";
+extern fn eng_imgui_button(ctx: u64, label: const u8[:]) -> i32 = "eng_imgui_button";
+extern fn eng_imgui_checkbox(ctx: u64, label: const u8[:], v: i32&) -> i32 = "eng_imgui_checkbox";
+extern fn eng_imgui_separator(ctx: u64) -> i32 = "eng_imgui_separator";
+extern fn eng_imgui_draw_cmd_count(ctx: u64) -> i32 = "eng_imgui_draw_cmd_count";
+extern fn eng_imgui_draw_cmd_info(ctx: u64, i: i32, out_vbytes: i64&, out_ibytes: i64&, out_clip_x: i32&, out_clip_y: i32&, out_clip_w: i32&, out_clip_h: i32&) -> i32 = "eng_imgui_draw_cmd_info";
+extern fn eng_imgui_draw_cmd_copy(ctx: u64, i: i32, verts: u8[:], indices: u8[:]) -> i32 = "eng_imgui_draw_cmd_copy";
+extern fn eng_imgui_font_atlas_size(ctx: u64, out_w: i32&, out_h: i32&) -> i32 = "eng_imgui_font_atlas_size";
+extern fn eng_imgui_font_atlas_copy(ctx: u64, pixels: u8[:]) -> i32 = "eng_imgui_font_atlas_copy";

@@ -282,8 +282,34 @@ else()
   target_compile_options(eng_jolt PRIVATE -fno-rtti -fno-exceptions)
 endif()
 
+# Dear ImGui editor shim (M6-T1, R-EDIT-14, ADR-09): the hand-rolled
+# eng_imgui_* surface over the vendored Dear ImGui (vendor/imgui/,
+# v1.93.1-docking — verbatim upstream copy, README.md pins the rules).
+# The shim TU + ImGui's four core TUs; neither upstream backend is
+# compiled (input rides the engine's event ring, rendering rides the
+# engine's frame graph — ADR-09). ImGui is C++ but uses no RTTI /
+# exceptions and compiles warning-clean; the same flags as eng_jolt
+# keep the archive's ABI posture consistent. Pure CPU — builds and
+# tests everywhere (the editor's exclusion from shipping builds is
+# --gc-sections dropping these objects when no eng_imgui_* symbol is
+# referenced, verified at M6-T16 / R-EDIT-14).
+add_library(eng_imgui OBJECT
+  src/editor/eng_imgui.cpp
+  vendor/imgui/imgui.cpp
+  vendor/imgui/imgui_draw.cpp
+  vendor/imgui/imgui_tables.cpp
+  vendor/imgui/imgui_widgets.cpp)
+target_include_directories(eng_imgui PUBLIC src/include)
+target_include_directories(eng_imgui PRIVATE vendor/imgui)
+if(MSVC)
+  target_compile_options(eng_imgui PRIVATE /GR-)
+else()
+  target_compile_options(eng_imgui PRIVATE -fno-rtti -fno-exceptions)
+endif()
+
 # --- Shim-wide compile flags ------------------------------------------------------
-set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render eng_assets eng_gltf eng_jolt)
+set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render eng_assets
+    eng_gltf eng_jolt eng_imgui)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   if(MSVC)
     # /Gy: function-level linking — MSVC's equivalent of
@@ -314,7 +340,8 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:stb_impl>
   $<TARGET_OBJECTS:eng_gltf>
   $<TARGET_OBJECTS:cgltf_impl>
-  $<TARGET_OBJECTS:eng_jolt>)
+  $<TARGET_OBJECTS:eng_jolt>
+  $<TARGET_OBJECTS:eng_imgui>)
 # stb_image's HDR path calls pow() (M1-T2): libm on ELF platforms; MSVC's
 # CRT has it built in. PUBLIC so every consumer (tests, the Goose
 # sidecar) inherits it.

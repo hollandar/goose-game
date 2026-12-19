@@ -224,6 +224,35 @@ fn texture_upload(device: u64, img: Image, srgb: bool, want_mips: bool) -> Textu
     };
 }
 
+/// Upload raw RGBA8 pixels as a texture (no decode — the bytes are
+/// already RGBA8, row-major, 4 bytes/texel, exactly one level): the
+/// font atlas (M6-T1, imgui.goose) and the future render-target paths
+/// (M6-T3) ride it; file images go through texture_upload. `srgb`
+/// picks the SRGB VkFormat for albedo vs UNORM for data (R-ASSET-2 —
+/// the ImGui font atlas is glyph coverage data: srgb = false). Same
+/// contract as texture_upload: staging-ring upload, returns without
+/// waiting — texture_wait() before sampling/reading back/destroying.
+/// Handle 0 on failure (bad extents / short buffer / Vulkan error).
+/// Example:
+///     var tex = assets::texture_upload_rgba(d.handle, w, h, pixels, false);
+///     assets::texture_wait(tex);
+fn texture_upload_rgba(device: u64, width: i32, height: i32,
+                       pixels: u8[:], srgb: bool) -> Texture {
+    if width <= 0 || height <= 0 {
+        return Texture { 0, 0, 0, 0, 0 };
+    }
+    let nb = (width * height * 4) as i64;
+    if pixels.len < nb {
+        return Texture { 0, 0, 0, 0, 0 };
+    }
+    let h = eng_render_texture_create(device, width, height,
+                                      if srgb { 1 } else { 0 }, 1, pixels);
+    if h == 0 {
+        return Texture { 0, 0, 0, 0, 0 };
+    }
+    return Texture { h, width, height, 1, 0 };
+}
+
 /// Total bytes of a cubemap chain: 6 faces x sum over levels of
 /// (face >> level)^2 texels x 4 (RGBA8). 0 on invalid extents (face
 /// <= 0, mip_levels < 1 or > 32) — cube_from_equirect's output size and

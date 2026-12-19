@@ -235,6 +235,65 @@ int32_t eng_render_draw_mesh_ex(uint64_t swapchain, uint64_t pipeline,
                                 EngU64Slice samplers, EngF32Slice world,
                                 EngF32Slice lights);
 
+// --- Dear ImGui overlay pass (M6-T1, R-EDIT-14, ADR-09) ------------------------------
+//
+// ImGui draw data through the engine's frame graph: the eng_imgui_*
+// shim (src/editor/eng_imgui.cpp) exports ImDrawData's per-command
+// vertex/index payloads (screen-space pixels), and these two functions
+// upload + record them after transparents (R-REN-12/R-EDIT-14).
+//
+// Pipeline shape (eng_render_imgui_pipeline_create): no uniform
+// buffers, no push-constant world, one texture+sampler pair (the font
+// atlas — set 0 bindings 0/1, fragment stage), ImGui's 20-byte draw
+// vertex {pos2 f32, uv2 f32, col u32 RGBA} at binding 0, a 16-byte
+// pixel->NDC push constant {scale2, translate2} (the reference
+// Vulkan backend's shader contract — shaders/passes/imgui.slang),
+// depth test + write OFF, SRC_ALPHA / ONE_MINUS_SRC_ALPHA blend
+// (imgui_impl_vulkan's attachment state), dynamic viewport + scissor
+// like every engine pipeline (the draw sets its own scissor: the list's
+// clip rect). Per-frames-in-flight state throughout (issue #1 P1's
+// pattern): one descriptor set + one vertex/index buffer pair per slot
+// — eng_vk's begin_frame fence-gates slot reuse, so a frame's CPU-side
+// writes never touch an in-flight frame's buffers (no staging ring, no
+// per-frame fence wait: the buffers are host-visible coherent, the
+// uniform buffers' selection).
+
+#define ENG_RENDER_MAX_IMGUI_PIPES 4
+
+// Create the ImGui pipeline. vert_spv/frag_spv: the imgui pass's SPIR-V
+// (render_bindings' imgui/default stage — shaders/passes/imgui.slang).
+// Returns a 1-based handle (0 = failure + eng_last_error). The
+// pipeline's vertex/index buffers grow on demand (first draw sizes
+// them; a later larger draw recreates the slot's buffers — safe: the
+// slot's previous frame was fence-waited at begin_frame). Destroy after
+// wait_idle (the engine's pipeline-destroy contract).
+uint64_t eng_render_imgui_pipeline_create(uint64_t device,
+                                          uint64_t render_pass,
+                                          EngStr vert_spv, EngStr frag_spv);
+void eng_render_imgui_pipeline_destroy(uint64_t pipeline);
+
+// One draw command's draw (eng_imgui_draw_cmd_*'s per-command export).
+// verts: the payload — 20-byte ImGui draw vertices (pos2 f32 pixels,
+// uv2 f32, col u32 RGBA), y down (len must be a multiple of 20).
+// indices: u16 indices (ImDrawIdx's default; len a multiple of 2),
+// list-relative — drawn verbatim against the copied vertex buffer. texture/sampler: the font atlas + its sampler
+// — NONZERO (this pipeline has no fallbacks; the Goose side owns the
+// atlas lifecycle: eng_imgui_font_atlas_* -> texture_create -> wait).
+// Both handles must be waited (the mesh/texture draws' contract).
+// clip_x/y/w/h: the list's clip rect in framebuffer pixels (the draw's
+// scissor; w/h <= 0 skips the draw — a fully culled list). vp_w/vp_h:
+// the framebuffer's pixel dimensions — the push constant's pixel->NDC
+// transform (both must be > 0). Records into the frame command buffer
+// (eng_render_frame_cb — invalid outside the begin_frame/end_frame
+// window). ENG_OK / ENG_ERR_BAD_ARG (bad handles, size/kind mismatch,
+// upload not waited, outside the frame window).
+int32_t eng_render_imgui_draw(uint64_t swapchain, uint64_t pipeline,
+                              EngU8Slice verts, EngU8Slice indices,
+                              uint64_t texture, uint64_t sampler,
+                              int32_t clip_x, int32_t clip_y,
+                              int32_t clip_w, int32_t clip_h,
+                              int32_t vp_w, int32_t vp_h);
+
 // --- Skybox background pass (M1-T9, R-SKY-1/2) ----------------------------------
 //
 // The same reflection-driven shape as the mesh pipeline (a flat

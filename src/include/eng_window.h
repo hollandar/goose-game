@@ -14,6 +14,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// C ABI on both sides: C++ TUs (the ImGui editor shim, src/editor/)
+// include this header and must see C linkage — the eng_jolt.h pattern.
+// Without the guard a C++ caller's references come out mangled and the
+// Goose link fails (M6-T1).
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // --- Error codes (i32 returns: 0 = ok, negative = error class) ---------------
 #define ENG_OK           0
 #define ENG_ERR_BAD_ARG  (-2)  // invalid handle or null pointer
@@ -152,5 +160,9 @@ const char* eng_last_error(void);
 // resizes to what fit). NUL is not written; the message itself is never
 // NUL-containing.
 int64_t eng_last_error_into(EngU8Slice out);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // ENG_WINDOW_H

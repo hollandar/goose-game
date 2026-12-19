@@ -310,6 +310,40 @@ static EngRenderMesh        g_mesh[ENG_RENDER_MAX_MESHES];
 // M1-T2: staging-ring round-robin cursor (next slot to hand out).
 static int32_t g_stage_cursor = 0;
 
+// M6-T1 (R-EDIT-14, ADR-09): the ImGui overlay pipeline record — its
+// own table (the mesh/triangle pipeline record's uniform-slice shape
+// does not fit: this pipeline's per-slot state is a texture+sampler
+// descriptor set + a vertex/index buffer pair). Per-frames-in-flight
+// throughout (issue #1 P1's pattern): eng_vk's begin_frame fence-gates
+// slot reuse, so a frame's CPU-side writes (buffer memcpy + descriptor
+// update) never touch an in-flight frame's state — no staging ring, no
+// per-frame fence wait. The buffers are host-visible coherent (the
+// uniform buffers' memory selection); they grow on demand (a larger
+// draw recreates the slot's pair — the slot's previous frame was
+// fence-waited, so nothing reads the old buffers).
+typedef struct EngRenderImguiPipe {
+    int32_t used;
+#ifdef ENGINE_HAS_VULKAN
+    VkPipeline pipe;
+    VkPipelineLayout layout;
+    VkDescriptorSetLayout set_layout;
+    VkDescriptorPool pool;
+    VkDescriptorSet sets[ENG_VK_FRAMES_IN_FLIGHT];
+    VkBuffer vbo[ENG_VK_FRAMES_IN_FLIGHT];
+    VkBuffer ibo[ENG_VK_FRAMES_IN_FLIGHT];
+    VkDeviceMemory vbo_mem[ENG_VK_FRAMES_IN_FLIGHT];
+    VkDeviceMemory ibo_mem[ENG_VK_FRAMES_IN_FLIGHT];
+    void* vbo_map[ENG_VK_FRAMES_IN_FLIGHT];  // persistent CPU mappings
+    void* ibo_map[ENG_VK_FRAMES_IN_FLIGHT];
+    int64_t vbo_cap[ENG_VK_FRAMES_IN_FLIGHT]; // mapped capacity (bytes)
+    int64_t ibo_cap[ENG_VK_FRAMES_IN_FLIGHT];
+    uint64_t device; // eng_vk device handle (memory-type queries on grow)
+    VkDevice dev;    // owning device (destroy ordering)
+#endif
+} EngRenderImguiPipe;
+
+static EngRenderImguiPipe g_imgui_pipe[ENG_RENDER_MAX_IMGUI_PIPES];
+
 // --- Swapchain pixel decode (real-GPU sign-off, M0-T11) -------------------------
 //
 // The swapchain format preference (eng_vk.c) does not always hand the
@@ -650,6 +684,28 @@ void eng_render_stats_get(EngRenderStats* out) {
         out->triangles = 0;
         out->vertices = 0;
     }
+}
+
+// M6-T1: the ImGui overlay pass needs Vulkan (its buffers + descriptor
+// sets are GPU objects); the no-loader path refuses like every other
+// create/draw here.
+uint64_t eng_render_imgui_pipeline_create(uint64_t device,
+                                          uint64_t render_pass,
+                                          EngStr vert_spv, EngStr frag_spv) {
+    (void)device; (void)render_pass; (void)vert_spv; (void)frag_spv;
+    ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+void eng_render_imgui_pipeline_destroy(uint64_t pipeline) { (void)pipeline; }
+int32_t eng_render_imgui_draw(uint64_t swapchain, uint64_t pipeline,
+                              EngU8Slice verts, EngU8Slice indices,
+                              uint64_t texture, uint64_t sampler,
+                              int32_t clip_x, int32_t clip_y,
+                              int32_t clip_w, int32_t clip_h,
+                              int32_t vp_w, int32_t vp_h) {
+    (void)swapchain; (void)pipeline; (void)verts; (void)indices;
+    (void)texture; (void)sampler; (void)clip_x; (void)clip_y;
+    (void)clip_w; (void)clip_h; (void)vp_w; (void)vp_h;
+    ENG_RENDER_NO_VULKAN_RET(int32_t, ENG_ERR_BAD_ARG)
 }
 
 #else // ENGINE_HAS_VULKAN
@@ -3507,7 +3563,7 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
         dsai.descriptorPool = pool;
         dsai.descriptorSetCount = (uint32_t)total_sets;
         dsai.pSetLayouts = layouts;
-        r = vkAllocateDescriptorSets(dev, &dsai, p->sets);
+    r = vkAllocateDescriptorSets(dev, &dsai, p->sets);
     }
 
     // Uniform-buffer pool: SLOTS x sky_slice host-visible slices (the
@@ -6348,6 +6404,545 @@ void eng_render_sampler_destroy(uint64_t sampler) {
     if (!p) return; // invalid/double-destroy: safe no-op
     vkDestroySampler(p->dev, p->s, NULL);
     memset(p, 0, sizeof(*p));
+}
+
+// --- Dear ImGui overlay pass (M6-T1, R-EDIT-14, ADR-09) -------------------------
+//
+// See eng_render.h's section comment for the pipeline shape and the
+// per-frames-in-flight state model. The record + table live with the
+// other shim records (top of this file).
+
+static EngRenderImguiPipe* eng_render_find_imgui_pipe(uint64_t handle) {
+    if (handle == 0 || handle > ENG_RENDER_MAX_IMGUI_PIPES) return NULL;
+    EngRenderImguiPipe* p = &g_imgui_pipe[handle - 1];
+    return p->used ? p : NULL;
+}
+
+// ImGui's draw vertex: {pos2 f32, uv2 f32, col u32 RGBA} — 20 bytes,
+// the vendored ImDrawVert's layout (imgui.h; IMGUI_OVERRIDE_DRAWVERT_
+// STRUCT_LAYOUT is not set). The shader's locations 0/1/2 (pos/uv/col)
+// pin the same order (shaders/passes/imgui.slang).
+#define ENG_IMGUI_VERT_STRIDE 20
+
+// The pixel->NDC push constant (shaders/passes/imgui.slang's ImguiPush:
+// scale2 + translate2, 16 bytes — the reference Vulkan backend's
+// contract).
+typedef struct {
+    float scale[2];
+    float translate[2];
+} EngRenderImguiPush;
+
+// Grow (or first-create) one slot's vertex or index buffer to hold
+// `need` bytes. Policy: max(need, 2x the old capacity, 64 KiB floor) —
+// UI frames are small and steady, so the floor + doubling keep the
+// steady state at one allocation per slot. Recreating over a live
+// buffer is safe: the slot's previous frame was fence-waited at
+// eng_vk's begin_frame, so nothing in flight reads these buffers (the
+// record's comment). On failure the old buffers stay (the draw fails
+// with the error; nothing is leaked or half-swapped).
+static int32_t eng_render_imgui_grow(uint64_t device, EngRenderImguiPipe* p,
+                                     int32_t slot, int32_t which,
+                                     int64_t need) {
+    VkDevice dev = p->dev;
+    VkBuffer* buf = which ? &p->ibo[slot] : &p->vbo[slot];
+    VkDeviceMemory* mem = which ? &p->ibo_mem[slot] : &p->vbo_mem[slot];
+    void** map = which ? &p->ibo_map[slot] : &p->vbo_map[slot];
+    int64_t* cap = which ? &p->ibo_cap[slot] : &p->vbo_cap[slot];
+
+    int64_t size = need;
+    if (size < *cap * 2) size = *cap * 2;
+    if (size < 65536) size = 65536;
+
+    VkBufferCreateInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = (VkDeviceSize)size;
+    // The usage bit must match the buffer's role: an index buffer bound
+    // without VK_BUFFER_USAGE_INDEX_BUFFER_BIT is undefined behavior at
+    // vkCmdBindIndexBuffer (lavapipe crashes on it — M6-T1).
+    bi.usage = which ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+                     : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer nbuf = VK_NULL_HANDLE;
+    VkResult r = vkCreateBuffer(dev, &bi, NULL, &nbuf);
+    VkDeviceMemory nmem = VK_NULL_HANDLE;
+    void* nmap = NULL;
+    if (r == VK_SUCCESS) {
+        r = eng_render_alloc_uniform_mem(device, dev, nbuf, size, &nmem, &nmap);
+    }
+    if (r != VK_SUCCESS) {
+        if (nmem != VK_NULL_HANDLE) vkFreeMemory(dev, nmem, NULL);
+        if (nbuf != VK_NULL_HANDLE) vkDestroyBuffer(dev, nbuf, NULL);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "imgui %s buffer grow: %s",
+                 which ? "index" : "vertex", eng_render_result_str(r));
+        eng__set_last_error(msg);
+        return ENG_ERR_BAD_ARG;
+    }
+    // Swap: the old pair goes now (nothing in flight reads it).
+    if (*buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, *buf, NULL);
+    if (*mem != VK_NULL_HANDLE) {
+        if (*map != NULL) vkUnmapMemory(dev, *mem);
+        vkFreeMemory(dev, *mem, NULL);
+    }
+    *buf = nbuf;
+    *mem = nmem;
+    *map = nmap;
+    *cap = size;
+    return ENG_OK;
+}
+
+uint64_t eng_render_imgui_pipeline_create(uint64_t device,
+                                          uint64_t render_pass,
+                                          EngStr vert_spv, EngStr frag_spv) {
+    VkDevice dev = eng_vk_raw_device(device);
+    EngRenderPass* rp = eng_render_find_rp(render_pass);
+    if (!dev || !rp) {
+        eng__set_last_error("invalid device or render pass handle");
+        return 0;
+    }
+    if (!vert_spv.data || vert_spv.len <= 0 || !frag_spv.data ||
+        frag_spv.len <= 0) {
+        eng__set_last_error("empty SPIR-V stage");
+        return 0;
+    }
+    int32_t slot = -1;
+    for (int32_t i = 0; i < ENG_RENDER_MAX_IMGUI_PIPES; i++) {
+        if (!g_imgui_pipe[i].used) { slot = i; break; }
+    }
+    if (slot < 0) {
+        eng__set_last_error("imgui pipeline table full "
+                            "(ENG_RENDER_MAX_IMGUI_PIPES)");
+        return 0;
+    }
+
+    EngRenderImguiPipe* p = &g_imgui_pipe[slot];
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    p->device = device;
+    p->dev = dev;
+
+    VkShaderModule vert_mod = VK_NULL_HANDLE, frag_mod = VK_NULL_HANDLE;
+    VkResult r = VK_SUCCESS;
+
+    // Shader modules (SPIR-V must be word-aligned; slangc emits aligned).
+    {
+        VkShaderModuleCreateInfo ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ci.codeSize = (size_t)vert_spv.len;
+        ci.pCode = (const uint32_t*)vert_spv.data;
+        r = vkCreateShaderModule(dev, &ci, NULL, &vert_mod);
+    }
+    if (r == VK_SUCCESS) {
+        VkShaderModuleCreateInfo ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ci.codeSize = (size_t)frag_spv.len;
+        ci.pCode = (const uint32_t*)frag_spv.data;
+        r = vkCreateShaderModule(dev, &ci, NULL, &frag_mod);
+    }
+    if (r != VK_SUCCESS) {
+        if (vert_mod != VK_NULL_HANDLE) vkDestroyShaderModule(dev, vert_mod, NULL);
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "vkCreateShaderModule: %s (SPIR-V corrupt or wrong stage?)",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+
+    // Entry points: the imgui pass's fixed names (render_bindings'
+    // imgui/default stage — vertMain/fragMain, like every pass).
+    VkPipelineShaderStageCreateInfo stages[2] = {{0}, {0}};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vert_mod;
+    stages[0].pName = "vertMain";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = frag_mod;
+    stages[1].pName = "fragMain";
+
+    // Descriptor set layout: binding 0 the font atlas (sampled image),
+    // binding 1 its sampler — both fragment stage (the mesh pipeline's
+    // "declared for both stages" rule is overkill here: the shader
+    // samples in the fragment stage only, and the layout matches).
+    VkDescriptorSetLayoutBinding sldb[2] = {{0}, {0}};
+    sldb[0].binding = 0;
+    sldb[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    sldb[0].descriptorCount = 1;
+    sldb[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    sldb[1].binding = 1;
+    sldb[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    sldb[1].descriptorCount = 1;
+    sldb[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo slci;
+    memset(&slci, 0, sizeof(slci));
+    slci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    slci.bindingCount = 2;
+    slci.pBindings = sldb;
+    r = vkCreateDescriptorSetLayout(dev, &slci, NULL, &p->set_layout);
+
+    // Pipeline layout: set 0 + the 16-byte pixel->NDC push constant
+    // (vertex stage — the transform runs there).
+    if (r == VK_SUCCESS) {
+        VkPushConstantRange pcr;
+        memset(&pcr, 0, sizeof(pcr));
+        pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        pcr.offset = 0;
+        pcr.size = sizeof(EngRenderImguiPush);
+        VkPipelineLayoutCreateInfo plci;
+        memset(&plci, 0, sizeof(plci));
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &p->set_layout;
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        r = vkCreatePipelineLayout(dev, &plci, NULL, &p->layout);
+    }
+
+    // Descriptor pool: one set per frames-in-flight slot (issue #1
+    // P1's pattern — the draw updates its slot's set; a slot's state
+    // is reused only after begin_frame waited its fence).
+    if (r == VK_SUCCESS) {
+        VkDescriptorPoolSize dps[2];
+        memset(dps, 0, sizeof(dps));
+        dps[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        dps[0].descriptorCount = ENG_VK_FRAMES_IN_FLIGHT;
+        dps[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+        dps[1].descriptorCount = ENG_VK_FRAMES_IN_FLIGHT;
+        VkDescriptorPoolCreateInfo dpci;
+        memset(&dpci, 0, sizeof(dpci));
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = ENG_VK_FRAMES_IN_FLIGHT;
+        dpci.poolSizeCount = 2;
+        dpci.pPoolSizes = dps;
+    r = vkCreateDescriptorPool(dev, &dpci, NULL, &p->pool);
+    }
+    if (r == VK_SUCCESS) {
+        // pSetLayouts is an array of descriptorSetCount layout handles —
+        // one per set (the triangle path's pattern). Passing &set_layout
+        // would let the driver read the struct's next field as set 1's
+        // layout: a garbage reference that crashes at pool/set destroy
+        // (the M6-T1 crash hunt).
+        VkDescriptorSetLayout layouts[ENG_VK_FRAMES_IN_FLIGHT];
+        for (int32_t s = 0; s < ENG_VK_FRAMES_IN_FLIGHT; s++) {
+            layouts[s] = p->set_layout;
+        }
+        VkDescriptorSetAllocateInfo dsai;
+        memset(&dsai, 0, sizeof(dsai));
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = p->pool;
+        dsai.descriptorSetCount = ENG_VK_FRAMES_IN_FLIGHT;
+        dsai.pSetLayouts = layouts;
+        r = vkAllocateDescriptorSets(dev, &dsai, p->sets);
+    }
+
+    // Vertex input: binding 0, ImGui's 20-byte draw vertex — pos at
+    // location 0 (R32G32_SFLOAT), uv at 1, col at 2 (R8G8B8A8_UNORM,
+    // normalized: ImGui's RGBA bytes arrive as 0..1 floats; the
+    // shader multiplies them straight through).
+    VkVertexInputBindingDescription vibd;
+    memset(&vibd, 0, sizeof(vibd));
+    vibd.binding = 0;
+    vibd.stride = ENG_IMGUI_VERT_STRIDE;
+    vibd.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+    VkVertexInputAttributeDescription viad[3];
+    memset(viad, 0, sizeof(viad));
+    viad[0].location = 0;
+    viad[0].binding = 0;
+    viad[0].format = VK_FORMAT_R32G32_SFLOAT;
+    viad[0].offset = 0; // pos
+    viad[1].location = 1;
+    viad[1].binding = 0;
+    viad[1].format = VK_FORMAT_R32G32_SFLOAT;
+    viad[1].offset = 8; // uv
+    viad[2].location = 2;
+    viad[2].binding = 0;
+    viad[2].format = VK_FORMAT_R8G8B8A8_UNORM;
+    viad[2].offset = 16; // col
+
+    VkPipelineVertexInputStateCreateInfo vis;
+    memset(&vis, 0, sizeof(vis));
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &vibd;
+    vis.vertexAttributeDescriptionCount = 3;
+    vis.pVertexAttributeDescriptions = viad;
+
+    VkPipelineInputAssemblyStateCreateInfo ias;
+    memset(&ias, 0, sizeof(ias));
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkPipelineViewportStateCreateInfo vps;
+    memset(&vps, 0, sizeof(vps));
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.scissorCount = 1; // dynamic (begin_pass sets the viewport; the
+                          // draw sets its own scissor — the clip rect)
+
+    VkPipelineRasterizationStateCreateInfo ras;
+    memset(&ras, 0, sizeof(ras));
+    ras.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    ras.polygonMode = VK_POLYGON_MODE_FILL;
+    ras.cullMode = VK_CULL_MODE_NONE; // UI quads wind either way
+    ras.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    ras.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    // Depth test + write OFF (the overlay composites over everything;
+    // R-EDIT-14's overlay pass). Blend: imgui_impl_vulkan's attachment
+    // state — SRC_ALPHA / ONE_MINUS_SRC_ALPHA color, ONE /
+    // ONE_MINUS_SRC_ALPHA alpha (ImGui's non-premultiplied vertex
+    // colors over the atlas's coverage alpha).
+    VkPipelineColorBlendAttachmentState cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.blendEnable = VK_TRUE;
+    cbs.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cbs.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cbs.colorBlendOp = VK_BLEND_OP_ADD;
+    cbs.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cbs.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cbs.alphaBlendOp = VK_BLEND_OP_ADD;
+    cbs.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbsi;
+    memset(&cbsi, 0, sizeof(cbsi));
+    cbsi.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbsi.attachmentCount = 1;
+    cbsi.pAttachments = &cbs;
+
+    VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT,
+                                    VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dsi;
+    memset(&dsi, 0, sizeof(dsi));
+    dsi.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dsi.dynamicStateCount = 2;
+    dsi.pDynamicStates = dyn_states;
+
+    // No depth-stencil state (the pass may still carry a depth
+    // attachment — the pipeline simply does not touch it).
+    VkGraphicsPipelineCreateInfo pci;
+    memset(&pci, 0, sizeof(pci));
+    pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pci.stageCount = 2;
+    pci.pStages = stages;
+    pci.pVertexInputState = &vis;
+    pci.pInputAssemblyState = &ias;
+    pci.pViewportState = &vps;
+    pci.pRasterizationState = &ras;
+    pci.pMultisampleState = &ms;
+    pci.pColorBlendState = &cbsi;
+    pci.pDynamicState = &dsi;
+    pci.layout = p->layout;
+    pci.renderPass = rp->rp;
+    pci.subpass = 0;
+    if (r == VK_SUCCESS) {
+        r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pci, NULL,
+                                      &p->pipe);
+    }
+
+    vkDestroyShaderModule(dev, vert_mod, NULL);
+    vkDestroyShaderModule(dev, frag_mod, NULL);
+
+    if (r != VK_SUCCESS) {
+        if (p->pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, p->pool, NULL);
+        if (p->layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, p->layout, NULL);
+        if (p->set_layout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(dev, p->set_layout, NULL);
+        }
+        char msg[160];
+        snprintf(msg, sizeof(msg), "imgui pipeline: %s",
+                 eng_render_result_str(r));
+        eng__set_last_error(msg);
+        memset(p, 0, sizeof(*p));
+        return 0;
+    }
+    return (uint64_t)(slot + 1);
+}
+
+void eng_render_imgui_pipeline_destroy(uint64_t pipeline) {
+    EngRenderImguiPipe* p = eng_render_find_imgui_pipe(pipeline);
+    if (!p) return; // invalid/double-destroy: safe no-op
+    VkDevice dev = p->dev;
+    // Destroy after wait_idle (the engine's pipeline contract): a slot's
+    // buffers may still be bound by an in-flight frame otherwise.
+    for (int32_t s = 0; s < ENG_VK_FRAMES_IN_FLIGHT; s++) {
+        if (p->vbo[s] != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->vbo[s], NULL);
+        if (p->vbo_mem[s] != VK_NULL_HANDLE) {
+            if (p->vbo_map[s] != NULL) vkUnmapMemory(dev, p->vbo_mem[s]);
+            vkFreeMemory(dev, p->vbo_mem[s], NULL);
+        }
+        if (p->ibo[s] != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->ibo[s], NULL);
+        if (p->ibo_mem[s] != VK_NULL_HANDLE) {
+            if (p->ibo_map[s] != NULL) vkUnmapMemory(dev, p->ibo_mem[s]);
+            vkFreeMemory(dev, p->ibo_mem[s], NULL);
+        }
+    }
+    // Destroy order mirrors the mesh pipeline's (eng_render_pipeline_
+    // destroy): the descriptor pool first — destroying it frees the
+    // sets, which must die before the layout they were created with —
+    // then the layouts, the pipeline last. (Destroying the layout
+    // before the pool left lavapipe dereferencing a dead set-layout
+    // reference at vkDestroyDevice — the M6-T1 crash hunt.)
+    if (p->pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, p->pool, NULL);
+    if (p->layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(dev, p->layout, NULL);
+    if (p->set_layout != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(dev, p->set_layout, NULL);
+    }
+    if (p->pipe != VK_NULL_HANDLE) vkDestroyPipeline(dev, p->pipe, NULL);
+    memset(p, 0, sizeof(*p));
+}
+
+int32_t eng_render_imgui_draw(uint64_t swapchain, uint64_t pipeline,
+                              EngU8Slice verts, EngU8Slice indices,
+                              uint64_t texture, uint64_t sampler,
+                              int32_t clip_x, int32_t clip_y,
+                              int32_t clip_w, int32_t clip_h,
+                              int32_t vp_w, int32_t vp_h) {
+    EngRenderImguiPipe* p = eng_render_find_imgui_pipe(pipeline);
+    if (!p) {
+        eng__set_last_error("invalid imgui pipeline handle");
+        return ENG_ERR_BAD_ARG;
+    }
+    if ((verts.len % ENG_IMGUI_VERT_STRIDE) != 0 ||
+        (verts.len > 0 && verts.data == NULL)) {
+        eng__set_last_error("imgui draw: vertex payload must be a multiple "
+                            "of the 20-byte draw vertex");
+        return ENG_ERR_BAD_ARG;
+    }
+    if ((indices.len % 2) != 0 || (indices.len > 0 && indices.data == NULL)) {
+        eng__set_last_error("imgui draw: index payload must be u16 pairs");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (vp_w <= 0 || vp_h <= 0) {
+        eng__set_last_error("imgui draw: framebuffer dimensions must be > 0");
+        return ENG_ERR_BAD_ARG;
+    }
+    // A fully culled list (clip w/h <= 0) is a clean skip — ImGui
+    // emits those; recording nothing for them is the whole point.
+    if (clip_w <= 0 || clip_h <= 0) return ENG_OK;
+
+    // The font atlas + sampler: nonzero, 2D, waited (the mesh draws'
+    // handle contract — this pipeline has no fallbacks).
+    EngRenderTexture* t = eng_render_find_tex(texture);
+    if (!t) {
+        eng__set_last_error("invalid texture handle in imgui draw");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (t->pending) {
+        eng__set_last_error("texture upload not waited "
+                            "(eng_render_texture_wait)");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (t->is_cube) {
+        eng__set_last_error("imgui draw expects a 2D texture; handle is a "
+                            "cubemap");
+        return ENG_ERR_BAD_ARG;
+    }
+    EngRenderSampler* s = eng_render_find_samp(sampler);
+    if (!s) {
+        eng__set_last_error("invalid sampler handle in imgui draw");
+        return ENG_ERR_BAD_ARG;
+    }
+
+    const char* why;
+    VkCommandBuffer cb = eng_render_frame_cb(swapchain, &why);
+    if (!cb) {
+        eng__set_last_error(why);
+        return ENG_ERR_BAD_ARG;
+    }
+    int32_t slot = eng_vk_raw_frame_slot(swapchain);
+    if (slot < 0) {
+        eng__set_last_error("imgui draw: no current frame slot");
+        return ENG_ERR_BAD_ARG;
+    }
+
+    int64_t vbytes = verts.len;
+    int64_t ibytes = indices.len;
+    if (vbytes > p->vbo_cap[slot] &&
+        eng_render_imgui_grow(p->device, p, slot, 0, vbytes) != ENG_OK) {
+        return ENG_ERR_BAD_ARG; // grow set the error
+    }
+    if (ibytes > p->ibo_cap[slot] &&
+        eng_render_imgui_grow(p->device, p, slot, 1, ibytes) != ENG_OK) {
+        return ENG_ERR_BAD_ARG;
+    }
+    // CPU-side write into the slot's host-visible buffers (issue #1
+    // P1's pattern: the slot was fence-gated at begin_frame, so no
+    // in-flight frame reads them — no staging ring, no fence wait).
+    if (vbytes > 0) memcpy(p->vbo_map[slot], verts.data, (size_t)vbytes);
+    if (ibytes > 0) memcpy(p->ibo_map[slot], indices.data, (size_t)ibytes);
+
+    // The slot's descriptor set: font atlas view + sampler (written
+    // every draw — cheap; the set is per-slot, never in flight).
+    VkDescriptorImageInfo tinfo;
+    memset(&tinfo, 0, sizeof(tinfo));
+    tinfo.sampler = s->s;
+    tinfo.imageView = t->view;
+    tinfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo sinfo;
+    memset(&sinfo, 0, sizeof(sinfo));
+    sinfo.sampler = s->s;
+    VkWriteDescriptorSet writes[2];
+    memset(writes, 0, sizeof(writes));
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = p->sets[slot];
+    writes[0].dstBinding = 0;
+    writes[0].dstArrayElement = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[0].pImageInfo = &tinfo;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = p->sets[slot];
+    writes[1].dstBinding = 1;
+    writes[1].dstArrayElement = 0;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    writes[1].pImageInfo = &sinfo;
+    vkUpdateDescriptorSets(p->dev, 2, writes, 0, NULL);
+
+    // Record: bind, push the pixel->NDC transform, scissor to the
+    // list's clip rect, indexed draw (u16 — ImDrawIdx's default).
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout,
+                            0, 1, &p->sets[slot], 0, NULL);
+    VkDeviceSize voff = 0, ioff = 0;
+    vkCmdBindVertexBuffers(cb, 0, 1, &p->vbo[slot], &voff);
+    vkCmdBindIndexBuffer(cb, p->ibo[slot], ioff, VK_INDEX_TYPE_UINT16);
+    EngRenderImguiPush pc;
+    pc.scale[0] = 2.0f / (float)vp_w;
+    pc.scale[1] = 2.0f / (float)vp_h;
+    pc.translate[0] = -1.0f;
+    pc.translate[1] = -1.0f;
+    vkCmdPushConstants(cb, p->layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                       sizeof(pc), &pc);
+    VkRect2D scissor;
+    memset(&scissor, 0, sizeof(scissor));
+    // The clip rect clamped to the framebuffer: a scissor outside the
+    // render area is undefined behavior (and ImGui's floor/ceil-outward
+    // clip can reach past the edge for an edge-docked window). A rect
+    // fully outside is a clean skip (nothing visible to draw).
+    int32_t x0 = clip_x < 0 ? 0 : clip_x;
+    int32_t y0 = clip_y < 0 ? 0 : clip_y;
+    int32_t x1 = clip_x + clip_w > vp_w ? vp_w : clip_x + clip_w;
+    int32_t y1 = clip_y + clip_h > vp_h ? vp_h : clip_y + clip_h;
+    if (x1 <= x0 || y1 <= y0) return ENG_OK;
+    scissor.offset.x = x0;
+    scissor.offset.y = y0;
+    scissor.extent.width = (uint32_t)(x1 - x0);
+    scissor.extent.height = (uint32_t)(y1 - y0);
+    vkCmdSetScissor(cb, 0, 1, &scissor);
+    uint32_t idx_count = (uint32_t)(ibytes / 2);
+    vkCmdDrawIndexed(cb, idx_count, 1, 0, 0, 0);
+    return ENG_OK;
 }
 
 #endif // ENGINE_HAS_VULKAN

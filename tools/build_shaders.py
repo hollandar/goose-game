@@ -225,6 +225,19 @@ PASSES = [
                                    "fragment": "fragMain"}},
         },
     },
+    {
+        "name": "imgui",
+        # M6-T1 (R-EDIT-14, ADR-09): the Dear ImGui overlay pass —
+        # ImGui draw data (screen-space pixels) through the engine's
+        # frame graph. Push-constant pixel->NDC transform + font-atlas
+        # sample x vertex color (the reference Vulkan backend's shape);
+        # eng_render_imgui_pipeline_create / _draw record it.
+        "source": "shaders/passes/imgui.slang",
+        "variants": {
+            "default": {"stages": {"vertex": "vertMain",
+                                   "fragment": "fragMain"}},
+        },
+    },
 ]
 
 
