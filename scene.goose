@@ -14,8 +14,9 @@
 //   intensity/range/spot cones/shadow flags — the light-list builder
 //   consumes them); Camera stays in the camera module until the render
 //   views read it, and game-owned components are the M5-T2 story
-//   (DESIGN §10.3). A deleted entity leaves a hole, not a compaction —
-//   M5-T1 may compact.
+//   (DESIGN §10.3). M5-T1: deleted slots join a free list (LIFO) that
+//   entity_new pops before the linear scan — O(1) reuse; the generation
+//   bump still kills every stale handle (a reused slot never aliases).
 // - The hierarchy is Transform.parent plus child/sibling links, with a
 //   dirty-flag world-transform cascade (§10.2's "world-transform
 //   cascade"): any write that changes a world marks the whole subtree
@@ -48,6 +49,16 @@
 //   playback queues; anim stays pure); M5-T7 completes the typed kind
 //   set + pooling. Transient: never serialized, cleared with the
 //   world.
+//
+// - M5-T1 (entity & hierarchy polish, R-ENT-1/3/7): set_parent
+//   reparents with an optional world-preserving bake (the local becomes
+//   inverse(parent_world) * world, TRS-decomposed); the Name component
+//   (DESIGN §10.2's Name row — inline u8[..64], runtime-only until
+//   M5-T3 serializes it); delete safety completes R-ENT-7 —
+//   entity_delete emits EV_ENTITY_DESTROYED (the entity family opens)
+//   and the deleted RigidBody's Jolt body dies in physics' registry
+//   sweep (the next world_step/sync/tick — scene never calls physics,
+//   the layering); entity_delete_many is the bulk delete path.
 //
 // Conventions (pinned by test/unit/110_scene against hand-computed values):
 // - Transform local = compose(pos, rot, scale) (quat::compose: scale,
@@ -161,9 +172,16 @@ const COMP_LIGHT: u32 = 4;
 // Bit 4 (value 8) — scene v2 files predate it and are version-rejected
 // before the mask check ever sees them.
 const COMP_RIGID_BODY: u32 = 8;
+// M5-T1 (DESIGN §10.2's Name row): the entity name (editor/hierarchy).
+// Bit 5 (value 16) — RUNTIME-ONLY until M5-T3 serializes it: save()
+// masks entity records with COMP_ALL, so a named entity round-trips
+// without its name until then, and load still rejects the bit in a
+// file (the strict mask check is unchanged).
+const COMP_NAME: u32 = 16;
 /// Every bit the current format knows how to store and load. A scene
 /// file with other bits set is ERR_FORMAT (strict; typed forward-compat
-/// diagnostics are M5-T3).
+/// diagnostics are M5-T3). COMP_NAME is deliberately absent: names are
+/// runtime-only until M5-T3 (see the constant's note).
 const COMP_ALL: u32 = COMP_TRANSFORM | COMP_MESH_RENDERER | COMP_LIGHT |
                       COMP_RIGID_BODY;
 
@@ -306,7 +324,14 @@ var g_lights:       Light[>..]          = [];
 var g_rigid_bodies: RigidBody[>..]      = [];
 var g_child_head:   u32[>..]            = []; // first child's handle (NONE = none)
 var g_next_sibling: u32[>..]            = []; // next sibling's handle (NONE = last)
+var g_names:        u8[..64][>..]       = []; // M5-T1: per-slot name (DESIGN §10.2's Name row)
 var g_assets:       AssetEntry[>..]     = [];
+// M5-T1: the free-slot stack (LIFO) — entity_delete pushes the dead
+// slot, entity_new pops it before the linear scan (O(1) reuse; the
+// generation bump keeps every stale handle dead). Empty after clear()
+// and load() — the linear scan is the ground truth, the list only
+// accelerates.
+var g_free:         u32[>..]            = [];
 var g_env:          Environment         = Environment { .. };
 
 // === Arena internals ============================================================
@@ -324,6 +349,7 @@ fn slot_ensure(i: i64) {
         g_rigid_bodies.push(RigidBody { .. });
         g_child_head.push(ENTITY_NONE);
         g_next_sibling.push(ENTITY_NONE);
+        g_names.push("");
     }
 }
 
@@ -341,36 +367,47 @@ fn slot_assign(i: i64, gen: u32) {
     g_rigid_bodies[i] = RigidBody { .. };
     g_child_head[i] = ENTITY_NONE;
     g_next_sibling[i] = ENTITY_NONE;
+    g_names[i] = "";
 }
 
-/// Create an entity: the lowest free slot, generation 1 on first use
-/// (entity_delete bumps it past any previous occupant on reuse).
-/// ENTITY_NONE when the arena is full (logged). The slot scan is linear
-/// — v0 simplicity; a free list is M5-T1 territory.
+/// Create an entity: the free list's newest slot (M5-T1 — LIFO reuse,
+/// O(1)) or, when none is free, the lowest free slot (the linear scan —
+/// v0 simplicity; generation 1 on first use, the bumped generation on
+/// reuse, so a stale handle can never alias the new occupant).
+/// ENTITY_NONE when the arena is full (logged).
 /// Example:
 ///     let e = scene::entity_new();
 fn entity_new() -> u32 {
     var i: i64 = 0;
-    while i < g_slot_used.len && g_slot_used[i] { i += 1; }
-    if i >= g_slot_used.len {
-        if i >= ENTITY_MAX_SLOTS {
-            engine::log("entity arena full", engine::LOG_ERROR, "scene");
-            return ENTITY_NONE;
+    if g_free.len > 0 {
+        i = g_free.pop(); // u32 -> i64 implicit (the zero-warning gate)
+    } else {
+        while i < g_slot_used.len && g_slot_used[i] { i += 1; }
+        if i >= g_slot_used.len {
+            if i >= ENTITY_MAX_SLOTS {
+                engine::log("entity arena full", engine::LOG_ERROR, "scene");
+                return ENTITY_NONE;
+            }
+            slot_ensure(i);
         }
-        slot_ensure(i);
     }
     let gen = if g_slot_gen[i] == 0 { 1 } else { g_slot_gen[i] };
     slot_assign(i, gen);
     return entity_pack(i as u32, gen);
 }
 
-/// Delete an entity (R-ENT-7's v0 subset): the handle dies — the slot's
-/// generation bumps, so every stale handle fails entity_valid and can
-/// never alias a new entity — all components are cleared, and any
-/// children become roots (their worlds change, so they are marked dirty).
-/// A deleted RigidBody's Jolt body is NOT destroyed here (scene never
-/// calls physics): remove it first with physics::body_remove, or it
-/// lingers until physics::world_reset. False for an invalid handle.
+/// Delete an entity (R-ENT-7): the handle dies — the slot's generation
+/// bumps, so every stale handle fails entity_valid and can never alias
+/// a new entity — all components are cleared (the Name with them), any
+/// children become roots (their worlds change, so they are marked
+/// dirty), the slot joins the free list for O(1) reuse, and an
+/// EV_ENTITY_DESTROYED event goes on the bus (the dead handle rides
+/// along as data — the bus is dumb; the game reacts on its own drain).
+/// The deleted RigidBody's Jolt body is NOT destroyed here (scene never
+/// calls physics — the layering): physics' registry sweep destroys it
+/// on the next world_step/sync/tick (R-ENT-7's physics half), and an
+/// explicit physics::body_remove before the delete remains the
+/// immediate path. False for an invalid handle.
 /// Example:
 ///     scene::entity_delete(e);
 fn entity_delete(e: u32) -> bool {
@@ -385,10 +422,28 @@ fn entity_delete(e: u32) -> bool {
     g_rigid_bodies[i] = RigidBody { .. };
     g_child_head[i] = ENTITY_NONE;
     g_next_sibling[i] = ENTITY_NONE;
+    g_names[i] = "";
     g_slot_used[i] = false;
     let gen = g_slot_gen[i];
     g_slot_gen[i] = if gen >= ENTITY_MAX_GENERATION { 1 } else { gen + 1 };
+    g_free.push(i as u32); // M5-T1: O(1) reuse (the generation above kills the old handles)
+    event_emit(EV_ENTITY_DESTROYED, e, 0, 0.0); // M5-T1: the entity family opens
     return true;
+}
+
+/// Bulk delete (M5-T1): delete every listed entity; stale/invalid
+/// handles are skipped, not fatal. Returns the number actually deleted
+/// (the delete-many path for level teardown and editor multi-select).
+/// Example:
+///     let n = scene::entity_delete_many(selected);
+fn entity_delete_many(list: const u32[:]) -> i32 {
+    var n: i32 = 0;
+    var i: i64 = 0;
+    while i < list.len {
+        if entity_delete(list[i]) { n += 1; }
+        i += 1;
+    }
+    return n;
 }
 
 // === Child links (the cascade's bookkeeping) =====================================
@@ -627,6 +682,121 @@ fn transform_remove(e: u32) -> i32 {
     return 0;
 }
 
+// === Reparenting (M5-T1, R-ENT-3) ================================================
+
+/// Decompose a matrix into local TRS (the keep_world reparent's other
+/// half: new_local = inverse(parent_world) * old_world, decomposed).
+/// glm's convention (01_scene's decompose_trs, f64 here): the column
+/// norms are the scales, the normalised columns the rotation
+/// (quat_cast); a negative determinant (a mirrored parent) folds the
+/// sign into scale.x. Shear does not round-trip — the decomposition
+/// drops it — so keep_world is exact for TRS-only chains and tolerant
+/// for sheared ones (test/unit/195 pins the tolerance).
+fn decompose_trs(m: vec4<f64>[4]) -> Transform {
+    let c0 = vec3<f64> { m[0].x, m[0].y, m[0].z };
+    let c1 = vec3<f64> { m[1].x, m[1].y, m[1].z };
+    let c2 = vec3<f64> { m[2].x, m[2].y, m[2].z };
+    let sx = length(c0);
+    let sy = length(c1);
+    let sz = length(c2);
+    var r0 = c0;
+    var r1 = c1;
+    var r2 = c2;
+    if sx > 0.0 { r0 = r0 / sx; }
+    if sy > 0.0 { r1 = r1 / sy; }
+    if sz > 0.0 { r2 = r2 / sz; }
+    let det = dot(cross(r0, r1), r2);
+    let flip = if det < 0.0 { -1.0 } else { 1.0 };
+    var t = Transform { .. };
+    t.pos = vec3<f64> { m[3].x, m[3].y, m[3].z };
+    t.rot = quat_cast([vec4<f64> { r0.x, r0.y, r0.z, 0.0 },
+                       vec4<f64> { r1.x, r1.y, r1.z, 0.0 },
+                       vec4<f64> { r2.x, r2.y, r2.z, 0.0 },
+                       vec4<f64> { 0.0, 0.0, 0.0, 1.0 }]);
+    t.scale = vec3<f64> { sx * flip, sy, sz };
+    return t;
+}
+
+/// Reparent `e` under `parent` (ENTITY_NONE detaches to a root) — the
+/// hierarchy operation, distinct from transform_set's parent field
+/// (which replaces the whole local at once). keep_world: preserve the
+/// world transform across the move — the local is recomputed as
+/// inverse(parent_world) * old_world (decomposed to TRS; exact for
+/// TRS-only parent chains, tolerant for sheared ones). The subtree
+/// re-dirties like any world-changing write (even under keep_world:
+/// the decompose round-trip shifts the world by rounding, and the
+/// cascade recomputes it). keep_world false: the local stays, the
+/// world follows the new parent.
+///
+/// Validation matches transform_set: the entity needs a Transform
+/// (ERR_NO_COMPONENT), the parent must be a live entity with a
+/// Transform (ERR_NO_ENTITY / ERR_BAD_ARG), and no cycle may close —
+/// walking up from the parent must not reach `e` (ERR_BAD_ARG). A
+/// singular parent world (a zero-scale column — its inverse does not
+/// exist) is ERR_BAD_ARG.
+/// Example:
+///     scene::set_parent(child, other_root, true); // world preserved
+fn set_parent(e: u32, parent: u32, keep_world: bool) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_TRANSFORM) == 0 { return ERR_NO_COMPONENT; }
+    if parent != ENTITY_NONE {
+        if !entity_valid(parent) { return ERR_NO_ENTITY; }
+        if parent == e { return ERR_BAD_ARG; }
+        if (g_comp_mask[entity_index(parent) as i64] & COMP_TRANSFORM) == 0 {
+            return ERR_BAD_ARG;
+        }
+        var cur = parent;
+        var steps: i64 = 0;
+        while cur != ENTITY_NONE {
+            if cur == e { return ERR_BAD_ARG; } // the new parent would close a cycle
+            steps += 1;
+            if steps > ENTITY_MAX_SLOTS { return ERR_BAD_ARG; }
+            cur = g_transforms[entity_index(cur) as i64].parent;
+        }
+    }
+    // The old world (the cascade brings it current — it is the value
+    // keep_world preserves).
+    if !world_ensure(e) { return ERR_BAD_ARG; }
+    let old_world = g_worlds[i].matrix;
+    var nl = g_transforms[i]; // the local: kept as-is unless keep_world bakes
+    if keep_world {
+        var pm = [vec4<f64> { 1.0, 0.0, 0.0, 0.0 },
+                  vec4<f64> { 0.0, 1.0, 0.0, 0.0 },
+                  vec4<f64> { 0.0, 0.0, 1.0, 0.0 },
+                  vec4<f64> { 0.0, 0.0, 0.0, 1.0 }]; // identity = a detach
+        if parent != ENTITY_NONE {
+            if !world_ensure(parent) { return ERR_BAD_ARG; }
+            let pi = entity_index(parent) as i64;
+            pm = g_worlds[pi].matrix;
+            // The singularity guard: a zero-scale column makes the
+            // inverse (and the bake) meaningless — reject, do not
+            // divide by it.
+            let n0 = length(vec3<f64> { pm[0].x, pm[0].y, pm[0].z });
+            let n1 = length(vec3<f64> { pm[1].x, pm[1].y, pm[1].z });
+            let n2 = length(vec3<f64> { pm[2].x, pm[2].y, pm[2].z });
+            if n0 < 1.0e-12 || n1 < 1.0e-12 || n2 < 1.0e-12 {
+                return ERR_BAD_ARG;
+            }
+        }
+        let d = decompose_trs(mul(inverse(pm), old_world));
+        nl.pos = d.pos;
+        nl.rot = d.rot;
+        nl.scale = d.scale;
+    }
+    // The links (same bookkeeping as transform_set's parent change).
+    let old_parent = g_transforms[i].parent;
+    if old_parent != parent {
+        if old_parent != ENTITY_NONE { unlink_child(old_parent, e); }
+        if parent != ENTITY_NONE { link_child_front(parent, e); }
+    }
+    nl.parent = parent;
+    nl.dirty = true;
+    g_transforms[i] = nl;
+    mark_subtree_dirty(e);
+    return 0;
+}
+
 // === WorldTransform (the cascade's read side) ====================================
 
 /// The cached world matrix, brought up to date first (the lazy cascade:
@@ -800,6 +970,93 @@ fn rigid_body_remove(e: u32) -> i32 {
     if (g_comp_mask[i] & COMP_RIGID_BODY) != 0 { g_comp_mask[i] -= COMP_RIGID_BODY; }
     g_rigid_bodies[i] = RigidBody { .. };
     return 0;
+}
+
+// === Name component (M5-T1, DESIGN §10.2's Name row) =============================
+//
+// The editor/hierarchy name: an inline u8[..64] small string per slot
+// (the capacity is the storage — longer inputs truncate, the
+// small-string contract). Runtime-only until M5-T3 serializes it
+// (save() masks records with COMP_ALL — a named entity round-trips
+// without its name until then). Names are data, not identity: the
+// handle is the identity (R-ENT-1); find_by_name is the editor's
+// linear-scan lookup.
+
+/// The name's byte capacity (the inline storage — DESIGN §10.2).
+const NAME_MAX: i64 = 64;
+
+/// Set the entity's name (truncated to NAME_MAX bytes — the overflow
+/// is dropped, not rejected). ERR_NO_ENTITY on a stale handle.
+/// Example:
+///     scene::name_set(e, "crate_stack");
+fn name_set(e: u32, name: u8[:]) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    var n = name.len;
+    if n > NAME_MAX { n = NAME_MAX; }
+    var buf: u8[>..] = [];
+    buf.resize(n, 0);
+    var k: i64 = 0;
+    while k < n { buf[k] = name[k]; k += 1; }
+    g_names[i] = buf;
+    g_comp_mask[i] |= COMP_NAME;
+    return 0;
+}
+
+/// The entity's name — false for a stale handle or an unnamed entity.
+/// The bytes are a copy (the arena may grow under the caller).
+/// Example:
+///     let n, ok = scene::name_get(e);
+fn name_get(e: u32) -> u8[>..], bool {
+    var out: u8[>..] = []; // one result variable on every path (§7.3)
+    if !entity_valid(e) { return out, false; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_NAME) == 0 { return out, false; }
+    let s = g_names[i];
+    out.resize(s.len, 0);
+    var k: i64 = 0;
+    while k < s.len { out[k] = s[k]; k += 1; }
+    return out, true;
+}
+
+/// Remove the Name component (the bytes go with it). ERR_NO_ENTITY /
+/// ERR_NO_COMPONENT on a stale handle / unnamed entity.
+fn name_remove(e: u32) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_NAME) == 0 { return ERR_NO_COMPONENT; }
+    if (g_comp_mask[i] & COMP_NAME) != 0 { g_comp_mask[i] -= COMP_NAME; }
+    g_names[i] = "";
+    return 0;
+}
+
+/// Find an entity by name (the editor's lookup — a linear scan at
+/// editor scale; M5-T3 may index it). The input truncates like
+/// name_set, so the comparison is on stored bytes. ENTITY_NONE when no
+/// live entity carries the name (a deleted entity's name is gone with
+/// it — the slot clears on delete).
+/// Example:
+///     let e = scene::find_by_name("crate_stack");
+fn find_by_name(name: u8[:]) -> u32 {
+    var n = name.len;
+    if n > NAME_MAX { n = NAME_MAX; }
+    var i: i64 = 0;
+    while i < g_slot_used.len {
+        if g_slot_used[i] && (g_comp_mask[i] & COMP_NAME) != 0 {
+            let s = g_names[i];
+            if s.len == n {
+                var same = true;
+                var k: i64 = 0;
+                while k < n {
+                    if s[k] != name[k] { same = false; }
+                    k += 1;
+                }
+                if same { return entity_pack(i as u32, g_slot_gen[i]); }
+            }
+        }
+        i += 1;
+    }
+    return ENTITY_NONE;
 }
 
 // === Per-view light list (M2-T1, R-REN-5) =========================================
@@ -1498,6 +1755,12 @@ fn environment_set(env: Environment) -> i32 {
 /// Event kind ids (flat u32). 0 is invalid; the animation family
 /// opens here — M5-T7 completes the typed set (R-LOOP-3).
 const EV_ANIM_MARKER: u32 = 1; // a clip marker fired: tag = marker index, value = clip time
+// M5-T1 opens the entity family: entity_delete emits it (the dead
+// handle rides in `entity` as data — the bus is dumb). The game's
+// drain is the immediate hook; physics' registry sweep destroys the
+// deleted RigidBody's Jolt body on the next step/sync/tick regardless
+// (R-ENT-7's physics half — scene never calls physics).
+const EV_ENTITY_DESTROYED: u32 = 2;
 
 /// One bus event — flat, copyable, no pointers (§5.3). The payload
 /// slots are kind-specific: EV_ANIM_MARKER carries the clip's marker
@@ -1517,9 +1780,10 @@ struct Event {
 var g_events: Event[>..] = [];
 
 /// Emit one event (0 = ok, ERR_BAD_ARG on an unknown kind — the v1
-/// kind set is the animation family; M5-T7 extends it). `entity` is
-/// taken as-is (ENTITY_NONE = unattributed; stale ids are the caller's
-/// problem — the bus is dumb). The animation wiring (the game code
+/// kind set is the animation + entity families; M5-T7 extends it).
+/// `entity` is taken as-is (ENTITY_NONE = unattributed; stale ids are
+/// the caller's problem — the bus is dumb; EV_ENTITY_DESTROYED carries
+/// the dead handle by design). The animation wiring (the game code
 /// owns the playbacks, so anim never imports scene):
 ///     for ev in anim::playback_drain_events(pb) {
 ///         scene::event_emit(scene::EV_ANIM_MARKER, entity,
@@ -1528,7 +1792,9 @@ var g_events: Event[>..] = [];
 /// Example:
 ///     scene::event_emit(scene::EV_ANIM_MARKER, e, 0, 0.25);
 fn event_emit(kind: u32, entity: u32, tag: i32, value: f32) -> i32 {
-    if kind != EV_ANIM_MARKER { return ERR_BAD_ARG; }
+    if kind != EV_ANIM_MARKER && kind != EV_ENTITY_DESTROYED {
+        return ERR_BAD_ARG;
+    }
     g_events.push(Event {
         kind: kind, entity: entity, tag: tag, value: value,
     });
@@ -1550,7 +1816,8 @@ fn event_drain() -> Event[>..] {
 
 /// Drain one kind's events (FIFO — the subsequence of the emit order)
 /// and leave the other kinds' events in place (kinds are independent).
-/// An unknown kind drains nothing (emit rejects it anyway).
+/// Only the animation kind drains today; EV_ENTITY_DESTROYED rides the
+/// generic event_drain until M5-T7 extends the typed set.
 /// Example:
 ///     var steps = scene::event_drain_kind(scene::EV_ANIM_MARKER);
 fn event_drain_kind(kind: u32) -> Event[>..] {
@@ -1639,7 +1906,10 @@ fn save() -> u8[>..] {
     binary::write_u32le(out, n as u32);
     for i in 0..g_slot_used.len {
         if !g_slot_used[i] { continue; }
-        let mask = g_comp_mask[i];
+        // Masked with COMP_ALL: runtime-only bits (COMP_NAME until
+        // M5-T3 serializes it) never reach the file — save stays
+        // self-consistent (every file it writes, load accepts).
+        let mask = g_comp_mask[i] & COMP_ALL;
         let has_t = (mask & COMP_TRANSFORM) != 0;
         binary::write_u32le(out, i as u32);
         binary::write_u32le(out, g_slot_gen[i]);
@@ -1941,7 +2211,9 @@ fn clear() {
     g_rigid_bodies = [];
     g_child_head = [];
     g_next_sibling = [];
+    g_names = [];
     g_assets = [];
+    g_free = [];
     g_env = Environment { .. };
     event_clear(); // transient: the bus resets with the world
 }

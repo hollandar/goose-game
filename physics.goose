@@ -319,6 +319,32 @@ fn snap_cur(world: u64, i: i64) {
     g_reg_crot[q + 2] = rot[2]; g_reg_crot[q + 3] = rot[3];
 }
 
+/// M5-T1 (R-ENT-7's physics half): purge this world's registry entries
+/// whose entity died (scene::entity_delete) — destroy their Jolt bodies
+/// (body_remove + body_destroy, the same teardown order as
+/// physics::body_remove) and drop the entries. The scene never calls
+/// physics (the layering: physics imports scene), so the proxies die
+/// here, lazily, at the next access gate (world_step/sync/tick) — the
+/// sweep is a pure function of the registry + entity validity, so the
+/// simulation stays deterministic, and nothing dangles past the next
+/// access (every registry reader guards entity validity meanwhile).
+/// Characters are not registry entries and are untouched. Iterating
+/// from the end keeps reg_remove_at's tail-shift safe.
+fn reg_sweep(world: u64) {
+    var i = g_reg_world.len;
+    while i > 0 {
+        i -= 1;
+        if g_reg_world[i] == world && !scene::entity_valid(g_reg_entity[i]) {
+            let body = g_reg_body[i];
+            if eng_jolt_body_is_valid(world, body) == 1 {
+                eng_jolt_body_remove(world, body);
+                eng_jolt_body_destroy(world, body);
+            }
+            reg_remove_at(i);
+        }
+    }
+}
+
 /// Copy registry slot `i`'s cur pose into its prev pose (a pose edit
 /// snaps both brackets: interpolation must not slide from the old pose).
 fn snap_prev_one(i: i64) {
@@ -423,9 +449,12 @@ fn world_set_gravity(world: u64, g: vec3<f64>) {
 /// The frame loop goes through tick() instead (fixed 60 Hz steps +
 /// interpolation, driven by engine's accumulator); this stays for
 /// direct/manual stepping — tests and editor code.
+/// M5-T1: the registry sweep runs first — entities deleted since the
+/// last access lose their Jolt bodies here (R-ENT-7's physics half).
 /// Example:
 ///     physics::world_step(world, 1.0 / 60.0);
 fn world_step(world: u64, dt: f64) -> i32 {
+    reg_sweep(world); // M5-T1: dead entities' proxies die here (R-ENT-7)
     return eng_jolt_world_step(world, dt);
 }
 
@@ -640,15 +669,17 @@ fn body_teleport(world: u64, e: u32) -> i32 {
 /// Write every dynamic/kinematic body's pose back into its entity's
 /// Transform (the body -> Transform direction, R-PHY-7's writeback;
 /// scale/parent/dirty are preserved — only pos/rot change). Static
-/// bodies are skipped (they do not move), as are entries whose entity or
-/// Transform died (the body lingers until body_remove/world_reset —
-/// scene::entity_delete does not notify physics). Call once per step,
-/// after world_step. Returns 0.
+/// bodies are skipped (they do not move). M5-T1: the registry sweep
+/// runs first — entities deleted since the last access lose their
+/// bodies here (R-ENT-7's physics half; scene::entity_delete does not
+/// notify physics directly — the layering). Call once per step, after
+/// world_step. Returns 0.
 /// Example:
 ///     physics::world_step(world, 1.0 / 60.0);
 ///     physics::sync(world);
 fn sync(world: u64) -> i32 {
     if world == 0 { return 0; }
+    reg_sweep(world); // M5-T1: dead entities' proxies die here (R-ENT-7)
     var i: i64 = 0;
     while i < g_reg_world.len {
         if g_reg_world[i] == world && g_reg_motion[i] != scene::MOTION_STATIC &&
@@ -747,6 +778,8 @@ fn body_apply_impulse(world: u64, body: u64, impulse: vec3<f64>) {
 /// interpolation) for direct/manual stepping — tests and editor code —
 /// while tick() is the frame-loop path. Mixing them is fine: tick's
 /// snapshots are per-step, so it self-corrects after any manual step.
+/// M5-T1: the registry sweep runs first — entities deleted since the
+/// last access lose their bodies here (R-ENT-7's physics half).
 /// Example (the canonical frame block):
 ///     engine::run() { dt => {
 ///         physics::tick(world, engine::last_fixed_steps(),
@@ -755,6 +788,7 @@ fn body_apply_impulse(world: u64, body: u64, impulse: vec3<f64>) {
 ///     } };
 fn tick(world: u64, steps: i32, alpha: f64) {
     if world == 0 { return; }
+    reg_sweep(world); // M5-T1: dead entities' proxies die here (R-ENT-7)
     let a = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha };
     let af = a as f32; // the interpolation happens at the boundary width
     var s: i32 = 0;
