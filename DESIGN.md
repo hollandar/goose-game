@@ -742,13 +742,14 @@ game state saves via the game's own file I/O inside its frame block
   capture switches). Modifiers gate the EDGES only. Queries:
   `action_state(name)` plus the `when_pressed(name) { … }` /
   `when_held(name) { … }` block helpers — §5.1's sketch, shipped.
-  Contexts are STORED (`action_add_context`); gating is M5-T6.
 - **Rebinding & persistence** (shipped M5-T5): `bind_default`
   registers a game default (active AND remembered);
   `reset_to_defaults()` restores the pristine set. One raw input maps
-  to ONE action — binding an in-use input to another action is
-  `ERR_CONFLICT` with a logged message naming both, so the rebind flow
-  (what the editor panel drives) is unbind-then-bind.
+  to ONE action per context resolution — binding an in-use input to
+  another action with OVERLAPPING contexts is `ERR_CONFLICT` with a
+  logged message naming both, so the rebind flow (what the editor
+  panel drives) is unbind-then-bind; actions with DISJOINT contexts
+  may share one input (mapping sets — the contexts bullet).
   `save_bindings`/`load_bindings` persist the ACTIVE set as versioned,
   human-readable JSON (actions by name; atomic write; unknown-action
   and malformed rows are skipped, a wrong version rejects the file —
@@ -759,9 +760,20 @@ game state saves via the game's own file I/O inside its frame block
   press (it does not fire its action) for `capture_take()` — the
   release of a captured press still passes through (documented
   artifact).
-- **Contexts** (R-INP-4, M5-T6): named stacks (`game` base,
-  `editor`/`vehicle` push); only the top-most context's bindings are
-  active for gameplay queries; editor UI always sees raw input.
+- **Contexts** (shipped M5-T6): a stack seeded with the base `game`
+  (`context_push`/`pop`/`top`/`depth`; the base is never popped; depth
+  8). `update` scatters only the bindings whose action is active in
+  the TOP context — an action with NO contexts is active everywhere
+  (the "global" rule); otherwise the top must be one of the action's
+  contexts (`action_add_context`). Inactive contributes nothing (no
+  edges, no held, no value), and the gate is read in `update` — a
+  mid-frame switch takes effect with the NEXT snapshot, so the frame
+  in flight is undisturbed (R-INP-7). Mapping sets: the same physical
+  key bound to two actions with disjoint contexts is not a conflict
+  (they can never both be active); overlapping (or context-free) sets
+  are. Raw input stays visible to editor UI: events/Char pass through
+  untouched, capture is not gated, context-free actions fire in every
+  context.
 - **Mouse capture** (R-INP-5, M5-T9): an action toggles GLFW cursor
   capture via the window shim; captured mode feeds look deltas.
 - **Gamepad** (R-INP-6): GLFW joystick events normalized into the same

@@ -45,11 +45,32 @@
 //   - Out-of-range codes are ignored silently (raw input can carry
 //     anything; a stray code must never crash a system).
 //
-// Deferred by design: context gating — contexts are STORED here (M5-T4),
-// the top-of-stack rule ships with M5-T6 (R-INP-4), gamepad
-// normalization (R-INP-6) folds into the same feed/update path when it
-// lands, and mouse capture (R-INP-5) is the window shim's business
-// (M5-T9 wires the action that drives it).
+// M5-T6 (R-INP-4) — contexts:
+//
+//   - The stack: it starts at the base `game` (seeded by reset/ensure)
+//     and games push/pop on top (`editor`, `vehicle`). `context_pop`
+//     never pops the base. Gating (shipped): `update` scatters ONLY
+//     the bindings whose action is active in the TOP context — an
+//     action with NO contexts is always active (the "global" rule:
+//     pause menus etc.), otherwise the top must be one of the
+//     action's contexts. Inactive contributes nothing: no edges, no
+//     held, no value.
+//   - The same physical key CAN mean different things per context
+//     (mapping sets): two actions may bind one raw input when their
+//     context sets are DISJOINT — they can never both be active.
+//     Overlapping (or always-active) sets on one input are the
+//     ERR_CONFLICT case (ambiguity — R-INP-3's rule, refined here).
+//   - Atomicity: the gate is read in `update`, so a push/pop between
+//     updates takes effect with the NEXT snapshot — mid-frame context
+//     switches never disturb the frame in flight (R-INP-7).
+//   - Raw input stays visible to editor UI: events/Char pass through
+//     untouched, capture is not gated, and context-free actions are
+//     active in every context — the "always" bindings need no
+//     special channel.
+//
+// Deferred by design: gamepad normalization (R-INP-6) folds into the
+// same feed/update path when it lands, and mouse capture (R-INP-5) is
+// the window shim's business (M5-T9 wires the action that drives it).
 //
 // M5-T5 (R-INP-3) — rebinding & persistence:
 //
@@ -232,6 +253,7 @@ const ACTION_MAX:  i64 = 128; // action table
 const BIND_MAX:    i64 = 512; // binding table
 const CTX_MAX:     i64 = 1024;// action-context rows (ACTION_MAX * CTXS_PER_ACTION)
 const CTXS_PER_ACTION: i64 = 8;
+const CTX_STACK_MAX:  i64 = 8; // context stack depth (base `game` + 7)
 const KEY_CODE_MAX:   i64 = 512; // key codes [0, 512) are tracked
 const MOUSE_CODE_MAX: i64 = 16;  // mouse buttons [0, 16) are tracked
 
@@ -267,13 +289,19 @@ struct Binding {
     used:   bool = false,
 }
 
-/// One context attached to an action. STORED in M5-T4; the gating rule
-/// (only the top-of-stack context's actions fire) ships with M5-T6
-/// (R-INP-4, DESIGN §14).
+/// One context attached to an action: the action is active in that
+/// context (gating — R-INP-4, DESIGN §14; an action with NO contexts
+/// is active in ALL of them).
 struct ActionCtx {
     action: u32 = 0,
     name:   u8[..32] = "",
     used:   bool = false,
+}
+
+/// One entry of the context stack (M5-T6): index 0 is the base
+/// `game`, pushed contexts sit above it.
+struct CtxEntry {
+    name: u8[..32] = "",
 }
 
 /// One captured raw input (the capture-next-input flow, M5-T5): what
@@ -291,6 +319,12 @@ var g_defs:     ActionDef[>..]   = [];
 var g_states:   ActionState[>..] = []; // parallel to g_defs (handle-1)
 var g_bindings: Binding[>..]     = [];
 var g_actx:     ActionCtx[>..]   = [];
+
+// The context stack (M5-T6): seeded with the base `game` (reset /
+// ensure), push/pop on top; g_ctx_top is the top index (-1 = empty,
+// which ensure_stack repairs before any query).
+var g_ctx:     CtxEntry[>..] = [];
+var g_ctx_top: i64           = -1;
 
 // The pristine default bindings (M5-T5): bind_default registers here
 // AND in the active set; reset_to_defaults restores the active set
@@ -361,6 +395,7 @@ fn ensure_tables() {
         g_mouse_released.resize(MOUSE_CODE_MAX, false);
         g_mouse_mods.resize(MOUSE_CODE_MAX, 0);
     }
+    ensure_stack(); // the base `game` is always there (M5-T6)
 }
 
 /// Is (src, code) a valid binding source?
@@ -548,6 +583,108 @@ fn context_at(a: u32, i: i64) -> u8[..32], bool {
     return "", false;
 }
 
+// --- the context stack (M5-T6 — R-INP-4) ------------------------------------------
+
+/// Seed the base `game` if the stack is empty (reset and the first
+/// query both go through here — the base is ALWAYS there, so games
+/// never push it themselves).
+fn ensure_stack() {
+    if g_ctx.len == 0 {
+        g_ctx.push(CtxEntry { .. });
+        g_ctx[0].name = name_buf("game");
+        g_ctx_top = 0;
+    }
+}
+
+/// Push a context ON TOP of the stack (the editor pushes `editor`,
+/// entering a vehicle pushes `vehicle`). Duplicates are allowed (a
+/// real stack — the top wins). 0 = ok; ERR_BAD_ARG (empty / overlong
+/// name), ERR_CAPACITY (stack full — CTX_STACK_MAX).
+/// Example:
+///     input::context_push("editor");   // ... UI mode ...
+///     input::context_pop();
+fn context_push(ctx: const u8[:]) -> i32 {
+    ensure_stack();
+    if ctx.len == 0 || ctx.len > NAME_MAX { return ERR_BAD_ARG; }
+    if g_ctx_top + 1 >= CTX_STACK_MAX { return ERR_CAPACITY; }
+    g_ctx_top += 1;
+    if g_ctx_top < g_ctx.len {
+        g_ctx[g_ctx_top].name = name_buf(ctx);
+    } else {
+        g_ctx.push(CtxEntry { .. });
+        g_ctx[g_ctx_top].name = name_buf(ctx);
+    }
+    return 0;
+}
+
+/// Pop the top context. The base `game` is NEVER popped (ERR_BAD_ARG
+/// when it would be) — the stack always has a bottom. 0 = ok.
+fn context_pop() -> i32 {
+    ensure_stack();
+    if g_ctx_top <= 0 { return ERR_BAD_ARG; }
+    g_ctx_top -= 1;
+    return 0;
+}
+
+/// The top context's name (the gating context); false only if the
+/// stack could not be seeded (never in practice).
+/// Example:
+///     let top, ok = input::context_top();
+fn context_top() -> u8[..32], bool {
+    ensure_stack();
+    if g_ctx_top < 0 || g_ctx_top >= g_ctx.len { return "", false; }
+    return g_ctx[g_ctx_top].name, true;
+}
+
+/// How many contexts are on the stack (base `game` counts as one).
+fn context_depth() -> i64 {
+    ensure_stack();
+    return g_ctx_top + 1;
+}
+
+/// Whether action `a` is active in the CURRENT (top) context: an
+/// action with no contexts is active everywhere (the "global" rule —
+/// pause menus etc.); otherwise the top must be one of its contexts.
+/// Read by `update` (the gate) and by the conflict rule (disjointness).
+fn ctx_active(a: u32) -> bool {
+    if context_count(a) == 0 { return true; }
+    let top, ok = context_top();
+    if !ok { return false; }
+    var i: i64 = 0;
+    while i < g_actx.len {
+        if g_actx[i].used && g_actx[i].action == a
+                && name_eq(g_actx[i].name, top) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Whether two actions' context sets can NEVER both be active: both
+/// non-empty and sharing no name. Disjoint sets mean one raw input may
+/// serve both (mapping sets — R-INP-4's "the same physical key means
+/// different things per context"); an empty set is "always active" and
+/// conflicts with everything (no ambiguity escape).
+fn ctx_disjoint(x: u32, y: u32) -> bool {
+    if context_count(x) == 0 || context_count(y) == 0 { return false; }
+    var i: i64 = 0;
+    while i < g_actx.len {
+        if g_actx[i].used && g_actx[i].action == x {
+            var k: i64 = 0;
+            while k < g_actx.len {
+                if g_actx[k].used && g_actx[k].action == y
+                        && name_eq(g_actx[k].name, g_actx[i].name) {
+                    return false; // a shared context: both could be active
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
 // --- bindings -------------------------------------------------------------------
 
 /// Log the conflict that rejected a bind: which raw input, which
@@ -577,16 +714,20 @@ fn log_conflict(holder: Binding, a: u32, src: i32, code: i32, mods: i32) {
 
 /// Add a binding to the ACTIVE set: idempotent for the exact same row;
 /// ERR_CONFLICT (with a logged message) when the same (src, code, mods)
-/// is bound to a DIFFERENT action — rebinding an in-use key is
-/// unbind-then-bind, which is the flow the editor panel drives.
-/// Overlapping-but-different masks on one key (W and W+Shift) are
-/// allowed: they are different raw inputs.
+/// is bound to a DIFFERENT action whose contexts OVERLAP (or when
+/// either action is context-free — "always active" leaves no room for
+/// ambiguity) — rebinding an in-use key is unbind-then-bind, which is
+/// the flow the editor panel drives. Mapping sets (R-INP-4): actions
+/// with DISJOINT contexts may share one raw input (they can never both
+/// be active). Overlapping-but-different masks on one key (W and
+/// W+Shift) are allowed: they are different raw inputs.
 fn add_active(a: u32, src: i32, code: i32, mods: i32) -> i32 {
     var i: i64 = 0;
     while i < g_bindings.len {
         let b = g_bindings[i];
         if b.used && b.src == src && b.code == code && b.mods == mods {
             if b.action == a { return 0; } // idempotent
+            if ctx_disjoint(b.action, a) { break; } // mapping sets: ok
             log_conflict(b, a, src, code, mods);
             return ERR_CONFLICT;
         }
@@ -615,10 +756,11 @@ fn add_active(a: u32, src: i32, code: i32, mods: i32) -> i32 {
 /// SRC_SCROLL), `code` (key/button code, or COMP_X/COMP_Y) and the
 /// required modifier mask (0 = any). Identical re-binds are a no-op
 /// (they would double-count continuous values); a raw input already
-/// bound to ANOTHER action is rejected with ERR_CONFLICT + a logged
-/// message naming the holder (rebind = unbind first). 0 = ok;
-/// ERR_BAD_ARG (unknown action / bad source) / ERR_CAPACITY (table
-/// full).
+/// bound to ANOTHER action with OVERLAPPING contexts is rejected with
+/// ERR_CONFLICT + a logged message naming the holder (rebind = unbind
+/// first); actions with DISJOINT contexts may share one input (mapping
+/// sets, R-INP-4). 0 = ok; ERR_BAD_ARG (unknown action / bad source) /
+/// ERR_CAPACITY (table full).
 /// Example:
 ///     input::bind(fire, input::SRC_MOUSE, input::MOUSE_LEFT, 0);
 ///     input::bind(sprint, input::SRC_KEY, input::KEY_LEFT_SHIFT, 0);
@@ -1004,7 +1146,8 @@ fn pump(w: engine::Window&) {
 /// accumulators, then CONSUME both (they are frame-scoped — a second
 /// update with no new events clears the edges; physical `held` and the
 /// digital value persist because the down state does). Call once per
-/// frame, after pump/feed, before any query.
+/// frame, after pump/feed, before any query. The context gate (M5-T6)
+/// is read here: only the bindings active in the TOP context scatter.
 fn update() {
     ensure_tables();
     // Zero the snapshot (all defined actions; the states are parallel
@@ -1014,11 +1157,15 @@ fn update() {
         g_states[i] = ActionState { .. };
         i += 1;
     }
-    // Scatter the bindings into the snapshot.
+    // Scatter the bindings into the snapshot. The context gate (M5-T6)
+    // is read HERE: a push/pop between updates takes effect with this
+    // snapshot, mid-frame switches never disturb the frame in flight
+    // (R-INP-7). Inactive actions contribute nothing — no edges, no
+    // held, no value (the digital pass below reads `held`).
     var b: i64 = 0;
     while b < g_bindings.len {
         let bd = g_bindings[b]; // a copy — the table is only read here
-        if bd.used {
+        if bd.used && ctx_active(bd.action) {
             let idx = bd.action as i64 - 1;
             if idx >= 0 && idx < g_defs.len && g_defs[idx].used {
                 if bd.src == SRC_KEY {
@@ -1114,8 +1261,9 @@ fn cursor_reset() {
 }
 
 /// Wipe everything — definitions, bindings, contexts, states, latches,
-/// accumulators, the defaults table and any armed capture. Tests start
-/// from this; the engine calls it on shutdown (M5-T9 wires the
+/// accumulators, the defaults table and any armed capture (the context
+/// stack is re-seeded with the base `game` — it is never empty). Tests
+/// start from this; the engine calls it on shutdown (M5-T9 wires the
 /// lifecycle).
 fn reset() {
     g_defs = [];
@@ -1123,6 +1271,9 @@ fn reset() {
     g_bindings = [];
     g_actx = [];
     g_defaults = [];
+    g_ctx = [];
+    g_ctx_top = -1;
+    ensure_stack(); // re-seed the base `game` (M5-T6)
     g_cap_armed = false;
     g_cap_have = false;
     g_cap = Capture { .. };
