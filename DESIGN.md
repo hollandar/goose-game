@@ -743,9 +743,22 @@ game state saves via the game's own file I/O inside its frame block
   `action_state(name)` plus the `when_pressed(name) { … }` /
   `when_held(name) { … }` block helpers — §5.1's sketch, shipped.
   Contexts are STORED (`action_add_context`); gating is M5-T6.
-- **Rebinding & persistence** (R-INP-3, M5-T5): bindings serialize to
-  `~/.config/<game>/bindings.json` (std json/os); conflicts detected at
-  bind time; editor keybinding panel drives the same API.
+- **Rebinding & persistence** (shipped M5-T5): `bind_default`
+  registers a game default (active AND remembered);
+  `reset_to_defaults()` restores the pristine set. One raw input maps
+  to ONE action — binding an in-use input to another action is
+  `ERR_CONFLICT` with a logged message naming both, so the rebind flow
+  (what the editor panel drives) is unbind-then-bind.
+  `save_bindings`/`load_bindings` persist the ACTIVE set as versioned,
+  human-readable JSON (actions by name; atomic write; unknown-action
+  and malformed rows are skipped, a wrong version rejects the file —
+  the scene-v4 policy; a missing file is a no-op); load REPLACES the
+  active set, the defaults table survives, so reset still works.
+  `bindings_path(game)` resolves `$XDG_CONFIG_HOME`/`$HOME/.config`.
+  Capture-next-input: `capture_arm()` swallows the next key/mouse
+  press (it does not fire its action) for `capture_take()` — the
+  release of a captured press still passes through (documented
+  artifact).
 - **Contexts** (R-INP-4, M5-T6): named stacks (`game` base,
   `editor`/`vehicle` push); only the top-most context's bindings are
   active for gameplay queries; editor UI always sees raw input.

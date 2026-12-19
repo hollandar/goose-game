@@ -45,17 +45,42 @@
 //   - Out-of-range codes are ignored silently (raw input can carry
 //     anything; a stray code must never crash a system).
 //
-// Deferred by design: rebinding + persistence + conflict detection
-// (R-INP-3, M5-T5), context gating — contexts are STORED here, the
-// top-of-stack rule ships with M5-T6 (R-INP-4), gamepad normalization
-// (R-INP-6) folds into the same feed/update path when it lands, and
-// mouse capture (R-INP-5) is the window shim's business (M5-T9 wires
-// the action that drives it).
+// Deferred by design: context gating — contexts are STORED here (M5-T4),
+// the top-of-stack rule ships with M5-T6 (R-INP-4), gamepad
+// normalization (R-INP-6) folds into the same feed/update path when it
+// lands, and mouse capture (R-INP-5) is the window shim's business
+// (M5-T9 wires the action that drives it).
+//
+// M5-T5 (R-INP-3) — rebinding & persistence:
+//
+//   - `bind_default` registers a game default (active AND remembered);
+//     `reset_to_defaults()` restores the active set to exactly the
+//     defaults. Rebinding a key that is in use is a `ERR_CONFLICT`
+//     (with a logged message naming the holder) — the rebinding flow
+//     is unbind-then-bind, which is what the editor panel drives.
+//   - `save_bindings` / `load_bindings` persist the ACTIVE set as
+//     versioned, human-readable JSON (one binding per line):
+//     {"version": 1, "bindings": [{"action": "fire", "src": "mouse",
+//     "code": 0, "mods": 0}, ...]}. Actions are named (handles are
+//     per-run); unknown action names and malformed rows are skipped
+//     with a warning; a wrong version rejects the whole file
+//     (ERR_VERSION — the scene-v4 policy); a missing file is a no-op
+//     (first run). Load REPLACES the active set — the defaults table
+//     is untouched, so reset-to-defaults still knows the pristine set.
+//   - `bindings_path(game)` resolves the per-profile location
+//     ($XDG_CONFIG_HOME or $HOME/.config, + /<game>/bindings.json).
+//   - Capture-next-input (the editor's rebind UX): `capture_arm()`
+//     takes the NEXT key/mouse press (swallowed — it does not fire its
+//     action), `capture_take()` collects it. The release of a captured
+//     press still passes through (a documented one-frame artifact).
 namespace input;
 
-import engine; // pump/Window/Event — sibling-module pattern (scene.goose
-               // does the same); engine does not import input, so there
-               // is no cycle.
+import std;
+import os;   // bindings.json file I/O + the config-dir env (M5-T5)
+import json; // bindings.json parse (M5-T5)
+import engine; // pump/Window/Event + log facade — sibling-module pattern
+               // (scene.goose does the same); engine does not import
+               // input, so there is no cycle.
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "input" }
@@ -65,6 +90,14 @@ fn name() -> u8[:] { "input" }
 
 const ERR_BAD_ARG:  i32 = -3; // bad action handle / source / code
 const ERR_CAPACITY: i32 = -6; // definition, binding or context table full
+const ERR_CONFLICT: i32 = -7; // the raw input is already bound elsewhere
+const ERR_IO:       i32 = -8; // bindings file unreadable/unwritable
+const ERR_FORMAT:   i32 = -9; // bindings file malformed (not JSON / bad shape)
+const ERR_VERSION:  i32 = -10; // bindings file version this build rejects
+
+/// The bindings.json format version (the file rejects any other —
+/// the scene-v4 policy; bump on a format change).
+const BINDINGS_VERSION: i64 = 1;
 
 // --- Binding source kinds -----------------------------------------------------
 
@@ -243,6 +276,14 @@ struct ActionCtx {
     used:   bool = false,
 }
 
+/// One captured raw input (the capture-next-input flow, M5-T5): what
+/// `capture_take` hands back after the armed press.
+struct Capture {
+    src:  i32 = 0,
+    code: i32 = 0,
+    mods: i32 = 0,
+}
+
 // --- State (module globals — one input system per process; the frame
 // --- contract in the header is the whole protocol) ------------------------------
 
@@ -250,6 +291,17 @@ var g_defs:     ActionDef[>..]   = [];
 var g_states:   ActionState[>..] = []; // parallel to g_defs (handle-1)
 var g_bindings: Binding[>..]     = [];
 var g_actx:     ActionCtx[>..]   = [];
+
+// The pristine default bindings (M5-T5): bind_default registers here
+// AND in the active set; reset_to_defaults restores the active set
+// from this table. Never touched by bind/unbind/save/load.
+var g_defaults: Binding[>..] = [];
+
+// Capture-next-input state (M5-T5): armed -> the next key/mouse press
+// is swallowed and recorded; take collects it (once).
+var g_cap_armed: bool   = false;
+var g_cap_have:  bool   = false;
+var g_cap:       Capture = Capture { .. };
 
 // Per-source physical state + frame-scoped edge latches. Key codes and
 // mouse buttons are separate namespaces (their own tables).
@@ -329,6 +381,35 @@ fn name_buf(name: const u8[:]) -> u8[>..] {
     var k: i64 = 0;
     while k < name.len { buf[k] = name[k]; k += 1; }
     return buf;
+}
+
+/// Byte-equal slices (the file/JSON comparisons have no shorter form).
+fn s_eq(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    var k: i64 = 0;
+    while k < a.len {
+        if a[k] != b[k] { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+/// The source kind's file name (bindings.json writes/reads these).
+fn src_name(src: i32) -> u8[:] {
+    if src == SRC_KEY    { return "key"; }
+    if src == SRC_MOUSE  { return "mouse"; }
+    if src == SRC_CURSOR { return "cursor"; }
+    if src == SRC_SCROLL { return "scroll"; }
+    return "?";
+}
+
+/// The source kind from its file name; -1 when unknown.
+fn src_from_name(s: const u8[:]) -> i32 {
+    if s_eq(s, "key")    { return SRC_KEY; }
+    if s_eq(s, "mouse")  { return SRC_MOUSE; }
+    if s_eq(s, "cursor") { return SRC_CURSOR; }
+    if s_eq(s, "scroll") { return SRC_SCROLL; }
+    return -1;
 }
 
 // --- action definitions ---------------------------------------------------------
@@ -469,30 +550,45 @@ fn context_at(a: u32, i: i64) -> u8[..32], bool {
 
 // --- bindings -------------------------------------------------------------------
 
-/// Bind raw input to an action: `src` (SRC_KEY/SRC_MOUSE/SRC_CURSOR/
-/// SRC_SCROLL), `code` (key/button code, or COMP_X/COMP_Y) and the
-/// required modifier mask (0 = any). Identical re-binds are a no-op
-/// (they would double-count continuous values). 0 = ok;
-/// ERR_BAD_ARG (unknown action / bad source) / ERR_CAPACITY (table
-/// full). Conflicting bindings of DIFFERENT sources to one action are
-/// allowed (they OR); conflict DETECTION ships with the rebinding
-/// work (R-INP-3, M5-T5).
-/// Example:
-///     input::bind(fire, input::SRC_MOUSE, input::MOUSE_LEFT, 0);
-///     input::bind(sprint, input::SRC_KEY, input::KEY_LEFT_SHIFT, 0);
-fn bind(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
-    let idx = a as i64 - 1;
-    if idx < 0 || idx >= g_defs.len || !g_defs[idx].used { return ERR_BAD_ARG; }
-    if !src_valid(src, code) { return ERR_BAD_ARG; }
-    // Dedup: the exact same binding already exists.
+/// Log the conflict that rejected a bind: which raw input, which
+/// action holds it and which wanted it — the message names all three
+/// (R-INP-3's "rejected with a message").
+fn log_conflict(holder: Binding, a: u32, src: i32, code: i32, mods: i32) {
+    var m: u8[>..] = [];
+    format(m, "bind conflict: ", src_name(src), " ", code);
+    if mods != 0 { format(m, " (mods ", mods, ")"); }
+    format(m, " is bound to '");
+    var hi = holder.action as i64 - 1;
+    if hi >= 0 && hi < g_defs.len {
+        var s = g_defs[hi].name;
+        var k: i64 = 0;
+        while k < s.len { m.push(s[k]); k += 1; }
+    }
+    format(m, "' — unbind it first (wanted: ");
+    var wi = a as i64 - 1;
+    if wi >= 0 && wi < g_defs.len {
+        var w = g_defs[wi].name;
+        var k: i64 = 0;
+        while k < w.len { m.push(w[k]); k += 1; }
+    }
+    format(m, ")");
+    engine::log(m, engine::LOG_WARN, "input");
+}
+
+/// Add a binding to the ACTIVE set: idempotent for the exact same row;
+/// ERR_CONFLICT (with a logged message) when the same (src, code, mods)
+/// is bound to a DIFFERENT action — rebinding an in-use key is
+/// unbind-then-bind, which is the flow the editor panel drives.
+/// Overlapping-but-different masks on one key (W and W+Shift) are
+/// allowed: they are different raw inputs.
+fn add_active(a: u32, src: i32, code: i32, mods: i32) -> i32 {
     var i: i64 = 0;
     while i < g_bindings.len {
-        if g_bindings[i].used
-                && g_bindings[i].action == a
-                && g_bindings[i].src == src
-                && g_bindings[i].code == code
-                && g_bindings[i].mods == mods {
-            return 0;
+        let b = g_bindings[i];
+        if b.used && b.src == src && b.code == code && b.mods == mods {
+            if b.action == a { return 0; } // idempotent
+            log_conflict(b, a, src, code, mods);
+            return ERR_CONFLICT;
         }
         i += 1;
     }
@@ -513,6 +609,24 @@ fn bind(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
     g_bindings[slot].mods = mods;
     g_bindings[slot].used = true;
     return 0;
+}
+
+/// Bind raw input to an action: `src` (SRC_KEY/SRC_MOUSE/SRC_CURSOR/
+/// SRC_SCROLL), `code` (key/button code, or COMP_X/COMP_Y) and the
+/// required modifier mask (0 = any). Identical re-binds are a no-op
+/// (they would double-count continuous values); a raw input already
+/// bound to ANOTHER action is rejected with ERR_CONFLICT + a logged
+/// message naming the holder (rebind = unbind first). 0 = ok;
+/// ERR_BAD_ARG (unknown action / bad source) / ERR_CAPACITY (table
+/// full).
+/// Example:
+///     input::bind(fire, input::SRC_MOUSE, input::MOUSE_LEFT, 0);
+///     input::bind(sprint, input::SRC_KEY, input::KEY_LEFT_SHIFT, 0);
+fn bind(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
+    let idx = a as i64 - 1;
+    if idx < 0 || idx >= g_defs.len || !g_defs[idx].used { return ERR_BAD_ARG; }
+    if !src_valid(src, code) { return ERR_BAD_ARG; }
+    return add_active(a, src, code, mods);
 }
 
 /// Remove a binding (idempotent — removing what is not there is ok).
@@ -545,6 +659,244 @@ fn unbind(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
     return 0;
 }
 
+// --- rebinding & persistence (M5-T5 — R-INP-3) ------------------------------------
+
+/// Register a game DEFAULT binding: active immediately AND remembered
+/// for `reset_to_defaults`. Conflict-checked against the active set
+/// (a default must not stomp a user binding — ERR_CONFLICT + logged
+/// message), idempotent for the exact same row. Games call this at
+/// startup, right after `action_define`.
+/// Example:
+///     input::bind_default(fire, input::SRC_MOUSE, input::MOUSE_LEFT, 0);
+fn bind_default(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
+    let idx = a as i64 - 1;
+    if idx < 0 || idx >= g_defs.len || !g_defs[idx].used { return ERR_BAD_ARG; }
+    if !src_valid(src, code) { return ERR_BAD_ARG; }
+    // Idempotent: this default is already registered.
+    var i: i64 = 0;
+    while i < g_defaults.len {
+        let d = g_defaults[i];
+        if d.used && d.action == a && d.src == src
+                && d.code == code && d.mods == mods {
+            return 0;
+        }
+        i += 1;
+    }
+    // Capacity BEFORE touching the active set (a failed default must
+    // leave no trace).
+    var slot: i64 = -1;
+    i = 0;
+    while i < g_defaults.len {
+        if !g_defaults[i].used { slot = i; break; }
+        i += 1;
+    }
+    if slot < 0 {
+        if g_defaults.len >= BIND_MAX { return ERR_CAPACITY; }
+        slot = g_defaults.len;
+    }
+    let c = add_active(a, src, code, mods);
+    if c != 0 { return c; }
+    g_defaults.push(Binding { .. });
+    g_defaults[slot].action = a;
+    g_defaults[slot].src = src;
+    g_defaults[slot].code = code;
+    g_defaults[slot].mods = mods;
+    g_defaults[slot].used = true;
+    return 0;
+}
+
+/// Restore the active binding set to exactly the registered defaults
+/// ("reset to defaults", R-INP-3): user bindings die, defaults the
+/// user unbound come back. The defaults table itself is never touched
+/// by bind/unbind/save/load, so this is always available.
+fn reset_to_defaults() {
+    g_bindings = [];
+    var i: i64 = 0;
+    while i < g_defaults.len {
+        if g_defaults[i].used { g_bindings.push(g_defaults[i]); }
+        i += 1;
+    }
+}
+
+/// Write the ACTIVE binding set to `path` as versioned, human-readable
+/// JSON (one binding per line, actions by NAME — handles are per-run).
+/// Atomic (temp + rename), so a crash mid-write cannot corrupt the
+/// user's bindings. Create the parent directory first (os::make_dir);
+/// `bindings_path` builds the conventional location. 0 = ok,
+/// ERR_IO on a write failure (logged).
+/// Example:
+///     let code = input::save_bindings(input::bindings_path("mygame"));
+fn save_bindings(path: const u8[:]) -> i32 {
+    var out: u8[>..] = [];
+    format(out, "{\n  \"version\": ", BINDINGS_VERSION, ",\n  \"bindings\": [");
+    var rows: i64 = 0;
+    var i: i64 = 0;
+    while i < g_bindings.len {
+        let b = g_bindings[i];
+        if b.used {
+            let hi = b.action as i64 - 1;
+            if hi >= 0 && hi < g_defs.len && g_defs[hi].used {
+                if rows > 0 { format(out, ","); }
+                rows += 1;
+                format(out, "\n    { \"action\": \"");
+                engine::json_escape(out, g_defs[hi].name);
+                format(out, "\", \"src\": \"", src_name(b.src),
+                        "\", \"code\": ", b.code, ", \"mods\": ", b.mods, " }");
+            }
+        }
+        i += 1;
+    }
+    if rows > 0 { format(out, "\n  "); }
+    format(out, "]\n}\n");
+    if !write_file_atomic(path, out) {
+        engine::log(str("bindings: cannot write ", path), engine::LOG_ERROR, "input");
+        return ERR_IO;
+    }
+    return 0;
+}
+
+/// One row of a bindings file: resolve + validate. 0 = applied,
+/// 1 = skipped (unknown action or malformed row — the caller counts;
+/// a file from another build stays loadable for the rest).
+fn load_row(row: json::Node&) -> i32 {
+    let an, aok = json::as_string(json::member(row, "action"));
+    if !aok { return 1; }
+    let a = action_by_name(an);
+    if a == 0 { return 1; } // unknown action: not this build's name
+    let sn, sok = json::as_string(json::member(row, "src"));
+    if !sok { return 1; }
+    let src = src_from_name(sn);
+    if src < 0 { return 1; }
+    let cv, cok = json::as_i64(json::member(row, "code"));
+    if !cok || cv < 0 || cv > 65535 { return 1; }
+    let code = cv as i32;
+    if !src_valid(src, code) { return 1; }
+    var mods: i32 = 0;
+    let mv, mok = json::as_i64(json::member(row, "mods"));
+    if mok {
+        if mv < 0 || mv > 65535 { return 1; }
+        mods = mv as i32;
+    }
+    // mods missing or non-integer reads as 0 (documented leniency).
+    return add_active(a, src, code, mods);
+}
+
+/// Load bindings from `path`, REPLACING the active set (the defaults
+/// table is untouched — `reset_to_defaults` still knows the pristine
+/// set). A missing file is a no-op success (first run — the user has
+/// not saved yet). Typed failures, nothing applied: ERR_IO (exists but
+/// unreadable), ERR_FORMAT (malformed JSON / no bindings array),
+/// ERR_VERSION (a version this build does not know — the scene-v4
+/// policy). Rows naming unknown actions or malformed are skipped with
+/// a warning; rows conflicting inside the file are rejected by
+/// add_active (logged). 0 = ok.
+/// Example:
+///     input::load_bindings(input::bindings_path("mygame"));
+fn load_bindings(path: const u8[:]) -> i32 {
+    if !file_exists(path) { return 0; } // first run: nothing saved
+    var text: u8[>..] = [];
+    if !read_file(path, text) {
+        engine::log(str("bindings: cannot read ", path), engine::LOG_ERROR, "input");
+        return ERR_IO;
+    }
+    var doc:     json::Node[>..] = [];
+    var decoded: u8[>..]         = [];
+    let root, err = json::parse(text, doc, decoded);
+    guard root else {
+        engine::log(str("bindings: malformed (", path, "): ", err),
+                    engine::LOG_WARN, "input");
+        return ERR_FORMAT;
+    }
+    let ver, vok = json::as_i64(json::member(root, "version"));
+    if !vok || ver != BINDINGS_VERSION {
+        engine::log(str("bindings: version ", ver, " not understood (this build speaks v",
+                        BINDINGS_VERSION, ")"), engine::LOG_WARN, "input");
+        return ERR_VERSION;
+    }
+    let bn = json::member(root, "bindings");
+    guard bn else {
+        engine::log(str("bindings: no \"bindings\" array (", path, ")"),
+                    engine::LOG_WARN, "input");
+        return ERR_FORMAT;
+    }
+    match bn.val {
+        Arr => {},
+        _ => {
+            engine::log(str("bindings: \"bindings\" is not an array (", path, ")"),
+                        engine::LOG_WARN, "input");
+            return ERR_FORMAT;
+        },
+    }
+    // Replace the active set; per-row failures skip, never abort.
+    g_bindings = [];
+    var skipped: i64 = 0;
+    json::each(bn) { row => {
+        if load_row(row) != 0 { skipped += 1; }
+    }; }
+    if skipped > 0 {
+        engine::log(str("bindings: ", skipped, " row(s) skipped (unknown action / malformed)"),
+                    engine::LOG_WARN, "input");
+    }
+    return 0;
+}
+
+/// The conventional per-profile location: $XDG_CONFIG_HOME or
+/// $HOME/.config, then /<game>/bindings.json. Empty when the home
+/// cannot be resolved (no env) — the caller falls back or skips
+/// persistence. The parent directory may not exist yet (os::make_dir
+/// before saving).
+/// Example:
+///     let p = input::bindings_path("mygame");
+fn bindings_path(game: const u8[:]) -> u8[>..] {
+    var base: u8[>..] = [];
+    var ok = env("XDG_CONFIG_HOME", base);
+    if !ok || base.len == 0 {
+        base = [];
+        ok = env("HOME", base);
+        if !ok || base.len == 0 { return []; }
+        format(base, "/.config");
+    }
+    format(base, "/", game, "/bindings.json");
+    return base;
+}
+
+// --- capture-next-input (M5-T5 — the editor's rebind UX) --------------------------
+
+/// Arm the capture: the NEXT key/mouse press is swallowed (it does not
+/// fire its action) and recorded for `capture_take`. Arming discards
+/// any pending result. The editor panel drives: arm -> wait for the
+/// take -> unbind the old holder -> bind the new.
+fn capture_arm() {
+    g_cap_armed = true;
+    g_cap_have = false;
+}
+
+/// Disarm without capturing (a pending result is discarded too).
+fn capture_cancel() {
+    g_cap_armed = false;
+    g_cap_have = false;
+}
+
+/// Whether a capture is armed.
+fn capture_armed() -> bool {
+    return g_cap_armed;
+}
+
+/// Collect the captured input — once; false while nothing was captured.
+/// The release of a captured press still passes through the normal
+/// path (a documented one-frame artifact: a stray `released` edge on
+/// whatever the key was bound to).
+/// Example:
+///     let cap, ok = input::capture_take();
+///     if ok { input::bind(a, cap.src, cap.code, cap.mods); }
+fn capture_take() -> Capture, bool {
+    if g_cap_have {
+        g_cap_have = false;
+        return g_cap, true;
+    }
+    return Capture { .. }, false;
+}
+
 // --- the frame ------------------------------------------------------------------
 
 /// Fold one decoded engine event into the edge latches and
@@ -558,32 +910,52 @@ fn feed(ev: engine::Event) {
     ensure_tables();
     match ev {
         Key k => {
-            let i = k.key as i64;
-            if i >= 0 && i < KEY_CODE_MAX {
-                if k.action == ACT_PRESS {
-                    g_key_down[i] = true;
-                    g_key_pressed[i] = true; // repeat never re-latches
-                    g_key_mods[i] = k.mods;
-                } else {
-                    if k.action == ACT_RELEASE {
-                        g_key_down[i] = false;
-                        g_key_released[i] = true;
+            // Capture-next-input (M5-T5): the armed press is recorded
+            // and SWALLOWED — it does not latch, so it cannot fire its
+            // action. Its release still passes through (the documented
+            // one-frame artifact).
+            if k.action == ACT_PRESS && g_cap_armed {
+                g_cap_armed = false;
+                g_cap_have  = true;
+                g_cap.src   = SRC_KEY;
+                g_cap.code  = k.key;
+                g_cap.mods  = k.mods;
+            } else {
+                let i = k.key as i64;
+                if i >= 0 && i < KEY_CODE_MAX {
+                    if k.action == ACT_PRESS {
+                        g_key_down[i] = true;
+                        g_key_pressed[i] = true; // repeat never re-latches
+                        g_key_mods[i] = k.mods;
+                    } else {
+                        if k.action == ACT_RELEASE {
+                            g_key_down[i] = false;
+                            g_key_released[i] = true;
+                        }
+                        // ACT_REPEAT: physical state unchanged, no new edge.
                     }
-                    // ACT_REPEAT: physical state unchanged, no new edge.
                 }
             }
         },
         MouseButton b => {
-            let i = b.button as i64;
-            if i >= 0 && i < MOUSE_CODE_MAX {
-                if b.action == ACT_PRESS {
-                    g_mouse_down[i] = true;
-                    g_mouse_pressed[i] = true;
-                    g_mouse_mods[i] = b.mods;
-                } else {
-                    if b.action == ACT_RELEASE {
-                        g_mouse_down[i] = false;
-                        g_mouse_released[i] = true;
+            if b.action == ACT_PRESS && g_cap_armed {
+                g_cap_armed = false;
+                g_cap_have  = true;
+                g_cap.src   = SRC_MOUSE;
+                g_cap.code  = b.button;
+                g_cap.mods  = b.mods;
+            } else {
+                let i = b.button as i64;
+                if i >= 0 && i < MOUSE_CODE_MAX {
+                    if b.action == ACT_PRESS {
+                        g_mouse_down[i] = true;
+                        g_mouse_pressed[i] = true;
+                        g_mouse_mods[i] = b.mods;
+                    } else {
+                        if b.action == ACT_RELEASE {
+                            g_mouse_down[i] = false;
+                            g_mouse_released[i] = true;
+                        }
                     }
                 }
             }
@@ -742,13 +1114,18 @@ fn cursor_reset() {
 }
 
 /// Wipe everything — definitions, bindings, contexts, states, latches,
-/// accumulators. Tests start from this; the engine calls it on
-/// shutdown (M5-T9 wires the lifecycle).
+/// accumulators, the defaults table and any armed capture. Tests start
+/// from this; the engine calls it on shutdown (M5-T9 wires the
+/// lifecycle).
 fn reset() {
     g_defs = [];
     g_states = [];
     g_bindings = [];
     g_actx = [];
+    g_defaults = [];
+    g_cap_armed = false;
+    g_cap_have = false;
+    g_cap = Capture { .. };
     g_key_down = [];
     g_key_pressed = [];
     g_key_released = [];

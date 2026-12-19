@@ -288,23 +288,27 @@ fn suite_b() {
     check("B axis ramp: second frame", a2.value == 17.0);
 
     // The axis flag gates continuous sources: a non-axis action bound
-    // to the cursor keeps its value at the digital contribution only.
+    // to a continuous source keeps its value at the digital
+    // contribution only. (Scroll, not the cursor: R-INP-3's conflict
+    // detection gives one raw input to ONE action — look holds the
+    // cursor bindings here.)
     let click = input::action_define("click2", false);
-    check("B gate bind", input::bind(click, input::SRC_CURSOR, input::COMP_X, 0) == 0);
-    input::feed(cursor_ev(500.0, 0.0)); // a big dx
+    check("B gate bind", input::bind(click, input::SRC_SCROLL, input::COMP_X, 0) == 0);
+    input::feed(scroll_ev(500.0, 0.0)); // a big scroll amount
     input::update();
     let g1, _ = input::action_state("click2");
-    check("B axis gate: non-axis ignores cursor", g1.value == 0.0);
+    check("B axis gate: non-axis ignores scroll", g1.value == 0.0);
 
     // Axis + digital on one action: value = 1 (held) + accumulation.
-    check("B mix bind", input::bind(look, input::SRC_KEY, input::KEY_W, 0) == 0);
-    press(input::KEY_W);
-    input::feed(cursor_ev(510.0, 0.0)); // dx = 10
+    // (G, not W: fwd holds W — one raw input, one action.)
+    check("B mix bind", input::bind(look, input::SRC_KEY, input::KEY_G, 0) == 0);
+    press(input::KEY_G);
+    input::feed(cursor_ev(35.0, 7.0)); // dx = 10, dy = 0 (last: 25, 7)
     input::update();
     let x1, _ = input::action_state("look");
     check("B axis+digital: 1 + dx", x1.held && x1.value == 11.0);
-    release(input::KEY_W);
-    input::feed(cursor_ev(520.0, 0.0)); // dx = 10
+    release(input::KEY_G);
+    input::feed(cursor_ev(45.0, 7.0)); // dx = 10, dy = 0
     input::update();
     let x2, _ = input::action_state("look");
     check("B axis+digital: dx only", !x2.held && x2.value == 10.0);
@@ -324,10 +328,14 @@ fn suite_b() {
     // cursor_reset: re-baseline across a capture switch — the next
     // event reports delta 0 instead of the jump (the position tracker
     // carries over sections, so this proves the re-baseline, not a
-    // first-event baseline).
+    // first-event baseline). look's cursor bindings are done here;
+    // unbind frees the raw inputs (the rebind flow R-INP-3 pins).
+    check("B free cursor for rx",
+          input::unbind(look, input::SRC_CURSOR, input::COMP_X, 0) == 0
+          && input::unbind(look, input::SRC_CURSOR, input::COMP_Y, 0) == 0);
     let rx = input::action_define("rx", true);
     check("B rx bind", input::bind(rx, input::SRC_CURSOR, input::COMP_X, 0) == 0);
-    input::feed(cursor_ev(530.0, 0.0)); // dx from the last tracked position
+    input::feed(cursor_ev(55.0, 0.0)); // dx from the last tracked position
     input::update();
     let cr0, _ = input::action_state("rx");
     check("B cursor tracks across frames", cr0.value == 10.0);
