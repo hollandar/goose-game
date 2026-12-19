@@ -9,21 +9,21 @@ exact values depend on the IBL mips and the GGX path, so this is a *structural*
 smoke test: it asserts the render is coherent and carries the expected key
 features, with margins wide enough to be stable across Vulkan devices.
 
-Orientation note (the engine's pinned NDC convention — see verify_golden.py
-and the 99_skybox header): in Vulkan NDC y = -1 is the TOP of the framebuffer,
-and mat.goose's perspective is the OpenGL-style positive-fy matrix, so the top
-of the screen looks BELOW the camera axis (dir.y < 0) and the bottom looks up.
-For this room that means the open-ceiling sky sits along the BOTTOM edge, the
-floor-ish band along the TOP, and the placard (mounted below the 1.7 m eye
-axis) lands slightly ABOVE the vertical center. The region gates below are
-written for that pinned orientation; they are a statement of the convention,
-not of a "natural" up-is-up image.
+Orientation note (the engine's NDC convention — see verify_golden.py and
+the 99_skybox header): in Vulkan NDC y = -1 is the TOP of the framebuffer,
+and camera::projection emits Vulkan NDC (mat.goose's GL-convention
+projections with the y components negated — the flip_y_vulkan fix), so
+the image is upright: the top of the screen looks ABOVE the camera axis
+(dir.y > 0). For this room that means the open-ceiling sky sits along
+the TOP edge, the floor-ish band along the BOTTOM, and the placard
+(mounted below the 1.7 m eye axis) lands slightly BELOW the vertical
+center. The region gates below are written for that upright orientation.
 
 Gates (all must hold; each prints one line):
   1. valid P6 PPM, exact size when --width/--height are given;
   2. richness — the frame is not a flat clear: many distinct sampled colors
      and a healthy mean luminance;
-  3. sky — the bottom band carries the equirect fixture's signature: a large
+  3. sky — the top band carries the equirect fixture's signature: a large
      fraction of pixels at the fixture's constant blue (B ~ 128) and a strong
      left-to-right G ramp (the fixture's azimuth gradient);
   4. placard — the warm two-color checker on the north wall is present: a
@@ -43,8 +43,8 @@ import sys
 
 # The equirect sky fixture (test/fixtures/sky_equirect.png) is uploaded UNORM:
 # R = row (zenith->nadir) ramp, G = column (azimuth) ramp 2..253, B = 128 const.
-# The bottom-of-screen sky (looking up, per the pinned convention) therefore
-# clusters around B = 128 with G sweeping left->right.
+# The top-of-screen sky (looking up at the open ceiling, upright image)
+# therefore clusters around B = 128 with G sweeping left->right.
 SKY_B_LO, SKY_B_HI = 116, 140
 
 
@@ -152,12 +152,12 @@ def main():
     ok(f"richness: {len(seen)} distinct colors, mean luminance {mean_lum:.1f} "
        f"(scene is shaded, not a clear color)")
 
-    # --- gate 3: sky band along the bottom (pinned orientation) -------------
-    y0 = int(620 * sy)
+    # --- gate 3: sky band along the top (upright orientation) ---------------
+    y1 = int(100 * sy)
     n = sky = 0
     g_left_sum = g_right_sum = g_left_n = g_right_n = 0
     xl, xr = int(427 * sx), int(853 * sx)  # left/right third boundaries
-    for y in range(y0, h):
+    for y in range(0, y1):
         row = y * w * 3
         for x in range(w):
             i = row + x * 3
@@ -175,13 +175,13 @@ def main():
     g_left = g_left_sum / g_left_n if g_left_n else 0.0
     g_right = g_right_sum / g_right_n if g_right_n else 0.0
     g_ramp = abs(g_right - g_left)
-    print(f"      sky band (y>={y0}): {sky_frac:.1%} at B~128, "
+    print(f"      sky band (y<{y1}): {sky_frac:.1%} at B~128, "
           f"G ramp left->right {g_left:.0f}->{g_right:.0f} (|Δ|={g_ramp:.0f})")
     if sky_frac < 0.50:
-        fail(f"bottom band only {sky_frac:.1%} sky-blue (B~128) — the equirect "
-             f"sky is not rendering along the bottom edge")
+        fail(f"top band only {sky_frac:.1%} sky-blue (B~128) — the equirect "
+             f"sky is not rendering along the top edge")
     if g_ramp <= 20.0:
-        fail(f"bottom-band G ramp |Δ|={g_ramp:.0f} <= 20 — the sky's azimuth "
+        fail(f"top-band G ramp |Δ|={g_ramp:.0f} <= 20 — the sky's azimuth "
              f"gradient is missing (flat sky texel?)")
     ok(f"sky band: {sky_frac:.1%} sky-blue with a {g_ramp:.0f}-wide G azimuth "
        f"ramp (equirect sky present)")

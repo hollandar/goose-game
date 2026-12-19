@@ -612,7 +612,17 @@ Milestone overview:
   axis (verify_golden.py, 99_skybox) — hence the open-ceiling sky sits
   along the bottom edge and the placard (below the 1.7 m eye axis) lands
   slightly above center; that is correct for this convention and the
-  verifier's region gates state it. Suite 20/20 green; headless ~180 fps
+  verifier's region gates state it. UPDATE 2026-12-19 (post-M5-T1):
+  SUPERSEDED — the orientation above was the bug: mat.goose's
+  perspective is GL-convention (y up) while Vulkan's framebuffer is
+  y down, and nothing bridged the two, so every demo rendered upside
+  down (user-reported on a Windows window). camera::projection now
+  negates the y components (flip_y_vulkan) so scenes render upright;
+  03_anim switched from bare perspective to it; verify_scene_golden's
+  sky gate moved to the top band (verify_lit_golden's zones flipped
+  with it); 98_fp_camera pins the flipped columns. The bare-mat::
+  perspective tests (99_skybox et al.) keep their un-flipped anchors —
+  their references mirror the GPU for the matrix they pass. Suite 20/20 green; headless ~180 fps
   (informational). The manual 60 s walk + reference-GPU fps are user
   sign-off on a windowed machine — DONE 2026-12-13 on the Windows RX
   7800 XT host (record below). Notes: floor/wall shading is the v1 IBL

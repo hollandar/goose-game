@@ -92,18 +92,23 @@ fn main() {
     check("view: degenerate pitch stays finite", finite);
 
     // --- Projection matrices ----------------------------------------------------
-    // Perspective golden values: the same ones 60_geometry pins for
-    // mat::perspective(90 deg, aspect 1, near 1, far 100).
+    // Perspective golden values: 60_geometry's mat::perspective(90 deg,
+    // aspect 1, near 1, far 100) columns, except the y column — camera::
+    // projection negates it for Vulkan's y-down NDC (see flip_y_vulkan).
     var cam_pj = camera::camera_new();
     cam_pj.fov_deg = 90.0;
     cam_pj.near = 1.0;
     cam_pj.far = 100.0;
     var p = camera::projection(cam_pj, 1.0);
     check("projection: perspective col0", near4(p[0], vec4<f64> { 1.0, 0.0, 0.0, 0.0 }));
+    // The Vulkan y flip: f = 1/tan(45 deg) = 1, negated (world-up ->
+    // ndc.y -1 -> the top row of Vulkan's y-down framebuffer).
+    check("projection: perspective col1 flipped", near4(p[1], vec4<f64> { 0.0, -1.0, 0.0, 0.0 }));
     check("projection: perspective col2", near(p[2].z, 100.0 / (1.0 - 100.0)) && near(p[2].w, -1.0));
     check("projection: perspective col3", near(p[3].z, 1.0 * 100.0 / (1.0 - 100.0)));
     // Ortho: ortho_size 2 (vertical half-extent), aspect 2 -> ortho(-4, 4,
-    // -2, 2, 1, 10): col0.x = 2/8, col1.y = 2/4, col3.z = 1/(1-10).
+    // -2, 2, 1, 10): col0.x = 2/8, col1.y = -2/4 (the Vulkan y flip),
+    // col3.z = 1/(1-10).
     var cam_o = camera::camera_new();
     cam_o.ortho = true;
     cam_o.ortho_size = 2.0;
@@ -111,7 +116,7 @@ fn main() {
     cam_o.far = 10.0;
     var o = camera::projection(cam_o, 2.0);
     check("projection: ortho col0", near4(o[0], vec4<f64> { 0.25, 0.0, 0.0, 0.0 }));
-    check("projection: ortho col1", near4(o[1], vec4<f64> { 0.0, 0.5, 0.0, 0.0 }));
+    check("projection: ortho col1 flipped", near4(o[1], vec4<f64> { 0.0, -0.5, 0.0, 0.0 }));
     check("projection: ortho col3", near4(o[3], vec4<f64> { 0.0, 0.0, 1.0 / (1.0 - 10.0), 1.0 }));
     // view_projection is view . projection: ZO depth puts a point at the
     // near plane on z = 0 and at the far plane on z = 1 (perspective depth

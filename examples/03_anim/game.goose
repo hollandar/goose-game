@@ -58,8 +58,9 @@ import engine.anim;
 import engine.assets;
 import engine.render;
 import engine.scene;
+import engine.camera;
 import vec;   // vec3 (the camera's eye/target/up)
-import mat;   // look_at/perspective (bare, as 150_skinning imports it)
+import mat;   // look_at (the view; the projection is camera::projection's)
 import std;
 
 const CHAR_GLTF: const u8[:] = "test/fixtures/gltf/char.glb";
@@ -311,12 +312,17 @@ fn main() {
     // The fixed camera: the quad faces +Z; the camera looks down -Z at
     // it; the sun is behind the camera (NoL = 1 on the quad's face) —
     // 150_skinning's framing, so the golden gates know where the
-    // character is.
+    // character is. The projection goes through camera::projection:
+    // Vulkan NDC (the y flip — a raw mat::perspective renders this
+    // upside down in Vulkan's y-down framebuffer).
     let eye = vec3<f64> { 0.0, 0.0, 3.0 };
     let view = look_at(eye, vec3<f64> { 0.0, 0.0, 0.0 },
                        vec3<f64> { 0.0, 1.0, 0.0 });
-    let proj = perspective(1.1344640137963142, (sw as f64) / sh,
-                           0.1, 15.0);
+    var cam = camera::camera_new();
+    cam.fov_deg = 65.0; // 1.1344640137963142 rad — 150's fov
+    cam.near = 0.1;
+    cam.far = 15.0;
+    let proj = camera::projection(cam, (sw as f64) / sh);
     let vf = mat4_f32(view);
     let pf = mat4_f32(proj);
     var k: i64 = 0;

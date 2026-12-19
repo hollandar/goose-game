@@ -14,7 +14,13 @@
 //     convention (row 0 <-> ndc.y = -1, triangle.slang's golden-verified
 //     trap) the top of the screen looks below the camera axis
 //     (dir.y < 0 -> v > 0.5 -> R above the fixture's midpoint), the
-//     bottom mirrors — so R(top) > 127 > R(bottom).
+//     bottom mirrors — so R(top) > 127 > R(bottom). NOTE: this test
+//     drives the GPU with bare mat::perspective (GL-convention, y up),
+//     so its image IS vertically flipped — the engine's own render
+//     path uses camera::projection, which negates the y components
+//     (flip_y_vulkan) so scenes render upright in Vulkan's y-down
+//     framebuffer. The anchor pins the un-flipped math path, not the
+//     engine's camera output.
 //   * frame B — sky + two axis-aligned white quads (near z = -3, far
 //     z = -20, screen-disjoint), fog density 0. The quads' reference is
 //     closed-form per pixel: analytic plane hit (t = (zp - eye.z)/dir.z,
@@ -701,7 +707,9 @@ fn main() {
     // Orientation anchor (frame A, format-aware): the fixture row 0 is
     // the zenith (R = 0); under the engine's pinned NDC convention the
     // top of the screen looks below the camera axis (dir.y < 0 ->
-    // v > 0.5 -> R above the midpoint), the bottom mirrors.
+    // v > 0.5 -> R above the midpoint), the bottom mirrors. This is
+    // the bare mat::perspective (GL-convention) path — the engine's
+    // camera::projection flips y for Vulkan (see the header NOTE).
     let r_idx = if fmt == FMT_B8G8R8A8_UNORM || fmt == FMT_B8G8R8A8_SRGB {
         2
     } else {

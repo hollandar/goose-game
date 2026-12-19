@@ -10,7 +10,10 @@
 // golden values:
 // - Right-handed, y up, camera looks down -z (mat::perspective /
 //   mat::look_at). Frustum extraction expects those ZO-depth projections
-//   (depth 0 at near, 1 at far), not GL's [-1, 1].
+//   (depth 0 at near, 1 at far), not GL's [-1, 1]. camera::projection's
+//   Vulkan y flip (flip_y_vulkan) leaves the frustum VOLUME identical —
+//   the top/bottom planes trade places — so extraction works on both
+//   conventions unchanged.
 // - Planes: n·p + d = 0 with unit normals pointing at the positive side;
 //   plane_distance >= 0 means in front of / inside the half-space.
 // - Frustum planes are normalized at extraction, so plane_distance on a

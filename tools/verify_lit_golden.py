@@ -14,23 +14,24 @@ key M2 features, with margins wide enough to be stable across Vulkan
 devices. The thresholds below are calibrated against the reference golden
 with >= 5x headroom (each gate prints its measured count).
 
-Orientation note (the engine's pinned NDC convention — see verify_golden.py
-and verify_scene_golden.py): in Vulkan NDC y = -1 is the TOP of the
-framebuffer, so the top of the screen looks BELOW the camera axis. The demo
-camera sits at 1.7 m looking horizontally down -z, which puts the FLOOR band
-along the TOP of the image (rows 0..~280), the backdrop WALL across the
-middle (rows ~280..~560, facing +Z, away from the sun, so mostly dark), and
-the (absent, black) sky along the BOTTOM. The three boxes stand on the floor
-in front of the wall; their sunlit TOPS land near the vertical center
-(rows ~285..~350), overlapping the wall band on screen. The region gates
-below are written for that pinned orientation; they are a statement of the
-convention, not of a "natural" up-is-up image.
+Orientation note (the engine's NDC convention — see verify_golden.py and
+verify_scene_golden.py): in Vulkan NDC y = -1 is the TOP of the
+framebuffer, and camera::projection emits Vulkan NDC (the flip_y_vulkan
+fix over mat.goose's GL-convention projections), so the image is upright:
+the top of the screen looks ABOVE the camera axis. The demo camera sits
+at 1.7 m looking horizontally down -z, which puts the FLOOR band along
+the BOTTOM of the image (rows ~440..720), the backdrop WALL across the
+middle (rows ~160..440, facing +Z, away from the sun, so mostly dark),
+and the (absent, black) sky along the TOP. The three boxes stand on the
+floor in front of the wall; their sunlit TOPS land near the vertical
+center (rows ~370..435), overlapping the wall band on screen. The region
+gates below are written for that upright orientation.
 
 Gates (all must hold; each prints one line):
   1. valid P6 PPM, exact size when --width/--height are given;
   2. richness — the frame is not a flat clear: many distinct sampled colors
      and a healthy mean luminance;
-  3. sunlit floor — the floor band (top) carries a healthy count of lit
+  3. sunlit floor — the floor band (bottom) carries a healthy count of lit
      pixels (the sun + spot + point all land on it);
   4. sun cast shadow — the box-3 shadow footprint on the floor is present:
      a healthy count of near-black pixels in its zone (the M2 headline
@@ -154,19 +155,19 @@ def main():
     ok(f"richness: {len(seen)} distinct colors, mean luminance {mean_lum:.1f} "
        f"(scene is shaded, not a clear color)")
 
-    # --- gate 3: sunlit floor band along the top (pinned orientation) --------
-    # The floor (rows 0..~280) carries the sun + the spot/point pools; the
-    # backdrop wall and the (absent) sky are below it and stay dark.
-    fy1 = int(280 * sy)
+    # --- gate 3: sunlit floor band along the bottom (upright orientation) ---
+    # The floor (rows ~440..720) carries the sun + the spot/point pools; the
+    # backdrop wall and the (absent) sky are above it and stay dark.
+    fy0 = int(440 * sy)
     lit = 0
-    for y in range(0, fy1):
+    for y in range(fy0, h):
         row = y * w * 3
         for x in range(w):
             i = row + x * 3
             m = max(pixels[i], pixels[i + 1], pixels[i + 2])
             if 40 <= m <= 220:
                 lit += 1
-    print(f"      floor band (y<{fy1}): {lit} lit pixels (max-channel 40..220)")
+    print(f"      floor band (y>={fy0}): {lit} lit pixels (max-channel 40..220)")
     if lit < 50000:
         fail(f"floor band has only {lit} lit pixels (<50000) — the sun / "
              f"punctual lights are not landing on the floor")
@@ -177,7 +178,7 @@ def main():
     # (away from the sun at -z); its shadow footprint on the floor lands in
     # this zone. The spot pool (center-screen) and the point pool (left
     # floor) do not reach it, so the cascade shadow alone drives it to black.
-    zx0, zx1, zy0, zy1 = box(800, 950, 150, 280)
+    zx0, zx1, zy0, zy1 = box(800, 950, 440, 570)
     dark = 0
     for y in range(zy0, zy1):
         row = y * w * 3
@@ -197,7 +198,7 @@ def main():
     # The point light (world (-3, 1.2, 0.5), warm color) pools on the floor
     # to the camera's left; its R-B warmth separates it from the neutral
     # sunlit floor.
-    wx0, wx1, wy0, wy1 = box(200, 450, 120, 280)
+    wx0, wx1, wy0, wy1 = box(200, 450, 440, 600)
     warm = 0
     for y in range(wy0, wy1):
         row = y * w * 3
@@ -216,7 +217,7 @@ def main():
     # Box-2 (red, center) and box-3 (blue, right) carry saturated albedos;
     # their sunlit tops read red-dominant / blue-dominant. This proves the
     # material block drives the lighting per mesh, not a single flat color.
-    rx0, rx1, ry0, ry1 = box(640, 760, 330, 375)
+    rx0, rx1, ry0, ry1 = box(640, 760, 345, 390)
     red = 0
     for y in range(ry0, ry1):
         row = y * w * 3
@@ -225,7 +226,7 @@ def main():
             r, g, b = pixels[i], pixels[i + 1], pixels[i + 2]
             if r > g + 40 and r > b + 40:
                 red += 1
-    bx0, bx1, by0, by1 = box(780, 870, 265, 305)
+    bx0, bx1, by0, by1 = box(780, 870, 415, 455)
     blue = 0
     for y in range(by0, by1):
         row = y * w * 3

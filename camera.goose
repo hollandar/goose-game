@@ -14,6 +14,15 @@
 // - Right-handed, y up (same as geometry/render): yaw 0 looks down -z,
 //   positive yaw turns left (toward -x), positive pitch looks up.
 //   forward = (-sin(yaw)·cos(pitch), sin(pitch), -cos(yaw)·cos(pitch)).
+// - projection() emits VULKAN NDC (y down: ndc.y = -1 is the top row):
+//   mat.goose's projections are GL-convention (y up), so its y
+//   components are negated (flip_y_vulkan) — rendering them raw in
+//   Vulkan's y-down framebuffer flips every scene upside down. The
+//   stdlib's mat::perspective/ortho stay GL-convention (they are gfx/
+//   SDL_GPU's contract); engine render paths go through camera::
+//   projection. Tests that use bare mat::perspective pin the
+//   un-flipped (GL-convention) output — their references mirror the
+//   GPU for the matrix they pass, so they stay valid either way.
 // - Angles are radians at the API; fov/pitch-limit config is degrees.
 // - The controller clamps pitch to ±pitch_limit (default 89°); view() guards
 //   the look_at degenerate (forward ∥ up) case independently, so a directly
@@ -106,18 +115,42 @@ fn view(c: Camera) -> vec4<f64>[4] {
     return look_at(c.pos, c.pos + f, vec3<f64> { 0.0, 1.0, 0.0 });
 }
 
-/// The projection matrix. Perspective: vertical fov_deg, the given aspect
-/// (width/height, must be > 0), near/far. Ortho: ortho_size is the vertical
-/// half-extent, horizontal derived from aspect. ZO depth (0 at near, 1 at
-/// far), matching the renderer's frustum extraction.
+/// Vulkan NDC y-flip (the framebuffer-orientation fix): mat.goose's
+/// projections are GL-convention (y up: world-up -> ndc.y +1), but
+/// Vulkan's framebuffer y points DOWN — ndc.y = -1 is row 0, the top
+/// (the trap triangle.slang pins; the viewport transform is not ours
+/// to change). Negating every column's y component (F·P with
+/// F = diag(1,-1,1,1), mat's columns are vec4[i]) maps world-up to
+/// ndc.y -1 -> the top of the screen. Depth (z) and w are untouched;
+/// there is no winding hazard — the engine never back-face culls.
+/// Example:
+///     let p = camera::flip_y_vulkan(perspective(fov, aspect, n, f));
+fn flip_y_vulkan(m: vec4<f64>[4]) -> vec4<f64>[4] {
+    return [vec4<f64> { m[0].x, -m[0].y, m[0].z, m[0].w },
+            vec4<f64> { m[1].x, -m[1].y, m[1].z, m[1].w },
+            vec4<f64> { m[2].x, -m[2].y, m[2].z, m[2].w },
+            vec4<f64> { m[3].x, -m[3].y, m[3].z, m[3].w }];
+}
+
+/// The projection matrix — VULKAN NDC (y down: ndc.y = -1 is the top
+/// row). mat.goose's projections are GL-convention (y up), so the y
+/// components are negated through flip_y_vulkan — without it every
+/// scene renders upside down (world-up lands on the bottom row).
+/// Perspective: vertical fov_deg, the given aspect (width/height, must
+/// be > 0), near/far. Ortho: ortho_size is the vertical half-extent,
+/// horizontal derived from aspect. ZO depth (0 at near, 1 at far),
+/// matching the renderer's frustum extraction (the y flip leaves the
+/// frustum volume identical — the top/bottom planes trade places).
 /// Example:
 ///     let p = camera::projection(cam, 1280.0 / 720.0);
 fn projection(c: Camera, aspect: f64) -> vec4<f64>[4] {
     if c.ortho {
         let h = c.ortho_size;
-        return ortho(-h * aspect, h * aspect, -h, h, c.near, c.far);
+        return flip_y_vulkan(ortho(-h * aspect, h * aspect, -h, h,
+                                   c.near, c.far));
     }
-    return perspective(radians(c.fov_deg), aspect, c.near, c.far);
+    return flip_y_vulkan(perspective(radians(c.fov_deg), aspect,
+                                     c.near, c.far));
 }
 
 /// view · projection — the matrix the shader's uniform block carries.
