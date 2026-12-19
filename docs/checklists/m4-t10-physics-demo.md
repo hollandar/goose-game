@@ -81,11 +81,11 @@ in place; physics feel changes are design decisions, not test fixes.
 
 ### 4. Sign off
 
-- [ ] All 12 checks pass
-- [ ] CI green: the `M4 demo` step (headless run + `PHYS_HASH` == golden + structural golden + validation-clean re-run)
-- [ ] `python3 tools/run_tests.py` still green (the physics suite included)
+- [X] All 12 checks pass
+- [X] CI green: the `M4 demo` step (headless run + `PHYS_HASH` == golden + structural golden + validation-clean re-run)
+- [X] `python3 tools/run_tests.py` still green (the physics suite included)
 
-Signed: ______________________  Date: ____________  Machine/driver: ______________________
+Signed: Adrian  Date: 2026-12-19  Machine/driver: Windows
 
 ## Sign-off record
 
