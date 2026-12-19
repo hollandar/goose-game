@@ -721,25 +721,38 @@ game state saves via the game's own file I/O inside its frame block
 
 ## 14. Input Design (`input`)
 
-- **Drain**: `input::pump()` pulls the shim's event array into a Goose
-  event buffer once per frame (single snapshot → deterministic systems,
-  R-INP-7). The raw drain beneath it is `engine::pump()` (M0-T5): it
-  calls the shim's poll, decodes each raw event into the `engine::Event`
-  enum, and stores the snapshot on the `engine::Window`.
-- **Actions**: declarative table built at startup: `Action { name,
-  contexts[], axis? }`; bindings map action → raw input (key/button/axis
-  + modifier). Per frame: `input::update()` computes action states
-  (pressed/released/held) and axis values from the snapshot.
-- **Rebinding & persistence** (R-INP-3): bindings serialize to
+- **Drain** (shipped M0-T5/M5-T4): the raw drain is `engine::pump()` —
+  the shim's poll, each raw event decoded into the `engine::Event`
+  enum, the snapshot on the `engine::Window`. `input::pump(w)` folds
+  that snapshot into the action layer's edge latches and accumulators;
+  `input::update()` computes the ONE per-frame action snapshot
+  (R-INP-7) and consumes the latches (they are frame-scoped). Tests
+  drive `input::feed(ev)` with synthetic events — no window needed.
+- **Actions** (shipped M5-T4): the table is built at startup —
+  `action_define(name, axis?)` returns a 1-based handle; `bind(handle,
+  src, code, mods)` maps action → raw input (key / mouse button /
+  cursor-delta / scroll + a required-modifier mask, subset rule).
+  Per-frame state (R-INP-2): `pressed` / `released` (edges latched per
+  source between updates — a tap in one frame reports both; key repeat
+  is not a press), `held` (the PHYSICAL state — modifier-independent,
+  so continuous systems never stutter), `value` (digital sources: 1.0
+  while held; `axis` actions add the per-frame cursor/scroll
+  accumulation — the shim reports absolute cursor positions, the
+  module computes the deltas, `cursor_reset()` re-baselines across
+  capture switches). Modifiers gate the EDGES only. Queries:
+  `action_state(name)` plus the `when_pressed(name) { … }` /
+  `when_held(name) { … }` block helpers — §5.1's sketch, shipped.
+  Contexts are STORED (`action_add_context`); gating is M5-T6.
+- **Rebinding & persistence** (R-INP-3, M5-T5): bindings serialize to
   `~/.config/<game>/bindings.json` (std json/os); conflicts detected at
   bind time; editor keybinding panel drives the same API.
-- **Contexts** (R-INP-4): named stacks (`game` base, `editor`/`vehicle`
-  push); only the top-most context's bindings are active for gameplay
-  queries; editor UI always sees raw input.
-- **Mouse capture** (R-INP-5): an action toggles GLFW cursor capture via
-  the window shim; captured mode feeds look deltas.
+- **Contexts** (R-INP-4, M5-T6): named stacks (`game` base,
+  `editor`/`vehicle` push); only the top-most context's bindings are
+  active for gameplay queries; editor UI always sees raw input.
+- **Mouse capture** (R-INP-5, M5-T9): an action toggles GLFW cursor
+  capture via the window shim; captured mode feeds look deltas.
 - **Gamepad** (R-INP-6): GLFW joystick events normalized into the same
-  action layer; standard mapping + deadzone config.
+  feed/update path; standard mapping + deadzone config.
 
 ---
 
