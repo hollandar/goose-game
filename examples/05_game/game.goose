@@ -850,6 +850,17 @@ fn main() {
     var interrupted = false;
     var reset_flag = false;
 
+    // The action layer: define + bind + context-gate + the bindings
+    // file (user wins, else the bundled one). The skeleton called this
+    // before its run loop; the T11 rewrite dropped the call and the
+    // windowed input went dead with it — the headless gauntlet never
+    // queries the action layer (the director is a pure function of the
+    // frame number), so CI stayed green while WASD/jump/F/pause/slow-mo
+    // did nothing in a window. R kept working: it is raw-scanned from
+    // w.events, not an action.
+    let n_actions = setup_input();
+    print("actions: ", n_actions, " defined");
+
     // --- render setup: the flat-color boxes under the sun + flashlight ---------------
     var sw: i32 = 0;
     var sh: i32 = 0;
@@ -1229,6 +1240,26 @@ fn main() {
         }
         print("validation clean (0 errors during render; ",
               verr0, " ICD-noise baselined)");
+    }
+
+    // The teardown wait: the loop's LAST iteration still submitted a
+    // frame — pump() sets `closed`, but that iteration runs to
+    // completion (acquire -> draw -> readback_record -> submit ->
+    // present) before the loop exits — so at this point the GPU may
+    // still be executing it: drawing AND copying into the readback
+    // staging buffer. Every destroy below touches objects that
+    // in-flight work references (the readback's unmap+free is the
+    // sharp one: a GPU copy writing into freed memory — a driver hang
+    // / TDR on the Windows AMD stack; the rest are in-use destroys).
+    // wait_idle lands everything first; engine::shutdown's swapchain
+    // destroy waits again (a no-op by then). Headless never hits the
+    // race visibly (the CPU rasterizer lands the work instantly), but
+    // the wait is correct there too.
+    if rendered {
+        if render::wait_idle(sc, TIMEOUT) != 0 {
+            print("WARN: teardown wait_idle: ", render::last_error(),
+                  " — destroying with work possibly in flight");
+        }
     }
 
     physics::world_destroy(world);

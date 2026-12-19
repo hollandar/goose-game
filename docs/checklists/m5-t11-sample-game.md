@@ -51,8 +51,12 @@ plank — then settles facing the seesaw.
 
 **Any movement key or jump press hands control to the player** (a mouse
 click only captures the cursor; R and the flashlight never interrupt
-the script). The hash frame (600) only fires in a headless run — in a
-windowed run the game runs until you close it.
+the script). The hash frame (600) fires in every run, windowed or
+headless: it prints `SAMPLE_HASH` and writes `sample_golden.ppm`
+(overwriting the headless copy — re-run headless to restore it; a
+windowed hash taken after you have steered the character will not
+match the golden by design). A headless run ends right after; a
+windowed run keeps going until you close the window.
 
 ### 2. Controls
 
