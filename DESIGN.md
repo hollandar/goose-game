@@ -289,7 +289,7 @@ fn main() {
 
     engine::run() { dt => {
         input::pump();                       // drain GLFW events → actions
-        pickups_update(dt);                  // plain Goose systems on side tables
+        pickups_update(dt);                  // plain Goose system over the Pickup store (§10.3)
         // physics stepped + transforms interpolated by the engine before this block
     } };
     engine::shutdown();
@@ -595,12 +595,31 @@ density demands (decided per profile in M5).
 
 ### 10.3 Game-owned components
 
-Game code defines its own plain structs and side tables keyed by entity
-(`Pickup[>..]` parallel to an entity list, or `dictionary<u32, Pickup>`).
-The engine provides generic iteration helpers (`scene::each_with<T>`)
-and a **spike (M5-T2)** to test whether per-type generic stores can make
-this fully data-driven; if yes, upgrade; if no, side tables are the
-documented pattern.
+Game code defines its own plain structs and attaches them to entities
+through **generic component stores** — the M5-T2 spike resolved to
+*upgrade* (ADR-07): monomorphized per-instantiation state is sound in
+Goose, including across module boundaries. One caller-owned
+`scene::Store<T>` per component type (Goose shares module globals across
+instantiations, so a hidden per-type registry is impossible — ADR-07 S2):
+
+```goose
+struct Pickup { value: i64 = 0, collected: bool = false }   // the game's type
+var pickups = scene::store_new<Pickup>();                   // caller-owned value
+scene::store_set(pickups, entity, Pickup { value: 10 });    // generation-validated
+let p, ok = scene::store_get(pickups, entity);              // (default, false) if stale
+scene::each_with(pickups) { e, p => { p.collected = true; } };  // live-only walk, val&
+```
+
+Stores reuse the arena's generation scheme, so delete safety (R-ENT-1/7)
+and slot-reuse immunity carry over for free: a deleted entity's entries
+go stale (unreachable), `each_with` / `store_count` skip them, and
+reclamation is lazy (slot overwrite or `store_clear`). `each_with`'s
+callback takes `(handle, val&)` — the value is a reference, mutated in
+place. Hand-rolled side tables (`Pickup[>..]` parallel to an entity list,
+or `dictionary<u32, Pickup>`) remain a valid lower-level fallback; the
+store is the documented pattern. (The `scene::each_with<MeshRenderer>(world)`
+line in the §5.1 sketch is idealized *engine-component* iteration — a
+separate future helper; the shipped `each_with` takes a component store.)
 
 ### 10.4 Skybox & environment
 
@@ -838,7 +857,7 @@ expected output either way (§6.1).
 | 3 | Engine's public name (working name: package `engine`, namespaces as listed) — rename touches entry file + import lines only | before M7 tag |
 | 4 | cimgui vs hand-rolled ImGui shim | M6-T1 spike |
 | 5 | cgltf shim vs porting a minimal glTF parser to Goose | M1-T3 spike |
-| 6 | Per-type generic component stores (upgrade path for §10.3) | M5-T2 spike |
+| 6 | ~~Per-type generic component stores (upgrade path for §10.3)~~ — **closed by ADR-07**: generic stores are the upgrade — caller-owned `scene::Store<T>` + `each_with`, generation-validated against the arena; side tables remain the fallback | M5-T2 ✓ |
 | 7 | Slang runtime hot-reload shim feasibility & size | M6-T14 spike |
 | 8 | ~~JoltC vs custom Jolt shim coverage~~ — **closed by ADR-06**: custom `eng_jolt_*` shim over raw Jolt v5.7.0; JoltC dropped (no tags, churning API, both repos); HelloWorld spike ported through the shim (`jolt_spike` ctest), surface table in the ADR | M4-T2 ✓ |
 | 9 | ~~SPIR-V target version & Vulkan memory model (GLSL450 default vs Vulkan MM opt-in)~~ — **closed by ADR-02**: slangc default (SPIR-V 1.5, `Logical GLSL450`) is valid Vulkan and the only option (no CLI switch exists); pinned via sha256-pinned slangc release + `--check` drift gate | M0-T9 ✓ |

@@ -2217,3 +2217,143 @@ fn clear() {
     g_env = Environment { .. };
     event_clear(); // transient: the bus resets with the world
 }
+
+// --- Generic component stores (M5-T2 — DESIGN §10.3, ADR-07) ----------------
+//
+// Game-owned components (DESIGN §10.3's Pickup / Health) live in
+// caller-owned generic stores keyed by entity handle. The M5-T2 spike
+// confirmed monomorphized per-type state is sound in Goose: a generic
+// Store<T> gives each instantiation its own storage, and the engine's
+// generic functions instantiate over game-defined types across module
+// boundaries. One constraint shapes the whole design — module globals
+// are SHARED across generic instantiations (the C++ template rule), so
+// a hidden per-type registry is impossible: the store must be a value
+// the game creates and owns (ADR-07).
+//
+// Validation reuses the arena's generation scheme (the same one
+// entity_valid applies): each entry records the entity generation at
+// write time (the stamp), so a deleted entity's entry goes unreachable
+// and a reused slot never aliases the previous occupant's data. Stale
+// entries are reclaimed lazily — overwritten when the slot is reused or
+// dropped wholesale by store_clear — so the game never sweeps (each_with
+// skips them). scene::clear() invalidates every handle, which retires
+// all store entries the same way.
+
+/// One slot of a Store<T>: the entity generation at write time (the
+/// stamp; 0 = empty / never written) and the value. The stamp is what
+/// makes a stale entry unreachable and a reused slot alias-free.
+struct StoreEntry<T> {
+    stamp: u32 = 0,
+    val:   T,
+}
+
+/// A generation-validated store for ONE game component type. Slot-indexed
+/// (parallel to the arena) and keyed by entity handle. The game creates
+/// one per component type and owns it as a plain value:
+///
+///     var pickups = scene::store_new<Pickup>();
+///
+/// See the section header for the design; ADR-07 records the decision.
+struct Store<T> {
+    ents: StoreEntry<T>[>..] = [],
+}
+
+/// Create an empty store for type T.
+/// Example:
+///     var pickups = scene::store_new<Pickup>();
+fn store_new<T>() -> Store<T> {
+    return Store<T> { ents: [] };
+}
+
+/// Attach (or overwrite) a component value on a LIVE entity. Returns
+/// false for a stale or never-existing handle — M5-T1's delete safety
+/// extends to game components: a dead entity cannot be written.
+/// Example:
+///     scene::store_set(pickups, e, Pickup { value: 10, collected: false });
+fn store_set<T>(s: Store<T>&, e: u32, v: T) -> bool {
+    if !entity_valid(e) { return false; }
+    let i = entity_index(e) as i64;
+    while s.ents.len <= i {
+        s.ents.push(StoreEntry<T> { stamp: 0, val: default<T>() });
+    }
+    s.ents[i].stamp = entity_generation(e);
+    s.ents[i].val = v;
+    return true;
+}
+
+/// Read a component value. Returns (default<T>(), false) when the handle
+/// is stale, the slot was never written, or the slot was reused by another
+/// entity (the stamp no longer matches the handle's generation).
+/// Example:
+///     let p, ok = scene::store_get(pickups, e);
+///     if ok { collect(p); }
+fn store_get<T>(s: Store<T>&, e: u32) -> T, bool {
+    if !entity_valid(e) { return default<T>(), false; }
+    let i = entity_index(e) as i64;
+    if i >= s.ents.len { return default<T>(), false; }
+    if s.ents[i].stamp != entity_generation(e) { return default<T>(), false; }
+    return s.ents[i].val, true;
+}
+
+/// Detach a component from a LIVE entity (clears the stamp; the slot
+/// reads empty until the next store_set). False for a stale handle or a
+/// slot that does not hold this entity's entry.
+/// Example:
+///     scene::store_remove(pickups, e);
+fn store_remove<T>(s: Store<T>&, e: u32) -> bool {
+    if !entity_valid(e) { return false; }
+    let i = entity_index(e) as i64;
+    if i >= s.ents.len { return false; }
+    if s.ents[i].stamp != entity_generation(e) { return false; }
+    s.ents[i].stamp = 0;
+    return true;
+}
+
+/// True when slot `i` holds a live entry: its stamp names an entity that
+/// is still valid. The liveness test the walks (count, each_with) share.
+fn store_live<T>(s: Store<T>&, i: i64) -> bool {
+    if s.ents[i].stamp == 0 { return false; }
+    return entity_valid(entity_pack(i as u32, s.ents[i].stamp));
+}
+
+/// The number of live entries (stale and reused slots do not count).
+/// Example:
+///     if scene::store_count(pickups) == 0 { spawn_more(); }
+fn store_count<T>(s: Store<T>&) -> i64 {
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < s.ents.len {
+        if store_live(s, i) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+/// Empty the store (every slot reads empty). The arena is untouched —
+/// this drops only the game's component data.
+/// Example:
+///     scene::store_clear(pickups);
+fn store_clear<T>(s: Store<T>&) {
+    s.ents = [];
+}
+
+/// Visit every live entry as F(handle, val&) — the val is a REFERENCE, so
+/// the block mutates the component in place (the stdlib each<K,V,F>
+/// convention; DESIGN §5.1). Stale / reused slots are skipped, so the walk
+/// never sees a dead entity's data and needs no manual sweeping. F is a
+/// TYPE parameter bound from the trailing block; it must NOT also be
+/// declared as a value parameter, or the call's argument binding breaks
+/// (ADR-07 records the trap).
+/// Example:
+///     scene::each_with(pickups) { e, p => {
+///         if !p.collected && near(player, e) { p.collected = true; }
+///     } };
+fn each_with<T, F>(s: Store<T>&) {
+    var i: i64 = 0;
+    while i < s.ents.len {
+        if store_live(s, i) {
+            F(entity_pack(i as u32, s.ents[i].stamp), &s.ents[i].val);
+        }
+        i += 1;
+    }
+}
