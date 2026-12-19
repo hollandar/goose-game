@@ -8,8 +8,8 @@
 //      singular parent worlds);
 //   B. the Name component: set/get round-trip, the 64-byte truncation
 //      (the inline capacity), find_by_name, remove, dead-handle
-//      refusals; the save mask (names are runtime-only until M5-T3 —
-//      a named entity round-trips without its name);
+//      refusals; the v4 save (names serialize — a named entity
+//      round-trips its name);
 //   C. the free list + stale-handle reuse: LIFO slot reuse with the
 //      bumped generation (the old handle stays dead — R-ENT-1), clear
 //      resets the arena;
@@ -235,8 +235,8 @@ fn suite_b() {
     scene::entity_delete(d);
     check("B deleted name gone", scene::find_by_name("temp") == scene::ENTITY_NONE);
 
-    // The save mask: names are runtime-only until M5-T3 — a named
-    // entity round-trips WITHOUT its name (save masks the record).
+    // v4 (M5-T3): names serialize — a named entity round-trips WITH its
+    // name (the record carries the Name payload after RigidBody).
     scene::clear(); // isolate: one named entity in the file
     let s = scene::entity_new();
     scene::name_set(s, "saved?");
@@ -247,8 +247,8 @@ fn suite_b() {
     scene::clear();
     check("B load ok", scene::load(bytes) == 0);
     check("B entity survived", scene::entity_count() == 1);
-    let _, ok4 = scene::name_get(scene::entity_at(0));
-    check("B name not serialized (yet)", !ok4);
+    let n4, ok4 = scene::name_get(scene::entity_at(0));
+    check("B name serialized (v4)", ok4 && n4.len == 6 && n4[0] == 's' && n4[5] == '?');
     // The component survived the round-trip (the mask kept Transform).
     let _, tok5 = scene::transform_get(scene::entity_at(0));
     check("B transform serialized", tok5);

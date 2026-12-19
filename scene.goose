@@ -53,12 +53,22 @@
 // - M5-T1 (entity & hierarchy polish, R-ENT-1/3/7): set_parent
 //   reparents with an optional world-preserving bake (the local becomes
 //   inverse(parent_world) * world, TRS-decomposed); the Name component
-//   (DESIGN §10.2's Name row — inline u8[..64], runtime-only until
-//   M5-T3 serializes it); delete safety completes R-ENT-7 —
+//   (DESIGN §10.2's Name row — inline u8[..64], serialized by scene v4);
+//   delete safety completes R-ENT-7 —
 //   entity_delete emits EV_ENTITY_DESTROYED (the entity family opens)
 //   and the deleted RigidBody's Jolt body dies in physics' registry
 //   sweep (the next world_step/sync/tick — scene never calls physics,
 //   the layering); entity_delete_many is the bulk delete path.
+//
+// - M5-T3 (scene serialization v1, R-ENT-4/6): scene v4 serializes the
+//   Name component; parse_scene is the one strict reader (shared by
+//   load and prefabs — a fragment can never validate one way and apply
+//   another); prefab_instantiate copies a saved fragment into the live
+//   scene with root placement + name overrides and 1-based asset-table
+//   remapping (asset_add dedups by path — R-ASSET-4); loader diagnostics
+//   stay typed (ERR_VERSION / ERR_FORMAT / ERR_BAD_ARG) — corruption
+//   never crashes and never half-loads (test/unit/198_serialization
+//   fuzzes every truncation prefix).
 //
 // Conventions (pinned by test/unit/110_scene against hand-computed values):
 // - Transform local = compose(pos, rot, scale) (quat::compose: scale,
@@ -173,17 +183,16 @@ const COMP_LIGHT: u32 = 4;
 // before the mask check ever sees them.
 const COMP_RIGID_BODY: u32 = 8;
 // M5-T1 (DESIGN §10.2's Name row): the entity name (editor/hierarchy).
-// Bit 5 (value 16) — RUNTIME-ONLY until M5-T3 serializes it: save()
-// masks entity records with COMP_ALL, so a named entity round-trips
-// without its name until then, and load still rejects the bit in a
-// file (the strict mask check is unchanged).
+// Bit 5 (value 16) — serialized by scene v4 (M5-T3): the record's name
+// bytes ride after the RigidBody payload (the last COMP_* bit), and
+// load / prefab_instantiate restore them into the inline small string.
 const COMP_NAME: u32 = 16;
 /// Every bit the current format knows how to store and load. A scene
-/// file with other bits set is ERR_FORMAT (strict; typed forward-compat
-/// diagnostics are M5-T3). COMP_NAME is deliberately absent: names are
-/// runtime-only until M5-T3 (see the constant's note).
+/// file with other bits set is ERR_FORMAT (strict; the diagnostic names
+/// the offending bits). As of v4 this is every known component — there
+/// are no runtime-only bits left to mask out of save().
 const COMP_ALL: u32 = COMP_TRANSFORM | COMP_MESH_RENDERER | COMP_LIGHT |
-                      COMP_RIGID_BODY;
+                      COMP_RIGID_BODY | COMP_NAME;
 
 /// Local transform + hierarchy link + dirty flag (DESIGN §10.2's
 /// Transform row). `parent` is an entity handle (ENTITY_NONE = root);
@@ -976,11 +985,11 @@ fn rigid_body_remove(e: u32) -> i32 {
 //
 // The editor/hierarchy name: an inline u8[..64] small string per slot
 // (the capacity is the storage — longer inputs truncate, the
-// small-string contract). Runtime-only until M5-T3 serializes it
-// (save() masks records with COMP_ALL — a named entity round-trips
-// without its name until then). Names are data, not identity: the
-// handle is the identity (R-ENT-1); find_by_name is the editor's
-// linear-scan lookup.
+// small-string contract). Serialized by scene v4 (M5-T3): the record's
+// name bytes ride after the RigidBody payload, so a named entity
+// round-trips its name. Names are data, not identity: the handle is
+// the identity (R-ENT-1); find_by_name is the editor's linear-scan
+// lookup.
 
 /// The name's byte capacity (the inline storage — DESIGN §10.2).
 const NAME_MAX: i64 = 64;
@@ -1031,7 +1040,7 @@ fn name_remove(e: u32) -> i32 {
 }
 
 /// Find an entity by name (the editor's lookup — a linear scan at
-/// editor scale; M5-T3 may index it). The input truncates like
+/// editor scale; a future editor milestone may index it). The input truncates like
 /// name_set, so the comparison is on stored bytes. ENTITY_NONE when no
 /// live entity carries the name (a deleted entity's name is gone with
 /// it — the slot clears on delete).
@@ -1838,12 +1847,12 @@ fn event_drain_kind(kind: u32) -> Event[>..] {
 /// Drop all pending events (with the world — clear() calls this).
 fn event_clear() { g_events = []; }
 
-// === Scene file format v2 (DESIGN §10.5) ==========================================
+// === Scene file format v4 (DESIGN §10.5) ==========================================
 //
 // Versioned little-endian binary (the std binary module; floats keep
 // their bits exactly):
 //
-//   header    magic "BSCN" (u32), version (u32, = 2)
+//   header    magic "BSCN" (u32), version (u32, = 4)
 //   env       tex (u32 asset idx), yaw/pitch/roll/intensity (f32), cubemap (u8)
 //   assets    count (u32); per entry: path len (u32), path bytes, hash (u64)
 //   entities  count (u32); per record, ascending slot order:
@@ -1855,23 +1864,399 @@ fn event_clear() { g_events = []; }
 //               Light:        kind (i32), color 3xf64, intensity (f64),
 //                             range (f64), inner_deg (f64), outer_deg (f64),
 //                             shadows (u8)          (M2-T1; v2)
+//               RigidBody:    shape (i32), dims 3xf64, motion (i32), mass (f64),
+//                             friction (f64), restitution (f64), layer (i32)
+//                                                        (M4-T4; v3)
+//               Name:         len (u32), len bytes (<= 64)   (M5-T3; v4)
 //
 // v2 (M2-T1) adds the Light component (COMP_LIGHT = 4) — v1 files are
 // version-rejected (ERR_VERSION) before their records are read. v1's
 // payload order and every v1 field are unchanged, so a v2 scene without
 // Light components differs from its v1 form only in the version word.
+// v3 (M4-T4) adds RigidBody and v4 (M5-T3) adds Name the same way: each
+// bump version-rejects the previous version, and a scene without the new
+// component differs from its previous form only in the version word.
 //
 // Runtime state (dirty/valid flags, cached worlds, child links) is never
 // stored — it is recomputed on load, which is what makes save -> load ->
 // save byte-identical. Unknown component bits, dangling or cyclic
-// parents, out-of-range slots/generations and trailing bytes are
-// ERR_FORMAT (strict; typed loader diagnostics are M5-T3).
+// parents, out-of-range slots/generations/asset indices/Name lengths and
+// trailing bytes are typed loader diagnostics — ERR_FORMAT with a
+// message naming the section, never a crash and never a half-loaded
+// scene (test/unit/198_serialization fuzzes every truncation prefix).
 
 const SCENE_MAGIC: u32 = 0x4E435342; // "BSCN"
 // v3 (M4-T4): adds the RigidBody component (COMP_RIGID_BODY, bit 8) and
 // its payload — the description only; the Jolt body handle is runtime
 // state and comes back as 0 after a load. v2 files are version-rejected.
-const SCENE_VERSION: u32 = 3;
+// v4 (M5-T3): adds the Name component (COMP_NAME, bit 16) — the inline
+// u8[..64] small string, serialized last in the record (the last
+// COMP_* bit). v3 files are version-rejected.
+const SCENE_VERSION: u32 = 4;
+
+// === Scene parse (M5-T3 — the one strict reader, shared) ==========================
+//
+// parse_scene turns a file image into a SceneRec list WITHOUT touching
+// the arena: every validation the loader ever did (truncation,
+// slot/generation ranges, mask bits, asset indices, Light/RigidBody
+// value ranges, Name length, duplicate slots, parent resolution,
+// cycles, trailing bytes) lives here, so load() and prefab_instantiate()
+// share one reader — a fragment can never validate one way and apply
+// another. The parsed asset table and environment ride in staging
+// globals (a struct cannot carry two resizable fields — ADR-07 S3 —
+// and the image only needs to outlive the parse until the consumer
+// applies it). One parse at a time: nothing nests a parse inside
+// another (load and prefab are leaf calls), and a failed parse clears
+// the staging (parse_fail), so a consumer never reads stale staging.
+
+/// One parsed entity record: the file's slot/generation/mask/parent,
+/// the component payloads (zeroed while their bit is absent), the
+/// Name's location in the file image (offset + length — no copy; the
+/// consumer copies it into the arena), and the parent's parsed-record
+/// index (parent_rec, -1 = root — filled by the resolution pass; an
+/// internal, consumers ignore it). All fields are fixed-size: the
+/// array of records is the resizable part.
+struct SceneRec {
+    slot:       u32 = 0,
+    gen:        u32 = 0,
+    mask:       u32 = 0,
+    parent:     u32 = ENTITY_NONE,
+    name_at:    i64 = -1,
+    name_len:   i64 = 0,
+    parent_rec: i64 = -1,
+    t:          Transform,
+    mr:         MeshRenderer,
+    lt:         Light,
+    rb:         RigidBody,
+}
+
+// Staging: filled by parse_scene, consumed immediately by load() or
+// prefab_instantiate() (see the section note).
+var g_parse_assets: AssetEntry[>..] = [];
+var g_parse_env:    Environment     = Environment { .. };
+
+/// Log `msg` at ERROR, clear the staging, return `code` — parse's
+/// failure funnel. The arena is the CALLER's to clean: load() cleared
+/// before parsing; prefab_instantiate() never touched it.
+fn parse_fail(code: i32, msg: const u8[:]) -> i32 {
+    engine::log(msg, engine::LOG_ERROR, "scene");
+    g_parse_assets = [];
+    g_parse_env = Environment { .. };
+    return code;
+}
+
+/// Parse a scene-file image into records — no arena writes (see the
+/// section note). Returns (records, 0) on success; on failure the
+/// records are empty and the code is typed: ERR_VERSION (version is
+/// not SCENE_VERSION) or ERR_FORMAT (bad magic, truncation, unknown
+/// component bits — the message names them — duplicate slots, dangling
+/// or cyclic parents, out-of-range asset indices / Name lengths /
+/// slots / generations, trailing bytes).
+/// Example:
+///     let recs, code = scene::parse_scene(bytes);
+///     if code == 0 { /* inspect recs */ }
+fn parse_scene(data: const u8[:]) -> SceneRec[>..], i32 {
+    g_parse_assets = [];
+    g_parse_env = Environment { .. };
+    var recs: SceneRec[>..] = [];
+    var r = binary::reader(data);
+    let magic, ok1 = binary::read_u32le(r);
+    if !ok1 || magic != SCENE_MAGIC {
+        return recs, parse_fail(ERR_FORMAT, "scene file: bad magic or truncated header");
+    }
+    let version, ok2 = binary::read_u32le(r);
+    if !ok2 { return recs, parse_fail(ERR_FORMAT, "scene file: truncated header"); }
+    if version != SCENE_VERSION {
+        var msg: u8[>..] = [];
+        format(msg, "scene file version ", version, " not supported (this engine reads ",
+               SCENE_VERSION, ")");
+        return recs, parse_fail(ERR_VERSION, msg);
+    }
+    // Environment (staged; the tex index is validated after the table).
+    let tex, e1 = binary::read_u32le(r);
+    let yaw, e2 = binary::read_f32le(r);
+    let pitch, e3 = binary::read_f32le(r);
+    let roll, e4 = binary::read_f32le(r);
+    let intensity, e5 = binary::read_f32le(r);
+    let cub, e6 = binary::read_u8(r);
+    if !(e1 && e2 && e3 && e4 && e5 && e6) {
+        return recs, parse_fail(ERR_FORMAT, "scene file: truncated environment record");
+    }
+    if cub > 1 { return recs, parse_fail(ERR_FORMAT, "scene file: environment cubemap flag not 0/1"); }
+    g_parse_env = Environment {
+        tex:     tex, yaw: yaw, pitch: pitch, roll: roll, intensity: intensity,
+        cubemap: cub == 1,
+    };
+    // Asset table.
+    let asset_count_f, a1 = binary::read_u32le(r);
+    if !a1 { return recs, parse_fail(ERR_FORMAT, "scene file: truncated asset count"); }
+    for k in 0..asset_count_f as i64 {
+        let plen, p1 = binary::read_u32le(r);
+        if !p1 || plen == 0 || plen > ASSET_PATH_MAX {
+            return recs, parse_fail(ERR_FORMAT, "scene file: bad asset path length");
+        }
+        let pbytes, p2 = binary::read_bytes(r, plen);
+        let hash, p3 = binary::read_u64le(r);
+        if !(p2 && p3) { return recs, parse_fail(ERR_FORMAT, "scene file: truncated asset entry"); }
+        g_parse_assets.push(AssetEntry { path: pbytes, hash: hash });
+    }
+    if tex != 0 && tex > g_parse_assets.len as u32 {
+        return recs, parse_fail(ERR_FORMAT, "scene file: environment texture index out of range");
+    }
+    // Entity records.
+    let n, n1 = binary::read_u32le(r);
+    if !n1 { return recs, parse_fail(ERR_FORMAT, "scene file: truncated entity count"); }
+    if n > ENTITY_MAX_SLOTS {
+        return recs, parse_fail(ERR_FORMAT, "scene file: entity count overflows the arena");
+    }
+    for k in 0..n as i64 {
+        let slot, s1 = binary::read_u32le(r);
+        let gen, s2 = binary::read_u32le(r);
+        let mask, s3 = binary::read_u32le(r);
+        let parent, s4 = binary::read_u32le(r);
+        if !(s1 && s2 && s3 && s4) {
+            return recs, parse_fail(ERR_FORMAT, "scene file: truncated entity record");
+        }
+        if slot >= ENTITY_MAX_SLOTS {
+            return recs, parse_fail(ERR_FORMAT, "scene file: entity slot overflows 22 bits");
+        }
+        if gen == 0 || gen > ENTITY_MAX_GENERATION {
+            return recs, parse_fail(ERR_FORMAT, "scene file: entity generation out of range");
+        }
+        if mask != 0 && (mask & COMP_ALL) != mask {
+            var msg: u8[>..] = [];
+            format(msg, "scene file: unknown component bits (", mask & ~COMP_ALL,
+                   ") in entity record");
+            return recs, parse_fail(ERR_FORMAT, msg);
+        }
+        // Duplicate slots (v4 moves the check into parse — the reader is
+        // arena-free now; the old load caught it against the half-filled
+        // arena). Linear scan at v1 scale, like entity_new's free walk.
+        var dup = false;
+        for j in 0..recs.len {
+            if recs[j].slot == slot { dup = true; }
+        }
+        if dup {
+            return recs, parse_fail(ERR_FORMAT, "scene file: duplicate entity slot");
+        }
+        var rec = SceneRec { .. };
+        rec.slot = slot;
+        rec.gen = gen;
+        rec.mask = mask;
+        rec.parent = parent;
+        var t = Transform { .. };
+        if (mask & COMP_TRANSFORM) != 0 {
+            let px, f1 = binary::read_f64le(r);
+            let py, f2 = binary::read_f64le(r);
+            let pz, f3 = binary::read_f64le(r);
+            let rx, f4 = binary::read_f64le(r);
+            let ry, f5 = binary::read_f64le(r);
+            let rz, f6 = binary::read_f64le(r);
+            let rw, f7 = binary::read_f64le(r);
+            let sx, f8 = binary::read_f64le(r);
+            let sy, f9 = binary::read_f64le(r);
+            let sz, f10 = binary::read_f64le(r);
+            if !(f1 && f2 && f3 && f4 && f5 && f6 && f7 && f8 && f9 && f10) {
+                return recs, parse_fail(ERR_FORMAT, "scene file: truncated Transform payload");
+            }
+            t.pos = vec3<f64> { px, py, pz };
+            t.rot = quat<f64> { rx, ry, rz, rw };
+            t.scale = vec3<f64> { sx, sy, sz };
+            t.parent = parent;
+            t.dirty = true; // the cascade recomputes every world on first read
+        }
+        var mr = MeshRenderer { .. };
+        if (mask & COMP_MESH_RENDERER) != 0 {
+            let mesh, m1 = binary::read_u32le(r);
+            let material, m2 = binary::read_u32le(r);
+            let flags, m3 = binary::read_i32le(r);
+            if !(m1 && m2 && m3) {
+                return recs, parse_fail(ERR_FORMAT, "scene file: truncated MeshRenderer payload");
+            }
+            if (mesh != 0 && mesh > g_parse_assets.len as u32) ||
+               (material != 0 && material > g_parse_assets.len as u32) {
+                return recs, parse_fail(ERR_FORMAT, "scene file: MeshRenderer asset index out of range");
+            }
+            mr.mesh = mesh;
+            mr.material = material;
+            mr.flags = flags;
+        }
+        var lt = Light { .. };
+        if (mask & COMP_LIGHT) != 0 {
+            let kind, l1 = binary::read_i32le(r);
+            let cx, l2 = binary::read_f64le(r);
+            let cy, l3 = binary::read_f64le(r);
+            let cz, l4 = binary::read_f64le(r);
+            let inten, l5 = binary::read_f64le(r);
+            let rng, l6 = binary::read_f64le(r);
+            let inner, l7 = binary::read_f64le(r);
+            let outer, l8 = binary::read_f64le(r);
+            let shad, l9 = binary::read_u8(r);
+            if !(l1 && l2 && l3 && l4 && l5 && l6 && l7 && l8 && l9) {
+                return recs, parse_fail(ERR_FORMAT, "scene file: truncated Light payload");
+            }
+            if kind < LIGHT_DIRECTIONAL || kind > LIGHT_SPOT {
+                return recs, parse_fail(ERR_FORMAT, "scene file: Light kind out of range");
+            }
+            if shad > 1 {
+                return recs, parse_fail(ERR_FORMAT, "scene file: Light shadow flag not 0/1");
+            }
+            lt.kind = kind;
+            lt.color = vec3<f64> { cx, cy, cz };
+            lt.intensity = inten;
+            lt.range = rng;
+            lt.inner_deg = inner;
+            lt.outer_deg = outer;
+            lt.shadows = shad == 1;
+        }
+        var rb = RigidBody { .. };
+        if (mask & COMP_RIGID_BODY) != 0 {
+            let shape, b1 = binary::read_i32le(r);
+            let dx, b2 = binary::read_f64le(r);
+            let dy, b3 = binary::read_f64le(r);
+            let dz, b4 = binary::read_f64le(r);
+            let motion, b5 = binary::read_i32le(r);
+            let mass, b6 = binary::read_f64le(r);
+            let friction, b7 = binary::read_f64le(r);
+            let restitution, b8 = binary::read_f64le(r);
+            let layer, b9 = binary::read_i32le(r);
+            if !(b1 && b2 && b3 && b4 && b5 && b6 && b7 && b8 && b9) {
+                return recs, parse_fail(ERR_FORMAT, "scene file: truncated RigidBody payload");
+            }
+            if shape < SHAPE_BOX || shape > SHAPE_CAPSULE {
+                return recs, parse_fail(ERR_FORMAT, "scene file: RigidBody shape out of range");
+            }
+            if motion < MOTION_STATIC || motion > MOTION_DYNAMIC {
+                return recs, parse_fail(ERR_FORMAT, "scene file: RigidBody motion out of range");
+            }
+            rb.shape = shape;
+            rb.dims = vec3<f64> { dx, dy, dz };
+            rb.motion = motion;
+            rb.mass = mass;
+            rb.friction = friction;
+            rb.restitution = restitution;
+            rb.layer = layer;
+            // `body` stays 0: the Jolt handle is runtime state (see the
+            // RigidBody doc); physics::body_add (re)creates it.
+        }
+        if (mask & COMP_NAME) != 0 {
+            // v4: the Name rides last in the record — length + bytes, at
+            // most NAME_MAX. The bytes stay in the image (name_at/name_len);
+            // the consumer copies them into the arena.
+            let nlen_u, nl1 = binary::read_u32le(r);
+            if !nl1 {
+                return recs, parse_fail(ERR_FORMAT, "scene file: truncated Name length");
+            }
+            let nlen = nlen_u as i64;
+            if nlen > NAME_MAX {
+                return recs, parse_fail(ERR_FORMAT, "scene file: Name longer than 64 bytes");
+            }
+            rec.name_at = r.pos;
+            let _, nb1 = binary::read_bytes(r, nlen);
+            if !nb1 {
+                return recs, parse_fail(ERR_FORMAT, "scene file: truncated Name payload");
+            }
+            rec.name_len = nlen;
+        }
+        rec.t = t;
+        rec.mr = mr;
+        rec.lt = lt;
+        rec.rb = rb;
+        recs.push(rec);
+    }
+    // Parents must resolve to a parsed record with a Transform — the
+    // generation must match too (the handle IS (slot, generation)) — and
+    // the hierarchy must be acyclic. Pass 1 resolves (and caches the
+    // record index in parent_rec); pass 2 walks the chains. Linear scans
+    // at v1 scale (the arena scans linearly too — entity_new's free
+    // walk); fragments are editor-sized, full scenes are thousands.
+    for k in 0..recs.len {
+        let parent = recs[k].parent;
+        if parent == ENTITY_NONE { continue; }
+        var found: i64 = -1;
+        for j in 0..recs.len {
+            if recs[j].slot == entity_index(parent) &&
+               recs[j].gen == entity_generation(parent) {
+                found = j;
+            }
+        }
+        if found < 0 || (recs[found].mask & COMP_TRANSFORM) == 0 {
+            return recs, parse_fail(ERR_FORMAT,
+                             "scene file: entity parent does not resolve to a Transform");
+        }
+        recs[k].parent_rec = found;
+    }
+    for k in 0..recs.len {
+        if recs[k].parent_rec < 0 { continue; }
+        var cur = recs[k].parent_rec;
+        var steps: i64 = 0;
+        while true {
+            if cur == k {
+                return recs, parse_fail(ERR_FORMAT, "scene file: parent cycle");
+            }
+            steps += 1;
+            if steps > recs.len {
+                return recs, parse_fail(ERR_FORMAT,
+                                 "scene file: parent chain longer than the entity count");
+            }
+            if recs[cur].parent_rec < 0 { break; } // reached a root — clean
+            cur = recs[cur].parent_rec;
+        }
+    }
+    if r.pos != data.len {
+        return recs, parse_fail(ERR_FORMAT, "scene file: trailing bytes after the last record");
+    }
+    return recs, 0;
+}
+
+/// Validate the APPLIED arena hierarchy (every parent resolves to a live
+/// entity with a Transform; no cycles) and rebuild the child links (slot
+/// order, front insertion — the order only walks the dirty cascade, never
+/// semantics). load() and prefab_instantiate() share it: parse_scene
+/// already validated the FILE, this validates the arena — the
+/// defense-in-depth pair, so a bug in either apply path cannot ship a
+/// broken hierarchy. Returns 0, or a logged ERR_FORMAT (the arena is the
+/// caller's to clean on failure).
+fn link_hierarchy() -> i32 {
+    var n: i64 = 0;
+    for i in 0..g_slot_used.len {
+        if g_slot_used[i] { n += 1; }
+    }
+    for i in 0..g_slot_used.len {
+        if !g_slot_used[i] || (g_comp_mask[i] & COMP_TRANSFORM) == 0 { continue; }
+        let e = entity_pack(i as u32, g_slot_gen[i]);
+        let parent = g_transforms[i].parent;
+        if parent == ENTITY_NONE { continue; }
+        if !entity_valid(parent) ||
+           (g_comp_mask[entity_index(parent) as i64] & COMP_TRANSFORM) == 0 {
+            engine::log("scene file: entity parent does not resolve to a Transform",
+                        engine::LOG_ERROR, "scene");
+            return ERR_FORMAT;
+        }
+        var cur = parent;
+        var steps: i64 = 0;
+        while cur != ENTITY_NONE {
+            if cur == e {
+                engine::log("scene file: parent cycle", engine::LOG_ERROR, "scene");
+                return ERR_FORMAT;
+            }
+            steps += 1;
+            if steps > n {
+                engine::log("scene file: parent chain longer than the entity count",
+                            engine::LOG_ERROR, "scene");
+                return ERR_FORMAT;
+            }
+            cur = g_transforms[entity_index(cur) as i64].parent;
+        }
+    }
+    for i in 0..g_slot_used.len {
+        if !g_slot_used[i] || (g_comp_mask[i] & COMP_TRANSFORM) == 0 { continue; }
+        let e = entity_pack(i as u32, g_slot_gen[i]);
+        let parent = g_transforms[i].parent;
+        if parent != ENTITY_NONE { link_child_front(parent, e); }
+    }
+    return 0;
+}
 
 /// Serialize the scene to a scene-file image. Cannot fail: every field
 /// has a bounded representation (paths <= 255 bytes, slots < 2^22).
@@ -1906,9 +2291,10 @@ fn save() -> u8[>..] {
     binary::write_u32le(out, n as u32);
     for i in 0..g_slot_used.len {
         if !g_slot_used[i] { continue; }
-        // Masked with COMP_ALL: runtime-only bits (COMP_NAME until
-        // M5-T3 serializes it) never reach the file — save stays
-        // self-consistent (every file it writes, load accepts).
+        // Masked with COMP_ALL: as of v4 every known bit is serializable,
+        // so the mask is belt-and-braces — save stays self-consistent
+        // (every file it writes, load accepts) even if a runtime-only
+        // bit is ever added.
         let mask = g_comp_mask[i] & COMP_ALL;
         let has_t = (mask & COMP_TRANSFORM) != 0;
         binary::write_u32le(out, i as u32);
@@ -1960,6 +2346,13 @@ fn save() -> u8[>..] {
             binary::write_f64le(out, rb.restitution);
             binary::write_i32le(out, rb.layer);
         }
+        if (mask & COMP_NAME) != 0 {
+            // v4: the inline small string rides last (the last COMP_*
+            // bit) — length + bytes, at most NAME_MAX.
+            let s = g_names[i];
+            binary::write_u32le(out, s.len as u32);
+            for b in 0..s.len { out.push(s[b]); }
+        }
     }
     return out;
 }
@@ -1975,226 +2368,177 @@ fn load_fail(code: i32, msg: const u8[:]) -> i32 {
 
 /// Load a scene-file image, replacing the current scene (the scene is
 /// cleared first; on any failure it is left empty and the reason is
-/// logged). Codes: 0 = ok, ERR_VERSION (version is not SCENE_VERSION),
-/// ERR_FORMAT (bad magic, truncation, unknown component bits, dangling
-/// or cyclic parents, out-of-range slots/generations/asset indices,
-/// trailing bytes). The file is read by the caller — os::read_file into
-/// a u8[>..], then scene::load(buf).
+/// logged — parse_scene's typed diagnostics, see there). Codes: 0 = ok,
+/// ERR_VERSION (version is not SCENE_VERSION), ERR_FORMAT (bad magic,
+/// truncation, unknown component bits, duplicate slots, dangling or
+/// cyclic parents, out-of-range slots/generations/asset indices/Name
+/// lengths, trailing bytes). The file is read by the caller —
+/// os::read_file into a u8[>..], then scene::load(buf).
 /// Example:
 ///     var buf: u8[>..] = [];
 ///     if os::read_file("level.scene", buf) { scene::load(buf); }
 fn load(data: const u8[:]) -> i32 {
     clear();
-    var r = binary::reader(data);
-    let magic, ok1 = binary::read_u32le(r);
-    if !ok1 || magic != SCENE_MAGIC {
-        return load_fail(ERR_FORMAT, "scene file: bad magic or truncated header");
+    let recs, code = parse_scene(data);
+    if code != 0 { return code; }
+    // The parsed asset table rides into the live one — the records'
+    // MeshRenderer references are its 1-based indices (R-ENT-4's
+    // path + hash table).
+    for a in 0..g_parse_assets.len {
+        g_assets.push(g_parse_assets[a]);
     }
-    let version, ok2 = binary::read_u32le(r);
-    if !ok2 { return load_fail(ERR_FORMAT, "scene file: truncated header"); }
-    if version != SCENE_VERSION {
-        var msg: u8[>..] = [];
-        format(msg, "scene file version ", version, " not supported (this engine reads ",
-               SCENE_VERSION, ")");
-        return load_fail(ERR_VERSION, msg);
-    }
-    // Environment (the tex index is validated after the asset table).
-    let tex, e1 = binary::read_u32le(r);
-    let yaw, e2 = binary::read_f32le(r);
-    let pitch, e3 = binary::read_f32le(r);
-    let roll, e4 = binary::read_f32le(r);
-    let intensity, e5 = binary::read_f32le(r);
-    let cub, e6 = binary::read_u8(r);
-    if !(e1 && e2 && e3 && e4 && e5 && e6) {
-        return load_fail(ERR_FORMAT, "scene file: truncated environment record");
-    }
-    if cub > 1 { return load_fail(ERR_FORMAT, "scene file: environment cubemap flag not 0/1"); }
-    // Asset table.
-    let asset_count_f, a1 = binary::read_u32le(r);
-    if !a1 { return load_fail(ERR_FORMAT, "scene file: truncated asset count"); }
-    for k in 0..asset_count_f as i64 {
-        let plen, p1 = binary::read_u32le(r);
-        if !p1 || plen == 0 || plen > ASSET_PATH_MAX {
-            return load_fail(ERR_FORMAT, "scene file: bad asset path length");
-        }
-        let pbytes, p2 = binary::read_bytes(r, plen);
-        let hash, p3 = binary::read_u64le(r);
-        if !(p2 && p3) { return load_fail(ERR_FORMAT, "scene file: truncated asset entry"); }
-        g_assets.push(AssetEntry { path: pbytes, hash: hash });
-    }
-    if tex != 0 && tex > g_assets.len as u32 {
-        return load_fail(ERR_FORMAT, "scene file: environment texture index out of range");
-    }
-    // Entity records.
-    let n, n1 = binary::read_u32le(r);
-    if !n1 { return load_fail(ERR_FORMAT, "scene file: truncated entity count"); }
-    if n > ENTITY_MAX_SLOTS {
-        return load_fail(ERR_FORMAT, "scene file: entity count overflows the arena");
-    }
-    for k in 0..n as i64 {
-        let slot, s1 = binary::read_u32le(r);
-        let gen, s2 = binary::read_u32le(r);
-        let mask, s3 = binary::read_u32le(r);
-        let parent, s4 = binary::read_u32le(r);
-        if !(s1 && s2 && s3 && s4) {
-            return load_fail(ERR_FORMAT, "scene file: truncated entity record");
-        }
-        if slot >= ENTITY_MAX_SLOTS {
-            return load_fail(ERR_FORMAT, "scene file: entity slot overflows 22 bits");
-        }
-        if gen == 0 || gen > ENTITY_MAX_GENERATION {
-            return load_fail(ERR_FORMAT, "scene file: entity generation out of range");
-        }
-        if mask != 0 && (mask & COMP_ALL) != mask {
-            return load_fail(ERR_FORMAT, "scene file: unknown component bits in entity record");
-        }
-        if slot < g_slot_used.len && g_slot_used[slot] {
-            return load_fail(ERR_FORMAT, "scene file: duplicate entity slot");
-        }
-        var t = Transform { .. };
-        if (mask & COMP_TRANSFORM) != 0 {
-            let px, f1 = binary::read_f64le(r);
-            let py, f2 = binary::read_f64le(r);
-            let pz, f3 = binary::read_f64le(r);
-            let rx, f4 = binary::read_f64le(r);
-            let ry, f5 = binary::read_f64le(r);
-            let rz, f6 = binary::read_f64le(r);
-            let rw, f7 = binary::read_f64le(r);
-            let sx, f8 = binary::read_f64le(r);
-            let sy, f9 = binary::read_f64le(r);
-            let sz, f10 = binary::read_f64le(r);
-            if !(f1 && f2 && f3 && f4 && f5 && f6 && f7 && f8 && f9 && f10) {
-                return load_fail(ERR_FORMAT, "scene file: truncated Transform payload");
-            }
-            t.pos = vec3<f64> { px, py, pz };
-            t.rot = quat<f64> { rx, ry, rz, rw };
-            t.scale = vec3<f64> { sx, sy, sz };
-            t.parent = parent;
-            t.dirty = true; // the cascade recomputes every world on first read
-        }
-        var mr = MeshRenderer { .. };
-        if (mask & COMP_MESH_RENDERER) != 0 {
-            let mesh, m1 = binary::read_u32le(r);
-            let material, m2 = binary::read_u32le(r);
-            let flags, m3 = binary::read_i32le(r);
-            if !(m1 && m2 && m3) {
-                return load_fail(ERR_FORMAT, "scene file: truncated MeshRenderer payload");
-            }
-            if (mesh != 0 && mesh > g_assets.len as u32) ||
-               (material != 0 && material > g_assets.len as u32) {
-                return load_fail(ERR_FORMAT, "scene file: MeshRenderer asset index out of range");
-            }
-            mr.mesh = mesh;
-            mr.material = material;
-            mr.flags = flags;
-        }
-        var lt = Light { .. };
-        if (mask & COMP_LIGHT) != 0 {
-            let kind, l1 = binary::read_i32le(r);
-            let cx, l2 = binary::read_f64le(r);
-            let cy, l3 = binary::read_f64le(r);
-            let cz, l4 = binary::read_f64le(r);
-            let inten, l5 = binary::read_f64le(r);
-            let rng, l6 = binary::read_f64le(r);
-            let inner, l7 = binary::read_f64le(r);
-            let outer, l8 = binary::read_f64le(r);
-            let shad, l9 = binary::read_u8(r);
-            if !(l1 && l2 && l3 && l4 && l5 && l6 && l7 && l8 && l9) {
-                return load_fail(ERR_FORMAT, "scene file: truncated Light payload");
-            }
-            if kind < LIGHT_DIRECTIONAL || kind > LIGHT_SPOT {
-                return load_fail(ERR_FORMAT, "scene file: Light kind out of range");
-            }
-            if shad > 1 {
-                return load_fail(ERR_FORMAT, "scene file: Light shadow flag not 0/1");
-            }
-            lt.kind = kind;
-            lt.color = vec3<f64> { cx, cy, cz };
-            lt.intensity = inten;
-            lt.range = rng;
-            lt.inner_deg = inner;
-            lt.outer_deg = outer;
-            lt.shadows = shad == 1;
-        }
-        var rb = RigidBody { .. };
-        if (mask & COMP_RIGID_BODY) != 0 {
-            let shape, b1 = binary::read_i32le(r);
-            let dx, b2 = binary::read_f64le(r);
-            let dy, b3 = binary::read_f64le(r);
-            let dz, b4 = binary::read_f64le(r);
-            let motion, b5 = binary::read_i32le(r);
-            let mass, b6 = binary::read_f64le(r);
-            let friction, b7 = binary::read_f64le(r);
-            let restitution, b8 = binary::read_f64le(r);
-            let layer, b9 = binary::read_i32le(r);
-            if !(b1 && b2 && b3 && b4 && b5 && b6 && b7 && b8 && b9) {
-                return load_fail(ERR_FORMAT, "scene file: truncated RigidBody payload");
-            }
-            if shape < SHAPE_BOX || shape > SHAPE_CAPSULE {
-                return load_fail(ERR_FORMAT, "scene file: RigidBody shape out of range");
-            }
-            if motion < MOTION_STATIC || motion > MOTION_DYNAMIC {
-                return load_fail(ERR_FORMAT, "scene file: RigidBody motion out of range");
-            }
-            rb.shape = shape;
-            rb.dims = vec3<f64> { dx, dy, dz };
-            rb.motion = motion;
-            rb.mass = mass;
-            rb.friction = friction;
-            rb.restitution = restitution;
-            rb.layer = layer;
-            // `body` stays 0: the Jolt handle is runtime state (see the
-            // RigidBody doc); physics::body_add (re)creates it.
-        }
+    // Apply: the file's slots and generations ride as-is (the arena is
+    // empty — clear() above — so every record takes exactly what it
+    // names). Names copy out of the image into the inline small string.
+    for k in 0..recs.len {
+        let slot = recs[k].slot;
+        let gen = recs[k].gen;
+        let mask = recs[k].mask;
         slot_assign(slot, gen);
-        g_comp_mask[slot] = mask;
-        if (mask & COMP_TRANSFORM) != 0 { g_transforms[slot] = t; }
-        if (mask & COMP_MESH_RENDERER) != 0 { g_meshes[slot] = mr; }
-        if (mask & COMP_LIGHT) != 0 { g_lights[slot] = lt; }
-        if (mask & COMP_RIGID_BODY) != 0 { g_rigid_bodies[slot] = rb; }
-    }
-    // Parents must resolve to a loaded entity with a Transform, and the
-    // hierarchy must be acyclic (a cycle would spin world_ensure's
-    // up-walk; the step cap is the backstop, this is the diagnostic).
-    for i in 0..g_slot_used.len {
-        if !g_slot_used[i] || (g_comp_mask[i] & COMP_TRANSFORM) == 0 { continue; }
-        let e = entity_pack(i as u32, g_slot_gen[i]);
-        let parent = g_transforms[i].parent;
-        if parent == ENTITY_NONE { continue; }
-        if !entity_valid(parent) ||
-           (g_comp_mask[entity_index(parent) as i64] & COMP_TRANSFORM) == 0 {
-            return load_fail(ERR_FORMAT,
-                             "scene file: entity parent does not resolve to a Transform");
-        }
-        var cur = parent;
-        var steps: i64 = 0;
-        while cur != ENTITY_NONE {
-            if cur == e { return load_fail(ERR_FORMAT, "scene file: parent cycle"); }
-            steps += 1;
-            if steps > n {
-                return load_fail(ERR_FORMAT, "scene file: parent chain longer than the entity count");
-            }
-            cur = g_transforms[entity_index(cur) as i64].parent;
+        g_comp_mask[slot as i64] = mask;
+        if (mask & COMP_TRANSFORM) != 0 { g_transforms[slot as i64] = recs[k].t; }
+        if (mask & COMP_MESH_RENDERER) != 0 { g_meshes[slot as i64] = recs[k].mr; }
+        if (mask & COMP_LIGHT) != 0 { g_lights[slot as i64] = recs[k].lt; }
+        if (mask & COMP_RIGID_BODY) != 0 { g_rigid_bodies[slot as i64] = recs[k].rb; }
+        if (mask & COMP_NAME) != 0 {
+            var nb: u8[>..] = [];
+            nb.resize(recs[k].name_len, 0);
+            var z: i64 = 0;
+            while z < recs[k].name_len { nb[z] = data[recs[k].name_at + z]; z += 1; }
+            g_names[slot as i64] = nb;
         }
     }
-    // Rebuild the child links (slot order; front insertion — the order
-    // only walks the dirty cascade, never semantics).
-    for i in 0..g_slot_used.len {
-        if !g_slot_used[i] || (g_comp_mask[i] & COMP_TRANSFORM) == 0 { continue; }
-        let e = entity_pack(i as u32, g_slot_gen[i]);
-        let parent = g_transforms[i].parent;
-        if parent != ENTITY_NONE { link_child_front(parent, e); }
-    }
-    if r.pos != data.len {
-        return load_fail(ERR_FORMAT, "scene file: trailing bytes after the last record");
-    }
-    g_env = Environment {
-        tex:     tex, yaw: yaw, pitch: pitch, roll: roll, intensity: intensity,
-        cubemap: cub == 1,
-    };
+    let vcode = link_hierarchy();
+    if vcode != 0 { clear(); return vcode; }
+    g_env = g_parse_env;
+    g_parse_assets = [];
+    g_parse_env = Environment { .. };
     return 0;
 }
 
+/// Instantiate a prefab — a saved scene fragment (a scene::save() image
+/// of the fragment, R-ENT-6) — INTO the current scene: the live scene
+/// keeps everything it has, and the fragment's entities are appended
+/// with fresh handles (the free-list path — new generations, nothing
+/// aliases). The fragment's hierarchy rides as-is (parents remap to the
+/// new handles); its asset references remap through asset_add (dedup by
+/// path — R-ASSET-4 — so a shared asset stays one entry); its RigidBody
+/// descriptions copy as parsed (the Jolt bodies come back as 0 —
+/// physics::body_add re-creates them, same as a load).
+///
+/// The override: the fragment's first root (the first parent-NONE record
+/// in file order) takes `pos`/`rot`/`scale` as its local Transform and
+/// `name` as its name — placement is the common override; anything
+/// deeper is instantiate-then-edit through the normal API. The root
+/// must carry a Transform (a bare fragment is rejected, typed); the
+/// fragment's Environment is ignored (the scene keeps its own).
+///
+/// Returns (root handle, 0) on success; (ENTITY_NONE, code) on failure —
+/// the code is parse's typed diagnostics (ERR_VERSION / ERR_FORMAT) or
+/// ERR_BAD_ARG (empty fragment / root without Transform) or
+/// ERR_CAPACITY (the arena filled mid-instantiate — the entities made
+/// so far are deleted again, so a failed prefab leaves no trace).
+/// Example:
+///     let inst, code = scene::prefab_instantiate(bytes,
+///                             vec3<f64> { 1.0, 0.0, 2.0 },
+///                             quat<f64> { 0.0, 0.0, 0.0, 1.0 },
+///                             vec3<f64> { 1.0, 1.0, 1.0 }, "crate_1");
+fn prefab_instantiate(data: const u8[:], pos: vec3<f64>, rot: quat<f64>,
+                      scale: vec3<f64>, name: u8[:]) -> u32, i32 {
+    let recs, code = parse_scene(data);
+    if code != 0 { return ENTITY_NONE, code; }
+    if recs.len == 0 {
+        engine::log("prefab: fragment has no entities", engine::LOG_ERROR, "scene");
+        g_parse_assets = [];
+        g_parse_env = Environment { .. };
+        return ENTITY_NONE, ERR_BAD_ARG;
+    }
+    // The root record: the first root in file order. It must carry a
+    // Transform — the placement override has nowhere else to live.
+    var root_k: i64 = -1;
+    for k in 0..recs.len {
+        if recs[k].parent == ENTITY_NONE { root_k = k; break; }
+    }
+    if root_k < 0 || (recs[root_k].mask & COMP_TRANSFORM) == 0 {
+        engine::log("prefab: root entity has no Transform (cannot place)",
+                    engine::LOG_ERROR, "scene");
+        g_parse_assets = [];
+        g_parse_env = Environment { .. };
+        return ENTITY_NONE, ERR_BAD_ARG;
+    }
+    // Asset remap: the fragment's 1-based indices -> the live table
+    // (asset_add dedups by path; 0 cannot appear — parse rejected empty
+    // or over-long paths, so every remap lands on a live entry).
+    var amap: i64[>..] = [];
+    for a in 0..g_parse_assets.len {
+        amap.push(asset_add(g_parse_assets[a].path, g_parse_assets[a].hash));
+    }
+    g_parse_assets = [];
+    g_parse_env = Environment { .. };
+    // Fresh entities for every record. Arena-full mid-way: delete the
+    // ones made (they die like any delete — events and all) and report
+    // typed; a failed prefab leaves no trace.
+    var new_h: u32[>..] = [];
+    var old_s: i64[>..] = [];
+    for k in 0..recs.len {
+        let h = entity_new();
+        if h == ENTITY_NONE {
+            var z = new_h.len - 1;
+            while z >= 0 { entity_delete(new_h[z]); z -= 1; }
+            return ENTITY_NONE, ERR_CAPACITY;
+        }
+        new_h.push(h);
+        old_s.push(recs[k].slot);
+    }
+    // Apply: components ride as parsed; parents remap fragment slot ->
+    // new handle (parse resolved every parent, so the scan always
+    // lands); the root record takes the placement override; names copy
+    // out of the image (the root's takes the override name).
+    for k in 0..recs.len {
+        let i = entity_index(new_h[k]) as i64;
+        let mask = recs[k].mask;
+        g_comp_mask[i] = mask;
+        if (mask & COMP_TRANSFORM) != 0 {
+            var t = recs[k].t;
+            t.dirty = true;
+            if recs[k].parent != ENTITY_NONE {
+                let ps = entity_index(recs[k].parent) as i64;
+                var j: i64 = 0;
+                while j < old_s.len && old_s[j] != ps { j += 1; }
+                if j < old_s.len { t.parent = new_h[j]; }
+            }
+            if k == root_k {
+                t.pos = pos;
+                t.rot = rot;
+                t.scale = scale;
+            }
+            g_transforms[i] = t;
+        }
+        if (mask & COMP_MESH_RENDERER) != 0 {
+            var mr = recs[k].mr;
+            if mr.mesh != 0 { mr.mesh = amap[(mr.mesh as i64) - 1] as u32; }
+            if mr.material != 0 { mr.material = amap[(mr.material as i64) - 1] as u32; }
+            g_meshes[i] = mr;
+        }
+        if (mask & COMP_LIGHT) != 0 { g_lights[i] = recs[k].lt; }
+        if (mask & COMP_RIGID_BODY) != 0 { g_rigid_bodies[i] = recs[k].rb; }
+        if (mask & COMP_NAME) != 0 {
+            var nb: u8[>..] = [];
+            nb.resize(recs[k].name_len, 0);
+            var z: i64 = 0;
+            while z < recs[k].name_len { nb[z] = data[recs[k].name_at + z]; z += 1; }
+            g_names[i] = nb;
+        }
+        if k == root_k { name_set(new_h[k], name); }
+    }
+    let vcode = link_hierarchy();
+    if vcode != 0 {
+        var z = new_h.len - 1;
+        while z >= 0 { entity_delete(new_h[z]); z -= 1; }
+        return ENTITY_NONE, vcode;
+    }
+    return new_h[root_k], 0;
+}
 /// Wipe all scene state — entities, components, links, assets,
 /// environment — back to a fresh module. Games call it at shutdown;
 /// load() starts from it.

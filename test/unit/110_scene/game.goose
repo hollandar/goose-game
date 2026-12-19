@@ -5,7 +5,7 @@
 // root move with the deepest entity queried first, after reparent, and
 // after the root's deletion; R-ENT-3), and the versioned-binary scene
 // save/load (exact handle/layout restore — including the M2-T1 Light
-// component, scene format v2 — save->load->save byte-identity via an
+// component, scene format v4 — save->load->save byte-identity via an
 // FNV-1a hash, and clear errors for a version mismatch (v1 files and
 // future versions alike), bad magic, truncation, unknown component bits,
 // bad Light payloads, dangling parents and cycles; R-ENT-4, DESIGN
@@ -435,7 +435,7 @@ fn main() {
 
     // --- load error paths: clear errors, never crashes (R-ENT-4 v0) -----------
     var bad_version = copy_of(bytes1);
-    bad_version[4] = 4; bad_version[5] = 0; bad_version[6] = 0; bad_version[7] = 0;
+    bad_version[4] = 5; bad_version[5] = 0; bad_version[6] = 0; bad_version[7] = 0; // a future version (moves with each SCENE_VERSION bump)
     check("errors: version mismatch -> ERR_VERSION", scene::load(bad_version) == scene::ERR_VERSION);
     check("errors: failed load leaves the scene empty", scene::entity_count() == 0);
     // A v1 file (the M2-T1 predecessor format) is version-rejected too —
@@ -453,10 +453,10 @@ fn main() {
     trailing.push(0);
     check("errors: trailing bytes -> ERR_FORMAT", scene::load(trailing) == scene::ERR_FORMAT);
 
-    // A hand-built file with an unknown component bit (bit 4): strict
+    // A hand-built file with an unknown component bit (bit 5): strict
     // rejects it instead of guessing. (Bit 2 was the unknown bit in v1;
-    // M2-T1 made it COMP_LIGHT, M4-T4 made bit 3 COMP_RIGID_BODY, so
-    // the test moves to the next free bit.)
+    // M2-T1 made it COMP_LIGHT, M4-T4 made bit 3 COMP_RIGID_BODY, M5-T3
+    // made bit 4 COMP_NAME, so the test moves to the next free bit.)
     var unknown_bit: u8[>..] = [];
     binary::write_u32le(unknown_bit, scene::SCENE_MAGIC);
     binary::write_u32le(unknown_bit, scene::SCENE_VERSION);
@@ -470,7 +470,7 @@ fn main() {
     binary::write_u32le(unknown_bit, 1); // one entity
     binary::write_u32le(unknown_bit, 0); // slot 0
     binary::write_u32le(unknown_bit, 1); // gen 1
-    binary::write_u32le(unknown_bit, 16); // mask: bit 4 — unknown
+    binary::write_u32le(unknown_bit, 32); // mask: bit 5 — unknown
     binary::write_u32le(unknown_bit, 0); // parent
     check("errors: unknown component bit -> ERR_FORMAT", scene::load(unknown_bit) == scene::ERR_FORMAT);
 

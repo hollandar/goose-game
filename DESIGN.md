@@ -632,12 +632,20 @@ singleton component. Procedural sky = v1.1 stretch (R-SKY-3).
 
 Scenes save as a **versioned binary** (std `binary` module): header
 (magic, version, asset-path table), entity records (id, generation,
-component bitmask, payloads), hierarchy, `Environment`. Assets are
-referenced by **path + content hash**, never handles. Game-component
-payloads serialize through game-registered... — no callbacks (§5.1):
-v1 scenes store engine components only; game state saves via the game's
-own file I/O inside its frame block (documented limitation, revisit
-with the M5-T2 generic-store spike).
+component bitmask, payloads — Transform, MeshRenderer, Light,
+RigidBody, Name), hierarchy, `Environment`. Assets are referenced by
+**path + content hash**, never handles. `parse_scene` is the one strict
+reader, shared by `load` and prefabs: corruption yields typed
+diagnostics (ERR_VERSION / ERR_FORMAT naming the section — never a
+crash, never a half-loaded scene). **Prefabs (R-ENT-6)**:
+`prefab_instantiate` copies a saved fragment into the live scene —
+fresh handles, hierarchy and asset references remapped (the asset table
+dedups by path), root placement + name overrides; deeper overrides are
+instantiate-then-edit through the normal API. Game-component payloads
+do not serialize (no callbacks, §5.1): v1 scenes store engine components
+only — the M5-T2 spike (ADR-07) confirmed stores are runtime-only — and
+game state saves via the game's own file I/O inside its frame block
+(documented limitation).
 
 ---
 
