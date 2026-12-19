@@ -298,11 +298,26 @@ fn main() {
 
 ### 5.3 Events
 
-A typed, flat event bus (R-LOOP-3): `scene::Event { kind: u32, entity: u32,
-data: ... }` structs pushed into per-kind growable queues
-(`u8[>..]`-backed or fixed struct arrays). Game code polls
-`scene::drain_events(world) { ev => ... }` once per frame. Deterministic
-ordering (FIFO per kind), no allocation in steady state (pools).
+A typed, flat event bus (R-LOOP-3, shipped M3-T7 core + M5-T7
+completion): `scene::Event { kind, entity, tag, value }` — flat,
+copyable, payload slots kind-specific — pushed into ONE bounded FIFO
+queue (`EVENT_MAX` slots, capacity chosen at construction). Per-kind
+FIFO is the subsequence property: kinds are tagged in one queue, so
+draining one kind never touches the others (emit order is the ground
+truth). Game code polls once per frame — the array forms
+(`event_drain` / `event_drain_kind`) copy for convenience; the
+steady-state forms (`event_each` / `event_each_kind`) run a block per
+event IN PLACE and consume, so the bus never reallocates in the steady
+state (`event_capacity` is the observable proof — flat over 10k
+events; a full queue rejects emits with `ERR_CAPACITY`, it drops,
+never crashes). Emitters per family: scene emits entity
+spawned/destroyed itself (exactly once per transition — a scene load
+announces every entity); everything else is routed by game code from
+the subsystem's pull path (anim markers from `playback_drain_events`,
+physics contacts from `contact_get`, action edges from `when_pressed`,
+asset failures from the load paths) — a subsystem emits directly only
+when it already depends on `scene`. Events are transient: never
+serialized, dropped by `scene::clear()`.
 
 ### 5.4 Distribution
 

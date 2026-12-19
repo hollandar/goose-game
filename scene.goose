@@ -383,7 +383,9 @@ fn slot_assign(i: i64, gen: u32) {
 /// O(1)) or, when none is free, the lowest free slot (the linear scan —
 /// v0 simplicity; generation 1 on first use, the bumped generation on
 /// reuse, so a stale handle can never alias the new occupant).
-/// ENTITY_NONE when the arena is full (logged).
+/// ENTITY_NONE when the arena is full (logged). Emits
+/// EV_ENTITY_SPAWNED with the new handle — exactly once per spawn
+/// (a scene load announces every entity it creates).
 /// Example:
 ///     let e = scene::entity_new();
 fn entity_new() -> u32 {
@@ -402,7 +404,9 @@ fn entity_new() -> u32 {
     }
     let gen = if g_slot_gen[i] == 0 { 1 } else { g_slot_gen[i] };
     slot_assign(i, gen);
-    return entity_pack(i as u32, gen);
+    let h = entity_pack(i as u32, gen);
+    event_emit(EV_ENTITY_SPAWNED, h, 0, 0.0); // M5-T7: exactly once per spawn
+    return h;
 }
 
 /// Delete an entity (R-ENT-7): the handle dies — the slot's generation
@@ -1745,24 +1749,48 @@ fn environment_set(env: Environment) -> i32 {
     return 0;
 }
 
-// === Event bus (M3-T7, DESIGN §5.3, R-LOOP-3) ====================================
+// === Event bus (M3-T7 core, M5-T7 completion — DESIGN §5.3, R-LOOP-3) ===========
 //
 // Typed, flat events, polled once per frame — no callbacks, no
 // observer registries (§5.1). One FIFO queue of flat Event structs;
 // events carry a kind id, so per-kind FIFO is the subsequence
 // property (emit order is the ground truth; draining one kind never
-// touches the others — kinds stay independent). M3-T7 opens the
-// animation family: the game code routes clip markers from the
-// playback queues it owns (playback_drain_events) into the bus with
-// its entity id — anim stays pure (no scene import). M5-T7 completes
-// the typed kind set (entity/physics/action/asset events) and adds
-// pooling (no steady-state allocation).
+// touches the others — kinds stay independent).
+//
+// M5-T7 completes the typed kind set and bounds + pools the queue
+// (EVENT_MAX slots, capacity chosen at construction; the drains
+// consume in place, so the steady state never reallocates —
+// `event_capacity` is the observable proof). A full queue rejects
+// emits with ERR_CAPACITY (the bus is dumb: it drops, never blocks
+// or crashes — a game that overflows drains less often or raises
+// the bound at its own risk).
+//
+// Emitters per family (the layering — a subsystem emits directly
+// only when it already depends on scene):
+//   - entity: scene emits SPAWNED (entity_new) and DESTROYED
+//     (entity_delete) itself — exactly once per transition; a scene
+//     load announces every entity it creates.
+//   - animation: the game code routes clip markers from the playback
+//     queues it owns (playback_drain_events) into the bus with its
+//     entity id — anim stays pure (no scene import).
+//   - physics: the kind exists with a pinned payload (below); the
+//     pull path is contact_count/contact_get (the debug overlay's).
+//     A game that wants push routing reads the manifolds after the
+//     step and emits — per-step reporting, not begin/end (v1:
+//     resting contacts re-report; consumers throttle).
+//   - action: the kind exists; when_pressed/when_held are the pull
+//     path. Push routing: emit from the block (input stays a leaf —
+//     no scene import).
+//   - asset: the kind exists; loads report through handles +
+//     last_error (the pull path). Push routing: emit on the failure
+//     paths a game observes (assets stays below scene).
 //
 // Events are transient: never serialized (save()/load() don't touch
 // them) and scene::clear() drops them with the world.
 
-/// Event kind ids (flat u32). 0 is invalid; the animation family
-/// opens here — M5-T7 completes the typed set (R-LOOP-3).
+/// Event kind ids (flat u32). 0 is invalid — the full typed set
+/// (R-LOOP-3): animation, entity, physics, action and asset
+/// families. The payload slots are kind-specific (see each).
 const EV_ANIM_MARKER: u32 = 1; // a clip marker fired: tag = marker index, value = clip time
 // M5-T1 opens the entity family: entity_delete emits it (the dead
 // handle rides in `entity` as data — the bus is dumb). The game's
@@ -1770,11 +1798,30 @@ const EV_ANIM_MARKER: u32 = 1; // a clip marker fired: tag = marker index, value
 // deleted RigidBody's Jolt body on the next step/sync/tick regardless
 // (R-ENT-7's physics half — scene never calls physics).
 const EV_ENTITY_DESTROYED: u32 = 2;
+// M5-T7: entity_new emits this (exactly once per spawn; a scene load
+// announces every entity). entity = the new handle.
+const EV_ENTITY_SPAWNED: u32 = 3;
+// M5-T7: a contact manifold of the last physics step. Payload (the
+// push convention — the pull path is contact_count/contact_get):
+// entity = Contact.entity1, tag = Contact.entity2 as i32 (handles
+// fit up to generation 511), value = penetration_depth as f32.
+const EV_PHYSICS_CONTACT: u32 = 4;
+// M5-T7: an input action's pressed edge (push routing from
+// when_pressed — input never imports scene). entity = ENTITY_NONE,
+// tag = the action handle (resolve the name with input::action_name),
+// value = the action's value this frame.
+const EV_ACTION_FIRED: u32 = 5;
+// M5-T7: an asset finished loading / failed (push routing from the
+// load paths a game observes). entity = ENTITY_NONE, tag = the asset
+// handle (0 on failure), value = 0.0 (failures carry last_error).
+const EV_ASSET_LOADED: u32 = 6;
+const EV_ASSET_FAILED: u32 = 7;
 
 /// One bus event — flat, copyable, no pointers (§5.3). The payload
-/// slots are kind-specific: EV_ANIM_MARKER carries the clip's marker
-/// index in `tag` (resolve the name with anim::clip_marker_name) and
-/// the marker's authored clip time in `value`.
+/// slots are kind-specific (the conventions are pinned per kind
+/// above): EV_ANIM_MARKER carries the clip's marker index in `tag`
+/// (resolve the name with anim::clip_marker_name) and the marker's
+/// authored clip time in `value`.
 /// Example:
 ///     for ev in scene::event_drain() {
 ///         if ev.kind == scene::EV_ANIM_MARKER { footstep_hook(ev.entity); }
@@ -1786,10 +1833,24 @@ struct Event {
     value:  f32 = 0.0,
 }
 
-var g_events: Event[>..] = [];
+/// The queue's bound (M5-T7): capacity chosen at construction, never
+/// reallocated in the steady state; a full queue rejects emits
+/// (ERR_CAPACITY) — the bus drops, it never blocks or crashes.
+const EVENT_MAX: i64 = 4096;
 
-/// Emit one event (0 = ok, ERR_BAD_ARG on an unknown kind — the v1
-/// kind set is the animation + entity families; M5-T7 extends it).
+var g_events: Event[..] = [..EVENT_MAX];
+
+/// Is `kind` in the typed set? (The single validation point for
+/// emit/drain — unknown kinds are rejected, never queued.)
+fn ev_kind_ok(kind: u32) -> bool {
+    return kind == EV_ANIM_MARKER || kind == EV_ENTITY_DESTROYED
+        || kind == EV_ENTITY_SPAWNED || kind == EV_PHYSICS_CONTACT
+        || kind == EV_ACTION_FIRED || kind == EV_ASSET_LOADED
+        || kind == EV_ASSET_FAILED;
+}
+
+/// Emit one event (0 = ok; ERR_BAD_ARG on a kind outside the typed
+/// set; ERR_CAPACITY when the queue is full — the event is dropped).
 /// `entity` is taken as-is (ENTITY_NONE = unattributed; stale ids are
 /// the caller's problem — the bus is dumb; EV_ENTITY_DESTROYED carries
 /// the dead handle by design). The animation wiring (the game code
@@ -1801,9 +1862,8 @@ var g_events: Event[>..] = [];
 /// Example:
 ///     scene::event_emit(scene::EV_ANIM_MARKER, e, 0, 0.25);
 fn event_emit(kind: u32, entity: u32, tag: i32, value: f32) -> i32 {
-    if kind != EV_ANIM_MARKER && kind != EV_ENTITY_DESTROYED {
-        return ERR_BAD_ARG;
-    }
+    if !ev_kind_ok(kind) { return ERR_BAD_ARG; }
+    if g_events.len >= EVENT_MAX { return ERR_CAPACITY; }
     g_events.push(Event {
         kind: kind, entity: entity, tag: tag, value: value,
     });
@@ -1813,39 +1873,113 @@ fn event_emit(kind: u32, entity: u32, tag: i32, value: f32) -> i32 {
 /// Pending events (all kinds) — diagnostic (the live-count pattern).
 fn event_count() -> i32 { return g_events.len as i32; }
 
+/// The queue's capacity (M5-T7's pooling proof: it is chosen at
+/// construction and the drains consume in place, so this never moves
+/// in the steady state — the observable "allocation counter").
+fn event_capacity() -> i64 { return g_events.cap; }
+
 /// Drain ALL pending events (emit order) and clear the queue — the
-/// once-per-frame poll (§5.3). Empty when nothing is pending.
+/// once-per-frame poll (§5.3). Empty when nothing is pending. This
+/// form COPIES (the convenience path); the steady-state drain is the
+/// zero-allocation block form, `event_each`.
 /// Example:
 ///     var evs = scene::event_drain();
 fn event_drain() -> Event[>..] {
     var out: Event[>..] = copy(g_events);
-    g_events = [];
+    g_events.clear();
     return out;
 }
 
 /// Drain one kind's events (FIFO — the subsequence of the emit order)
 /// and leave the other kinds' events in place (kinds are independent).
-/// Only the animation kind drains today; EV_ENTITY_DESTROYED rides the
-/// generic event_drain until M5-T7 extends the typed set.
+/// Every kind of the typed set drains; an unknown kind takes nothing.
+/// This form COPIES (the convenience path); `event_each_kind` is the
+/// zero-allocation block form.
 /// Example:
 ///     var steps = scene::event_drain_kind(scene::EV_ANIM_MARKER);
 fn event_drain_kind(kind: u32) -> Event[>..] {
     var out: Event[>..] = [];
-    if kind != EV_ANIM_MARKER { return out; }
-    var kept: Event[>..] = [];
-    for i in 0..g_events.len {
-        if g_events[i].kind == kind {
-            out.push(g_events[i]);
+    if !ev_kind_ok(kind) { return out; }
+    // In-place compaction: the drained kind leaves, the rest shift
+    // down (no scratch, the capacity stays).
+    var w: i64 = 0;
+    var r: i64 = 0;
+    while r < g_events.len {
+        if g_events[r].kind == kind {
+            out.push(g_events[r]);
         } else {
-            kept.push(g_events[i]);
+            g_events[w] = g_events[r];
+            w += 1;
         }
+        r += 1;
     }
-    g_events = copy(kept);
+    g_events.resize(w);
     return out;
 }
 
-/// Drop all pending events (with the world — clear() calls this).
-fn event_clear() { g_events = []; }
+/// The steady-state drain (M5-T7's pooling): run the block per pending
+/// event IN PLACE (no copy — zero allocation), then consume them.
+/// Events emitted DURING the block are re-attached and ride the NEXT
+/// drain (re-entrant emit is safe; re-entering a drain from inside a
+/// drain block is not — the outer loop's indices would go stale).
+/// Example:
+///     scene::event_each() { ev =>
+///         if ev.kind == scene::EV_ACTION_FIRED { shoot(ev.tag as u32); }
+///     };
+fn event_each<F>() {
+    let n: i64 = g_events.len; // the block sees exactly this frame's
+    var r: i64 = 0;
+    while r < n {
+        F(g_events[r]);
+        r += 1;
+    }
+    // Re-attach anything emitted during the block (indices n..len).
+    var w: i64 = 0;
+    var k: i64 = n;
+    let tail = g_events.len;
+    while k < tail {
+        g_events[w] = g_events[k];
+        w += 1;
+        k += 1;
+    }
+    g_events.resize(w);
+}
+
+/// The zero-allocation single-kind drain: run the block per event of
+/// `kind` (FIFO), consume those, leave the other kinds in place.
+/// Emit-during-block rides the next drain (as `event_each`). An
+/// unknown kind runs the block zero times.
+/// Example:
+///     scene::event_each_kind(scene::EV_ENTITY_SPAWNED) { ev =>
+///         spawn_fx(ev.entity);
+///     };
+fn event_each_kind<F>(kind: u32) {
+    if !ev_kind_ok(kind) { return; }
+    let n: i64 = g_events.len;
+    var w: i64 = 0;
+    var r: i64 = 0;
+    while r < n {
+        if g_events[r].kind == kind {
+            F(g_events[r]);
+        } else {
+            g_events[w] = g_events[r]; // shift the rest down in place
+            w += 1;
+        }
+        r += 1;
+    }
+    var tail = g_events.len;
+    var k: i64 = n;
+    while k < tail {
+        g_events[w] = g_events[k];
+        w += 1;
+        k += 1;
+    }
+    g_events.resize(w);
+}
+
+/// Drop all pending events (with the world — clear() calls this; the
+/// capacity stays, so the next frame's emits do not reallocate).
+fn event_clear() { g_events.clear(); }
 
 // === Scene file format v4 (DESIGN §10.5) ==========================================
 //

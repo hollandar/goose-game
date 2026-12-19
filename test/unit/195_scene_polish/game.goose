@@ -316,6 +316,10 @@ fn suite_d() {
     var i: i64 = 0;
     while i < 5 { list.push(scene::entity_new()); i += 1; }
     check("D five entities", scene::entity_count() == 5);
+    // Consume the five SPAWNED announcements (M5-T7: entity_new emits
+    // them) — this suite's event assertions are about the DESTROYED
+    // family (202_events covers spawn exactly-once).
+    scene::event_clear();
 
     // One delete up front (it emits its event too — the count check
     // below accounts for it) so the bulk list has a stale handle.

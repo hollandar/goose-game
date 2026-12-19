@@ -114,6 +114,10 @@ fn main() {
     // --- shape 1: a raw playback, routed by the game code -------------------
     var ent2 = scene::entity_new();
     check("entity 2", ent2 != scene::ENTITY_NONE);
+    // Consume the SPAWNED announcement (M5-T7: entity_new emits it) —
+    // the loop below expects the bus to carry EXACTLY the marker
+    // sequence, nothing else.
+    scene::event_drain();
     var pb = anim::playback_new(skel, clip);
     check("playback", pb != 0 && anim::playback_valid(pb));
     check("play", anim::playback_play(pb));
