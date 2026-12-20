@@ -900,7 +900,17 @@ fn main() {
             print("WARN: cube mesh upload failed: ", assets::last_error());
         }
 
-        rp = render::render_pass_create(d, info.format, 126);
+        // D32 depth, not D16 (issue #3): the level is stacked boxes, so
+        // every resting contact is an exactly-coplanar face pair (box
+        // bottoms vs the floor top, the marble's base vs the plank top).
+        // Culling is off engine-wide (M0-T9's winding-agnostic
+        // convention), so those pairs rasterize against each other; on
+        // D16 the ~5-40 mm depth quantum at room scale let interpolation
+        // rounding flip the winner over broad patches — driver-dependent
+        // "see inside the cubes" + flicker on camera move. D32's ~256x
+        // finer quantum sinks the fight below visibility (the fix's
+        // regression view: the NW corner looking back at the seesaw).
+        rp = render::render_pass_create(d, info.format, 127);
         pipe = render::mesh_pipeline_lights(d, rp);
         rb = render::readback_create(d, sc, sw, sh);
         var i: i32 = 0;
