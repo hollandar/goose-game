@@ -399,6 +399,51 @@ int32_t eng_imgui_separator(uint64_t ctx) {
     return ENG_OK;
 }
 
+// --- Viewport image (M6-T3) -------------------------------------------------------
+
+int32_t eng_imgui_image(uint64_t ctx, int64_t tex_id, float w, float h) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    // ImTextureID is ImU64 (imgui.h's default since 1.91.4); the
+    // engine's texture handle rides it verbatim and comes back out
+    // through eng_imgui_draw_cmd_tex_id. ImTextureRef's implicit
+    // ImTextureID constructor carries it (no _TexData: the app owns
+    // the texture — ImGui never uploads/destroys it).
+    ImGui::Image((ImTextureID)(uint64_t)tex_id, ImVec2(w, h));
+    return ENG_OK;
+}
+
+int32_t eng_imgui_bg_image(uint64_t ctx, int64_t tex_id,
+                           float x0, float y0, float x1, float y1) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    // A degenerate rect draws nothing — a clean no-op, not an error
+    // (the caller may not know the display size yet).
+    if (x1 <= x0 || y1 <= y0) return ENG_OK;
+    // The background draw list renders before everything (no window:
+    // no title bar/padding/clip — the rect is exact screen pixels).
+    // NULL outside a frame (the shim's frame contract — the caller
+    // feeds widgets between frame_start and frame_render).
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    if (dl == NULL) {
+        eng__set_last_error("imgui: bg_image outside a frame");
+        return ENG_ERR_BAD_ARG;
+    }
+    dl->AddImage((ImTextureID)(uint64_t)tex_id, ImVec2(x0, y0),
+                 ImVec2(x1, y1));
+    return ENG_OK;
+}
+
+int32_t eng_imgui_content_avail(uint64_t ctx, float* out_w, float* out_h) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    if (out_w == NULL || out_h == NULL) {
+        eng__set_last_error("imgui: content_avail needs out pointers");
+        return ENG_ERR_BAD_ARG;
+    }
+    const ImVec2 a = ImGui::GetContentRegionAvail();
+    *out_w = a.x;
+    *out_h = a.y;
+    return ENG_OK;
+}
+
 // --- Editor shell (M6-T2, R-EDIT-1) ------------------------------------------------------
 
 int64_t eng_imgui_get_id(uint64_t ctx, EngStr id) {
@@ -739,6 +784,22 @@ int32_t eng_imgui_draw_cmd_copy(uint64_t ctx, int32_t i,
                (size_t)ibytes);
     }
     return ENG_OK;
+}
+
+int64_t eng_imgui_draw_cmd_tex_id(uint64_t ctx, int32_t i) {
+    if (!eng_imgui_find(ctx)) return -1;
+    int32_t n = eng_imgui_fill_cmds();
+    if (n < 0) return -1;
+    if (i < 0 || i >= n) {
+        eng__set_last_error("imgui: draw command index out of range");
+        return -1;
+    }
+    const EngImguiCmdRef& r = g_imgui_cmd_scratch[(size_t)i];
+    // GetTexID: the app's ID for Image/AddImage commands; the font
+    // atlas's ImTextureData TexID (0 — ImTextureID_Invalid; this shim
+    // never SetTexID's it) for text/shape commands. The Goose side's
+    // rule: 0 -> bind the font atlas, nonzero -> bind that handle.
+    return (int64_t)r.cmd->GetTexID();
 }
 
 // --- Font atlas ----------------------------------------------------------------------------

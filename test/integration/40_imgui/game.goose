@@ -26,6 +26,16 @@
 // cursor/char/scroll/key/mouse; no state to assert, the point is the
 // feed crossing the shim without error).
 //
+// M6-T3 regression (multi-command frames): two more windows, each
+// holding an Image of a different solid-color texture. The M6-T1
+// draw path memcpy'd every command's payload at offset 0 and wrote
+// one descriptor set per slot — in a multi-command frame every draw
+// executed with the LAST command's vertices sampling the LAST
+// command's texture (the editor frame came out as clear color). The
+// appended-buffer + per-frame texture-set cache fix is pinned here:
+// each window's region must show ITS color (red-dominant /
+// blue-dominant pixels inside the region, none outside it).
+//
 // GPU half runs only where a device exists (the parity pattern of
 // 97_pbr_sphere): machines without one print a visible "SKIP <reason>"
 // line (exit 0); run_tests.py reports a leading SKIP as a skip without
@@ -62,7 +72,7 @@ fn main() {
         return;
     }
     var hs = render::headless_surface(d);
-    var sc = render::swapchain_create(d, hs, 320, 240);
+    var sc = render::swapchain_create(d, hs, 480, 270);
     if sc.handle == 0 || hs == 0 {
         render::surface_destroy(hs);
         render::shutdown(d);
@@ -101,6 +111,31 @@ fn main() {
                                             assets::WRAP_CLAMP_TO_EDGE, 1);
     check("atlas sampler", atlas_samp != 0);
 
+    // The regression's two solid-color textures (4x4, RGBA8, one
+    // color — the linear sampler samples it exactly).
+    var redpx: u8[>..] = [];
+    redpx.resize(4 * 4 * 4, 0);
+    var pi: i64 = 0;
+    while pi < 16 {
+        redpx[pi * 4] = 255;     // R
+        redpx[pi * 4 + 3] = 255; // A
+        pi += 1;
+    }
+    var red = assets::texture_upload_rgba(d.handle, 4, 4, redpx, false);
+    check("red upload", red.handle != 0);
+    check("red waited", assets::texture_wait(red));
+    var bluepx: u8[>..] = [];
+    bluepx.resize(4 * 4 * 4, 0);
+    pi = 0;
+    while pi < 16 {
+        bluepx[pi * 4 + 2] = 255; // B
+        bluepx[pi * 4 + 3] = 255; // A
+        pi += 1;
+    }
+    var blue = assets::texture_upload_rgba(d.handle, 4, 4, bluepx, false);
+    check("blue upload", blue.handle != 0);
+    check("blue waited", assets::texture_wait(blue));
+
     // --- the frame's widgets (the spike's seed surface) ------------------------
     check_rc("frame start", imgui::frame_start(c, W, H, 1.0 / 60.0));
 
@@ -132,6 +167,25 @@ fn main() {
     check_rc("checkbox", imgui::checkbox(c, "show grid", show_grid));
     imgui::button(c, "press me");
     imgui::end(c);
+
+    // The regression's two windows: one Image each (the content-region
+    // fill — the viewport panel's pattern), different textures, disjoint
+    // regions (the spike window's outer extent stays left of x=240).
+    imgui::set_next_window_pos(c, 230, 10);
+    imgui::set_next_window_size(c, 150, 100);
+    check("red window", imgui::begin(c, "red") != 0);
+    var rsz = imgui::ContentSize { w: 0, h: 0 };
+    check_rc("red content avail", imgui::content_avail(c, rsz));
+    check_rc("red image", imgui::image(c, red.handle as i64, rsz.w, rsz.h));
+    imgui::end(c);
+    imgui::set_next_window_pos(c, 230, 140);
+    imgui::set_next_window_size(c, 150, 100);
+    check("blue window", imgui::begin(c, "blue") != 0);
+    var bsz = imgui::ContentSize { w: 0, h: 0 };
+    check_rc("blue content avail", imgui::content_avail(c, bsz));
+    check_rc("blue image", imgui::image(c, blue.handle as i64, bsz.w,
+                                        bsz.h));
+    imgui::end(c);
     check_rc("frame render", imgui::frame_render(c));
 
     let ncmds = imgui::draw_cmd_count(c);
@@ -160,7 +214,7 @@ fn main() {
     var fb = render::Framebuffer { handle: fbh[fidx as i32], error: [] };
     render::begin_pass(sc, rp, fb, 0, 0, info.width as u32,
                        info.height as u32, 0.0, 0.0, 0.0, 1.0);
-    var k:        i32 = 0;
+    var k: i32 = 0;
     var draws_ok = true;
     while k < ncmds {
         var cmd = imgui::DrawCmdInfo { vbytes: 0, ibytes: 0,
@@ -170,12 +224,17 @@ fn main() {
             draws_ok = false;
             break;
         }
+        // The per-command texture rule (M6-T3): 0 = the font atlas;
+        // nonzero = the command's custom texture (the Images' handles).
+        let tid = imgui::draw_cmd_tex_id();
+        var btex = atlas.handle;
+        if tid != 0 { btex = tid as u64; }
         if render::imgui_draw(sc, pipe, imgui::draw_cmd_verts(),
-                              imgui::draw_cmd_indices(), atlas.handle,
+                              imgui::draw_cmd_indices(), btex,
                               atlas_samp, cmd.clip_x, cmd.clip_y,
                               cmd.clip_w, cmd.clip_h,
                               info.width, info.height) != 0 {
-            print("FAIL imgui draw ", k, ": ", imgui::last_error());
+            print("FAIL imgui draw ", k, ": ", render::last_error());
             draws_ok = false;
             break;
         }
@@ -199,10 +258,14 @@ fn main() {
     // "drawn region" carries a 28px margin (decoration slack; the
     // shadow is invisible on a black clear — black over black). The
     // far corner is comfortably outside it.
-    var drew:        i64 = 0; // non-clear pixels (the window's geometry)
-    var outside:     i64 = 0; // non-clear pixels outside the drawn region
+    var drew:         i64 = 0; // non-clear pixels (the window's geometry)
+    var outside:      i64 = 0; // non-clear pixels outside the drawn region
     var corner_dirty: i64 = 0; // non-clear pixels in the far corner
-    var py: i64 = 0;
+    var red_px:       i64 = 0; // red-dominant pixels (the red Image)
+    var red_out:      i64 = 0; // ...outside the red window's region
+    var blue_px:      i64 = 0; // blue-dominant pixels (the blue Image)
+    var blue_out:     i64 = 0; // ...outside the blue window's region
+    var py:           i64 = 0;
     while py < H {
         var px: i64 = 0;
         while px < W {
@@ -214,8 +277,32 @@ fn main() {
                      || gpu[o + 3] != 255;
             if dirty {
                 drew += 1;
-                if px >= 240 || py >= 208 { outside += 1; }
-                if px >= 264 && py >= 216 { corner_dirty += 1; }
+                // The drawn region: the spike window's margin + the
+                // two regression windows' columns (their y ranges
+                // tile the frame, so the union is the x band).
+                let in_spike = px < 240 && py < 208;
+                let in_lr = px >= 218 && px <= 404;
+                if !in_spike && !in_lr { outside += 1; }
+                if px >= 405 && py >= 216 { corner_dirty += 1; }
+            }
+            // The regression's color pins: channel-dominant counts (the
+            // decode is format-agnostic and monotonic per channel — a
+            // solid red texel stays red-dominant under every swapchain
+            // format interpretation, see the header).
+            let rr = gpu[o];
+            let gg = gpu[o + 1];
+            let bb = gpu[o + 2];
+            if rr > 128 && gg < 64 && bb < 64 {
+                red_px += 1;
+                if !(px >= 236 && px <= 374 && py >= 35 && py <= 105) {
+                    red_out += 1;
+                }
+            }
+            if bb > 128 && rr < 64 && gg < 64 {
+                blue_px += 1;
+                if !(px >= 236 && px <= 374 && py >= 165 && py <= 235) {
+                    blue_out += 1;
+                }
             }
             px += 1;
         }
@@ -224,6 +311,10 @@ fn main() {
     check("imgui drew pixels", drew > 0);
     check("nothing drawn outside the window region", outside == 0);
     check("far corner clean", corner_dirty == 0);
+    check("red image drew", red_px > 0);
+    check("red pixels stay in the red region", red_out == 0);
+    check("blue image drew", blue_px > 0);
+    check("blue pixels stay in the blue region", blue_out == 0);
 
     // The validation gate (05_game's delta pattern).
     let verr = render::validation_errors(d) as i64;
@@ -240,6 +331,8 @@ fn main() {
     render::imgui_pipeline_destroy(pipe);
     render::render_pass_destroy(rp);
     assets::texture_destroy(atlas);
+    assets::texture_destroy(red);
+    assets::texture_destroy(blue);
     assets::sampler_destroy(atlas_samp);
     render::swapchain_destroy(sc);
     render::surface_destroy(hs);

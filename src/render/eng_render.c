@@ -312,15 +312,56 @@ static int32_t g_stage_cursor = 0;
 
 // M6-T1 (R-EDIT-14, ADR-09): the ImGui overlay pipeline record — its
 // own table (the mesh/triangle pipeline record's uniform-slice shape
-// does not fit: this pipeline's per-slot state is a texture+sampler
-// descriptor set + a vertex/index buffer pair). Per-frames-in-flight
+// does not fit: this pipeline's per-slot state is texture+sampler
+// descriptor sets + vertex/index buffers). Per-frames-in-flight
 // throughout (issue #1 P1's pattern): eng_vk's begin_frame fence-gates
 // slot reuse, so a frame's CPU-side writes (buffer memcpy + descriptor
 // update) never touch an in-flight frame's state — no staging ring, no
 // per-frame fence wait. The buffers are host-visible coherent (the
-// uniform buffers' memory selection); they grow on demand (a larger
-// draw recreates the slot's pair — the slot's previous frame was
-// fence-waited, so nothing reads the old buffers).
+// uniform buffers' memory selection).
+//
+// M6-T3: one frame records many imgui draw commands (menu bar, panels,
+// the viewport image, ...) — each with its own vertices, indices and
+// texture. Three pieces of per-slot state make that work, all reset on
+// the first draw of each frame that selects the slot (the epoch check
+// in eng_render_imgui_draw compares eng_vk's frame counter):
+//   * Append cursors (used_v/used_i): each command's payload is
+//     appended at the slot buffer's cursor and its draw recorded with
+//     that offset (vkCmdDrawIndexed's firstIndex/vertexOffset). (The
+//     M6-T1 shape — one memcpy at offset 0 per command — left every
+//     draw of a multi-command frame executing with the last command's
+//     vertices.)
+//   * Retired-buffer history (vhist/ihist): a mid-frame grow recreates
+//     the slot's buffer, but the frame's earlier draws still reference
+//     the old pair — grow retires it into the history instead of
+//     destroying it; the history is swept at the slot's next frame
+//     reset (begin_frame fence-waited the slot's previous frame, so
+//     nothing references a swept entry).
+//   * Texture-set cache (tcache): every distinct (texture, sampler)
+//     pair of the frame gets its own descriptor set from the enlarged
+//     pool, so commands with different textures no longer overwrite
+//     each other's binding (vkUpdateDescriptorSets is host-side
+//     immediate — one set per slot meant the frame's last write won
+//     for every draw). Commands sharing a texture share the set (same
+//     content). Per-slot for the buffers' reason: an in-flight frame's
+//     sets must not be rewritten by the next frame's draws.
+#define ENG_IMGUI_MAX_TEX 64 // distinct (texture, sampler) sets per slot
+#define ENG_IMGUI_HIST 16    // retired-buffer depth (grows per frame)
+
+#ifdef ENGINE_HAS_VULKAN
+typedef struct {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    void* map; // kept for the unmap on retire/sweep
+} EngRenderImguiBuf;
+
+typedef struct {
+    uint64_t tex;  // engine texture handle
+    uint64_t samp; // engine sampler handle
+    int32_t set;   // index into the slot's set array
+} EngRenderImguiTexRef;
+#endif
+
 typedef struct EngRenderImguiPipe {
     int32_t used;
 #ifdef ENGINE_HAS_VULKAN
@@ -328,7 +369,7 @@ typedef struct EngRenderImguiPipe {
     VkPipelineLayout layout;
     VkDescriptorSetLayout set_layout;
     VkDescriptorPool pool;
-    VkDescriptorSet sets[ENG_VK_FRAMES_IN_FLIGHT];
+    VkDescriptorSet sets[ENG_VK_FRAMES_IN_FLIGHT][ENG_IMGUI_MAX_TEX];
     VkBuffer vbo[ENG_VK_FRAMES_IN_FLIGHT];
     VkBuffer ibo[ENG_VK_FRAMES_IN_FLIGHT];
     VkDeviceMemory vbo_mem[ENG_VK_FRAMES_IN_FLIGHT];
@@ -337,6 +378,15 @@ typedef struct EngRenderImguiPipe {
     void* ibo_map[ENG_VK_FRAMES_IN_FLIGHT];
     int64_t vbo_cap[ENG_VK_FRAMES_IN_FLIGHT]; // mapped capacity (bytes)
     int64_t ibo_cap[ENG_VK_FRAMES_IN_FLIGHT];
+    int64_t used_v[ENG_VK_FRAMES_IN_FLIGHT]; // vertex append cursor (bytes)
+    int64_t used_i[ENG_VK_FRAMES_IN_FLIGHT]; // index append cursor (bytes)
+    int64_t epoch[ENG_VK_FRAMES_IN_FLIGHT];  // frame counter at last reset
+    EngRenderImguiTexRef tcache[ENG_VK_FRAMES_IN_FLIGHT][ENG_IMGUI_MAX_TEX];
+    int32_t tcache_n[ENG_VK_FRAMES_IN_FLIGHT];
+    EngRenderImguiBuf vhist[ENG_VK_FRAMES_IN_FLIGHT][ENG_IMGUI_HIST];
+    EngRenderImguiBuf ihist[ENG_VK_FRAMES_IN_FLIGHT][ENG_IMGUI_HIST];
+    int32_t vhist_n[ENG_VK_FRAMES_IN_FLIGHT];
+    int32_t ihist_n[ENG_VK_FRAMES_IN_FLIGHT];
     uint64_t device; // eng_vk device handle (memory-type queries on grow)
     VkDevice dev;    // owning device (destroy ordering)
 #endif
@@ -6432,14 +6482,42 @@ typedef struct {
     float translate[2];
 } EngRenderImguiPush;
 
+// Sweep the slot's retired-buffer history (M6-T3): called at the
+// slot's frame reset (eng_render_imgui_draw's epoch check) and at
+// pipeline destroy. begin_frame fence-waited the slot's previous frame,
+// so nothing references a retired entry anymore.
+static void eng_render_imgui_sweep(EngRenderImguiPipe* p, int32_t slot,
+                                   int32_t which) {
+    VkDevice dev = p->dev;
+    EngRenderImguiBuf* hist = which ? p->ihist[slot] : p->vhist[slot];
+    int32_t* n = which ? &p->ihist_n[slot] : &p->vhist_n[slot];
+    for (int32_t k = 0; k < *n; k++) {
+        if (hist[k].buf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(dev, hist[k].buf, NULL);
+        }
+        if (hist[k].mem != VK_NULL_HANDLE) {
+            if (hist[k].map != NULL) vkUnmapMemory(dev, hist[k].mem);
+            vkFreeMemory(dev, hist[k].mem, NULL);
+        }
+    }
+    *n = 0;
+}
+
 // Grow (or first-create) one slot's vertex or index buffer to hold
-// `need` bytes. Policy: max(need, 2x the old capacity, 64 KiB floor) —
-// UI frames are small and steady, so the floor + doubling keep the
-// steady state at one allocation per slot. Recreating over a live
-// buffer is safe: the slot's previous frame was fence-waited at
-// eng_vk's begin_frame, so nothing in flight reads these buffers (the
-// record's comment). On failure the old buffers stay (the draw fails
-// with the error; nothing is leaked or half-swapped).
+// `need` bytes total (the frame's appended-so-far cursor plus the
+// command about to append). Policy: max(need, 2x the old capacity,
+// 64 KiB floor) — UI frames are small and steady, so the floor +
+// doubling keep the steady state at one allocation per slot.
+//
+// M6-T3: a grow can happen mid-frame, and the frame's earlier draws
+// still reference the slot's current buffer — so the old pair is
+// retired into the slot's history instead of destroyed here (the
+// history is swept at the slot's next frame reset; begin_frame
+// fence-gates slot reuse, so nothing references a swept entry by then,
+// the record's comment). The frame's appended data is copied into the
+// new buffer before the swap (the remaining commands append there).
+// On failure the old buffers stay (the draw fails with the error;
+// nothing is leaked or half-swapped).
 static int32_t eng_render_imgui_grow(uint64_t device, EngRenderImguiPipe* p,
                                      int32_t slot, int32_t which,
                                      int64_t need) {
@@ -6448,6 +6526,18 @@ static int32_t eng_render_imgui_grow(uint64_t device, EngRenderImguiPipe* p,
     VkDeviceMemory* mem = which ? &p->ibo_mem[slot] : &p->vbo_mem[slot];
     void** map = which ? &p->ibo_map[slot] : &p->vbo_map[slot];
     int64_t* cap = which ? &p->ibo_cap[slot] : &p->vbo_cap[slot];
+    EngRenderImguiBuf* hist = which ? p->ihist[slot] : p->vhist[slot];
+    int32_t* hist_n = which ? &p->ihist_n[slot] : &p->vhist_n[slot];
+    int64_t used = which ? p->used_i[slot] : p->used_v[slot];
+
+    // History full: ENG_IMGUI_HIST grows within one frame (with the
+    // doubling policy that takes a >2^16x UI-data spike) — fail clean
+    // rather than retire over a live entry.
+    if (*hist_n >= ENG_IMGUI_HIST) {
+        eng__set_last_error("imgui buffer grow: history full (too many "
+                            "grows in one frame)");
+        return ENG_ERR_BAD_ARG;
+    }
 
     int64_t size = need;
     if (size < *cap * 2) size = *cap * 2;
@@ -6479,11 +6569,17 @@ static int32_t eng_render_imgui_grow(uint64_t device, EngRenderImguiPipe* p,
         eng__set_last_error(msg);
         return ENG_ERR_BAD_ARG;
     }
-    // Swap: the old pair goes now (nothing in flight reads it).
-    if (*buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, *buf, NULL);
-    if (*mem != VK_NULL_HANDLE) {
-        if (*map != NULL) vkUnmapMemory(dev, *mem);
-        vkFreeMemory(dev, *mem, NULL);
+    // The frame's appended data moves to the new buffer (this frame's
+    // recorded draws keep referencing the old pair at their offsets;
+    // the remaining commands append here).
+    if (used > 0 && *map != NULL) memcpy(nmap, *map, (size_t)used);
+    // Retire the old pair (this frame's earlier draws still reference
+    // it; the sweep frees it at the slot's next frame reset).
+    if (*buf != VK_NULL_HANDLE) {
+        hist[*hist_n].buf = *buf;
+        hist[*hist_n].mem = *mem;
+        hist[*hist_n].map = *map;
+        (*hist_n)++;
     }
     *buf = nbuf;
     *mem = nmem;
@@ -6603,20 +6699,25 @@ uint64_t eng_render_imgui_pipeline_create(uint64_t device,
         r = vkCreatePipelineLayout(dev, &plci, NULL, &p->layout);
     }
 
-    // Descriptor pool: one set per frames-in-flight slot (issue #1
-    // P1's pattern — the draw updates its slot's set; a slot's state
-    // is reused only after begin_frame waited its fence).
+    // Descriptor pool: ENG_IMGUI_MAX_TEX sets per frames-in-flight
+    // slot (M6-T3: one set per distinct (texture, sampler) pair the
+    // frame's commands bind — the record's comment). Issue #1 P1's
+    // pattern still holds: the sets are written host-side at record
+    // time, and a slot's state is reused only after begin_frame
+    // waited its fence.
     if (r == VK_SUCCESS) {
         VkDescriptorPoolSize dps[2];
         memset(dps, 0, sizeof(dps));
         dps[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        dps[0].descriptorCount = ENG_VK_FRAMES_IN_FLIGHT;
+        dps[0].descriptorCount =
+            ENG_VK_FRAMES_IN_FLIGHT * ENG_IMGUI_MAX_TEX;
         dps[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
-        dps[1].descriptorCount = ENG_VK_FRAMES_IN_FLIGHT;
+        dps[1].descriptorCount =
+            ENG_VK_FRAMES_IN_FLIGHT * ENG_IMGUI_MAX_TEX;
         VkDescriptorPoolCreateInfo dpci;
         memset(&dpci, 0, sizeof(dpci));
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpci.maxSets = ENG_VK_FRAMES_IN_FLIGHT;
+        dpci.maxSets = ENG_VK_FRAMES_IN_FLIGHT * ENG_IMGUI_MAX_TEX;
         dpci.poolSizeCount = 2;
         dpci.pPoolSizes = dps;
     r = vkCreateDescriptorPool(dev, &dpci, NULL, &p->pool);
@@ -6627,17 +6728,20 @@ uint64_t eng_render_imgui_pipeline_create(uint64_t device,
         // would let the driver read the struct's next field as set 1's
         // layout: a garbage reference that crashes at pool/set destroy
         // (the M6-T1 crash hunt).
-        VkDescriptorSetLayout layouts[ENG_VK_FRAMES_IN_FLIGHT];
-        for (int32_t s = 0; s < ENG_VK_FRAMES_IN_FLIGHT; s++) {
-            layouts[s] = p->set_layout;
+        VkDescriptorSetLayout layouts[ENG_IMGUI_MAX_TEX];
+        for (int32_t k = 0; k < ENG_IMGUI_MAX_TEX; k++) {
+            layouts[k] = p->set_layout;
         }
         VkDescriptorSetAllocateInfo dsai;
         memset(&dsai, 0, sizeof(dsai));
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool = p->pool;
-        dsai.descriptorSetCount = ENG_VK_FRAMES_IN_FLIGHT;
+        dsai.descriptorSetCount = ENG_IMGUI_MAX_TEX;
         dsai.pSetLayouts = layouts;
-        r = vkAllocateDescriptorSets(dev, &dsai, p->sets);
+        for (int32_t s = 0; s < ENG_VK_FRAMES_IN_FLIGHT; s++) {
+            r = vkAllocateDescriptorSets(dev, &dsai, p->sets[s]);
+            if (r != VK_SUCCESS) break;
+        }
     }
 
     // Vertex input: binding 0, ImGui's 20-byte draw vertex — pos at
@@ -6775,6 +6879,10 @@ void eng_render_imgui_pipeline_destroy(uint64_t pipeline) {
     // Destroy after wait_idle (the engine's pipeline contract): a slot's
     // buffers may still be bound by an in-flight frame otherwise.
     for (int32_t s = 0; s < ENG_VK_FRAMES_IN_FLIGHT; s++) {
+        // The retired history first (M6-T3): mid-frame grows leave
+        // buffers the frame's recorded draws referenced.
+        eng_render_imgui_sweep(p, s, 0);
+        eng_render_imgui_sweep(p, s, 1);
         if (p->vbo[s] != VK_NULL_HANDLE) vkDestroyBuffer(dev, p->vbo[s], NULL);
         if (p->vbo_mem[s] != VK_NULL_HANDLE) {
             if (p->vbo_map[s] != NULL) vkUnmapMemory(dev, p->vbo_mem[s]);
@@ -6865,58 +6973,114 @@ int32_t eng_render_imgui_draw(uint64_t swapchain, uint64_t pipeline,
         return ENG_ERR_BAD_ARG;
     }
 
+    // Per-frame state reset (M6-T3): the first draw of this frame for
+    // this slot — reset the append cursors, sweep the retired history
+    // (begin_frame fence-waited the slot's previous frame, so nothing
+    // references those entries), and clear the texture-set cache.
+    int64_t epoch = eng_vk_raw_frame_index(swapchain);
+    if (p->epoch[slot] != epoch) {
+        p->epoch[slot] = epoch;
+        p->used_v[slot] = 0;
+        p->used_i[slot] = 0;
+        p->tcache_n[slot] = 0;
+        eng_render_imgui_sweep(p, slot, 0);
+        eng_render_imgui_sweep(p, slot, 1);
+    }
+
     int64_t vbytes = verts.len;
     int64_t ibytes = indices.len;
-    if (vbytes > p->vbo_cap[slot] &&
-        eng_render_imgui_grow(p->device, p, slot, 0, vbytes) != ENG_OK) {
+    if (p->used_v[slot] + vbytes > p->vbo_cap[slot] &&
+        eng_render_imgui_grow(p->device, p, slot, 0,
+                              p->used_v[slot] + vbytes) != ENG_OK) {
         return ENG_ERR_BAD_ARG; // grow set the error
     }
-    if (ibytes > p->ibo_cap[slot] &&
-        eng_render_imgui_grow(p->device, p, slot, 1, ibytes) != ENG_OK) {
+    if (p->used_i[slot] + ibytes > p->ibo_cap[slot] &&
+        eng_render_imgui_grow(p->device, p, slot, 1,
+                              p->used_i[slot] + ibytes) != ENG_OK) {
         return ENG_ERR_BAD_ARG;
     }
-    // CPU-side write into the slot's host-visible buffers (issue #1
-    // P1's pattern: the slot was fence-gated at begin_frame, so no
-    // in-flight frame reads them — no staging ring, no fence wait).
-    if (vbytes > 0) memcpy(p->vbo_map[slot], verts.data, (size_t)vbytes);
-    if (ibytes > 0) memcpy(p->ibo_map[slot], indices.data, (size_t)ibytes);
+    // CPU-side write into the slot's host-visible buffers at this
+    // command's append offset (M6-T3: the frame's commands append, each
+    // draw recorded with its offset). Issue #1 P1's pattern: the slot
+    // was fence-gated at begin_frame, so no in-flight frame reads them
+    // — no staging ring, no fence wait.
+    int64_t voff = p->used_v[slot];
+    int64_t ioff = p->used_i[slot];
+    if (vbytes > 0) {
+        memcpy((char*)p->vbo_map[slot] + voff, verts.data, (size_t)vbytes);
+    }
+    if (ibytes > 0) {
+        memcpy((char*)p->ibo_map[slot] + ioff, indices.data, (size_t)ibytes);
+    }
+    p->used_v[slot] += vbytes;
+    p->used_i[slot] += ibytes;
 
-    // The slot's descriptor set: font atlas view + sampler (written
-    // every draw — cheap; the set is per-slot, never in flight).
-    VkDescriptorImageInfo tinfo;
-    memset(&tinfo, 0, sizeof(tinfo));
-    tinfo.sampler = s->s;
-    tinfo.imageView = t->view;
-    tinfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkDescriptorImageInfo sinfo;
-    memset(&sinfo, 0, sizeof(sinfo));
-    sinfo.sampler = s->s;
-    VkWriteDescriptorSet writes[2];
-    memset(writes, 0, sizeof(writes));
-    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[0].dstSet = p->sets[slot];
-    writes[0].dstBinding = 0;
-    writes[0].dstArrayElement = 0;
-    writes[0].descriptorCount = 1;
-    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    writes[0].pImageInfo = &tinfo;
-    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[1].dstSet = p->sets[slot];
-    writes[1].dstBinding = 1;
-    writes[1].dstArrayElement = 0;
-    writes[1].descriptorCount = 1;
-    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-    writes[1].pImageInfo = &sinfo;
-    vkUpdateDescriptorSets(p->dev, 2, writes, 0, NULL);
+    // The slot's descriptor set for this command's texture (M6-T3):
+    // the frame's cache maps (texture, sampler) -> set, so commands
+    // with different textures no longer overwrite each other's
+    // binding (vkUpdateDescriptorSets is host-side immediate — the
+    // M6-T1 one-set-per-slot shape left every draw sampling the
+    // frame's last-written texture). Commands sharing a texture share
+    // the set (same content; written once).
+    int32_t ti = -1;
+    for (int32_t k = 0; k < p->tcache_n[slot]; k++) {
+        if (p->tcache[slot][k].tex == texture &&
+            p->tcache[slot][k].samp == sampler) {
+            ti = k;
+            break;
+        }
+    }
+    if (ti < 0) {
+        if (p->tcache_n[slot] >= ENG_IMGUI_MAX_TEX) {
+            eng__set_last_error("imgui draw: too many distinct textures "
+                                "in one frame");
+            return ENG_ERR_BAD_ARG;
+        }
+        ti = p->tcache_n[slot];
+        VkDescriptorImageInfo tinfo;
+        memset(&tinfo, 0, sizeof(tinfo));
+        tinfo.sampler = s->s;
+        tinfo.imageView = t->view;
+        tinfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkDescriptorImageInfo sinfo;
+        memset(&sinfo, 0, sizeof(sinfo));
+        sinfo.sampler = s->s;
+        VkWriteDescriptorSet writes[2];
+        memset(writes, 0, sizeof(writes));
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = p->sets[slot][ti];
+        writes[0].dstBinding = 0;
+        writes[0].dstArrayElement = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[0].pImageInfo = &tinfo;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = p->sets[slot][ti];
+        writes[1].dstBinding = 1;
+        writes[1].dstArrayElement = 0;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        writes[1].pImageInfo = &sinfo;
+        vkUpdateDescriptorSets(p->dev, 2, writes, 0, NULL);
+        p->tcache[slot][ti].tex = texture;
+        p->tcache[slot][ti].samp = sampler;
+        p->tcache[slot][ti].set = ti;
+        p->tcache_n[slot]++;
+    }
 
     // Record: bind, push the pixel->NDC transform, scissor to the
-    // list's clip rect, indexed draw (u16 — ImDrawIdx's default).
+    // list's clip rect, indexed draw (u16 — ImDrawIdx's default) at
+    // this command's append offsets (M6-T3).
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout,
-                            0, 1, &p->sets[slot], 0, NULL);
-    VkDeviceSize voff = 0, ioff = 0;
-    vkCmdBindVertexBuffers(cb, 0, 1, &p->vbo[slot], &voff);
-    vkCmdBindIndexBuffer(cb, p->ibo[slot], ioff, VK_INDEX_TYPE_UINT16);
+                            0, 1, &p->sets[slot][ti], 0, NULL);
+    // Both buffers bind at offset 0; the command's append offsets go
+    // through vkCmdDrawIndexed's firstIndex/vertexOffset only (their
+    // semantics are unambiguous — the bind offsets' interaction with
+    // them is not worth the doubt).
+    VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(cb, 0, 1, &p->vbo[slot], &zero);
+    vkCmdBindIndexBuffer(cb, p->ibo[slot], 0, VK_INDEX_TYPE_UINT16);
     EngRenderImguiPush pc;
     pc.scale[0] = 2.0f / (float)vp_w;
     pc.scale[1] = 2.0f / (float)vp_h;
@@ -6941,7 +7105,11 @@ int32_t eng_render_imgui_draw(uint64_t swapchain, uint64_t pipeline,
     scissor.extent.height = (uint32_t)(y1 - y0);
     vkCmdSetScissor(cb, 0, 1, &scissor);
     uint32_t idx_count = (uint32_t)(ibytes / 2);
-    vkCmdDrawIndexed(cb, idx_count, 1, 0, 0, 0);
+    // firstIndex/vertexOffset select this command's appended slice:
+    // the index offset counts u16s, the vertex offset counts 20-byte
+    // draw vertices (M6-T3).
+    vkCmdDrawIndexed(cb, idx_count, 1, (uint32_t)(ioff / 2),
+                     (uint32_t)(voff / ENG_IMGUI_VERT_STRIDE), 1);
     return ENG_OK;
 }
 

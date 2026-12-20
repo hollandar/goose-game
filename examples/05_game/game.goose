@@ -57,6 +57,8 @@ import engine.render;
 import engine.assets;
 import engine.physics;
 import engine.camera;
+import engine.imgui;
+import engine.editor;
 import quat;   // compose — the per-body world matrices
 import vec;    // vec3<f64> / vec4<f64>
 import mat;    // mul — the view-projection for the light cull
@@ -73,10 +75,10 @@ const FRAME_CAP:  u64 = 601;
 const HASH_FRAME: i64 = 600;
 const TIMEOUT:    i64 = 1000000000;
 
-const FIXED_DT: f64 = 1.0 / 60.0; // the headless sim step (04_physics')
-const SLOW_SCALE: f64 = 0.25;     // the slow-mo hook's scale
-const GAME_NAME:  u8[:] = "05_game"; // the bindings.json identity
-const LEVEL_PATH: u8[:] = "examples/05_game/level.scene";
+const FIXED_DT:         f64   = 1.0 / 60.0; // the headless sim step (04_physics')
+const SLOW_SCALE:       f64   = 0.25;       // the slow-mo hook's scale
+const GAME_NAME:        u8[:] = "05_game"; // the bindings.json identity
+const LEVEL_PATH:       u8[:] = "examples/05_game/level.scene";
 const BINDINGS_BUNDLED: u8[:] = "examples/05_game/bindings.json";
 
 // The raw-scan GLFW codes (04_physics' direct-wiring pattern — the
@@ -86,38 +88,38 @@ const GLFW_PRESS: i32 = 1;
 const MOUSE_LEFT: i32 = 0;
 
 // The level's geometry (the floor's top face is y = 0; 16x16 slab):
-const SPAWN: vec3<f64> = vec3<f64> { 0.0, 0.0, 5.0 };  // the feet
-const EYE:   f64 = 1.6;                                // the camera offset
+const SPAWN:      vec3<f64> = vec3<f64> { 0.0, 0.0, 5.0 }; // the feet
+const EYE:        f64       = 1.6;                         // the camera offset
 const FLOOR_POS:  vec3<f64> = vec3<f64> { 0.0, -0.25, 0.0 };
 const FLOOR_HALF: vec3<f64> = vec3<f64> { 8.0, 0.25, 8.0 };
 const WALLN_POS:  vec3<f64> = vec3<f64> { 0.0, 1.0, -7.75 };
 const WALLN_HALF: vec3<f64> = vec3<f64> { 8.0, 1.0, 0.25 };
 const WALLW_POS:  vec3<f64> = vec3<f64> { -7.75, 1.0, 0.0 };
 const WALLW_HALF: vec3<f64> = vec3<f64> { 0.25, 1.0, 8.0 };
-const PED_POS:  vec3<f64> = vec3<f64> { 2.5, 0.5, -3.5 };
-const PED_HALF: vec3<f64> = vec3<f64> { 0.35, 0.5, 0.35 };
+const PED_POS:    vec3<f64> = vec3<f64> { 2.5, 0.5, -3.5 };
+const PED_HALF:   vec3<f64> = vec3<f64> { 0.35, 0.5, 0.35 };
 
 // The pickups (static entities — sensors, not bodies; the collection
 // is a distance check against the character's feet).
-const ORB1_POS: vec3<f64> = vec3<f64> { 1.2, 0.35, 3.8 };
-const ORB2_POS: vec3<f64> = vec3<f64> { -3.5, 0.35, 2.0 };
-const ORB3_POS: vec3<f64> = vec3<f64> { 2.5, 1.18, -3.5 }; // on the pedestal
-const PICK_RADIUS: f64 = 1.0; // the collection radius (feet -> orb)
+const ORB1_POS:    vec3<f64> = vec3<f64> { 1.2, 0.35, 3.8 };
+const ORB2_POS:    vec3<f64> = vec3<f64> { -3.5, 0.35, 2.0 };
+const ORB3_POS:    vec3<f64> = vec3<f64> { 2.5, 1.18, -3.5 }; // on the pedestal
+const PICK_RADIUS: f64       = 1.0; // the collection radius (feet -> orb)
 
 // The seesaw: a plank hinged at its centre over a fulcrum post, a
 // stopper holding its west end level under the marble's weight. The
 // marble rests on the west end; kicked east it rolls across the hinge
 // and the plank rocks after it (the puzzle prop).
-const POST_POS:    vec3<f64> = vec3<f64> { -3.0, 0.35, -3.0 };
-const POST_HALF:   vec3<f64> = vec3<f64> { 0.15, 0.35, 0.15 };
-const STOPPER_POS: vec3<f64> = vec3<f64> { -4.3, 0.36, -3.0 };
+const POST_POS:     vec3<f64> = vec3<f64> { -3.0, 0.35, -3.0 };
+const POST_HALF:    vec3<f64> = vec3<f64> { 0.15, 0.35, 0.15 };
+const STOPPER_POS:  vec3<f64> = vec3<f64> { -4.3, 0.36, -3.0 };
 const STOPPER_HALF: vec3<f64> = vec3<f64> { 0.10, 0.36, 0.15 };
-const PLANK_POS:  vec3<f64> = vec3<f64> { -3.0, 0.80, -3.0 };
-const PLANK_HALF: vec3<f64> = vec3<f64> { 1.5, 0.07, 0.2 };
-const HINGE_PT:   vec3<f64> = vec3<f64> { -3.0, 0.80, -3.0 }; // the plank's centre
-const HINGE_AXIS: vec3<f64> = vec3<f64> { 0.0, 0.0, 1.0 };    // rocks in the X-Y plane
-const MARBLE_POS: vec3<f64> = vec3<f64> { -4.3, 1.05, -3.0 }; // plank top + radius
-const MARBLE_R:   f64 = 0.18;
+const PLANK_POS:    vec3<f64> = vec3<f64> { -3.0, 0.80, -3.0 };
+const PLANK_HALF:   vec3<f64> = vec3<f64> { 1.5, 0.07, 0.2 };
+const HINGE_PT:     vec3<f64> = vec3<f64> { -3.0, 0.80, -3.0 }; // the plank's centre
+const HINGE_AXIS:   vec3<f64> = vec3<f64> { 0.0, 0.0, 1.0 };    // rocks in the X-Y plane
+const MARBLE_POS:   vec3<f64> = vec3<f64> { -4.3, 1.05, -3.0 }; // plank top + radius
+const MARBLE_R:     f64       = 0.18;
 
 // The kick policy (04_physics' shove, generalised to the marble):
 // CharacterVirtual collides with dynamic bodies as an obstacle but
@@ -127,12 +129,12 @@ const KICK_VN:    f64 = 0.4;  // the approach-speed gate (m/s)
 const KICK_IMP:   f64 = 3.0;  // the impulse cap (N*s; marble mass 1.5)
 
 // The lights: a warm directional sun + the camera-riding flashlight.
-const SUN_DIR: vec3<f64> = vec3<f64> { 0.35, 0.8, 0.45 };
-const SUN_INT: f64 = 1.8;
-const FLASH_COLOR: vec3<f64> = vec3<f64> { 1.0, 0.88, 0.7 };
-const FLASH_INT:   f64 = 3.5;
-const FLASH_RANGE: f64 = 9.0;
-const LIGHT_BUDGET: i64 = 8; // light_list_build's permutation size
+const SUN_DIR:      vec3<f64> = vec3<f64> { 0.35, 0.8, 0.45 };
+const SUN_INT:      f64       = 1.8;
+const FLASH_COLOR:  vec3<f64> = vec3<f64> { 1.0, 0.88, 0.7 };
+const FLASH_INT:    f64       = 3.5;
+const FLASH_RANGE:  f64       = 9.0;
+const LIGHT_BUDGET: i64       = 8; // light_list_build's permutation size
 
 // --- the hash + hex helpers (04_physics') ----------------------------------------
 
@@ -166,7 +168,7 @@ fn hex_digit(n: u64) -> u8 {
 ///     print("SAMPLE_HASH ", hex16(state_hash(world, plank, marble, ch, score, flash)));
 fn hex16(v: u64) -> u8[>..] {
     var out: u8[>..] = [];
-    var i: i64 = 15;
+    var i:   i64     = 15;
     while i >= 0 {
         let sh = (i * 4) as u64;
         out.push(hex_digit((v >> sh) & 15));
@@ -268,7 +270,7 @@ fn cube_verts() -> f32[>..] {
 /// is the component storage; the entities are plain scene entities
 /// (Transform only — sensors, not bodies).
 struct Pickup {
-    value:     i32 = 10,
+    value:     i32  = 10,
     collected: bool = false,
 }
 
@@ -336,11 +338,11 @@ fn add_box(pos: vec3<f64>, half: vec3<f64>, motion: i32,
 fn build_level() -> Level {
     scene::clear();
     var l = Level { .. };
-    l.floor   = add_box(FLOOR_POS, FLOOR_HALF, scene::MOTION_STATIC, -1.0, -1.0);
-    l.wall_n  = add_box(WALLN_POS, WALLN_HALF, scene::MOTION_STATIC, -1.0, -1.0);
-    l.wall_w  = add_box(WALLW_POS, WALLW_HALF, scene::MOTION_STATIC, -1.0, -1.0);
-    l.ped     = add_box(PED_POS, PED_HALF, scene::MOTION_STATIC, -1.0, -1.0);
-    l.post    = add_box(POST_POS, POST_HALF, scene::MOTION_STATIC, -1.0, -1.0);
+    l.floor = add_box(FLOOR_POS, FLOOR_HALF, scene::MOTION_STATIC, -1.0, -1.0);
+    l.wall_n = add_box(WALLN_POS, WALLN_HALF, scene::MOTION_STATIC, -1.0, -1.0);
+    l.wall_w = add_box(WALLW_POS, WALLW_HALF, scene::MOTION_STATIC, -1.0, -1.0);
+    l.ped = add_box(PED_POS, PED_HALF, scene::MOTION_STATIC, -1.0, -1.0);
+    l.post = add_box(POST_POS, POST_HALF, scene::MOTION_STATIC, -1.0, -1.0);
     l.stopper = add_box(STOPPER_POS, STOPPER_HALF, scene::MOTION_STATIC, -1.0, -1.0);
     // The seesaw's dynamic half: the plank (hinged below) and the
     // marble (a sphere — dims.x is the radius for SHAPE_SPHERE).
@@ -451,10 +453,10 @@ fn attach_physics(world: u64, l: const Level&) -> PhysHandles {
 /// One frame of scripted input + view override — the director's output
 /// (04_physics' ScriptOut shape).
 struct ScriptOut {
-    forward: f64 = 0.0,
-    right:   f64 = 0.0,
+    forward: f64  = 0.0,
+    right:   f64  = 0.0,
     jump:    bool = false,
-    yaw:     f64 = 0.0,
+    yaw:     f64  = 0.0,
 }
 
 /// The director's state: the phase machine (settle -> orb1 -> orb2 ->
@@ -462,11 +464,11 @@ struct ScriptOut {
 /// R-reset re-runs the phases even at frame > 60), the jump edge and
 /// the kicked flag.
 struct Director {
-    phase:    i32 = 0,
-    settle:   i64 = 0,
+    phase:    i32  = 0,
+    settle:   i64  = 0,
     jumped:   bool = false,
     kicked:   bool = false,
-    ped_wait: i64 = 0,
+    ped_wait: i64  = 0,
 }
 
 /// Steer toward a world xz target: the yaw that faces it + full
@@ -688,8 +690,8 @@ fn setup_input() -> i64 {
                 != 0
             || input::bind_default(slow, input::SRC_KEY,
                                    input::KEY_LEFT_SHIFT, 0) != 0 {
-        print("FATAL: pause/slowmo setup failed"); exit(1);
-    }
+                print("FATAL: pause/slowmo setup failed"); exit(1);
+            }
 
     // The bindings file: the user's rebinds when present, else the
     // bundled one (the demo's "uses the bindings file" path).
@@ -733,7 +735,7 @@ fn save_golden(sc: render::Swapchain&, rb: render::Readback&,
 /// One solid draw: the entity's synced Transform -> the unit cube
 /// scaled to the body's full extents through the world push constant.
 fn draw_body(sc: render::Swapchain&, p: render::Pipeline&, mesh: u64,
-             e: u32, half: vec3<f64>, mat: const f32[:],
+             e:       u32, half: vec3<f64>, mat: const f32[:],
              frame48: const f32[:], tex: const u64[:], samp: const u64[:],
              lights: const f32[:]) {
     let t, ok = scene::transform_get(e);
@@ -869,18 +871,27 @@ fn main() {
     var pipe = render::Pipeline { handle: 0, uniform_size: 0, error: [] };
     var cube_mesh = default<assets::GpuMesh>();
     var rb = render::Readback { handle: 0, error: [] };
-    var fbh: u64[>..] = [];
-    var frame48: f32[48] = [0.0; 48];
-    var tex5:  u64[>..] = [0, 0, 0, 0, 0];
-    var samp5: u64[>..] = [0, 0, 0, 0, 0];
+    var fbh:     u64[>..] = [];
+    var frame48: f32[48]  = [0.0; 48];
+    var tex5:    u64[>..] = [0, 0, 0, 0, 0];
+    var samp5:   u64[>..] = [0, 0, 0, 0, 0];
     let mat_floor = mat_color(0.42, 0.44, 0.48);
-    let mat_wall  = mat_color(0.55, 0.52, 0.50);
-    let mat_ped   = mat_color(0.62, 0.30, 0.24);
-    let mat_post  = mat_color(0.50, 0.20, 0.18);
-    let mat_stop  = mat_color(0.30, 0.30, 0.32);
+    let mat_wall = mat_color(0.55, 0.52, 0.50);
+    let mat_ped = mat_color(0.62, 0.30, 0.24);
+    let mat_post = mat_color(0.50, 0.20, 0.18);
+    let mat_stop = mat_color(0.30, 0.30, 0.32);
     let mat_plank = mat_color(0.30, 0.68, 0.33);
-    let mat_ball  = mat_color(0.25, 0.75, 0.85);
-    let mat_orb   = mat_color(1.00, 0.85, 0.25);
+    let mat_ball = mat_color(0.25, 0.75, 0.85);
+    let mat_orb = mat_color(1.00, 0.85, 0.25);
+    // The editor grid (M6-T3): green (albedo AND emissive — reads under
+    // the sun and in shadow alike) + the world lift 1 cm above the
+    // floor's top face (the grid's own plane is y = 0; a coplanar grid
+    // would z-fight the floor's surface).
+    let mat_grid = mat_color(0.25, 0.80, 0.40);
+    var wgrid: f32[16] = [1.0, 0.0, 0.0, 0.0,
+                          0.0, 1.0, 0.0, 0.0,
+                          0.0, 0.0, 1.0, 0.0,
+                          0.0, 0.01, 0.0, 1.0];
 
     if sc.handle != 0 && d.handle != 0 {
         let info = render::info(sc);
@@ -937,6 +948,100 @@ fn main() {
     // The cap: headless runs (the CI goldens) and degraded runs must
     // terminate; a rendered windowed run stays uncapped.
     var capped = engine::headless() || !rendered;
+
+    // --- editor mode (opt-in: --editor / config "editor") -------------------------
+    // M6-T2's entry + M6-T3's viewport: the editor shell (menu bar +
+    // docked panels) over the 3D viewport — the scene renders through
+    // the viewport's offscreen chain (scene -> RGBA16F HDR -> tonemap
+    // -> RGBA8 LDR) and the shell's Viewport panel displays the LDR as
+    // an image (Shell.viewport_tex). The non-editor path is untouched
+    // (the CI goldens run it); editor mode needs a device and degrades
+    // to the non-editor run without one.
+    var editor_mode = cfg.editor && rendered;
+    if cfg.editor && !rendered {
+        print("WARN: --editor needs a device — running non-editor");
+    }
+    var ec = imgui::Context { ctx: 0, error: [] };
+    var atlas = default<assets::Texture>();
+    var atlas_samp: u64 = 0;
+    var vpcam = editor::viewport_new();
+    var grid_mesh = default<assets::GpuMesh>();
+    var shell = editor::shell_new();
+    var vg = default<editor::ViewportGpu>();
+    var rp_ui = render::RenderPass { handle: 0, error: [] };
+    var pipe_ui = render::Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var fbh_ui: u64[>..] = [];
+    if editor_mode {
+        let einfo = render::info(sc);
+        // The imgui context (docking is enabled by shell_init).
+        ec = imgui::context_create();
+        if ec.ctx == 0 {
+            print("FATAL: imgui context failed: ", imgui::last_error());
+            engine::shutdown();
+            exit(1);
+        }
+        // The font atlas: bake -> upload (srgb = false — glyph coverage
+        // data, not albedo; 40_imgui's pattern) -> the linear/clamp
+        // sampler the atlas commands bind.
+        var aw: i32 = 0;
+        var ah: i32 = 0;
+        if imgui::font_atlas_fetch(ec, aw, ah) != imgui::ERR_OK
+                || aw <= 0 || ah <= 0 {
+            print("FATAL: font atlas bake failed: ", imgui::last_error());
+            engine::shutdown();
+            exit(1);
+        }
+        atlas = assets::texture_upload_rgba(d.handle, aw, ah,
+                                            imgui::font_atlas_pixels(), false);
+        if atlas.handle == 0 || !assets::texture_wait(atlas) {
+            print("FATAL: font atlas upload failed: ", assets::last_error());
+            engine::shutdown();
+            exit(1);
+        }
+        atlas_samp = assets::sampler_create(d.handle, assets::FILTER_LINEAR,
+                        assets::FILTER_LINEAR, assets::WRAP_CLAMP_TO_EDGE,
+                        assets::WRAP_CLAMP_TO_EDGE, 1);
+        // The shell: docking + the layout file (R-EDIT-13); the Viewport
+        // panel docks into the central node once viewport_tex is set.
+        if editor::shell_init(shell, ec, editor::layout_path("05_game"))
+                != imgui::ERR_OK {
+            print("FATAL: shell init failed");
+            engine::shutdown();
+            exit(1);
+        }
+        // The viewport's offscreen chain at the swapchain's size + the
+        // grid at the viewport's config (size/spacing).
+        vg = editor::viewport_gpu_new(d, einfo.width, einfo.height);
+        if !vg.ok {
+            print("FATAL: viewport GPU setup failed");
+            engine::shutdown();
+            exit(1);
+        }
+        shell.viewport_tex = vg.ldr as i64;
+        grid_mesh = editor::grid_mesh_new(d.handle, vpcam.grid_size,
+                                          vpcam.grid_spacing);
+        // The present pass: color-only (the overlay composites over
+        // everything — 40_imgui's pattern) + the imgui pipeline + the
+        // overlay's framebuffers (the scene no longer draws to the
+        // swapchain in editor mode — the mesh pass above stays created
+        // but unused; the teardown drops both).
+        rp_ui = render::render_pass_create(d, einfo.format, 0);
+        pipe_ui = render::imgui_pipeline(d, rp_ui);
+        var iup: i32 = 0;
+        while iup < einfo.image_count {
+            var fbu = render::framebuffer_create(d, rp_ui, sc, iup);
+            if fbu.handle != 0 { fbh_ui.push(fbu.handle); }
+            iup = iup + 1;
+        }
+        if atlas_samp == 0 || rp_ui.handle == 0 || pipe_ui.handle == 0
+                || grid_mesh.error || fbh_ui.len != einfo.image_count {
+            print("FATAL: editor present setup failed");
+            engine::shutdown();
+            exit(1);
+        }
+        print("editor: shell + viewport (", einfo.width, "x", einfo.height,
+              " offscreen) — click to capture, Esc to release");
+    }
 
     // --- run: hash -> input -> director -> camera -> kick -> tick ->
     //          collect -> drain -> lights -> draw -------------------------------
@@ -1025,7 +1130,7 @@ fn main() {
             reset_flag = false;
             physics::world_reset(world);
             scene::clear();
-            var rb2:   u8[>..] = [];
+            var rb2: u8[>..] = [];
             var ok2 = false;
             if read_file(LEVEL_PATH, rb2) {
                 ok2 = scene::load(rb2) == 0;
@@ -1173,8 +1278,10 @@ fn main() {
 
         // 12. The draw: the flat-color boxes under the sun + the
         //     flashlight (light_list_build culls + packs the Light
-        //     entities every frame — the flashlight moved).
-        if rendered {
+        //     entities every frame — the flashlight moved). Editor mode
+        //     skips this — the scene goes through the viewport's
+        //     offscreen chain (12b) instead.
+        if rendered && !editor_mode {
             let idx = engine::frame_image_index();
             if idx >= 0 && idx < fbh.len {
                 var fb = render::Framebuffer {
@@ -1227,6 +1334,144 @@ fn main() {
                 render::readback_record(rb, sc, idx as i32);
             }
         }
+        // 12b. The editor draw (M6-T3): the editor camera's navigation
+        //      (R-EDIT-2 — focus follows the window's mouse capture, the
+        //      game's click/Esc toggle; WASD + the mouse deltas fly the
+        //      free-fly camera while captured), then the scene through
+        //      the viewport's offscreen chain and the shell overlay over
+        //      the swapchain (the Viewport panel's image command carries
+        //      the LDR handle as its texture ID — the per-command binding
+        //      below; 0 = the font atlas).
+        if editor_mode && rendered {
+            vpcam.focused = st.captured;
+            editor::viewport_update(vpcam, cam, inp, cam_dt);
+            let eidx = engine::frame_image_index();
+            if eidx >= 0 && eidx < fbh_ui.len {
+                // The view source (R-CAM-4): the editor camera, or the
+                // scene camera when the toggle is on (viewport_update's
+                // rule; the frame block carries the same split
+                // view/projection the scene pass rasterizes with).
+                let src = if vpcam.use_scene_cam { cam } else { vpcam.cam };
+                let view = camera::view(src);
+                let proj = camera::projection(src, (sw as f64) / (sh as f64));
+                let vpf = mat4_f32(view);
+                let ppf = mat4_f32(proj);
+                var k: i64 = 0;
+                while k < 16 {
+                    frame48[k] = vpf[k];
+                    frame48[k + 16] = ppf[k];
+                    k += 1;
+                }
+                frame48[40] = src.pos.x as f32;
+                frame48[41] = src.pos.y as f32;
+                frame48[42] = src.pos.z as f32;
+                let vpm = mul(proj, view);
+                let vlights = scene::light_list_build(vpm, LIGHT_BUDGET);
+                // 1. The scene -> the viewport's HDR target (the same
+                //    bodies + materials as the non-editor draw — the
+                //    viewport's own scene pipeline against the
+                //    offscreen pass; the barrier lands the write -> read
+                //    dependency for the tonemap).
+                var rp_s = editor::viewport_rp_scene(vg);
+                var fb_s = editor::viewport_fb_scene(vg);
+                var p_s = editor::viewport_pipe_scene(vg);
+                render::begin_pass(sc, rp_s, fb_s, 0, 0, sw as u32,
+                               sh as u32, 0.02, 0.02, 0.03, 1.0);
+                render::pipeline_new_frame(p_s);
+                draw_body(sc, p_s, cube_mesh.handle, lvl.floor, FLOOR_HALF,
+                          mat_floor, frame48, tex5, samp5, vlights);
+                draw_body(sc, p_s, cube_mesh.handle, lvl.wall_n, WALLN_HALF,
+                          mat_wall, frame48, tex5, samp5, vlights);
+                draw_body(sc, p_s, cube_mesh.handle, lvl.wall_w, WALLW_HALF,
+                          mat_wall, frame48, tex5, samp5, vlights);
+                draw_body(sc, p_s, cube_mesh.handle, lvl.ped, PED_HALF,
+                          mat_ped, frame48, tex5, samp5, vlights);
+                draw_body(sc, p_s, cube_mesh.handle, lvl.post, POST_HALF,
+                          mat_post, frame48, tex5, samp5, vlights);
+                draw_body(sc, p_s, cube_mesh.handle, lvl.stopper,
+                          STOPPER_HALF, mat_stop, frame48, tex5, samp5,
+                          vlights);
+                draw_body(sc, p_s, cube_mesh.handle, lvl.plank, PLANK_HALF,
+                          mat_plank, frame48, tex5, samp5, vlights);
+                draw_body(sc, p_s, cube_mesh.handle, lvl.marble,
+                          vec3<f64> { MARBLE_R, MARBLE_R, MARBLE_R },
+                          mat_ball, frame48, tex5, samp5, vlights);
+                let orb_half = vec3<f64> { 0.13, 0.13, 0.13 };
+                draw_body(sc, p_s, cube_mesh.handle, lvl.orb1, orb_half,
+                          mat_orb, frame48, tex5, samp5, vlights);
+                draw_body(sc, p_s, cube_mesh.handle, lvl.orb2, orb_half,
+                          mat_orb, frame48, tex5, samp5, vlights);
+                draw_body(sc, p_s, cube_mesh.handle, lvl.orb3, orb_half,
+                          mat_orb, frame48, tex5, samp5, vlights);
+                // The grid (the viewport's config): line segments on the
+                // XZ plane, lifted 1 cm above the floor's top face.
+                if vpcam.show_grid && grid_mesh.handle != 0 {
+                    render::draw_mesh_ex(sc, p_s, grid_mesh.handle,
+                                  render::DRAW_LINES, mat_grid, frame48,
+                                  tex5, samp5, wgrid, vlights);
+                }
+                render::end_pass(sc);
+                render::barrier_color_read(sc, vg.hdr);
+                // 2. The tonemap -> the LDR target (exposure 1, ACES —
+                //    the chain 60_viewport pins).
+                var rp_l = editor::viewport_rp_ldr(vg);
+                var fb_l = editor::viewport_fb_ldr(vg);
+                var p_t = editor::viewport_pipe_tonemap(vg);
+                var tframe: f32[4]   = [1.0, 0.0, 0.0, 0.0];
+                var tex1:   u64[>..] = [vg.hdr];
+                var samp1:  u64[>..] = [vg.post_samp];
+                render::begin_pass(sc, rp_l, fb_l, 0, 0, sw as u32,
+                               sh as u32, 0.0, 0.0, 0.0, 1.0);
+                render::pipeline_new_frame(p_t);
+                render::draw_post(sc, p_t, tframe, tex1, samp1);
+                render::end_pass(sc);
+                render::barrier_color_read(sc, vg.ldr);
+                // 3. The shell overlay -> the swapchain.
+                var fbp = render::Framebuffer {
+                    handle: fbh_ui[eidx as i32], error: [],
+                };
+                render::begin_pass(sc, rp_ui, fbp, 0, 0, sw as u32,
+                               sh as u32, 0.05, 0.05, 0.06, 1.0);
+                if editor::shell_frame(shell, ec, sw, sh,
+                       dt as f32, w.events) == imgui::ERR_OK {
+                    render::pipeline_new_frame(pipe_ui);
+                    let ncmds = imgui::draw_cmd_count(ec);
+                    var kc: i64 = 0;
+                    while kc < ncmds {
+                        var cmd = imgui::DrawCmdInfo { vbytes: 0,
+                                       ibytes: 0, clip_x: 0, clip_y: 0,
+                                       clip_w: 0, clip_h: 0 };
+                        if imgui::draw_cmd_fetch(ec, kc as i32, cmd)
+                                != imgui::ERR_OK { break; }
+                        // The per-command texture rule (M6-T3): 0 = the
+                        // font atlas; nonzero = the command's custom
+                        // texture (the viewport's LDR image — sampled
+                        // with the post sampler: pixel-center sampling
+                        // of a post target is exact).
+                        let tid = imgui::draw_cmd_tex_id();
+                        var btex = atlas.handle;
+                        var bsamp = atlas_samp;
+                        if tid != 0 {
+                            btex = tid as u64;
+                            bsamp = vg.post_samp;
+                        }
+                        if render::imgui_draw(sc, pipe_ui,
+                              imgui::draw_cmd_verts(),
+                              imgui::draw_cmd_indices(), btex, bsamp,
+                              cmd.clip_x, cmd.clip_y, cmd.clip_w,
+                              cmd.clip_h, sw, sh) != 0 {
+                            print("FATAL: imgui_draw cmd ", kc, ": ",
+                                  render::last_error());
+                            engine::shutdown();
+                            exit(1);
+                        }
+                        kc += 1;
+                    }
+                }
+                render::end_pass(sc);
+                render::readback_record(rb, sc, eidx as i32);
+            }
+        }
         f = f + 1;
     } };
 
@@ -1271,6 +1516,27 @@ fn main() {
                   " — destroying with work possibly in flight");
         }
     }
+
+    // The editor teardown (after the wait_idle above — the viewport's
+    // targets may still be in flight): the offscreen chain, the overlay
+    // pass + framebuffers, the atlas + its sampler, the imgui context;
+    // then the grid mesh (handle 0 — the no-device failure path — is
+    // skipped).
+    if editor_mode {
+        editor::viewport_gpu_destroy(vg);
+        var ivt: i64 = 0;
+        while ivt < fbh_ui.len {
+            var fbv = render::Framebuffer { handle: fbh_ui[ivt], error: [] };
+            render::framebuffer_destroy(fbv);
+            ivt += 1;
+        }
+        render::pipeline_destroy(pipe_ui);
+        render::render_pass_destroy(rp_ui);
+        if atlas_samp != 0 { assets::sampler_destroy(atlas_samp); }
+        if atlas.handle != 0 { assets::texture_destroy(atlas); }
+        imgui::context_destroy(ec);
+    }
+    if grid_mesh.handle != 0 { assets::mesh_destroy(grid_mesh); }
 
     physics::world_destroy(world);
     render::readback_destroy(rb);

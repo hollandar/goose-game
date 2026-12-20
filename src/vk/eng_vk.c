@@ -1771,4 +1771,13 @@ int32_t eng_vk_raw_frame_slot(uint64_t swapchain) {
     return vsc ? vsc->current_slot : -1;
 }
 
+// The swapchain's frame counter (see eng_vk_raw.h): begin_frame
+// increments it after selecting the slot, so it is constant across one
+// frame's recording window and unique per frame.
+int64_t eng_vk_raw_frame_index(uint64_t swapchain) {
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc || vsc->sc == VK_NULL_HANDLE) return -1;
+    return vsc->frame_index;
+}
+
 #endif // ENGINE_HAS_VULKAN

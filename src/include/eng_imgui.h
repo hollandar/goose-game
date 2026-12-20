@@ -140,6 +140,41 @@ int32_t eng_imgui_checkbox(uint64_t ctx, EngStr label, int32_t* v);
 // A horizontal separator.
 int32_t eng_imgui_separator(uint64_t ctx);
 
+// --- Viewport image (M6-T3, R-EDIT-2) --------------------------------------------------
+//
+// The 3D viewport's display surface: the scene renders offscreen (an
+// HDR target the post chain tonemaps to LDR), and the LDR target shows
+// up as an ImGui image. The image carries the engine's texture handle
+// as its ImTextureID; the draw-data export surfaces the ID per command
+// (eng_imgui_draw_cmd_tex_id) and the Goose side binds that handle
+// when it records the command (render.goose's imgui_draw takes the
+// texture per call — the engine's imgui pass has no other texture
+// path).
+
+// Image widget: ImGui::Image — a `w` x `h` pixel quad of `tex_id`
+// (uv 0..1) at the current cursor position. tex_id: the app's texture
+// identifier (the engine's texture handle for the viewport image;
+// 0 = ImTextureID_Invalid — the command still emits, and the engine
+// binds the font atlas, so the quad reads white). Between begin/end.
+// ENG_ERR_BAD_ARG on a bad ctx (ImGui::Image itself is void).
+int32_t eng_imgui_image(uint64_t ctx, int64_t tex_id, float w, float h);
+
+// Background-drawlist image: ImGui::GetBackgroundDrawList()->AddImage
+// — an exact screen-pixel rect (x0,y0)-(x1,y1) with no window around
+// it (no title bar/padding/clip): the viewport's test path and the
+// future gizmo/debug-overlay layer. Same tex_id contract as
+// eng_imgui_image. A degenerate rect (x1 <= x0 or y1 <= y0) is a clean
+// no-op (ENG_OK — nothing to draw). ENG_ERR_BAD_ARG on a bad ctx.
+int32_t eng_imgui_bg_image(uint64_t ctx, int64_t tex_id,
+                           float x0, float y0, float x1, float y1);
+
+// The current window's remaining content-region size
+// (ImGui::GetContentRegionAvail, pixels): the viewport window sizes
+// its image to this (the image fills its dock node). Call between
+// begin/end. Outputs filled; ENG_ERR_BAD_ARG on a bad ctx / null
+// outputs.
+int32_t eng_imgui_content_avail(uint64_t ctx, float* out_w, float* out_h);
+
 // --- Editor shell (M6-T2, R-EDIT-1) ---------------------------------------------------
 //
 // The docking shell's widget surface: the main menu bar, the viewport
@@ -251,9 +286,9 @@ int32_t eng_imgui_window_info(uint64_t ctx, EngStr name, float* out_x,
 // ImDrawIdx's default), and its clip rect. The Goose side copies each
 // command into growable buffers and draws it with
 // eng_render_imgui_draw (render.goose's imgui_draw). Every command
-// samples the one font atlas (below); custom textures (the M6-T3
-// viewport image) extend this export with per-command texture IDs
-// later.
+// samples the font atlas (below) unless it carries a custom texture
+// ID (eng_imgui_draw_cmd_tex_id — the M6-T3 viewport image lands
+// here; 0 = the atlas).
 //
 // Commands with a user callback (ImDrawList::AddCallback — ImGui's
 // custom-render-target path) are EXCLUDED from the count: the spike
@@ -287,6 +322,19 @@ int32_t eng_imgui_draw_cmd_info(uint64_t ctx, int32_t i,
 // only grow).
 int32_t eng_imgui_draw_cmd_copy(uint64_t ctx, int32_t i,
                                 EngU8Slice verts, EngU8Slice indices);
+
+// Command i's texture ID (ImDrawCmd::GetTexID — the 1.92+ accessor;
+// the old TextureId field is gone). 0 (ImTextureID_Invalid) = the
+// command samples the font atlas — text glyphs, and shapes, which
+// sample the atlas's reserved white pixel (ImGui's untextured-
+// primitive convention); the Goose side binds the atlas for those.
+// Nonzero = the app's custom texture, handed to ImGui::Image /
+// ImDrawList::AddImage (the M6-T3 viewport image carries the engine's
+// texture handle as its ID); the Goose side binds that handle instead
+// (render.goose's imgui_draw takes the texture per call). -1 on a bad
+// ctx / a context that hasn't rendered yet / out-of-range i (an error
+// marker, not a texture ID — valid IDs are the app's).
+int64_t eng_imgui_draw_cmd_tex_id(uint64_t ctx, int32_t i);
 
 // --- Font atlas ------------------------------------------------------------------------
 //

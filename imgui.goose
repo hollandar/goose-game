@@ -23,8 +23,10 @@
 //
 // The font atlas bakes once (font_atlas_fetch), uploads through
 // assets::texture_upload_rgba (srgb = false — glyph coverage data, not
-// albedo), and its handle binds to every draw (render::imgui_draw
-// requires a nonzero, waited texture + sampler).
+// albedo), and its handle binds to every draw without a custom
+// texture ID (draw_cmd_tex_id — the M6-T3 viewport image carries the
+// engine's texture handle; render::imgui_draw requires a nonzero,
+// waited texture + sampler per call).
 //
 // Main-thread only (engine.build: main_thread_only = true) — the shim's
 // context table and this module's scratch buffers are single-threaded.
@@ -284,6 +286,69 @@ fn separator(c: Context&) -> i32 {
     return eng_imgui_separator(c.ctx);
 }
 
+// === Viewport image (M6-T3, R-EDIT-2) =====================================================
+//
+// The 3D viewport's display surface: the scene renders offscreen (an
+// HDR target the post chain tonemaps to LDR) and the LDR target shows
+// up as an ImGui image. The image carries the engine's texture handle
+// as its texture ID; the draw export surfaces the ID per command
+// (draw_cmd_tex_id) and the draw loop binds that handle — the engine's
+// imgui pass has no other texture path.
+
+/// Image widget: a `w` x `h` pixel quad of texture `tex_id` (uv 0..1)
+/// at the current cursor position (call between begin/end). tex_id:
+/// the app's texture identifier — the engine's texture handle for the
+/// viewport image (it surfaces in draw_cmd_tex_id at draw time; the
+/// engine's imgui draw binds it). 0 = ImTextureID_Invalid: the command
+/// still emits and the draw loop binds the font atlas, so the quad
+/// reads white. ERR_BAD_ARG on a bad context.
+/// Example:
+///     imgui::image(c, ldr_tex, avail.w, avail.h);
+fn image(c: Context&, tex_id: i64, w: f32, h: f32) -> i32 {
+    return eng_imgui_image(c.ctx, tex_id, w, h);
+}
+
+/// Background-drawlist image: an exact screen-pixel rect
+/// (x0,y0)-(x1,y1) with no window around it (no title bar/padding/
+/// clip — the rect is what lands): the viewport's test path and the
+/// future gizmo/debug-overlay layer. Same tex_id contract as image.
+/// A degenerate rect (x1 <= x0 or y1 <= y0) is a clean no-op
+/// (ERR_OK — nothing to draw). ERR_BAD_ARG on a bad context.
+/// Example:
+///     imgui::bg_image(c, ldr_tex, 0.0, 0.0, W as f32, H as f32);
+fn bg_image(c: Context&, tex_id: i64, x0: f32, y0: f32,
+            x1: f32, y1: f32) -> i32 {
+    return eng_imgui_bg_image(c.ctx, tex_id, x0, y0, x1, y1);
+}
+
+/// The current window's remaining content-region size (pixels —
+/// GetContentRegionAvail): the viewport window sizes its image to
+/// this (the image fills its dock node). Call between begin/end.
+/// ERR_BAD_ARG on a bad context.
+/// Example:
+///     var sz = imgui::ContentSize { w: 0, h: 0 };
+///     imgui::content_avail(c, sz);
+///     imgui::image(c, ldr_tex, sz.w, sz.h);
+struct ContentSize {
+    w: f32,
+    h: f32,
+}
+
+/// Fill `out` with the content region's remaining size (see above).
+/// Example:
+///     var sz = imgui::ContentSize { w: 0, h: 0 };
+///     if imgui::content_avail(c, sz) == imgui::ERR_OK { ... }
+fn content_avail(c: Context&, out: ContentSize&) -> i32 {
+    var w: f32 = 0;
+    var h: f32 = 0;
+    let r = eng_imgui_content_avail(c.ctx, w, h);
+    if r == ERR_OK {
+        out.w = w;
+        out.h = h;
+    }
+    return r;
+}
+
 // === Editor shell (M6-T2, R-EDIT-1) ============================================================
 //
 // The docking shell's surface: the main menu bar, the viewport
@@ -489,7 +554,10 @@ fn window_info(c: Context&, name: const u8[:], out: WindowRect&) -> i32 {
 // the module's buffers, and the draw_cmd_verts/indices views hand them
 // to render::imgui_draw. Commands with a user callback (ImDrawList::
 // AddCallback — ImGui's custom-render-target path) are excluded from
-// the count: the spike draws vertex geometry only.
+// the count: the spike draws vertex geometry only. Each command also
+// carries a texture ID (draw_cmd_tex_id — 0 = the font atlas, nonzero
+// = the app's custom texture: the M6-T3 viewport image); the draw loop
+// binds the atlas or that texture per command.
 
 /// A draw command's payload sizes + clip rect (draw_cmd_fetch's
 /// output). The clip is in framebuffer pixels (floored/ceiled outward —
@@ -506,9 +574,11 @@ struct DrawCmdInfo {
 
 // The module's payload buffers (main-thread only — the shim's
 // single-threaded contract). draw_cmd_fetch resizes them to the
-// command's exact payload; the views hand them out.
+// command's exact payload; the views hand them out. g_cmd_tex_id
+// carries the command's texture ID (0 = the font atlas).
 var g_cmd_verts:   u8[>..] = [];
 var g_cmd_indices: u8[>..] = [];
+var g_cmd_tex_id:  i64     = 0;
 
 /// Number of drawable draw commands in the rendered frame (0 = nothing
 /// to draw; a context that hasn't rendered yet is also a clean 0).
@@ -548,6 +618,9 @@ fn draw_cmd_fetch(c: Context&, i: i32, out: DrawCmdInfo&) -> i32 {
     g_cmd_indices.resize(ib, 0);
     r = eng_imgui_draw_cmd_copy(c.ctx, i, g_cmd_verts, g_cmd_indices);
     if r != ERR_OK { return r; }
+    // The command's texture ID (0 = the font atlas; nonzero = the
+    // app's custom texture — the draw_cmd_tex_id view hands it out).
+    g_cmd_tex_id = eng_imgui_draw_cmd_tex_id(c.ctx, i);
     out.vbytes = vb;
     out.ibytes = ib;
     out.clip_x = cx;
@@ -571,6 +644,21 @@ fn draw_cmd_verts() -> u8[:] {
 /// draw_cmd_fetch): render::imgui_draw's `indices`.
 fn draw_cmd_indices() -> u8[:] {
     return g_cmd_indices;
+}
+
+/// The fetched command's texture ID (valid until the next
+/// draw_cmd_fetch): 0 = the command samples the font atlas (text
+/// glyphs + shapes — bind the atlas handle), nonzero = the app's
+/// custom texture (the M6-T3 viewport image carries the engine's
+/// texture handle — bind that handle). The draw loop's rule:
+///     let tex = if imgui::draw_cmd_tex_id() != 0 {
+///         imgui::draw_cmd_tex_id() as u64
+///     } else { atlas.handle };
+/// Example:
+///     render::imgui_draw(sc, pipe, imgui::draw_cmd_verts(),
+///                        imgui::draw_cmd_indices(), tex, samp, ...);
+fn draw_cmd_tex_id() -> i64 {
+    return g_cmd_tex_id;
 }
 
 // === Font atlas ===============================================================================
@@ -633,6 +721,9 @@ extern fn eng_imgui_text(ctx: u64, text: const u8[:]) -> i32 = "eng_imgui_text";
 extern fn eng_imgui_button(ctx: u64, label: const u8[:]) -> i32 = "eng_imgui_button";
 extern fn eng_imgui_checkbox(ctx: u64, label: const u8[:], v: i32&) -> i32 = "eng_imgui_checkbox";
 extern fn eng_imgui_separator(ctx: u64) -> i32 = "eng_imgui_separator";
+extern fn eng_imgui_image(ctx: u64, tex_id: i64, w: f32, h: f32) -> i32 = "eng_imgui_image";
+extern fn eng_imgui_bg_image(ctx: u64, tex_id: i64, x0: f32, y0: f32, x1: f32, y1: f32) -> i32 = "eng_imgui_bg_image";
+extern fn eng_imgui_content_avail(ctx: u64, out_w: f32&, out_h: f32&) -> i32 = "eng_imgui_content_avail";
 extern fn eng_imgui_get_id(ctx: u64, id: const u8[:]) -> i64 = "eng_imgui_get_id";
 extern fn eng_imgui_dockspace_over_viewport(ctx: u64, id: i64, flags: i32) -> i64 = "eng_imgui_dockspace_over_viewport";
 extern fn eng_imgui_begin_main_bar(ctx: u64) -> i32 = "eng_imgui_begin_main_bar";
@@ -651,5 +742,6 @@ extern fn eng_imgui_window_info(ctx: u64, name: const u8[:], out_x: f32&, out_y:
 extern fn eng_imgui_draw_cmd_count(ctx: u64) -> i32 = "eng_imgui_draw_cmd_count";
 extern fn eng_imgui_draw_cmd_info(ctx: u64, i: i32, out_vbytes: i64&, out_ibytes: i64&, out_clip_x: i32&, out_clip_y: i32&, out_clip_w: i32&, out_clip_h: i32&) -> i32 = "eng_imgui_draw_cmd_info";
 extern fn eng_imgui_draw_cmd_copy(ctx: u64, i: i32, verts: u8[:], indices: u8[:]) -> i32 = "eng_imgui_draw_cmd_copy";
+extern fn eng_imgui_draw_cmd_tex_id(ctx: u64, i: i32) -> i64 = "eng_imgui_draw_cmd_tex_id";
 extern fn eng_imgui_font_atlas_size(ctx: u64, out_w: i32&, out_h: i32&) -> i32 = "eng_imgui_font_atlas_size";
 extern fn eng_imgui_font_atlas_copy(ctx: u64, pixels: u8[:]) -> i32 = "eng_imgui_font_atlas_copy";

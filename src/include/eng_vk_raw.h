@@ -50,4 +50,12 @@ VkCommandBuffer eng_vk_raw_frame_cb(uint64_t swapchain);
 // begin_frame waited that slot's fence.
 int32_t eng_vk_raw_frame_slot(uint64_t swapchain);
 
+// The swapchain's monotonically increasing frame counter (begin_frame
+// increments it; slot = index % ENG_VK_FRAMES_IN_FLIGHT), or -1 for an
+// invalid swapchain. Constant within one begin/end frame window —
+// eng_render's imgui path keys its per-slot frame state (vertex-append
+// cursors, retired-buffer history, texture-set cache) by it: a slot's
+// state resets on the first draw of each frame that selects it.
+int64_t eng_vk_raw_frame_index(uint64_t swapchain);
+
 #endif // ENG_VK_RAW_H
