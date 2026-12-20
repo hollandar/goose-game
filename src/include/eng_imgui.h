@@ -140,6 +140,107 @@ int32_t eng_imgui_checkbox(uint64_t ctx, EngStr label, int32_t* v);
 // A horizontal separator.
 int32_t eng_imgui_separator(uint64_t ctx);
 
+// --- Editor shell (M6-T2, R-EDIT-1) ---------------------------------------------------
+//
+// The docking shell's widget surface: the main menu bar, the viewport
+// dockspace, and ImGui's programmatic-docking path (DockBuilder,
+// imgui_internal.h — the wiki's editor-shell pattern). DockBuilder
+// node IDs are stable hashes (eng_imgui_get_id / the split outputs);
+// the ini's [Docking][Data] section persists the node tree, so a saved
+// layout restores WITHOUT re-running the builder (R-EDIT-13).
+
+// Stable ID for a string (ImGui::GetID — hash of the ID stack + the
+// string; deterministic across frames/contexts). Call inside a frame
+// (frame_start..frame_render): the hash seeds from the current window's
+// ID stack, and outside a frame there is none. -1 on a bad ctx or
+// outside a frame.
+int64_t eng_imgui_get_id(uint64_t ctx, EngStr id);
+
+// DockSpaceOverViewport: an invisible window covering the viewport with
+// a DockSpace() inside it (imgui.h's "most applications" entry).
+// `id` = 0 lets ImGui pick; `flags` = ImGuiDockNodeFlags (imgui.goose
+// mirrors the values — PASSTHRU_CENTRAL makes the central node
+// transparent, the viewport area). Submit EVERY frame before the
+// windows it hosts: an unsubmitted dockspace undocks its windows.
+// Returns the dockspace ID (positive) or a negative error code.
+int64_t eng_imgui_dockspace_over_viewport(uint64_t ctx, int64_t id,
+                                          int32_t flags);
+
+// The main menu bar (BeginMainMenuBar/EndMainMenuBar): 1 = the bar is
+// open — call eng_imgui_end_main_bar only then (ImGui's contract).
+// The bar's window is "##MainMenuBar"; the viewport's work rect
+// accounts for it (docked panels start below).
+int32_t eng_imgui_begin_main_bar(uint64_t ctx);
+void eng_imgui_end_main_bar(uint64_t ctx);
+
+// A menu inside the current menu bar (BeginMenu/EndMenu): 1 = open —
+// call eng_imgui_end_menu only then; its items are submitted inside.
+int32_t eng_imgui_begin_menu(uint64_t ctx, EngStr label);
+void eng_imgui_end_menu(uint64_t ctx);
+
+// A menu item; 1 = activated this frame.
+int32_t eng_imgui_menu_item(uint64_t ctx, EngStr label);
+
+// DockBuilder (imgui_internal.h — "expect this API to change/break";
+// pinned with the vendored ImGui, vendor/imgui/README.md's bump rule).
+// imgui.cpp's contract: call BEFORE the frame's dockspace submission.
+// Node IDs: eng_imgui_get_id or the split outputs.
+
+// Create a dockspace-flagged node (the internal ImGuiDockNodeFlags_
+// DockSpace is fixed here — it doesn't cross the ABI); an existing node
+// with the same ID is removed first (imgui.cpp's DockBuilderAddNode),
+// so re-running this resets the tree.
+int32_t eng_imgui_dock_builder_add(uint64_t ctx, int64_t node_id);
+
+// Node size (imgui.cpp: splitting code needs a base size — set this
+// before DockBuilderSplitNode on a fresh node).
+int32_t eng_imgui_dock_builder_set_size(uint64_t ctx, int64_t node_id,
+                                        float w, float h);
+
+// Split a node into two children along `dir` (imgui.goose's DIR_*):
+// `ratio` = the at-dir node's fraction of the node's extent. Both
+// child IDs land in the outputs (the return is the at-dir ID, per
+// ImGui's signature). A missing node: ENG_ERR_BAD_ARG.
+int32_t eng_imgui_dock_builder_split(uint64_t ctx, int64_t node_id,
+                                     int32_t dir, float ratio,
+                                     int64_t* out_id_at_dir,
+                                     int64_t* out_id_other_dir);
+
+// Dock a window (by name) into a node — applies to the window's
+// settings when it doesn't exist yet (the first-frame case: the shell
+// builds the layout before any Begin).
+int32_t eng_imgui_dock_builder_dock_window(uint64_t ctx, int64_t node_id,
+                                           EngStr window_name);
+
+// Finish the builder pass (rebinds live windows to their nodes).
+int32_t eng_imgui_dock_builder_finish(uint64_t ctx, int64_t node_id);
+
+// --- Layout persistence (R-EDIT-13) ---------------------------------------------------
+//
+// ImGui's ini: window settings (pos/size/collapsed/DockId) + the dock
+// node tree ([Docking][Data]). The context is created with
+// io.IniFilename = NULL (eng_imgui_create — no surprise file writes);
+// the editor shell owns saving/loading these explicitly.
+
+// Save the context's settings to `path` (SaveIniSettingsToDisk —
+// docking must be enabled for the node tree to be written).
+int32_t eng_imgui_save_ini(uint64_t ctx, EngStr path);
+
+// Load settings from `path` (LoadIniSettingsFromDisk — void in ImGui;
+// file existence is the caller's check, os::file_exists). Call after
+// context creation and before the first frame_start.
+int32_t eng_imgui_load_ini(uint64_t ctx, EngStr path);
+
+// --- Window query ---------------------------------------------------------------------
+//
+// FindWindowByName (imgui_internal.h) → the window's rect, in pixels
+// (a docked window's Pos/Size are its on-screen rect inside its node).
+// 1 = found (outputs filled), 0 = no such window (a query miss, not an
+// error), ENG_ERR_BAD_ARG on a bad ctx / null output / empty name.
+
+int32_t eng_imgui_window_info(uint64_t ctx, EngStr name, float* out_x,
+                              float* out_y, float* out_w, float* out_h);
+
 // --- Draw-data export ----------------------------------------------------------------
 //
 // After frame_render, until the next frame_start: the frame's draw

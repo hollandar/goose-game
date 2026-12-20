@@ -12,6 +12,11 @@
 #include "eng_imgui.h"
 
 #include "imgui.h"
+// imgui_internal.h: FindWindowByName (window_info) + the DockBuilder
+// API (the editor shell's programmatic docking — imgui.cpp's contract:
+// builder calls before the frame's dockspace submission). Internal
+// API, pinned with the vendored ImGui (vendor/imgui/README.md).
+#include "imgui_internal.h"
 
 #include <cstdio>
 #include <cstring>
@@ -392,6 +397,199 @@ int32_t eng_imgui_separator(uint64_t ctx) {
     if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
     ImGui::Separator();
     return ENG_OK;
+}
+
+// --- Editor shell (M6-T2, R-EDIT-1) ------------------------------------------------------
+
+int64_t eng_imgui_get_id(uint64_t ctx, EngStr id) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL) return -1;
+    char buf[256];
+    if (!eng_imgui_cstr(id, buf, sizeof(buf), "id")) {
+        return -1;
+    }
+    // ImGui::GetID hashes against the current window's ID stack —
+    // outside a frame there is no current window (the shell hashes
+    // right after frame_start, when the fallback window is current).
+    if (ictx->CurrentWindow == NULL) {
+        eng__set_last_error("imgui: get_id outside a frame (no current window)");
+        return -1;
+    }
+    return (int64_t)ImGui::GetID(buf);
+}
+
+int64_t eng_imgui_dockspace_over_viewport(uint64_t ctx, int64_t id,
+                                          int32_t flags) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    // id == 0: ImGui picks per-viewport (imgui.h's default); otherwise
+    // the caller's stable ID (the shell's DockBuilder root).
+    ImGuiID ds = ImGui::DockSpaceOverViewport((ImGuiID)id, NULL,
+                                              (ImGuiDockNodeFlags)flags);
+    return (int64_t)ds;
+}
+
+int32_t eng_imgui_begin_main_bar(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    return ImGui::BeginMainMenuBar() ? 1 : 0;
+}
+
+void eng_imgui_end_main_bar(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return;
+    ImGui::EndMainMenuBar();
+}
+
+int32_t eng_imgui_begin_menu(uint64_t ctx, EngStr label) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    char buf[256];
+    if (!eng_imgui_cstr(label, buf, sizeof(buf), "menu label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    return ImGui::BeginMenu(buf) ? 1 : 0;
+}
+
+void eng_imgui_end_menu(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return;
+    ImGui::EndMenu();
+}
+
+int32_t eng_imgui_menu_item(uint64_t ctx, EngStr label) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    char buf[256];
+    if (!eng_imgui_cstr(label, buf, sizeof(buf), "menu item label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    return ImGui::MenuItem(buf) ? 1 : 0;
+}
+
+// DockBuilder — imgui.cpp's contract: called BEFORE the frame's
+// dockspace submission (the shell runs the builder on the first frame
+// only; a saved layout restores from the ini's [Docking][Data]).
+
+int32_t eng_imgui_dock_builder_add(uint64_t ctx, int64_t node_id) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    if (node_id <= 0) {
+        eng__set_last_error("imgui: dock_builder_add needs a positive node id");
+        return ENG_ERR_BAD_ARG;
+    }
+    // The DockSpace flag is internal (ImGuiDockNodeFlagsPrivate_) —
+    // fixed here, it doesn't cross the ABI. AddNode removes any
+    // existing node with the same ID first (re-running = reset).
+    ImGui::DockBuilderAddNode((ImGuiID)node_id,
+                              ImGuiDockNodeFlags_DockSpace);
+    return ENG_OK;
+}
+
+int32_t eng_imgui_dock_builder_set_size(uint64_t ctx, int64_t node_id,
+                                        float w, float h) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    if (node_id <= 0 || w <= 0.0f || h <= 0.0f) {
+        eng__set_last_error("imgui: dock_builder_set_size needs a positive node id and size");
+        return ENG_ERR_BAD_ARG;
+    }
+    ImGui::DockBuilderSetNodeSize((ImGuiID)node_id, ImVec2(w, h));
+    return ENG_OK;
+}
+
+int32_t eng_imgui_dock_builder_split(uint64_t ctx, int64_t node_id,
+                                     int32_t dir, float ratio,
+                                     int64_t* out_id_at_dir,
+                                     int64_t* out_id_other_dir) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    if (node_id <= 0 || out_id_at_dir == NULL || out_id_other_dir == NULL) {
+        eng__set_last_error("imgui: dock_builder_split needs a node id and both outputs");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (dir < ImGuiDir_Left || dir > ImGuiDir_Down) {
+        eng__set_last_error("imgui: dock_builder_split got a bad direction");
+        return ENG_ERR_BAD_ARG;
+    }
+    // ImGuiID (u32) locals: the ABI's int64 outputs can't alias them.
+    ImGuiID id_at = 0;
+    ImGuiID id_other = 0;
+    ImGuiID id = ImGui::DockBuilderSplitNode((ImGuiID)node_id,
+                                             (ImGuiDir)dir, ratio,
+                                             &id_at, &id_other);
+    if (id == 0) { // a missing node (DockBuilderSplitNode's failure path)
+        eng__set_last_error("imgui: dock_builder_split: node not found");
+        return ENG_ERR_BAD_ARG;
+    }
+    *out_id_at_dir = (int64_t)id_at;
+    *out_id_other_dir = (int64_t)id_other;
+    return ENG_OK;
+}
+
+int32_t eng_imgui_dock_builder_dock_window(uint64_t ctx, int64_t node_id,
+                                           EngStr window_name) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    if (node_id <= 0) {
+        eng__set_last_error("imgui: dock_builder_dock_window needs a positive node id");
+        return ENG_ERR_BAD_ARG;
+    }
+    char buf[256];
+    if (!eng_imgui_cstr(window_name, buf, sizeof(buf), "window name")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    ImGui::DockBuilderDockWindow(buf, (ImGuiID)node_id);
+    return ENG_OK;
+}
+
+int32_t eng_imgui_dock_builder_finish(uint64_t ctx, int64_t node_id) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    if (node_id <= 0) {
+        eng__set_last_error("imgui: dock_builder_finish needs a positive node id");
+        return ENG_ERR_BAD_ARG;
+    }
+    ImGui::DockBuilderFinish((ImGuiID)node_id);
+    return ENG_OK;
+}
+
+// --- Layout persistence (R-EDIT-13) ------------------------------------------------------
+
+int32_t eng_imgui_save_ini(uint64_t ctx, EngStr path) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    char buf[1024];
+    if (!eng_imgui_cstr(path, buf, sizeof(buf), "ini path")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    ImGui::SaveIniSettingsToDisk(buf); // void: a write failure surfaces via ImGui's log
+    return ENG_OK;
+}
+
+int32_t eng_imgui_load_ini(uint64_t ctx, EngStr path) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    char buf[1024];
+    if (!eng_imgui_cstr(path, buf, sizeof(buf), "ini path")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    // LoadIniSettingsFromDisk is void and tolerant (a missing/malformed
+    // file leaves the context at defaults); the caller gates on
+    // os::file_exists so "loaded" vs "not" stays distinguishable.
+    ImGui::LoadIniSettingsFromDisk(buf);
+    return ENG_OK;
+}
+
+// --- Window query ------------------------------------------------------------------------
+
+int32_t eng_imgui_window_info(uint64_t ctx, EngStr name, float* out_x,
+                              float* out_y, float* out_w, float* out_h) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    if (out_x == NULL || out_y == NULL || out_w == NULL || out_h == NULL) {
+        eng__set_last_error("imgui: window_info needs all four outputs");
+        return ENG_ERR_BAD_ARG;
+    }
+    char buf[256];
+    if (!eng_imgui_cstr(name, buf, sizeof(buf), "window name")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    ImGuiWindow* w = ImGui::FindWindowByName(buf);
+    if (w == NULL) {
+        return 0; // query miss — not an error (the handle convention's third state)
+    }
+    *out_x = w->Pos.x;
+    *out_y = w->Pos.y;
+    *out_w = w->Size.x;
+    *out_h = w->Size.y;
+    return 1;
 }
 
 // --- Draw-data export ---------------------------------------------------------------------

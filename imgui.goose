@@ -42,6 +42,20 @@ fn name() -> u8[:] { "imgui" }
 const ERR_OK:      i32 = 0;
 const ERR_BAD_ARG: i32 = -2;
 
+// ImGui enum values the shell's surface mirrors (imgui.h; C enums do
+// not cross into Goose — the constants' rule). Bump rule: re-check
+// against vendor/imgui/imgui.h when ImGui is bumped
+// (vendor/imgui/README.md).
+const DIR_LEFT:  i32 = 0;   // ImGuiDir_Left  (dock_builder_split)
+const DIR_RIGHT: i32 = 1;   // ImGuiDir_Right
+const DIR_UP:    i32 = 2;   // ImGuiDir_Up
+const DIR_DOWN:  i32 = 3;   // ImGuiDir_Down
+
+// ImGuiDockNodeFlags_PassthruCentralNode (1 << 3): the central node
+// renders nothing and lets input through — the viewport area (the
+// shell docks its panels around it; M6-T3's viewport renders there).
+const DOCK_NODE_PASSTHRU_CENTRAL: i32 = 8;
+
 extern fn eng_last_error_into(out: u8[:]) -> i64 = "eng_last_error_into";
 
 // The shim's last error message (the render.goose pattern: C copies up
@@ -220,7 +234,7 @@ fn feed_event(c: Context&, ev: engine::Event) -> i32 {
     }
 }
 
-// === Widgets (the spike's seed; grows with M6-T2+) =========================================
+// === Widgets (the spike's seed; the shell's surface is below) ==============================
 
 /// Begin a window (`name`). ImGui's Begin contract: 1 = visible (draw
 /// the contents), 0 = collapsed — end must still be called either way
@@ -270,6 +284,200 @@ fn separator(c: Context&) -> i32 {
     return eng_imgui_separator(c.ctx);
 }
 
+// === Editor shell (M6-T2, R-EDIT-1) ============================================================
+//
+// The docking shell's surface: the main menu bar, the viewport
+// dockspace, and DockBuilder (ImGui's programmatic-docking path —
+// imgui_internal.h, "expect this API to change/break", pinned with the
+// vendored ImGui). Node IDs are stable hashes (get_id / the split
+// outputs); the editor shell (editor.goose) composes them into the
+// default layout and persists the result through save_ini/load_ini.
+
+/// Stable ID for a string (ImGui::GetID — deterministic across
+/// frames/contexts; the ini's dock-node entries reference it). Call
+/// inside a frame (frame_start..frame_render): the hash seeds from the
+/// current window's ID stack, and outside a frame there is none. -1 on
+/// a bad context or outside a frame.
+/// Example:
+///     let root = imgui::get_id(c, "##editor_dockspace");
+fn get_id(c: Context&, id: const u8[:]) -> i64 {
+    return eng_imgui_get_id(c.ctx, id);
+}
+
+/// DockSpaceOverViewport: an invisible window covering the viewport
+/// with a DockSpace() inside it. `id` = 0 lets ImGui pick; pass a
+/// get_id hash to anchor DockBuilder nodes to it. `flags` =
+/// ImGuiDockNodeFlags (DOCK_NODE_PASSTHRU_CENTRAL keeps the center
+/// transparent). Submit EVERY frame before the windows it hosts — an
+/// unsubmitted dockspace undocks its windows. Returns the dockspace ID
+/// (positive) or a negative error code.
+/// Example:
+///     let ds = imgui::dockspace_over_viewport(c, root, imgui::DOCK_NODE_PASSTHRU_CENTRAL);
+fn dockspace_over_viewport(c: Context&, id: i64, flags: i32) -> i64 {
+    return eng_imgui_dockspace_over_viewport(c.ctx, id, flags);
+}
+
+/// The main menu bar (BeginMainMenuBar): 1 = the bar is open — call
+/// end_main_bar only then (ImGui's contract). The bar's window is
+/// "##MainMenuBar"; the viewport's work rect accounts for it.
+/// Example:
+///     if imgui::begin_main_bar(c) != 0 {
+///         imgui::end_main_bar(c);
+///     }
+fn begin_main_bar(c: Context&) -> i32 {
+    return eng_imgui_begin_main_bar(c.ctx);
+}
+
+/// Close the main menu bar (balances a begin_main_bar that returned 1).
+/// Example:
+///     imgui::end_main_bar(c);
+fn end_main_bar(c: Context&) {
+    eng_imgui_end_main_bar(c.ctx);
+}
+
+/// A menu inside the current menu bar (BeginMenu): 1 = open — call
+/// end_menu only then; submit the menu's items inside the pair.
+/// Example:
+///     if imgui::begin_menu(c, "File") != 0 {
+///         imgui::menu_item(c, "Save Layout");
+///         imgui::end_menu(c);
+///     }
+fn begin_menu(c: Context&, label: const u8[:]) -> i32 {
+    return eng_imgui_begin_menu(c.ctx, label);
+}
+
+/// Close the current menu (balances a begin_menu that returned 1).
+/// Example:
+///     imgui::end_menu(c);
+fn end_menu(c: Context&) {
+    eng_imgui_end_menu(c.ctx);
+}
+
+/// A menu item; 1 = activated this frame.
+/// Example:
+///     if imgui::menu_item(c, "Save Layout") != 0 { layout_save(c, path); }
+fn menu_item(c: Context&, label: const u8[:]) -> i32 {
+    return eng_imgui_menu_item(c.ctx, label);
+}
+
+/// DockBuilder: create a dockspace-flagged node (the internal flag is
+/// fixed in the shim — it doesn't cross the ABI). An existing node
+/// with the same ID is removed first, so re-running resets the tree.
+/// Call before the frame's dockspace submission (imgui.cpp's
+/// contract); the shell runs it on the first frame only.
+/// ERR_BAD_ARG on a bad context / a non-positive node ID.
+/// Example:
+///     imgui::dock_builder_add(c, root);
+fn dock_builder_add(c: Context&, node: i64) -> i32 {
+    return eng_imgui_dock_builder_add(c.ctx, node);
+}
+
+/// DockBuilder: a node's size — the splitting code needs a base size,
+/// so set this before dock_builder_split on a fresh node.
+/// ERR_BAD_ARG on a bad context / non-positive ID or size.
+/// Example:
+///     imgui::dock_builder_set_size(c, root, 1280.0, 720.0);
+fn dock_builder_set_size(c: Context&, node: i64, w: f32, h: f32) -> i32 {
+    return eng_imgui_dock_builder_set_size(c.ctx, node, w, h);
+}
+
+/// DockBuilder: split a node into two children along `dir` (DIR_*):
+/// `ratio` = the at-dir child's fraction of the node's extent. Both
+/// child IDs land in the outputs. ERR_BAD_ARG on a bad context / a
+/// missing node / a bad direction.
+/// Example:
+///     var at: i64 = 0;
+///     var other: i64 = 0;
+///     imgui::dock_builder_split(c, root, imgui::DIR_DOWN, 0.24, at, other);
+fn dock_builder_split(c: Context&, node: i64, dir: i32, ratio: f32,
+                      out_at: i64&, out_other: i64&) -> i32 {
+    return eng_imgui_dock_builder_split(c.ctx, node, dir, ratio, out_at, out_other);
+}
+
+/// DockBuilder: dock a window (by name) into a node — applies to the
+/// window's settings when it doesn't exist yet (the first-frame case:
+/// the layout is built before any begin).
+/// ERR_BAD_ARG on a bad context / a non-positive node ID / an empty name.
+/// Example:
+///     imgui::dock_builder_dock_window(c, console_node, "Console");
+fn dock_builder_dock_window(c: Context&, node: i64, window: const u8[:]) -> i32 {
+    return eng_imgui_dock_builder_dock_window(c.ctx, node, window);
+}
+
+/// DockBuilder: finish the pass (rebinds live windows to their nodes).
+/// ERR_BAD_ARG on a bad context / a non-positive node ID.
+/// Example:
+///     imgui::dock_builder_finish(c, root);
+fn dock_builder_finish(c: Context&, node: i64) -> i32 {
+    return eng_imgui_dock_builder_finish(c.ctx, node);
+}
+
+// === Layout persistence (R-EDIT-13) ============================================================
+//
+// ImGui's ini: window settings (pos/size/collapsed/DockId) + the dock
+// node tree ([Docking][Data]). The context is created with no ini file
+// of its own (context_create) — the editor shell owns saving/loading
+// these explicitly (editor.goose's layout_save/layout_load wrap these
+// with the user-config-dir path).
+
+/// Save the context's settings to `path` (docking must be enabled for
+/// the node tree to be written). A write failure surfaces via ImGui's
+/// internal log, not the return code (SaveIniSettingsToDisk is void).
+/// ERR_BAD_ARG on a bad context / an empty path.
+/// Example:
+///     imgui::save_ini(c, "my_editor.ini");
+fn save_ini(c: Context&, path: const u8[:]) -> i32 {
+    return eng_imgui_save_ini(c.ctx, path);
+}
+
+/// Load settings from `path` — call after context_create and before
+/// the first frame_start. ImGui's load is void and tolerant (a missing
+/// or malformed file leaves the context at defaults); gate on
+/// os::file_exists to tell "loaded" from "not". ERR_BAD_ARG on a bad
+/// context / an empty path.
+/// Example:
+///     if os::file_exists(path) { imgui::load_ini(c, path); }
+fn load_ini(c: Context&, path: const u8[:]) -> i32 {
+    return eng_imgui_load_ini(c.ctx, path);
+}
+
+// === Window query ============================================================================
+
+/// A window's rect (pixels; a docked window's x/y/w/h are its
+/// on-screen rect inside its node).
+/// Example:
+///     var r = imgui::WindowRect { x: 0, y: 0, w: 0, h: 0 };
+///     if imgui::window_info(c, "Hierarchy", r) == 1 { ... }
+struct WindowRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Find a window by name and fill `out` with its rect: 1 = found,
+/// 0 = no such window (a query miss — e.g. a panel the shell didn't
+/// submit this frame), ENG_ERR_BAD_ARG on a bad context / an empty
+/// name. Valid after the window's first begin (windows are created
+/// lazily by begin).
+/// Example:
+///     var r = imgui::WindowRect { x: 0, y: 0, w: 0, h: 0 };
+///     let found = imgui::window_info(c, "Console", r);
+fn window_info(c: Context&, name: const u8[:], out: WindowRect&) -> i32 {
+    var x: f32 = 0;
+    var y: f32 = 0;
+    var w: f32 = 0;
+    var h: f32 = 0;
+    let r = eng_imgui_window_info(c.ctx, name, x, y, w, h);
+    if r == 1 {
+        out.x = x;
+        out.y = y;
+        out.w = w;
+        out.h = h;
+    }
+    return r;
+}
+
 // === Draw-data export ========================================================================
 //
 // After frame_render, until the next frame_start: the frame's draw
@@ -299,7 +507,7 @@ struct DrawCmdInfo {
 // The module's payload buffers (main-thread only — the shim's
 // single-threaded contract). draw_cmd_fetch resizes them to the
 // command's exact payload; the views hand them out.
-var g_cmd_verts: u8[>..] = [];
+var g_cmd_verts:   u8[>..] = [];
 var g_cmd_indices: u8[>..] = [];
 
 /// Number of drawable draw commands in the rendered frame (0 = nothing
@@ -425,6 +633,21 @@ extern fn eng_imgui_text(ctx: u64, text: const u8[:]) -> i32 = "eng_imgui_text";
 extern fn eng_imgui_button(ctx: u64, label: const u8[:]) -> i32 = "eng_imgui_button";
 extern fn eng_imgui_checkbox(ctx: u64, label: const u8[:], v: i32&) -> i32 = "eng_imgui_checkbox";
 extern fn eng_imgui_separator(ctx: u64) -> i32 = "eng_imgui_separator";
+extern fn eng_imgui_get_id(ctx: u64, id: const u8[:]) -> i64 = "eng_imgui_get_id";
+extern fn eng_imgui_dockspace_over_viewport(ctx: u64, id: i64, flags: i32) -> i64 = "eng_imgui_dockspace_over_viewport";
+extern fn eng_imgui_begin_main_bar(ctx: u64) -> i32 = "eng_imgui_begin_main_bar";
+extern fn eng_imgui_end_main_bar(ctx: u64) = "eng_imgui_end_main_bar";
+extern fn eng_imgui_begin_menu(ctx: u64, label: const u8[:]) -> i32 = "eng_imgui_begin_menu";
+extern fn eng_imgui_end_menu(ctx: u64) = "eng_imgui_end_menu";
+extern fn eng_imgui_menu_item(ctx: u64, label: const u8[:]) -> i32 = "eng_imgui_menu_item";
+extern fn eng_imgui_dock_builder_add(ctx: u64, node: i64) -> i32 = "eng_imgui_dock_builder_add";
+extern fn eng_imgui_dock_builder_set_size(ctx: u64, node: i64, w: f32, h: f32) -> i32 = "eng_imgui_dock_builder_set_size";
+extern fn eng_imgui_dock_builder_split(ctx: u64, node: i64, dir: i32, ratio: f32, out_at: i64&, out_other: i64&) -> i32 = "eng_imgui_dock_builder_split";
+extern fn eng_imgui_dock_builder_dock_window(ctx: u64, node: i64, window: const u8[:]) -> i32 = "eng_imgui_dock_builder_dock_window";
+extern fn eng_imgui_dock_builder_finish(ctx: u64, node: i64) -> i32 = "eng_imgui_dock_builder_finish";
+extern fn eng_imgui_save_ini(ctx: u64, path: const u8[:]) -> i32 = "eng_imgui_save_ini";
+extern fn eng_imgui_load_ini(ctx: u64, path: const u8[:]) -> i32 = "eng_imgui_load_ini";
+extern fn eng_imgui_window_info(ctx: u64, name: const u8[:], out_x: f32&, out_y: f32&, out_w: f32&, out_h: f32&) -> i32 = "eng_imgui_window_info";
 extern fn eng_imgui_draw_cmd_count(ctx: u64) -> i32 = "eng_imgui_draw_cmd_count";
 extern fn eng_imgui_draw_cmd_info(ctx: u64, i: i32, out_vbytes: i64&, out_ibytes: i64&, out_clip_x: i32&, out_clip_y: i32&, out_clip_w: i32&, out_clip_h: i32&) -> i32 = "eng_imgui_draw_cmd_info";
 extern fn eng_imgui_draw_cmd_copy(ctx: u64, i: i32, verts: u8[:], indices: u8[:]) -> i32 = "eng_imgui_draw_cmd_copy";
