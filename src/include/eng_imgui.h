@@ -175,6 +175,15 @@ int32_t eng_imgui_bg_image(uint64_t ctx, int64_t tex_id,
 // outputs.
 int32_t eng_imgui_content_avail(uint64_t ctx, float* out_w, float* out_h);
 
+// The current window's cursor position in SCREEN coordinates
+// (ImGui::GetCursorScreenPos, pixels): called right after begin (before
+// any widget) this is the content region's top-left — the rect the
+// viewport's image lands in, which the app's mouse->viewport-pixel
+// mapping needs (M6-T4 picking). Call between begin/end; ENG_ERR_BAD_ARG
+// on a bad ctx / null outputs.
+int32_t eng_imgui_cursor_screen_pos(uint64_t ctx, float* out_x,
+                                    float* out_y);
+
 // --- Editor shell (M6-T2, R-EDIT-1) ---------------------------------------------------
 //
 // The docking shell's widget surface: the main menu bar, the viewport

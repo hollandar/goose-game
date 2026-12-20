@@ -349,6 +349,32 @@ fn content_avail(c: Context&, out: ContentSize&) -> i32 {
     return r;
 }
 
+/// A screen-pixel position (GetCursorScreenPos' output shape).
+struct CursorPos {
+    x: f32,
+    y: f32,
+}
+
+/// The current window's cursor position in SCREEN coordinates
+/// (GetCursorScreenPos): called right after begin (before any widget)
+/// this is the content region's top-left — the rect the viewport's
+/// image lands in (the app's mouse -> viewport-pixel mapping for
+/// picking/gizmos, M6-T4). Call between begin/end.
+/// Example:
+///     var p = imgui::CursorPos { x: 0.0, y: 0.0 };
+///     imgui::begin(c, "Viewport");
+///     imgui::cursor_screen_pos(c, p); // the image's top-left
+fn cursor_screen_pos(c: Context&, out: CursorPos&) -> i32 {
+    var x: f32 = 0;
+    var y: f32 = 0;
+    let r = eng_imgui_cursor_screen_pos(c.ctx, x, y);
+    if r == ERR_OK {
+        out.x = x;
+        out.y = y;
+    }
+    return r;
+}
+
 // === Editor shell (M6-T2, R-EDIT-1) ============================================================
 //
 // The docking shell's surface: the main menu bar, the viewport
@@ -724,6 +750,7 @@ extern fn eng_imgui_separator(ctx: u64) -> i32 = "eng_imgui_separator";
 extern fn eng_imgui_image(ctx: u64, tex_id: i64, w: f32, h: f32) -> i32 = "eng_imgui_image";
 extern fn eng_imgui_bg_image(ctx: u64, tex_id: i64, x0: f32, y0: f32, x1: f32, y1: f32) -> i32 = "eng_imgui_bg_image";
 extern fn eng_imgui_content_avail(ctx: u64, out_w: f32&, out_h: f32&) -> i32 = "eng_imgui_content_avail";
+extern fn eng_imgui_cursor_screen_pos(ctx: u64, out_x: f32&, out_y: f32&) -> i32 = "eng_imgui_cursor_screen_pos";
 extern fn eng_imgui_get_id(ctx: u64, id: const u8[:]) -> i64 = "eng_imgui_get_id";
 extern fn eng_imgui_dockspace_over_viewport(ctx: u64, id: i64, flags: i32) -> i64 = "eng_imgui_dockspace_over_viewport";
 extern fn eng_imgui_begin_main_bar(ctx: u64) -> i32 = "eng_imgui_begin_main_bar";

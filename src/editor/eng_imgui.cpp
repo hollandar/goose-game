@@ -444,6 +444,19 @@ int32_t eng_imgui_content_avail(uint64_t ctx, float* out_w, float* out_h) {
     return ENG_OK;
 }
 
+int32_t eng_imgui_cursor_screen_pos(uint64_t ctx, float* out_x,
+                                    float* out_y) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    if (out_x == NULL || out_y == NULL) {
+        eng__set_last_error("imgui: cursor_screen_pos needs out pointers");
+        return ENG_ERR_BAD_ARG;
+    }
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    *out_x = p.x;
+    *out_y = p.y;
+    return ENG_OK;
+}
+
 // --- Editor shell (M6-T2, R-EDIT-1) ------------------------------------------------------
 
 int64_t eng_imgui_get_id(uint64_t ctx, EngStr id) {

@@ -25,14 +25,27 @@
 // through it. The root owns the swapchain pass + imgui pipeline; the
 // shell docks the Viewport panel into the (otherwise passthrough) central
 // node whenever it carries a viewport texture.
+//
+// M6-T4 (R-EDIT-2) — selection, gizmos & picking: click-pick via ray vs
+// entity bounds (screen_ray maps a viewport pixel to a world ray through
+// the active camera; pick_at takes the nearest hit), the transform gizmo
+// math (translate/rotate/scale drag as pure functions of the start
+// transform + the pixel delta since grab, with snap quantization and
+// axis/plane handles), the gizmo + outline line geometry (the root draws
+// them through the viewport's scene pass like the grid), and the
+// selection state (selected/hover entity, gizmo mode + snap, drag).
 namespace editor;
 
 import std;    // format/str (the log-facade pattern)
 import engine; // Event (shell_frame's input feed), log
 import imgui;  // the M6-T1 shim surface — every widget call below
 import camera; // the free-fly editor camera + FP controller (M6-T3 viewport)
-import vec;    // vec3 (the editor camera's start pose)
-import math;   // radians (the start pitch)
+import vec;    // vec3 (the editor camera's start pose), cross (the camera's up)
+import math;   // radians (the start pitch), tan/round (the picking/gizmo math)
+import mat;    // translate/scale (the gizmo's world matrices — M6-T4)
+import quat;   // angle_axis/mul (the gizmo's rotate drag — M6-T4)
+import geometry; // AABB/Ray (the picking primitives — M6-T4)
+import scene;  // Transform/ENTITY_NONE (the gizmo drag's output — M6-T4)
 import render; // the viewport's offscreen chain (M6-T3)
 import assets; // texture/sampler/mesh lifecycle (M6-T3 viewport GPU)
 
@@ -166,6 +179,10 @@ struct Shell {
     // target's engine texture handle as an ImGui
     // texture ID; 0 = no viewport — the central
     // node stays passthrough-transparent, M6-T3)
+    vp_x:   f32,     // the viewport image's screen rect (the content
+    vp_y:   f32,     // region draw_viewport lands it in — the app's
+    vp_w:   f32,     // mouse -> viewport-pixel mapping for picking/
+    vp_h:   f32,     // gizmos, M6-T4; w/h 0 = no viewport image)
     layout: u8[>..], // layout file path (shell_init sets it)
 }
 
@@ -181,6 +198,7 @@ fn shell_new() -> Shell {
         show_browser:    1, show_console: 1,
         default_pending: true, warmup: 1, layout: [],
         viewport_tex:    0,
+        vp_x:            0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0,
     };
 }
 
@@ -355,10 +373,22 @@ fn draw_panels(s: Shell&, c: imgui::Context&) -> i32 {
 fn draw_viewport(s: Shell&, c: imgui::Context&) -> i32 {
     if s.viewport_tex == 0 { return imgui::ERR_OK; }
     if imgui::begin(c, PANEL_VIEWPORT) != 0 {
+        // The image's screen rect (M6-T4's picking/gizmo input mapping):
+        // right after begin the cursor IS the content region's top-left,
+        // and content_avail is the image's size (the image fills the
+        // window). The app reads shell.vp_x..vp_h next frame (the rect
+        // is stable unless the user moves/resizes the window).
+        var p = imgui::CursorPos { x: 0.0, y: 0.0 };
+        if imgui::cursor_screen_pos(c, p) == imgui::ERR_OK {
+            s.vp_x = p.x;
+            s.vp_y = p.y;
+        }
         var sz = imgui::ContentSize { w: 0, h: 0 };
         if imgui::content_avail(c, sz) == imgui::ERR_OK
                 && sz.w > 0.0 && sz.h > 0.0 {
             imgui::image(c, s.viewport_tex, sz.w, sz.h);
+            s.vp_w = sz.w;
+            s.vp_h = sz.h;
         }
     }
     imgui::end(c);
@@ -793,4 +823,730 @@ fn grid_mesh_new(device: u64, size: f64, spacing: f64) -> assets::GpuMesh {
         return assets::mesh_upload(device, empty, 0, empty_idx, 0);
     }
     return m;
+}
+
+// === Picking (M6-T4, R-EDIT-2) ============================================================
+//
+// Click-pick: a ray vs the entity's bounds (R-EDIT-2 "pick entity by
+// click (ray cast against bounds/meshes)"). The primitives are
+// geometry.goose's pure fns (ray_hit_aabb) — the app builds one
+// PickEntry per pickable entity (its world-space AABB: local bounds
+// through geometry::aabb_transform + the entity's world matrix) and
+// screen_ray maps a viewport pixel to a world ray through the active
+// camera. The nearest hit wins. physics::ray_cast (M4-T7) stays the
+// option for physics-exact picks of physics bodies — bounds picking is
+// the editor default (it works for any entity, with or without a body).
+
+/// One pickable entity: its handle + world-space bounds. The app builds
+/// the list per frame (transforms move); pick_at reads it.
+struct PickEntry {
+    entity: u32,            // the entity handle (never scene::ENTITY_NONE)
+    aabb:   geometry::AABB, // world-space bounds
+}
+
+/// The nearest entry the ray hits (forward t >= 0; a ray starting inside
+/// an entry hits it at t = 0), or scene::ENTITY_NONE on a miss / empty
+/// list. Ties (equal t) keep the earlier entry.
+/// Example:
+///     let e = editor::pick_at(entries, editor::screen_ray(cam, px, py, w, h));
+fn pick_at(entries: PickEntry[:], ray: geometry::Ray) -> u32 {
+    var best:   u32 = scene::ENTITY_NONE;
+    var best_t: f64 = 0.0;
+    var i:      i64 = 0;
+    while i < entries.len {
+        let t, hit = geometry::ray_hit_aabb(ray, entries[i].aabb);
+        if hit && (best == scene::ENTITY_NONE || t < best_t) {
+            best = entries[i].entity;
+            best_t = t;
+        }
+        i += 1;
+    }
+    return best;
+}
+
+/// The world ray through a viewport pixel: (px, py) in viewport pixels
+/// (y down — the image's own space), (w, h) the viewport's pixel size.
+/// The mapping inverts camera::projection: Vulkan NDC is y-down like the
+/// pixel space (ndc.y = -1 is the top row), so ny = 2*py/h - 1 feeds the
+/// camera's up basis NEGATED. Perspective: the ray from the camera's
+/// position through the frustum corner direction (fov_deg is the vertical
+/// fov). Ortho: the ray direction is the camera's forward; the origin sits
+/// on the camera plane at the NDC offset (ortho_size = the vertical
+/// half-extent). Degenerate size (w or h <= 0): the forward ray (a clean
+/// miss rather than a NaN).
+/// Example:
+///     let ray = editor::screen_ray(vp.cam, mx - shell.vp_x as f64,
+///                                  my - shell.vp_y as f64,
+///                                  shell.vp_w as f64, shell.vp_h as f64);
+fn screen_ray(cam: camera::Camera, px: f64, py: f64,
+              w: f64, h: f64) -> geometry::Ray {
+    let f = camera::forward(cam);
+    let r = camera::right(cam);
+    let u = cross(r, f); // the camera's up (right-handed: r x f)
+    if w <= 0.0 || h <= 0.0 {
+        return geometry::ray_new(cam.pos, f);
+    }
+    let aspect = w / h;
+    let nx = 2.0 * px / w - 1.0; // Vulkan NDC: -1 left/top .. +1 right/bottom
+    let ny = 2.0 * py / h - 1.0;
+    if cam.ortho {
+        let o = cam.pos + r * (nx * aspect * cam.ortho_size)
+                       + u * (-ny * cam.ortho_size);
+        return geometry::ray_new(o, f);
+    }
+    let th = tan(radians(cam.fov_deg) * 0.5);
+    let dir = normalize(f + r * (nx * aspect * th) + u * (-ny * th));
+    return geometry::ray_new(cam.pos, dir);
+}
+
+/// The pick under a WINDOW-space mouse position: (mx, my) mapped through
+/// the viewport image's screen rect (the shell's vp_x..vp_h — draw_viewport
+/// records it) to a viewport pixel, then screen_ray + pick_at. ENTITY_NONE
+/// when the cursor is outside the image (or the image has no size) or
+/// nothing is hit. The 1-frame-stale rect (events run before shell_frame)
+/// is stable unless the user moves/resizes the window.
+/// Example:
+///     let h = editor::pick_mouse(entries, cam, shell.vp_x as f64,
+///                                shell.vp_y as f64, shell.vp_w as f64,
+///                                shell.vp_h as f64, mx, my);
+fn pick_mouse(entries: PickEntry[:], cam: camera::Camera,
+              vp_x: f64, vp_y: f64, vp_w: f64, vp_h: f64,
+              mx: f64, my: f64) -> u32 {
+    if vp_w <= 0.0 || vp_h <= 0.0 { return scene::ENTITY_NONE; }
+    let vx = mx - vp_x;
+    let vy = my - vp_y;
+    if vx < 0.0 || vy < 0.0 || vx >= vp_w || vy >= vp_h {
+        return scene::ENTITY_NONE;
+    }
+    return pick_at(entries, screen_ray(cam, vx, vy, vp_w, vp_h));
+}
+
+/// Project a world point through a view·projection matrix (mul(proj,
+/// view)) to viewport PIXELS (the inverse of screen_ray's mapping):
+/// (px, py) in the viewport's pixel space, and whether the point is in
+/// FRONT of the camera (perspective w > 0 — behind the camera the NDC
+/// mirrors, so the caller treats false as off-screen). Used for the
+/// gizmo handles' screen-space hit test (M6-T4).
+/// Example:
+///     let px, py, front = editor::world_to_px(vpm, tip, vp_w, vp_h);
+fn world_to_px(m: vec4<f64>[4], p: vec3<f64>,
+               screen_w: f64, screen_h: f64) -> f64, f64, bool {
+    let c = mul(m, vec4<f64> { p.x, p.y, p.z, 1.0 });
+    if c.w <= 0.0 { return 0.0, 0.0, false; }
+    let nx = c.x / c.w;
+    let ny = c.y / c.w;
+    return (nx + 1.0) * 0.5 * screen_w, (ny + 1.0) * 0.5 * screen_h, true;
+}
+
+// === Transform gizmo (M6-T4, R-EDIT-2) ====================================================
+//
+// The gizmo's drag math: pure functions of (start transform, pixel delta
+// since grab) — the app snapshots the entity's transform at grab
+// (gizmo_drag_begin) so a drag never accumulates drift, and applies the
+// result with scene::transform_set per frame. Handles: axes 0..2 (x/y/z)
+// and, for translate, the axis planes 3..5 (the squares between two axes,
+// normals z/y/x); scale adds the center handle 6 (uniform). Snap
+// increments quantize the result (0 = off). The drawing side (meshes +
+// colors) lands below; the interaction side (handle hit test, mode keys)
+// is the root's — world_to_px + gizmo_handle_pos give it the anchors.
+
+const GIZMO_TRANSLATE: i32 = 0;
+const GIZMO_ROTATE:    i32 = 1;
+const GIZMO_SCALE:     i32 = 2;
+
+// Handle IDs: 0..2 = the axes x/y/z (translate/scale: the moved/scaled
+// axis; rotate: the rotation axis); 3..5 = translate's planes (XY/XZ/YZ —
+// the plane's normal is z/y/x); 6 = scale's center (uniform).
+const GIZMO_HANDLE_X:      i32 = 0;
+const GIZMO_HANDLE_Y:      i32 = 1;
+const GIZMO_HANDLE_Z:      i32 = 2;
+const GIZMO_PLANE_XY:      i32 = 3; // normal +z
+const GIZMO_PLANE_XZ:      i32 = 4; // normal +y (the floor plane)
+const GIZMO_PLANE_YZ:      i32 = 5; // normal +x
+const GIZMO_HANDLE_CENTER: i32 = 6;
+
+const GIZMO_ROTATE_SENS: f64 = 0.01;   // radians per pixel of horizontal drag
+const GIZMO_SCALE_SENS:  f64 = 0.005;  // scale factor per pixel of horizontal drag
+const GIZMO_SIZE:        f64 = 1.0;    // the arms' reach (world units)
+const GIZMO_PX_SCALE:    f64 = 0.01;   // translate: world units per pixel
+
+/// The unit vector of an axis handle (0..2); anything else reads as +z
+/// (the callers only pass valid handles).
+fn gizmo_axis_vec(handle: i32) -> vec3<f64> {
+    if handle == GIZMO_HANDLE_X { return vec3<f64> { 1.0, 0.0, 0.0 }; }
+    if handle == GIZMO_HANDLE_Y { return vec3<f64> { 0.0, 1.0, 0.0 }; }
+    return vec3<f64> { 0.0, 0.0, 1.0 };
+}
+
+/// The plane handle's normal (3..5): XY -> +z, XZ -> +y, YZ -> +x.
+fn gizmo_plane_normal(handle: i32) -> vec3<f64> {
+    if handle == GIZMO_PLANE_XY { return vec3<f64> { 0.0, 0.0, 1.0 }; }
+    if handle == GIZMO_PLANE_XZ { return vec3<f64> { 0.0, 1.0, 0.0 }; }
+    return vec3<f64> { 1.0, 0.0, 0.0 };
+}
+
+/// Quantize v to the incr grid (round-half-up via round()). incr <= 0
+/// leaves v untouched (snap off).
+/// Example:
+///     editor::snap_value(1.23, 0.5); // 1.0
+fn snap_value(v: f64, incr: f64) -> f64 {
+    if incr <= 0.0 { return v; }
+    return round(v / incr) * incr;
+}
+
+/// The translate drag's new position: `start`, the pixel delta `dpx`
+/// (y down), the camera's basis, the handle, the snap increment and the
+/// world-units-per-pixel `scale`. The raw screen motion maps to world
+/// (right*dx - up*dy) * scale; an AXIS handle keeps only the component
+/// along the axis (the perpendicular motion is ignored), a PLANE handle
+/// removes the normal component (the motion stays in the plane). Snap
+/// quantizes the moved component(s): the axis for axis handles, both
+/// free coordinates for planes (the axis handles leave the other two
+/// coordinates exactly at start).
+/// Example:
+///     let p = editor::gizmo_translate(t.pos, dpx, cam,
+///                                     editor::GIZMO_HANDLE_X, 0.25,
+///                                     editor::GIZMO_PX_SCALE);
+fn gizmo_translate(start: vec3<f64>, dpx: vec2<f64>, cam: camera::Camera,
+                   handle: i32, snap: f64, scale: f64) -> vec3<f64> {
+    let f = camera::forward(cam);
+    let r = camera::right(cam);
+    let u = cross(r, f);
+    let raw = (r * dpx.x - u * dpx.y) * scale;
+    if handle <= GIZMO_HANDLE_Z {
+        let a = gizmo_axis_vec(handle);
+        var out = start + a * dot(raw, a);
+        if handle == GIZMO_HANDLE_X {
+            out.x = snap_value(out.x, snap);
+        } else if handle == GIZMO_HANDLE_Y {
+            out.y = snap_value(out.y, snap);
+        } else {
+            out.z = snap_value(out.z, snap);
+        }
+        return out;
+    }
+    let n = gizmo_plane_normal(handle);
+    var out = start + (raw - n * dot(raw, n));
+    if handle == GIZMO_PLANE_XY {
+        out.x = snap_value(out.x, snap);
+        out.y = snap_value(out.y, snap);
+    } else if handle == GIZMO_PLANE_XZ {
+        out.x = snap_value(out.x, snap);
+        out.z = snap_value(out.z, snap);
+    } else {
+        out.y = snap_value(out.y, snap);
+        out.z = snap_value(out.z, snap);
+    }
+    return out;
+}
+
+/// The rotate drag's new orientation: `start`, the pixel delta (only the
+/// horizontal component feeds the angle), the rotation axis (handle
+/// 0..2) and the snap in DEGREES (0 = off). angle = dx *
+/// GIZMO_ROTATE_SENS radians, applied world-space (pre-multiplied: the
+/// rotation lands in the parent/world frame, not the entity's local one).
+/// Example:
+///     let q = editor::gizmo_rotate(t.rot, dpx, editor::GIZMO_HANDLE_Y,
+///                                  15.0);
+fn gizmo_rotate(start: quat<f64>, dpx: vec2<f64>, axis: i32,
+                snap_deg: f64) -> quat<f64> {
+    var angle = dpx.x * GIZMO_ROTATE_SENS;
+    if snap_deg > 0.0 {
+        angle = radians(snap_value(degrees(angle), snap_deg));
+    }
+    return mul(angle_axis(angle, gizmo_axis_vec(axis)), start);
+}
+
+/// The scale drag's new scale: `start`, the pixel delta (horizontal
+/// component), the handle (0..2 = the axis, 6 = uniform center) and the
+/// snap on the FACTOR (the app passes e.g. 0.1; 0 = off). factor = 1 +
+/// dx * GIZMO_SCALE_SENS, clamped to >= 0.01 (a scale never crosses zero
+/// or inverts); the axis handle scales only that component, the center
+/// handle all three.
+/// Example:
+///     let s = editor::gizmo_scale(t.scale, dpx, editor::GIZMO_HANDLE_Y,
+///                                 0.1);
+fn gizmo_scale(start: vec3<f64>, dpx: vec2<f64>, handle: i32,
+               snap: f64) -> vec3<f64> {
+    var factor = 1.0 + dpx.x * GIZMO_SCALE_SENS;
+    if snap > 0.0 { factor = snap_value(factor, snap); }
+    if factor < 0.01 { factor = 0.01; }
+    if handle == GIZMO_HANDLE_CENTER {
+        return vec3<f64> { start.x * factor, start.y * factor,
+                           start.z * factor };
+    }
+    if handle == GIZMO_HANDLE_X {
+        return vec3<f64> { start.x * factor, start.y, start.z };
+    }
+    if handle == GIZMO_HANDLE_Y {
+        return vec3<f64> { start.x, start.y * factor, start.z };
+    }
+    return vec3<f64> { start.x, start.y, start.z * factor };
+}
+
+/// An in-progress gizmo drag: the grabbed handle, the entity's transform
+/// at grab time (the drag's reference — gizmo_drag_apply is a pure
+/// function of it + the pixel delta since grab) and the grab point.
+/// gizmo_drag_begin snapshots; the app calls gizmo_drag_apply per
+/// mouse-move frame; gizmo_drag_end clears.
+struct GizmoDrag {
+    active:      bool      = false,
+    handle:      i32       = -1,
+    start_pos:   vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 },
+    start_rot:   quat<f64> = quat<f64> { 0.0, 0.0, 0.0, 1.0 },
+    start_scale: vec3<f64> = vec3<f64> { 1.0, 1.0, 1.0 },
+    grab_x:      f64       = 0.0,
+    grab_y:      f64       = 0.0,
+}
+
+/// Snapshot the drag: `handle` grabbed at the mouse position (mx, my),
+/// `t` the entity's transform at that moment. Idempotent (a second
+/// begin re-snapshots).
+/// Example:
+///     editor::gizmo_drag_begin(sel.drag, t, editor::GIZMO_HANDLE_X, mx, my);
+fn gizmo_drag_begin(d: GizmoDrag&, t: scene::Transform, handle: i32,
+                    mx: f64, my: f64) {
+    d.active = true;
+    d.handle = handle;
+    d.start_pos = t.pos;
+    d.start_rot = t.rot;
+    d.start_scale = t.scale;
+    d.grab_x = mx;
+    d.grab_y = my;
+}
+
+/// End the drag (the result stays applied — the app already wrote it
+/// through transform_set; this only clears the state).
+/// Example:
+///     editor::gizmo_drag_end(sel.drag);
+fn gizmo_drag_end(d: GizmoDrag&) {
+    d.active = false;
+    d.handle = -1;
+}
+
+/// The transform the drag implies right now: `mode` picks the math
+/// (translate/rotate/scale), `snap` the quantization (translate: world
+/// units; rotate: degrees; scale: the factor), `px_scale` the translate's
+/// world-units-per-pixel. The pixel delta runs from the grab point to
+/// (mx, my). An inactive drag returns the start transform untouched.
+/// The result's parent is ENTITY_NONE / dirty true — the app copies
+/// pos/rot/scale onto the live transform and transform_sets it (the
+/// parent/dirty bookkeeping stays the component's).
+/// Example:
+///     let nt = editor::gizmo_drag_apply(sel.drag, sel.mode, cam, mx, my,
+///                                       sel.snap, editor::GIZMO_PX_SCALE);
+fn gizmo_drag_apply(d: GizmoDrag&, mode: i32, cam: camera::Camera,
+                    mx: f64, my: f64, snap: f64,
+                    px_scale: f64) -> scene::Transform {
+    var t = scene::Transform { .. };
+    t.pos = d.start_pos;
+    t.rot = d.start_rot;
+    t.scale = d.start_scale;
+    if d.active {
+        let dpx = vec2<f64> { mx - d.grab_x, my - d.grab_y };
+        if mode == GIZMO_ROTATE {
+            t.rot = gizmo_rotate(d.start_rot, dpx, d.handle, snap);
+        } else if mode == GIZMO_SCALE {
+            t.scale = gizmo_scale(d.start_scale, dpx, d.handle, snap);
+        } else {
+            t.pos = gizmo_translate(d.start_pos, dpx, cam, d.handle, snap,
+                                    px_scale);
+        }
+    }
+    t.dirty = true;
+    return t;
+}
+
+/// The handle's anchor point (world space) — the app's screen-space hit
+/// test: axes = the arm tip (center + axis*size); planes = the square's
+/// middle (center + (free-axis sum)*0.625*size — the square spans
+/// [0.25, 1.0] along the first free axis, so its middle sits at 0.625);
+/// the center handle = the center. Project each with world_to_px and
+/// take the nearest within a pixel threshold.
+/// Example:
+///     let tip = editor::gizmo_handle_pos(editor::GIZMO_HANDLE_X, center,
+///                                        editor::GIZMO_SIZE);
+fn gizmo_handle_pos(handle: i32, center: vec3<f64>, size: f64) -> vec3<f64> {
+    if handle <= GIZMO_HANDLE_Z {
+        return center + gizmo_axis_vec(handle) * size;
+    }
+    if handle == GIZMO_HANDLE_CENTER {
+        return center;
+    }
+    // The planes: the two free axes' unit vectors summed, at 0.625*size.
+    var off = vec3<f64> { 0.0, 0.0, 0.0 };
+    if handle == GIZMO_PLANE_XY {
+        off = vec3<f64> { 1.0, 1.0, 0.0 };
+    } else if handle == GIZMO_PLANE_XZ {
+        off = vec3<f64> { 1.0, 0.0, 1.0 };
+    } else {
+        off = vec3<f64> { 0.0, 1.0, 1.0 };
+    }
+    return center + off * (0.625 * size);
+}
+
+// === Gizmo & outline meshes (M6-T4, R-EDIT-2) ==============================================
+//
+// The gizmo/outline geometry: line-primitive meshes (render::DRAW_LINES
+// draws each mesh's index list verbatim as line pairs — the grid's path)
+// placed by translate(center)·scale(size) world matrices. Every handle's
+// geometry is built in its FINAL orientation (no rotations in the draw
+// path — each axis/plane/ring gets its own mesh):
+//
+//   axis[a]  — the unit arm along axis a (origin -> unit length);
+//   ring[a]  — the unit circle in the plane normal to axis a (48
+//              segments — the rotate handles);
+//   plane[a] — the plane handle's square outline (a: 0 = XY, 1 = XZ,
+//              2 = YZ; spans [0.25, 1.0] along the first free axis,
+//              [-0.35, 0.35] along the second);
+//   box      — the unit cube ±0.5 as 12 segments (the selection/hover
+//              outline + the scale center handle).
+//
+// The colors are per-draw emissive materials (the grid's flat-debug-
+// color path): one draw per handle, axis-colored (x red, y green, z
+// blue). Handle hover highlighting is M6-T7+ — the axis colors carry
+// the identification meanwhile.
+
+/// The gizmo's meshes (axis/ring/plane per axis + the unit box). Build
+/// with gizmo_meshes_new (create + wait happen there, the grid's
+/// pattern); the meshes live for the process — destroy only at
+/// teardown. A failed build leaves handles at 0 (error true) — the
+/// caller checks before drawing (the grid_mesh.handle != 0 pattern).
+struct GizmoMeshes {
+    axis:  assets::GpuMesh[3],
+    ring:  assets::GpuMesh[3],
+    plane: assets::GpuMesh[3],
+    box:   assets::GpuMesh,
+}
+
+/// One gizmo-mesh vertex (the grid_vert pattern: pos + the normal's y —
+/// the line draws' emissive path ignores normals, the format demands
+/// the slot).
+fn gizmo_vert(out: f32[>..]&, i: i64, x: f64, y: f64, z: f64) {
+    let o = i * assets::MESH_VERTEX_FLOATS;
+    out[o] = x as f32;
+    out[o + 1] = y as f32;
+    out[o + 2] = z as f32;
+    out[o + 4] = 1.0; // the normal's y
+}
+
+/// Upload + fence one gizmo mesh (the grid's create+wait shape: the
+/// async staging ring must fence before the first draw). A failed wait
+/// destroys the mesh and returns the clean failed mesh.
+fn gizmo_upload(device: u64, verts: f32[>..]&, nverts: i64,
+                idx: u32[>..]&, nidx: i64) -> assets::GpuMesh {
+    let m = assets::mesh_upload(device, verts, nverts, idx, nidx);
+    if m.handle != 0 && !assets::mesh_wait(m) {
+        assets::mesh_destroy(m);
+        var empty:     f32[>..] = [];
+        var empty_idx: u32[>..] = [];
+        return assets::mesh_upload(device, empty, 0, empty_idx, 0);
+    }
+    return m;
+}
+
+/// The unit arm along axis `a` (0 = x, 1 = y, 2 = z): one segment,
+/// origin -> unit length (the world scale stretches it to GIZMO_SIZE).
+fn gizmo_build_axis(device: u64, a: i32) -> assets::GpuMesh {
+    var end = vec3<f64> { 0.0, 0.0, 0.0 };
+    if a == 0 { end.x = 1.0; }
+    if a == 1 { end.y = 1.0; }
+    if a == 2 { end.z = 1.0; }
+    var verts: f32[>..] = [];
+    verts.resize(2 * assets::MESH_VERTEX_FLOATS, 0.0);
+    gizmo_vert(verts, 0, 0.0, 0.0, 0.0);
+    gizmo_vert(verts, 1, end.x, end.y, end.z);
+    var idx: u32[>..] = [];
+    idx.resize(2, 0);
+    idx[0] = 0;
+    idx[1] = 1;
+    return gizmo_upload(device, verts, 2, idx, 2);
+}
+
+const GIZMO_RING_SEGS: i64 = 48;
+
+/// The unit circle in the plane normal to axis `a` (0 = YZ, 1 = XZ,
+/// 2 = XY): GIZMO_RING_SEGS line segments (the rotate handles).
+fn gizmo_build_ring(device: u64, a: i32) -> assets::GpuMesh {
+    var verts: f32[>..] = [];
+    verts.resize(GIZMO_RING_SEGS * assets::MESH_VERTEX_FLOATS, 0.0);
+    var idx: u32[>..] = [];
+    idx.resize(GIZMO_RING_SEGS * 2, 0);
+    var s: i64 = 0;
+    while s < GIZMO_RING_SEGS {
+        let ang = 2.0 * PI * s / GIZMO_RING_SEGS as f64;
+        let ca = cos(ang);
+        let sa = sin(ang);
+        var p = vec3<f64> { 0.0, 0.0, 0.0 };
+        if a == 0 { p.y = ca; p.z = sa; } // YZ (normal x)
+        if a == 1 { p.x = ca; p.z = sa; } // XZ (normal y)
+        if a == 2 { p.x = ca; p.y = sa; } // XY (normal z)
+        gizmo_vert(verts, s, p.x, p.y, p.z);
+        idx[2 * s] = s as u32;
+        idx[2 * s + 1] = ((s + 1) % GIZMO_RING_SEGS) as u32;
+        s += 1;
+    }
+    return gizmo_upload(device, verts, GIZMO_RING_SEGS, idx,
+                        GIZMO_RING_SEGS * 2);
+}
+
+/// The plane handle's square outline (`a`: 0 = XY, 1 = XZ, 2 = YZ):
+/// [0.25, 1.0] along the first free axis, [-0.35, 0.35] along the
+/// second — four segments.
+fn gizmo_build_plane(device: u64, a: i32) -> assets::GpuMesh {
+    var us:    f64[4]   = [0.25, 1.0, 1.0, 0.25];
+    var vs:    f64[4]   = [-0.35, -0.35, 0.35, 0.35];
+    var verts: f32[>..] = [];
+    verts.resize(4 * assets::MESH_VERTEX_FLOATS, 0.0);
+    var i: i64 = 0;
+    while i < 4 {
+        var p = vec3<f64> { 0.0, 0.0, 0.0 };
+        if a == 0 { p.x = us[i]; p.y = vs[i]; } // XY
+        if a == 1 { p.x = us[i]; p.z = vs[i]; } // XZ
+        if a == 2 { p.y = us[i]; p.z = vs[i]; } // YZ
+        gizmo_vert(verts, i, p.x, p.y, p.z);
+        i += 1;
+    }
+    var idx: u32[>..] = [];
+    idx.resize(8, 0);
+    idx[0] = 0; idx[1] = 1; idx[2] = 1; idx[3] = 2;
+    idx[4] = 2; idx[5] = 3; idx[6] = 3; idx[7] = 0;
+    return gizmo_upload(device, verts, 4, idx, 8);
+}
+
+/// The unit cube ±0.5 as 12 segments (24 vertices — no sharing; the
+/// line mesh's simplicity over vertex economy): the selection/hover
+/// outline + the scale center handle.
+fn gizmo_build_box(device: u64) -> assets::GpuMesh {
+    var corners: f64[24] = [
+        -0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5, -0.5, 0.5,
+        -0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5,
+        0.5, 0.5, 0.5, -0.5, 0.5, 0.5,
+    ];
+    var edges: i64[24] = [
+        0, 1, 1, 2, 2, 3, 3, 0,    // the y- face loop
+        4, 5, 5, 6, 6, 7, 7, 4,    // the y+ face loop
+        0, 4, 1, 5, 2, 6, 3, 7,    // the verticals
+    ];
+    var verts: f32[>..] = [];
+    verts.resize(24 * assets::MESH_VERTEX_FLOATS, 0.0);
+    var v: i64 = 0;
+    var k: i64 = 0;
+    while k < 12 {
+        let ci = edges[2 * k];
+        let cj = edges[2 * k + 1];
+        gizmo_vert(verts, v, corners[3 * ci], corners[3 * ci + 1],
+                   corners[3 * ci + 2]);
+        gizmo_vert(verts, v + 1, corners[3 * cj], corners[3 * cj + 1],
+                   corners[3 * cj + 2]);
+        v += 2;
+        k += 1;
+    }
+    var idx: u32[>..] = [];
+    idx.resize(24, 0);
+    k = 0;
+    while k < 12 {
+        idx[2 * k] = (2 * k) as u32;
+        idx[2 * k + 1] = (2 * k + 1) as u32;
+        k += 1;
+    }
+    return gizmo_upload(device, verts, 24, idx, 24);
+}
+
+/// Build the gizmo's meshes (create + wait per mesh — the grid's
+/// pattern). A bad device or a failed upload leaves that handle at 0
+/// (error true); the caller checks before drawing.
+/// Example:
+///     var gm = editor::gizmo_meshes_new(d.handle);
+fn gizmo_meshes_new(device: u64) -> GizmoMeshes {
+    return GizmoMeshes {
+        axis: [gizmo_build_axis(device, 0), gizmo_build_axis(device, 1),
+               gizmo_build_axis(device, 2)],
+        ring: [gizmo_build_ring(device, 0), gizmo_build_ring(device, 1),
+               gizmo_build_ring(device, 2)],
+        plane: [gizmo_build_plane(device, 0), gizmo_build_plane(device, 1),
+                gizmo_build_plane(device, 2)],
+        box: gizmo_build_box(device),
+    };
+}
+
+/// Destroy the gizmo's meshes (teardown only — the process-lifetime
+/// meshes' precedent). A 0 handle is a clean no-op.
+/// Example:
+///     editor::gizmo_meshes_destroy(gm);
+fn gizmo_meshes_destroy(g: GizmoMeshes&) {
+    var i: i64 = 0;
+    while i < 3 {
+        if g.axis[i].handle != 0 { assets::mesh_destroy(g.axis[i]); }
+        if g.ring[i].handle != 0 { assets::mesh_destroy(g.ring[i]); }
+        if g.plane[i].handle != 0 { assets::mesh_destroy(g.plane[i]); }
+        i += 1;
+    }
+    if g.box.handle != 0 { assets::mesh_destroy(g.box); }
+}
+
+/// A flat emissive material (the 05_game mat_color layout — the line
+/// draws read it as a flat color; the grid's path).
+fn gizmo_mat(r: f64, g: f64, b: f64) -> f32[16] {
+    return [r as f32, g as f32, b as f32, 1.0,
+            0.0, 1.0,
+            0.0, 0.0,
+            r as f32, g as f32, b as f32, 0.0,
+            1.0, 1.0, 0.0, 0.0];
+}
+
+// The handle colors (the axis identification): x red, y green, z blue;
+// the planes neutral; the selection outline orange, the hover gray; the
+// scale center near-white.
+fn gizmo_col_x() -> f32[16] { return gizmo_mat(1.00, 0.25, 0.25); }
+fn gizmo_col_y() -> f32[16] { return gizmo_mat(0.30, 1.00, 0.40); }
+fn gizmo_col_z() -> f32[16] { return gizmo_mat(0.35, 0.55, 1.00); }
+fn gizmo_col_plane() -> f32[16] { return gizmo_mat(0.65, 0.65, 0.60); }
+fn gizmo_col_sel() -> f32[16] { return gizmo_mat(1.00, 0.75, 0.10); }
+fn gizmo_col_hover() -> f32[16] { return gizmo_mat(0.50, 0.50, 0.55); }
+fn gizmo_col_center() -> f32[16] { return gizmo_mat(0.85, 0.85, 0.85); }
+
+/// Column-major f32[16] from the mat layout (the draw_mesh_ex world
+/// matrix's shape — 05_game's mat4_f32).
+fn mat4_f32(m: vec4<f64>[4]) -> f32[16] {
+    return [m[0].x as f32, m[0].y as f32, m[0].z as f32, m[0].w as f32,
+            m[1].x as f32, m[1].y as f32, m[1].z as f32, m[1].w as f32,
+            m[2].x as f32, m[2].y as f32, m[2].z as f32, m[2].w as f32,
+            m[3].x as f32, m[3].y as f32, m[3].z as f32, m[3].w as f32];
+}
+
+/// The world matrix placing a unit-sized gizmo mesh at `center` scaled
+/// to `size` (translate·scale — the meshes are built unit-sized in
+/// their final orientation).
+fn gizmo_world(center: vec3<f64>, size: f64) -> f32[16] {
+    return mat4_f32(mul(translate(center),
+                        scale(vec3<f64> { size, size, size })));
+}
+
+/// Draw the gizmo for the entity at `center`: the mode's handles as
+/// line draws through the scene pipeline (the grid's path — DRAW_LINES +
+/// the emissive material = a flat color), each handle's mesh placed by
+/// its translate·scale world matrix. Translate: the 3 axis arms + the 3
+/// plane squares; rotate: the 3 rings; scale: the 3 axis arms + the
+/// center cube. `size` = the arms' reach (GIZMO_SIZE). The first draw
+/// failure propagates (the caller FATALs, the grid's pattern); 0 = all
+/// draws recorded.
+/// Example:
+///     editor::gizmo_draw(sc, p_s, gm, t.pos, sel.mode, editor::GIZMO_SIZE,
+///                        frame48, tex5, samp5, vlights);
+fn gizmo_draw(sc: render::Swapchain&, p: render::Pipeline&, g: GizmoMeshes&,
+              center:  vec3<f64>, mode: i32, size: f64,
+              frame48: const f32[:], tex: const u64[:], samp: const u64[:],
+              lights: const f32[:]) -> i32 {
+    let w = gizmo_world(center, size);
+    if mode == GIZMO_ROTATE {
+        if render::draw_mesh_ex(sc, p, g.ring[0].handle, render::DRAW_LINES,
+                      gizmo_col_x(), frame48, tex, samp, w,
+                      lights) != 0 { return -1; }
+        if render::draw_mesh_ex(sc, p, g.ring[1].handle, render::DRAW_LINES,
+                      gizmo_col_y(), frame48, tex, samp, w,
+                      lights) != 0 { return -2; }
+        if render::draw_mesh_ex(sc, p, g.ring[2].handle, render::DRAW_LINES,
+                      gizmo_col_z(), frame48, tex, samp, w,
+                      lights) != 0 { return -3; }
+        return 0;
+    }
+    if mode == GIZMO_SCALE {
+        if render::draw_mesh_ex(sc, p, g.axis[0].handle, render::DRAW_LINES,
+                      gizmo_col_x(), frame48, tex, samp, w,
+                      lights) != 0 { return -4; }
+        if render::draw_mesh_ex(sc, p, g.axis[1].handle, render::DRAW_LINES,
+                      gizmo_col_y(), frame48, tex, samp, w,
+                      lights) != 0 { return -5; }
+        if render::draw_mesh_ex(sc, p, g.axis[2].handle, render::DRAW_LINES,
+                      gizmo_col_z(), frame48, tex, samp, w,
+                      lights) != 0 { return -6; }
+        // The center cube lifts 4% (the outline's z-fight note: lines at
+        // the exact surface depth flicker — a unit-size entity's box
+        // surface would sit exactly on the cube's).
+        let wc = gizmo_world(center, size * 1.04);
+        if render::draw_mesh_ex(sc, p, g.box.handle, render::DRAW_LINES,
+                      gizmo_col_center(), frame48, tex, samp, wc,
+                      lights) != 0 { return -7; }
+        return 0;
+    }
+    // GIZMO_TRANSLATE (and the default): the arms + the plane squares.
+    if render::draw_mesh_ex(sc, p, g.axis[0].handle, render::DRAW_LINES,
+                  gizmo_col_x(), frame48, tex, samp, w,
+                  lights) != 0 { return -8; }
+    if render::draw_mesh_ex(sc, p, g.axis[1].handle, render::DRAW_LINES,
+                  gizmo_col_y(), frame48, tex, samp, w,
+                  lights) != 0 { return -9; }
+    if render::draw_mesh_ex(sc, p, g.axis[2].handle, render::DRAW_LINES,
+                  gizmo_col_z(), frame48, tex, samp, w,
+                  lights) != 0 { return -10; }
+    if render::draw_mesh_ex(sc, p, g.plane[0].handle, render::DRAW_LINES,
+                  gizmo_col_plane(), frame48, tex, samp, w,
+                  lights) != 0 { return -11; }
+    if render::draw_mesh_ex(sc, p, g.plane[1].handle, render::DRAW_LINES,
+                  gizmo_col_plane(), frame48, tex, samp, w,
+                  lights) != 0 { return -12; }
+    if render::draw_mesh_ex(sc, p, g.plane[2].handle, render::DRAW_LINES,
+                  gizmo_col_plane(), frame48, tex, samp, w,
+                  lights) != 0 { return -13; }
+    return 0;
+}
+
+/// The selection/hover outline: the entity's world AABB as a line box —
+/// the unit box mesh centered on the AABB and scaled to its full size,
+/// lifted 2% so the lines clear the surfaces they outline (the grid's
+/// z-fight note: lines at the exact surface depth flicker). `sel` picks
+/// the color (true: the selection orange; false: the hover gray). The
+/// first draw failure propagates; 0 = recorded.
+/// Example:
+///     editor::outline_draw(sc, p_s, gm.box.handle, entry.aabb, true,
+///                           frame48, tex5, samp5, vlights);
+fn outline_draw(sc: render::Swapchain&, p: render::Pipeline&,
+                box_mesh: u64, aabb: geometry::AABB, sel: bool,
+                frame48:  const f32[:], tex: const u64[:],
+                samp: const u64[:], lights: const f32[:]) -> i32 {
+    let c = geometry::aabb_center(aabb);
+    let e = geometry::aabb_extents(aabb);
+    let w = mat4_f32(mul(translate(c),
+                         scale(vec3<f64> { e.x * 2.04, e.y * 2.04,
+                                           e.z * 2.04 })));
+    let m = if sel { gizmo_col_sel() } else { gizmo_col_hover() };
+    return render::draw_mesh_ex(sc, p, box_mesh, render::DRAW_LINES, m,
+                                frame48, tex, samp, w, lights);
+}
+
+// === Selection state (M6-T4, R-EDIT-2) =====================================================
+//
+// The editor's selection bundle: the selected entity (the gizmo's
+// owner), the hovered entity (the cursor's pick under it, no click),
+// the gizmo's mode + snap increment, and the in-progress drag. The root
+// drives it (pick_mouse per frame for the hover; the click/drag events
+// per the interaction below); the panels read it (M6-T5's hierarchy
+// highlights the selection, M6-T5's inspector edits it).
+//
+// The interaction contract (the root's frame loop, cursor-free mode —
+// the captured cursor is the navigation's):
+//   - mouse move:  hover = pick_mouse(...)
+//   - left press:  a gizmo handle within the pixel threshold of the
+//                  cursor (gizmo_handle_pos + world_to_px) -> begin the
+//                  drag; else the hovered entity -> select it; else
+//                  deselect.
+//   - drag frames: transform_set(entity, gizmo_drag_apply(...))
+//   - left release: gizmo_drag_end.
+
+/// The selection bundle (see above). selection_new starts clean (no
+/// selection, translate mode, snap off, no drag).
+struct Selection {
+    entity: u32       = scene::ENTITY_NONE, // the selected entity (gizmo's owner)
+    hover:  u32       = scene::ENTITY_NONE, // the hovered entity (cursor's pick)
+    mode:   i32       = GIZMO_TRANSLATE,    // the gizmo's mode
+    snap:   f64       = 0.0,                // the snap increment (0 = off)
+    drag:   GizmoDrag = GizmoDrag { .. },
+}
+
+/// A clean selection state.
+/// Example:
+///     var sel = editor::selection_new();
+fn selection_new() -> Selection {
+    return Selection { .. };
 }
