@@ -118,7 +118,10 @@ fn main() {
     check_rc("shell init", editor::shell_init(s, c, path));
     check("no layout -> defaults pending", s.default_pending == true);
     var noevs: engine::Event[>..] = [];
-    check_rc("shell frame 1", editor::shell_frame(s, c, W, H, DT, noevs));
+    // M6-T5: the hierarchy panel reads/writes the selection — the
+    // shell frames carry one (empty scene: the panel's toolbar only).
+    var sel = editor::selection_new();
+    check_rc("shell frame 1", editor::shell_frame(s, sel, c, W, H, DT, noevs));
     check("defaults applied", s.default_pending == false);
 
     // The menu bar (R-EDIT-1): ImGui's internal main-menu-bar window.
@@ -164,7 +167,7 @@ fn main() {
     var s2 = editor::shell_new();
     check_rc("shell init 2", editor::shell_init(s2, c2, path));
     check("layout loaded -> no defaults", s2.default_pending == false);
-    check_rc("shell frame 2", editor::shell_frame(s2, c2, W, H, DT, noevs));
+    check_rc("shell frame 2", editor::shell_frame(s2, sel, c2, W, H, DT, noevs));
     var h2 = imgui::WindowRect { x: 0, y: 0, w: 0, h: 0 };
     check("hierarchy restored", imgui::window_info(c2, "Hierarchy", h2) == 1);
     check("hierarchy rect kept", rect_near(h2, hier, 2.0));
@@ -186,14 +189,14 @@ fn main() {
     check_rc("font atlas bake 3", imgui::font_atlas_fetch(c3, aw, ah));
     check_rc("shell init 3", editor::shell_init(s3, c3, path));
     check_rc("shell frame 3 (browser hidden)",
-             editor::shell_frame(s3, c3, W, H, DT, noevs));
+             editor::shell_frame(s3, sel, c3, W, H, DT, noevs));
     var miss = imgui::WindowRect { x: 0, y: 0, w: 0, h: 0 };
     check("hidden panel absent", imgui::window_info(c3, "Browser", miss) == 0);
     var h3 = imgui::WindowRect { x: 0, y: 0, w: 0, h: 0 };
     check("visible panel present", imgui::window_info(c3, "Hierarchy", h3) == 1);
     s3.show_browser = 1;
     check_rc("shell frame 4 (browser shown)",
-             editor::shell_frame(s3, c3, W, H, DT, noevs));
+             editor::shell_frame(s3, sel, c3, W, H, DT, noevs));
     var b3 = imgui::WindowRect { x: 0, y: 0, w: 0, h: 0 };
     check("re-shown panel restored",
           imgui::window_info(c3, "Browser", b3) == 1 && rect_near(b3, brow, 2.0));

@@ -375,6 +375,118 @@ fn cursor_screen_pos(c: Context&, out: CursorPos&) -> i32 {
     return r;
 }
 
+// === Hierarchy-panel widgets (M6-T5, R-EDIT-3) ========================================
+//
+// The tree view / click / highlight / text-field / drag-and-drop
+// surface the hierarchy panel draws with (the asset browser reuses it
+// when it lands). All need a current window: call between begin/end.
+
+// The TreeNodeEx flag bits (the raw ImGuiTreeNodeFlags values): a leaf
+// has no arrow and is always "open"; OpenOnArrow moves the toggle to
+// the arrow (the label click selects instead); DefaultOpen shows the
+// node open on its first frame (Unity's hierarchy starts expanded —
+// and the open -> tree_pop pairing then runs from frame one);
+// NoTreePushOnOpen skips the id-scope push (a leaf with it needs no
+// TreePop — the flat search rows); SpanAvailWidth extends the hit box
+// to the window's right edge.
+const TREE_NODE_LEAF:          i32 = 256;  // 1 << 8
+const TREE_NODE_OPEN_ON_ARROW: i32 = 128;  // 1 << 7
+const TREE_NODE_DEFAULT_OPEN:  i32 = 32;   // 1 << 5
+const TREE_NODE_NO_PUSH:       i32 = 8;    // 1 << 3
+const TREE_NODE_SPAN_AVAIL:    i32 = 2048; // 1 << 11
+
+// The style-color slots the panels push (ImGuiCol's first entries):
+// Text = 0 tints the rows' labels (the selection highlight).
+const COL_TEXT: i32 = 0;
+
+/// A tree node (the raw ImGuiTreeNodeEx): `flags` = the TREE_NODE_*
+/// bits. Returns 1 when the node is open — the caller iterates its
+/// children and calls tree_pop; 0 when closed. Negative = error (bad
+/// ctx / over-long label).
+/// Example:
+///     if imgui::tree_node_ex(c, name, imgui::TREE_NODE_OPEN_ON_ARROW) != 0 {
+///         ... children ...
+///         imgui::tree_pop(c);
+///     }
+fn tree_node_ex(c: Context&, label: const u8[:], flags: i32) -> i32 {
+    return eng_imgui_tree_node_ex(c.ctx, label, flags);
+}
+
+/// Closes the tree node the previous tree_node_ex opened.
+fn tree_pop(c: Context&) {
+    eng_imgui_tree_pop(c.ctx);
+}
+
+/// Was the last item hovered and clicked (IsItemClicked)? 1 = yes —
+/// the tree rows' click-to-select (a node's label click toggles it too
+/// unless TREE_NODE_OPEN_ON_ARROW is set). Negative = error.
+fn is_item_clicked(c: Context&) -> i32 {
+    return eng_imgui_is_item_clicked(c.ctx);
+}
+
+/// Pushes a style color (PushStyleColor): the rows' labels tint with
+/// COL_TEXT while the selection highlight is up. Pop in pairs.
+fn push_style_color(c: Context&, idx: i32, r: f32, g: f32, b: f32,
+                    a: f32) -> i32 {
+    return eng_imgui_push_style_color(c.ctx, idx, r, g, b, a);
+}
+
+/// Pops the style color (see push_style_color).
+fn pop_style_color(c: Context&) -> i32 {
+    return eng_imgui_pop_style_color(c.ctx);
+}
+
+/// An editable text field (InputText): `buf` is the caller's writable
+/// byte buffer — NUL-terminated in place, edited in place, up to its
+/// len bytes (the caller keeps the capacity; the string reads back from
+/// buf up to its first NUL). Returns 1 when the field edited this
+/// frame, 0 when not; negative = error.
+/// Example:
+///     var q: u8[>..] = [102, 105, 108, 116, 101, 114, 0]; // "filter\0"
+///     imgui::input_text(c, "Filter##hier", q);
+fn input_text(c: Context&, label: const u8[:], buf: u8[:]) -> i32 {
+    return eng_imgui_input_text(c.ctx, label, buf);
+}
+
+/// The drag source's begin (BeginDragDropSource): call after the row
+/// item; returns 1 when the drag started — the caller must then set the
+/// payload and call end_drag_drop_source. Negative = error.
+fn begin_drag_drop_source(c: Context&) -> i32 {
+    return eng_imgui_begin_drag_drop_source(c.ctx);
+}
+
+/// Sets the drag payload (SetDragDropPayload): the type string (<= 32
+/// chars; the panels use "HIER") + the i64 data (the entity handle).
+/// 1 = set; negative = error.
+fn set_drag_payload(c: Context&, typ: const u8[:], data: i64) -> i32 {
+    return eng_imgui_set_drag_payload(c.ctx, typ, data);
+}
+
+/// Ends the drag source (EndDragDropSource — only after
+/// begin_drag_drop_source returned 1).
+fn end_drag_drop_source(c: Context&) {
+    eng_imgui_end_drag_drop_source(c.ctx);
+}
+
+/// The drag target's begin (BeginDragDropTarget): call after the row
+/// item; returns 1 when the target is active — the caller must then
+/// accept and call end_drag_drop_target. Negative = error.
+fn begin_drag_drop_target(c: Context&) -> i32 {
+    return eng_imgui_begin_drag_drop_target(c.ctx);
+}
+
+/// Accepts a payload of `typ`: its i64 data, or -1 when absent
+/// (AcceptDragDropPayload).
+fn accept_drag_payload(c: Context&, typ: const u8[:]) -> i64 {
+    return eng_imgui_accept_drag_payload(c.ctx, typ);
+}
+
+/// Ends the drag target (EndDragDropTarget — only after
+/// begin_drag_drop_target returned 1).
+fn end_drag_drop_target(c: Context&) {
+    eng_imgui_end_drag_drop_target(c.ctx);
+}
+
 // === Editor shell (M6-T2, R-EDIT-1) ============================================================
 //
 // The docking shell's surface: the main menu bar, the viewport
@@ -751,6 +863,18 @@ extern fn eng_imgui_image(ctx: u64, tex_id: i64, w: f32, h: f32) -> i32 = "eng_i
 extern fn eng_imgui_bg_image(ctx: u64, tex_id: i64, x0: f32, y0: f32, x1: f32, y1: f32) -> i32 = "eng_imgui_bg_image";
 extern fn eng_imgui_content_avail(ctx: u64, out_w: f32&, out_h: f32&) -> i32 = "eng_imgui_content_avail";
 extern fn eng_imgui_cursor_screen_pos(ctx: u64, out_x: f32&, out_y: f32&) -> i32 = "eng_imgui_cursor_screen_pos";
+extern fn eng_imgui_tree_node_ex(ctx: u64, label: const u8[:], flags: i32) -> i32 = "eng_imgui_tree_node_ex";
+extern fn eng_imgui_tree_pop(ctx: u64) -> i32 = "eng_imgui_tree_pop";
+extern fn eng_imgui_is_item_clicked(ctx: u64) -> i32 = "eng_imgui_is_item_clicked";
+extern fn eng_imgui_push_style_color(ctx: u64, idx: i32, r: f32, g: f32, b: f32, a: f32) -> i32 = "eng_imgui_push_style_color";
+extern fn eng_imgui_pop_style_color(ctx: u64) -> i32 = "eng_imgui_pop_style_color";
+extern fn eng_imgui_input_text(ctx: u64, label: const u8[:], buf: u8[:]) -> i32 = "eng_imgui_input_text";
+extern fn eng_imgui_begin_drag_drop_source(ctx: u64) -> i32 = "eng_imgui_begin_drag_drop_source";
+extern fn eng_imgui_set_drag_payload(ctx: u64, typ: const u8[:], data: i64) -> i32 = "eng_imgui_set_drag_payload";
+extern fn eng_imgui_end_drag_drop_source(ctx: u64) -> i32 = "eng_imgui_end_drag_drop_source";
+extern fn eng_imgui_begin_drag_drop_target(ctx: u64) -> i32 = "eng_imgui_begin_drag_drop_target";
+extern fn eng_imgui_accept_drag_payload(ctx: u64, typ: const u8[:]) -> i64 = "eng_imgui_accept_drag_payload";
+extern fn eng_imgui_end_drag_drop_target(ctx: u64) -> i32 = "eng_imgui_end_drag_drop_target";
 extern fn eng_imgui_get_id(ctx: u64, id: const u8[:]) -> i64 = "eng_imgui_get_id";
 extern fn eng_imgui_dockspace_over_viewport(ctx: u64, id: i64, flags: i32) -> i64 = "eng_imgui_dockspace_over_viewport";
 extern fn eng_imgui_begin_main_bar(ctx: u64) -> i32 = "eng_imgui_begin_main_bar";

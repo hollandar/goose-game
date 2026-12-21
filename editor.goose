@@ -54,8 +54,8 @@ fn name() -> u8[:] { "editor" }
 
 // === Panel identity (the shell's panels; content lands M6-T3+) ============
 
-const PANEL_HIERARCHY: u8[:] = "Hierarchy"; // scene tree — M6-T4
-const PANEL_INSPECTOR: u8[:] = "Inspector"; // component editor — M6-T5
+const PANEL_HIERARCHY: u8[:] = "Hierarchy"; // scene tree — M6-T5
+const PANEL_INSPECTOR: u8[:] = "Inspector"; // component editor — M6-T6
 const PANEL_BROWSER:   u8[:] = "Browser";   // asset tree — M6-T6
 const PANEL_CONSOLE:   u8[:] = "Console";   // log console — M6-T9
 const PANEL_VIEWPORT:  u8[:] = "Viewport";  // the 3D viewport — M6-T3
@@ -179,11 +179,22 @@ struct Shell {
     // target's engine texture handle as an ImGui
     // texture ID; 0 = no viewport — the central
     // node stays passthrough-transparent, M6-T3)
-    vp_x:   f32,     // the viewport image's screen rect (the content
-    vp_y:   f32,     // region draw_viewport lands it in — the app's
-    vp_w:   f32,     // mouse -> viewport-pixel mapping for picking/
-    vp_h:   f32,     // gizmos, M6-T4; w/h 0 = no viewport image)
-    layout: u8[>..], // layout file path (shell_init sets it)
+    vp_x: f32,       // the viewport image's screen rect (the content
+    vp_y: f32,       // region draw_viewport lands it in — the app's
+    vp_w: f32,       // mouse -> viewport-pixel mapping for picking/
+    vp_h: f32,       // gizmos, M6-T4; w/h 0 = no viewport image)
+    // M6-T5's hierarchy panel state (R-EDIT-3): the filter field's
+    // buffer (InputText edits it in place, NUL-terminated — a true
+    // fixed array: `u8[..N]` is a bounded view whose len tracks the
+    // source, not a capacity), the rename field's buffer (loaded
+    // from the selection's name — see hier_rename_from), and the
+    // selection the rename buffer was loaded from (a selection change
+    // reloads it).
+    hier_filter:      u8[128] = [0; 128],
+    hier_name_buf:    u8[128] = [0; 128],
+    hier_rename_from: u32     = scene::ENTITY_NONE,
+    layout:           u8[>..], // layout file path (shell_init sets it) — the
+    // resizable field rides last (the struct's one resizable field)
 }
 
 /// A fresh shell: all four panels visible, the default layout pending,
@@ -199,6 +210,9 @@ fn shell_new() -> Shell {
         default_pending: true, warmup: 1, layout: [],
         viewport_tex:    0,
         vp_x:            0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0,
+        // The hierarchy state takes its struct defaults (the zero-
+        // filled buffers + no selection — shell_new lists the fields
+        // it sets; the partial literal fills the rest).
     };
 }
 
@@ -327,14 +341,15 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
     return imgui::ERR_OK;
 }
 
-/// The four panels — placeholders until their tasks land (M6-T3..T9).
+/// The four panels — the hierarchy is live (M6-T5); the rest are
+/// placeholders until their tasks land (M6-T6+).
 /// A hidden panel is not submitted at all: ImGui keeps its settings
 /// (position/dock) for the next show, and the ini round-trips the
 /// hidden state as "absent" (50_editor asserts both).
-fn draw_panels(s: Shell&, c: imgui::Context&) -> i32 {
+fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
     if s.show_hierarchy != 0 {
         if imgui::begin(c, PANEL_HIERARCHY) != 0 {
-            imgui::text(c, "scene tree (M6-T4)");
+            draw_hierarchy(s, c, sel);
         }
         imgui::end(c);
     }
@@ -404,7 +419,8 @@ fn draw_viewport(s: Shell&, c: imgui::Context&) -> i32 {
 /// is then incomplete — don't draw it); a per-event feed failure is
 /// ignored (the shim drops what it can't map — a garbage event must
 /// not fail the frame).
-fn shell_frame_once(s: Shell&, c: imgui::Context&, width: i32, height: i32,
+fn shell_frame_once(s: Shell&, sel: Selection&, c: imgui::Context&,
+                    width: i32, height: i32,
                     dt: f32, evs: const engine::Event[:]) -> i32 {
     var rc = imgui::frame_start(c, width, height, dt);
     if rc != imgui::ERR_OK { return rc; }
@@ -432,7 +448,7 @@ fn shell_frame_once(s: Shell&, c: imgui::Context&, width: i32, height: i32,
                                             imgui::DOCK_NODE_PASSTHRU_CENTRAL);
     if ds < 0 { return imgui::ERR_BAD_ARG; }
     draw_menu_bar(s, c);
-    draw_panels(s, c);
+    draw_panels(s, sel, c);
     draw_viewport(s, c);
     return imgui::frame_render(c);
 }
@@ -458,16 +474,17 @@ fn shell_frame_once(s: Shell&, c: imgui::Context&, width: i32, height: i32,
 /// — don't draw it).
 /// Example (the editor root's loop body):
 ///     let n = engine::pump(win);
-///     check_rc(editor::shell_frame(s, c, W, H, dt, win.events));
+///     check_rc(editor::shell_frame(s, sel, c, W, H, dt, win.events));
 ///     ... draw commands ...
-fn shell_frame(s: Shell&, c: imgui::Context&, width: i32, height: i32,
+fn shell_frame(s: Shell&, sel: Selection&, c: imgui::Context&,
+               width: i32, height: i32,
                dt: f32, evs: const engine::Event[:]) -> i32 {
-    var rc = shell_frame_once(s, c, width, height, dt, evs);
+    var rc = shell_frame_once(s, sel, c, width, height, dt, evs);
     if rc != imgui::ERR_OK { return rc; }
     var noevs: engine::Event[>..] = [];
     while s.warmup > 0 {
         s.warmup -= 1;
-        rc = shell_frame_once(s, c, width, height, dt, noevs);
+        rc = shell_frame_once(s, sel, c, width, height, dt, noevs);
         if rc != imgui::ERR_OK { return rc; }
     }
     return imgui::ERR_OK;
@@ -1522,7 +1539,7 @@ fn outline_draw(sc: render::Swapchain&, p: render::Pipeline&,
 // the gizmo's mode + snap increment, and the in-progress drag. The root
 // drives it (pick_mouse per frame for the hover; the click/drag events
 // per the interaction below); the panels read it (M6-T5's hierarchy
-// highlights the selection, M6-T5's inspector edits it).
+// highlights the selection, M6-T6's inspector edits it).
 //
 // The interaction contract (the root's frame loop, cursor-free mode —
 // the captured cursor is the navigation's):
@@ -1549,4 +1566,375 @@ struct Selection {
 ///     var sel = editor::selection_new();
 fn selection_new() -> Selection {
     return Selection { .. };
+}
+
+// === Hierarchy panel (M6-T5, R-EDIT-3) ================================================
+//
+// The scene tree: names + parent/child structure, create/delete/
+// rename, drag-to-reparent (world-preserving per M5-T1), search/
+// filter, and the visibility/lock toggles wired to the Editor
+// component (scene::editor_*). The hier_* functions are the pure,
+// imgui-free API 207_editor_hierarchy tests; draw_hierarchy +
+// hier_row + draw_tree are the submission surface (the shell calls
+// draw_hierarchy between begin(PANEL_HIERARCHY)/end).
+//
+// The panel owns no selection state: it reads and writes the root's
+// Selection (click-select; create selects the new entity; delete
+// clears the selection + hover).
+
+const HIER_PAYLOAD: u8[:] = "HIER"; // the reparent drag's payload type
+
+/// Lowercase one ASCII byte (the filter's case folding — anything
+/// outside A-Z passes through, so UTF-8 tails never break).
+fn hier_tolower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { return b + 32; }
+    return b;
+}
+
+/// Case-insensitive substring: does `name` contain `filter`? The
+/// empty filter matches everything (the panel shows the full tree).
+/// Example:
+///     editor::hier_match("Crate_01", "rat") == true;
+fn hier_match(name: const u8[:], filter: const u8[:]) -> bool {
+    if filter.len == 0 { return true; }
+    if filter.len > name.len { return false; }
+    var i: i64 = 0;
+    var hit = false;
+    while i + filter.len <= name.len && !hit {
+        var j: i64 = 0;
+        hit = true;
+        while j < filter.len {
+            if hier_tolower(name[i + j]) != hier_tolower(filter[j]) {
+                hit = false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return hit;
+}
+
+/// Copy `src` into the fixed buffer `buf` (clipped at buf.len - 1,
+/// NUL-terminated — InputText's C-string contract).
+fn hier_buf_load(buf: u8[:], src: const u8[:]) {
+    var n = src.len;
+    if n > buf.len - 1 { n = buf.len - 1; }
+    var i: i64 = 0;
+    while i < n { buf[i] = src[i]; i += 1; }
+    buf[n] = 0;
+}
+
+/// The fixed buffer's string length (up to the first NUL — InputText
+/// NUL-terminates in place).
+fn hier_buf_len(buf: u8[:]) -> i64 {
+    var n: i64 = 0;
+    while n < buf.len && buf[n] != 0 { n += 1; }
+    return n;
+}
+
+/// The row label: the entity's name, or "Entity" + the slot index
+/// when unnamed — unique per entity, because TreeNodeEx hashes the
+/// label for the open/close state (two rows sharing a label would
+/// toggle together).
+/// Example:
+///     let label = editor::hier_label(e);
+fn hier_label(e: u32) -> u8[>..] {
+    let n, ok = scene::name_get(e);
+    if ok && n.len > 0 { return n; }
+    var out: u8[>..] = [];
+    let pre: const u8[:] = "Entity";
+    for b in 0..pre.len { out.push(pre[b]); }
+    let idx = scene::entity_index(e);
+    if idx == 0 {
+        out.push(48); // '0'
+    } else {
+        var digits: u8[>..] = [];
+        var v = idx as i64;
+        while v > 0 {
+            digits.push(((v % 10) as u8) + 48);
+            v = v / 10;
+        }
+        var k = digits.len - 1;
+        while k >= 0 {
+            out.push(digits[k]);
+            k -= 1;
+        }
+    }
+    return out;
+}
+
+/// Collect the panel's row list (appended to `out`; returns the
+/// number appended). Empty filter: the full tree in DFS pre-order —
+/// roots in slot order (entity_at's rank walk), children in the
+/// cascade's list order (child_at). Non-empty filter: a flat list
+/// (slot order) of every entity whose LABEL matches — search results
+/// carry no tree structure (a collapsed parent can't hide a match).
+/// Example:
+///     var rows: u32[>..] = [];
+///     editor::hier_collect("", rows);
+fn hier_collect(filter: const u8[:], out: u32[>..]&) -> i64 {
+    var start = out.len;
+    let n = scene::entity_count();
+    if filter.len > 0 {
+        var i: u32 = 0;
+        while i < n {
+            let e = scene::entity_at(i);
+            if e != scene::ENTITY_NONE {
+                let lb = hier_label(e);
+                if hier_match(lb, filter) { out.push(e); }
+            }
+            i += 1;
+        }
+        return out.len - start;
+    }
+    // Full tree — iterative DFS (DESIGN §11: no deep recursion on
+    // data-driven trees): the explicit stack mirrors the walk.
+    var st_e:   u32[>..] = [];
+    var st_ci:  i64[>..] = [];
+    var cursor: u32      = 0;
+    while true {
+        if st_e.len > 0 {
+            let top = st_e.len - 1;
+            if st_ci[top] >= scene::child_count(st_e[top]) {
+                st_e.pop();
+                st_ci.pop();
+                continue;
+            }
+            let ch = scene::child_at(st_e[top], st_ci[top]);
+            st_ci[top] += 1;
+            if ch != scene::ENTITY_NONE {
+                out.push(ch);
+                st_e.push(ch);
+                st_ci.push(0);
+            }
+            continue;
+        }
+        var found = false;
+        while cursor < n {
+            let e = scene::entity_at(cursor);
+            cursor += 1;
+            if e == scene::ENTITY_NONE { continue; }
+            let t, tok = scene::transform_get(e);
+            if tok && t.parent != scene::ENTITY_NONE { continue; }
+            out.push(e);
+            st_e.push(e);
+            st_ci.push(0);
+            found = true;
+            break;
+        }
+        if !found { break; }
+    }
+    return out.len - start;
+}
+
+/// Create an entity for the panel's "+ Entity" button: a fresh entity
+/// with the default Transform (a root) and the name "Entity" (rename
+/// it in the field). ENTITY_NONE when the arena is full. The caller
+/// selects the result.
+/// Example:
+///     let e = editor::hier_create();
+fn hier_create() -> u32 {
+    let e = scene::entity_new();
+    if e == scene::ENTITY_NONE { return e; }
+    scene::transform_set(e, scene::Transform { .. });
+    scene::name_set(e, "Entity");
+    return e;
+}
+
+/// Delete an entity (the panel's Delete button). False for an invalid
+/// handle. The selection cleanup is the caller's — the shell clears
+/// sel.entity/hover around it (the panel owns no selection state).
+/// Example:
+///     if editor::hier_delete(sel.entity) {
+///         sel.entity = scene::ENTITY_NONE;
+///     }
+fn hier_delete(e: u32) -> bool {
+    return scene::entity_delete(e);
+}
+
+/// Rename an entity (the panel's name field; truncates at NAME_MAX
+/// like scene::name_set). ERR_NO_ENTITY on a stale handle.
+/// Example:
+///     editor::hier_rename(e, "crate_stack");
+fn hier_rename(e: u32, name: const u8[:]) -> i32 {
+    return scene::name_set(e, name);
+}
+
+/// The reparent drag's drop: `src` becomes a child of `target`,
+/// world-preserving (M5-T1's keep_world — the dragged entity's world
+/// transform survives the reparent). Rejects a missing handle
+/// (ERR_NO_ENTITY), a drop on itself (ERR_BAD_ARG), and cycles —
+/// dropping an ancestor onto its own descendant fails through
+/// scene::set_parent's guard. 0 = reparented.
+/// Example:
+///     editor::hier_drop(dragged, target);
+fn hier_drop(src: u32, target: u32) -> i32 {
+    if src == scene::ENTITY_NONE || target == scene::ENTITY_NONE {
+        return scene::ERR_NO_ENTITY;
+    }
+    if src == target { return scene::ERR_BAD_ARG; }
+    return scene::set_parent(src, target, true);
+}
+
+/// Submit one row: the label (tinted — the selection gets an accent,
+/// hidden entities go gray), click-to-select, the drag source (the
+/// HIER payload), and the drop target (hier_drop on accept). `flat`
+/// forces the leaf look (search results: no arrow, no id scope — the
+/// flat walk submits no TreePops). Returns the node's open state —
+/// in tree mode the caller pops the scope when the subtree is done
+/// (LEAF rows push a scope too; the walk pops them uniformly).
+fn hier_row(c: imgui::Context&, e: u32, sel: Selection&, flat: bool) -> i32 {
+    let label = hier_label(e);
+    let selected = sel.entity == e;
+    let vis = scene::editor_visible(e);
+    if selected {
+        imgui::push_style_color(c, imgui::COL_TEXT, 0.35, 0.70, 1.00, 1.0);
+    } else if !vis {
+        imgui::push_style_color(c, imgui::COL_TEXT, 0.45, 0.45, 0.45, 1.0);
+    }
+    var flags: i32;
+    if flat {
+        flags = imgui::TREE_NODE_LEAF | imgui::TREE_NODE_NO_PUSH
+              | imgui::TREE_NODE_SPAN_AVAIL;
+    } else if scene::child_count(e) > 0 {
+        flags = imgui::TREE_NODE_OPEN_ON_ARROW | imgui::TREE_NODE_SPAN_AVAIL
+              | imgui::TREE_NODE_DEFAULT_OPEN;
+    } else {
+        flags = imgui::TREE_NODE_LEAF | imgui::TREE_NODE_SPAN_AVAIL;
+    }
+    let open = imgui::tree_node_ex(c, label, flags);
+    if imgui::is_item_clicked(c) != 0 { sel.entity = e; }
+    if imgui::begin_drag_drop_source(c) != 0 {
+        imgui::set_drag_payload(c, HIER_PAYLOAD, e); // u32 -> i64 implicit
+        imgui::end_drag_drop_source(c);
+    }
+    if imgui::begin_drag_drop_target(c) != 0 {
+        let src = imgui::accept_drag_payload(c, HIER_PAYLOAD);
+        if src > 0 { hier_drop(src as u32, e); }
+        imgui::end_drag_drop_target(c);
+    }
+    if selected || !vis { imgui::pop_style_color(c); }
+    return open;
+}
+
+/// The full tree, open-aware: an iterative walk (DESIGN §11) whose
+/// stack mirrors ImGui's tree-id stack — every node submitted open
+/// pushes an entry, and the entry's tree_pop lands when the subtree
+/// is done (same frame, LIFO — ImGui's pairing rule). Roots come
+/// from entity_at's rank walk (slot order).
+fn draw_tree(c: imgui::Context&, sel: Selection&) {
+    var st_e:   u32[>..] = [];
+    var st_ci:  i64[>..] = [];
+    var cursor: u32      = 0;
+    let n = scene::entity_count();
+    while true {
+        if st_e.len > 0 {
+            let top = st_e.len - 1;
+            if st_ci[top] >= scene::child_count(st_e[top]) {
+                imgui::tree_pop(c);
+                st_e.pop();
+                st_ci.pop();
+                continue;
+            }
+            let ch = scene::child_at(st_e[top], st_ci[top]);
+            st_ci[top] += 1;
+            let open = hier_row(c, ch, sel, false);
+            if open != 0 {
+                st_e.push(ch);
+                st_ci.push(0);
+            }
+            continue;
+        }
+        var found = false;
+        while cursor < n {
+            let e = scene::entity_at(cursor);
+            cursor += 1;
+            if e == scene::ENTITY_NONE { continue; }
+            let t, tok = scene::transform_get(e);
+            if tok && t.parent != scene::ENTITY_NONE { continue; }
+            let open = hier_row(c, e, sel, false);
+            if open != 0 {
+                st_e.push(e);
+                st_ci.push(0);
+            }
+            found = true;
+            break;
+        }
+        if !found { break; }
+    }
+}
+
+/// The panel's content (the shell calls it between
+/// begin(PANEL_HIERARCHY)/end): the toolbar — the filter field,
+/// create/delete, the rename field, the visibility/lock toggles —
+/// over the tree (or the flat search results). Mutates `sel`
+/// (click-select; create selects the new entity; delete clears the
+/// selection + hover).
+fn draw_hierarchy(s: Shell&, c: imgui::Context&, sel: Selection&) {
+    // The filter field (InputText edits the buffer in place).
+    imgui::input_text(c, "Filter##hier", s.hier_filter);
+    // The filter string (up to the NUL InputText maintains).
+    var flt: u8[>..] = [];
+    let flen = hier_buf_len(s.hier_filter);
+    flt.resize(flen, 0);
+    var z: i64 = 0;
+    while z < flen { flt[z] = s.hier_filter[z]; z += 1; }
+
+    imgui::separator(c);
+    // Create / delete.
+    if imgui::button(c, "+ Entity") != 0 {
+        let e = hier_create();
+        if e != scene::ENTITY_NONE { sel.entity = e; }
+    }
+    if sel.entity != scene::ENTITY_NONE
+            && imgui::button(c, "Delete") != 0 {
+        if hier_delete(sel.entity) {
+            sel.entity = scene::ENTITY_NONE;
+            sel.hover = scene::ENTITY_NONE;
+        }
+    }
+    // The rename field: loaded from the selection's name whenever the
+    // selection changes (hier_rename_from tracks the load); edits
+    // write through live.
+    if s.hier_rename_from != sel.entity {
+        s.hier_rename_from = sel.entity;
+        // name_get's array is empty on a stale/unnamed entity — the
+        // empty buffer IS the unnamed state.
+        let nm, _ = scene::name_get(sel.entity);
+        hier_buf_load(s.hier_name_buf, nm);
+    }
+    if sel.entity != scene::ENTITY_NONE {
+        if imgui::input_text(c, "Name##hier", s.hier_name_buf) != 0 {
+            let nlen = hier_buf_len(s.hier_name_buf);
+            var nb: u8[>..] = [];
+            nb.resize(nlen, 0);
+            var q: i64 = 0;
+            while q < nlen { nb[q] = s.hier_name_buf[q]; q += 1; }
+            hier_rename(sel.entity, nb);
+        }
+        // The visibility/lock toggles (the Editor component — the
+        // viewport draw skips invisible entities, the gizmo refuses
+        // locked ones; both wired in the root).
+        var vis: i32 = if scene::editor_visible(sel.entity) { 1 } else { 0 };
+        if imgui::checkbox(c, "Visible", vis) != 0 {
+            scene::editor_set_visible(sel.entity, vis != 0);
+        }
+        var lck: i32 = if scene::editor_locked(sel.entity) { 1 } else { 0 };
+        if imgui::checkbox(c, "Locked", lck) != 0 {
+            scene::editor_set_locked(sel.entity, lck != 0);
+        }
+    }
+    imgui::separator(c);
+    // The tree — or the flat search results.
+    if flt.len == 0 {
+        draw_tree(c, sel);
+    } else {
+        var rows: u32[>..] = [];
+        hier_collect(flt, rows);
+        var i: i64 = 0;
+        while i < rows.len {
+            hier_row(c, rows[i], sel, true);
+            i += 1;
+        }
+    }
 }

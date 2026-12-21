@@ -457,6 +457,109 @@ int32_t eng_imgui_cursor_screen_pos(uint64_t ctx, float* out_x,
     return ENG_OK;
 }
 
+// --- Hierarchy-panel widgets (M6-T5, R-EDIT-3) -----------------------------------------
+
+int32_t eng_imgui_tree_node_ex(uint64_t ctx, EngStr label, int32_t flags) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL) return ENG_ERR_BAD_ARG;
+    char buf[256];
+    if (!eng_imgui_cstr(label, buf, sizeof(buf), "tree label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    return ImGui::TreeNodeEx(buf, (ImGuiTreeNodeFlags)flags) ? 1 : 0;
+}
+
+int32_t eng_imgui_tree_pop(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    ImGui::TreePop();
+    return ENG_OK;
+}
+
+int32_t eng_imgui_is_item_clicked(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    return ImGui::IsItemClicked() ? 1 : 0;
+}
+
+int32_t eng_imgui_push_style_color(uint64_t ctx, int32_t idx,
+                                   float r, float g, float b, float a) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    if (idx < 0 || idx >= (int32_t)ImGuiCol_COUNT) {
+        eng__set_last_error("imgui: push_style_color bad col index");
+        return ENG_ERR_BAD_ARG;
+    }
+    ImGui::PushStyleColor((ImGuiCol)idx, ImVec4(r, g, b, a));
+    return ENG_OK;
+}
+
+int32_t eng_imgui_pop_style_color(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    ImGui::PopStyleColor();
+    return ENG_OK;
+}
+
+int32_t eng_imgui_input_text(uint64_t ctx, EngStr label, EngU8Slice buf) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    if (buf.data == NULL || buf.len <= 1) {
+        eng__set_last_error("imgui: input_text needs a buffer");
+        return ENG_ERR_BAD_ARG;
+    }
+    char buf2[256];
+    if (!eng_imgui_cstr(label, buf2, sizeof(buf2), "field label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    // The caller's slice IS the buffer: ImGui edits it in place,
+    // NUL-terminating within buf.len (the capacity the Goose side
+    // guarantees). The string reads back from the slice up to its NUL.
+    return ImGui::InputText(buf2, (char*)buf.data, (size_t)buf.len) ? 1 : 0;
+}
+
+int32_t eng_imgui_begin_drag_drop_source(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    return ImGui::BeginDragDropSource() ? 1 : 0;
+}
+
+int32_t eng_imgui_set_drag_payload(uint64_t ctx, EngStr type,
+                                   int64_t data) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    char buf[64];
+    if (!eng_imgui_cstr(type, buf, sizeof(buf), "payload type")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    return ImGui::SetDragDropPayload(buf, &data, sizeof(data)) ? 1 : 0;
+}
+
+int32_t eng_imgui_end_drag_drop_source(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    ImGui::EndDragDropSource();
+    return ENG_OK;
+}
+
+int32_t eng_imgui_begin_drag_drop_target(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    return ImGui::BeginDragDropTarget() ? 1 : 0;
+}
+
+int64_t eng_imgui_accept_drag_payload(uint64_t ctx, EngStr type) {
+    if (!eng_imgui_find(ctx)) return -1;
+    char buf[64];
+    if (!eng_imgui_cstr(type, buf, sizeof(buf), "payload type")) {
+        return -1;
+    }
+    const ImGuiPayload* p = ImGui::AcceptDragDropPayload(buf);
+    if (p == NULL || p->Data == NULL || p->DataSize < (int)sizeof(int64_t)) {
+        return -1;
+    }
+    int64_t out = 0;
+    memcpy(&out, p->Data, sizeof(out));
+    return out;
+}
+
+int32_t eng_imgui_end_drag_drop_target(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    ImGui::EndDragDropTarget();
+    return ENG_OK;
+}
+
 // --- Editor shell (M6-T2, R-EDIT-1) ------------------------------------------------------
 
 int64_t eng_imgui_get_id(uint64_t ctx, EngStr id) {

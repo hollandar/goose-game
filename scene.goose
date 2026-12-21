@@ -184,15 +184,23 @@ const COMP_LIGHT: u32 = 4;
 const COMP_RIGID_BODY: u32 = 8;
 // M5-T1 (DESIGN §10.2's Name row): the entity name (editor/hierarchy).
 // Bit 5 (value 16) — serialized by scene v4 (M5-T3): the record's name
-// bytes ride after the RigidBody payload (the last COMP_* bit), and
-// load / prefab_instantiate restore them into the inline small string.
+// bytes ride after the RigidBody payload (before the Editor payload
+// M6-T5 added), and load / prefab_instantiate restore them into the
+// inline small string.
 const COMP_NAME: u32 = 16;
+// M6-T5 (R-EDIT-3's visibility/lock toggles): the editor-state
+// component (DESIGN §10.2's Editor row). Bit 6 (value 32) — additive
+// within v4 (an optional bit: files without it load with defaults,
+// editor_visible/editor_locked read true/false), serialized after the
+// Name payload. 110_scene's unknown-bit test moved to bit 7 when this
+// bit landed (its comment tracks the next free bit).
+const COMP_EDITOR: u32 = 32;
 /// Every bit the current format knows how to store and load. A scene
 /// file with other bits set is ERR_FORMAT (strict; the diagnostic names
 /// the offending bits). As of v4 this is every known component — there
 /// are no runtime-only bits left to mask out of save().
 const COMP_ALL: u32 = COMP_TRANSFORM | COMP_MESH_RENDERER | COMP_LIGHT |
-                      COMP_RIGID_BODY | COMP_NAME;
+                      COMP_RIGID_BODY | COMP_NAME | COMP_EDITOR;
 
 /// Local transform + hierarchy link + dirty flag (DESIGN §10.2's
 /// Transform row). `parent` is an entity handle (ENTITY_NONE = root);
@@ -299,6 +307,23 @@ struct RigidBody {
     layer:       i32       = -1,    // object layer; < 0 = derive from motion
 }
 
+/// The editor-state component (M6-T5, R-EDIT-3): the hierarchy
+/// panel's per-entity toggles. `visible` — the editor's viewport skips
+/// the entity's draws when false (the non-editor render path never
+/// reads it: the golden gate stays untouched). `locked` — the gizmo
+/// drags refuse to write a locked entity's transform. Both default to
+/// the permissive value, so entities WITHOUT the component behave
+/// exactly as before (editor_visible = true, editor_locked = false);
+/// the toggles add the component on first write. Serialized as two
+/// 0/1 bytes (save/load + prefab_instantiate restore them).
+/// Example:
+///     scene::editor_set_visible(e, false);
+///     let vis = scene::editor_visible(e);
+struct Editor {
+    visible: bool = true,
+    locked:  bool = false,
+}
+
 /// The scene's environment record (DESIGN §10.4/§10.5): the sky
 /// parameters plus the environment texture as an asset-table index.
 /// The runtime sky singleton is sky::Environment (GPU handles); the
@@ -334,14 +359,15 @@ var g_rigid_bodies: RigidBody[>..]      = [];
 var g_child_head:   u32[>..]            = []; // first child's handle (NONE = none)
 var g_next_sibling: u32[>..]            = []; // next sibling's handle (NONE = last)
 var g_names:        u8[..64][>..]       = []; // M5-T1: per-slot name (DESIGN §10.2's Name row)
+var g_editors:      Editor[>..]         = []; // M6-T5: per-slot editor state (visible/locked)
 var g_assets:       AssetEntry[>..]     = [];
 // M5-T1: the free-slot stack (LIFO) — entity_delete pushes the dead
 // slot, entity_new pops it before the linear scan (O(1) reuse; the
 // generation bump keeps every stale handle dead). Empty after clear()
 // and load() — the linear scan is the ground truth, the list only
 // accelerates.
-var g_free:         u32[>..]            = [];
-var g_env:          Environment         = Environment { .. };
+var g_free: u32[>..]    = [];
+var g_env:  Environment = Environment { .. };
 
 // === Arena internals ============================================================
 
@@ -359,6 +385,7 @@ fn slot_ensure(i: i64) {
         g_child_head.push(ENTITY_NONE);
         g_next_sibling.push(ENTITY_NONE);
         g_names.push("");
+        g_editors.push(Editor { .. });
     }
 }
 
@@ -377,6 +404,7 @@ fn slot_assign(i: i64, gen: u32) {
     g_child_head[i] = ENTITY_NONE;
     g_next_sibling[i] = ENTITY_NONE;
     g_names[i] = "";
+    g_editors[i] = Editor { .. };
 }
 
 /// Create an entity: the free list's newest slot (M5-T1 — LIFO reuse,
@@ -426,6 +454,12 @@ fn entity_new() -> u32 {
 fn entity_delete(e: u32) -> bool {
     if !entity_valid(e) { return false; }
     let i = entity_index(e) as i64;
+    // Unlink from the parent's child list first (M6-T5: entity_delete
+    // used to leave `e` dangling in its parent's list — the hierarchy
+    // panel's tree walk and mark_subtree_dirty's downward walk both
+    // read those links; transform_remove already did this).
+    let parent = g_transforms[i].parent;
+    if parent != ENTITY_NONE { unlink_child(parent, e); }
     detach_children(e);
     g_comp_mask[i] = 0;
     g_transforms[i] = Transform { .. };
@@ -436,6 +470,7 @@ fn entity_delete(e: u32) -> bool {
     g_child_head[i] = ENTITY_NONE;
     g_next_sibling[i] = ENTITY_NONE;
     g_names[i] = "";
+    g_editors[i] = Editor { .. };
     g_slot_used[i] = false;
     let gen = g_slot_gen[i];
     g_slot_gen[i] = if gen >= ENTITY_MAX_GENERATION { 1 } else { gen + 1 };
@@ -504,6 +539,41 @@ fn detach_children(e: u32) {
         c = next;
     }
     g_child_head[i] = ENTITY_NONE;
+}
+
+// === Child-list access (M6-T5, R-EDIT-3) =========================================
+
+/// The number of children of `e` (the cascade's child list; the order
+/// is head-insertion — link order, never semantics). 0 for a root or a
+/// stale handle. The hierarchy panel's tree walk reads the list through
+/// this + child_at (the links stay private to the cascade).
+/// Example:
+///     let n = scene::child_count(parent);
+fn child_count(e: u32) -> i64 {
+    if !entity_valid(e) { return 0; }
+    var n: i64 = 0;
+    var c = g_child_head[entity_index(e) as i64];
+    while c != ENTITY_NONE {
+        n += 1;
+        c = g_next_sibling[entity_index(c) as i64];
+    }
+    return n;
+}
+
+/// The `i`-th child of `e` (head-insertion order; ENTITY_NONE when out
+/// of range or the handle is stale).
+/// Example:
+///     let c0 = scene::child_at(parent, 0);
+fn child_at(e: u32, i: i64) -> u32 {
+    if !entity_valid(e) || i < 0 { return ENTITY_NONE; }
+    var c = g_child_head[entity_index(e) as i64];
+    var n: i64 = 0;
+    while c != ENTITY_NONE {
+        if n == i { return c; }
+        n += 1;
+        c = g_next_sibling[entity_index(c) as i64];
+    }
+    return ENTITY_NONE;
 }
 
 /// The cascade's mark half: Transform.dirty on `e` and its whole subtree.
@@ -1040,6 +1110,105 @@ fn name_remove(e: u32) -> i32 {
     if (g_comp_mask[i] & COMP_NAME) == 0 { return ERR_NO_COMPONENT; }
     if (g_comp_mask[i] & COMP_NAME) != 0 { g_comp_mask[i] -= COMP_NAME; }
     g_names[i] = "";
+    return 0;
+}
+
+// === Editor component (M6-T5, R-EDIT-3) ================================================
+
+/// The entity's editor state — false for a stale handle or an entity
+/// without the component (the caller applies the defaults: visible,
+/// unlocked — or reads editor_visible / editor_locked, which do).
+/// Example:
+///     let ed, ok = scene::editor_get(e);
+fn editor_get(e: u32) -> Editor, bool {
+    var out = Editor { .. }; // one result variable on every path (§7.3)
+    if !entity_valid(e) { return out, false; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_EDITOR) == 0 { return out, false; }
+    out = g_editors[i];
+    return out, true;
+}
+
+/// Write the entity's editor state (adds the component). ERR_NO_ENTITY
+/// on a stale handle. The hierarchy's toggles go through
+/// editor_set_visible / editor_set_locked.
+/// Example:
+///     scene::editor_set(e, scene::Editor { visible: false, locked: true });
+fn editor_set(e: u32, ed: Editor) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    g_editors[i] = ed;
+    g_comp_mask[i] |= COMP_EDITOR;
+    return 0;
+}
+
+/// Remove the Editor component (the state reverts to the defaults:
+/// visible, unlocked). ERR_NO_ENTITY / ERR_NO_COMPONENT on a stale
+/// handle / componentless entity.
+/// Example:
+///     scene::editor_remove(e);
+fn editor_remove(e: u32) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_EDITOR) == 0 { return ERR_NO_COMPONENT; }
+    if (g_comp_mask[i] & COMP_EDITOR) != 0 { g_comp_mask[i] -= COMP_EDITOR; }
+    g_editors[i] = Editor { .. };
+    return 0;
+}
+
+/// The entity's visibility (the permissive default: TRUE for a stale
+/// handle or a componentless entity — the editor's viewport draw loop
+/// skips an entity only when this is false, so anything the toggles
+/// never touched renders exactly as before).
+/// Example:
+///     if !scene::editor_visible(e) { continue; }
+fn editor_visible(e: u32) -> bool {
+    if !entity_valid(e) { return true; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_EDITOR) == 0 { return true; }
+    return g_editors[i].visible;
+}
+
+/// The entity's lock (the permissive default: FALSE for a stale handle
+/// or a componentless entity — the gizmo drags refuse to write a
+/// locked entity's transform, and nothing else changes).
+/// Example:
+///     if scene::editor_locked(e) { return; }
+fn editor_locked(e: u32) -> bool {
+    if !entity_valid(e) { return false; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_EDITOR) == 0 { return false; }
+    return g_editors[i].locked;
+}
+
+/// Set the visibility (adds the component on first write — the other
+/// field rides its current value, or the default without the
+/// component). ERR_NO_ENTITY on a stale handle.
+/// Example:
+///     scene::editor_set_visible(e, false);
+fn editor_set_visible(e: u32, v: bool) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_EDITOR) == 0 {
+        g_comp_mask[i] |= COMP_EDITOR;
+        g_editors[i] = Editor { .. };
+    }
+    g_editors[i].visible = v;
+    return 0;
+}
+
+/// Set the lock (same add-on-first-write rule as editor_set_visible).
+/// ERR_NO_ENTITY on a stale handle.
+/// Example:
+///     scene::editor_set_locked(e, true);
+fn editor_set_locked(e: u32, l: bool) -> i32 {
+    if !entity_valid(e) { return ERR_NO_ENTITY; }
+    let i = entity_index(e) as i64;
+    if (g_comp_mask[i] & COMP_EDITOR) == 0 {
+        g_comp_mask[i] |= COMP_EDITOR;
+        g_editors[i] = Editor { .. };
+    }
+    g_editors[i].locked = l;
     return 0;
 }
 
@@ -2024,8 +2193,14 @@ const SCENE_MAGIC: u32 = 0x4E435342; // "BSCN"
 // its payload — the description only; the Jolt body handle is runtime
 // state and comes back as 0 after a load. v2 files are version-rejected.
 // v4 (M5-T3): adds the Name component (COMP_NAME, bit 16) — the inline
-// u8[..64] small string, serialized last in the record (the last
-// COMP_* bit). v3 files are version-rejected.
+// u8[..64] small string, serialized after the RigidBody payload. v3
+// files are version-rejected.
+// M6-T5 (within v4, no bump): adds the Editor component (COMP_EDITOR,
+// bit 32) — an additive optional bit (visible/locked, two 0/1 bytes
+// after the Name payload). v4 files without it load with the defaults
+// (visible, unlocked); v4 files WITH it are rejected by pre-M6-T5
+// readers (the unknown-bit check) — the same one-way door every new
+// bit walks through.
 const SCENE_VERSION: u32 = 4;
 
 // === Scene parse (M5-T3 — the one strict reader, shared) ==========================
@@ -2062,6 +2237,7 @@ struct SceneRec {
     mr:         MeshRenderer,
     lt:         Light,
     rb:         RigidBody,
+    ed:         Editor,
 }
 
 // Staging: filled by parse_scene, consumed immediately by load() or
@@ -2274,9 +2450,10 @@ fn parse_scene(data: const u8[:]) -> SceneRec[>..], i32 {
             // RigidBody doc); physics::body_add (re)creates it.
         }
         if (mask & COMP_NAME) != 0 {
-            // v4: the Name rides last in the record — length + bytes, at
-            // most NAME_MAX. The bytes stay in the image (name_at/name_len);
-            // the consumer copies them into the arena.
+            // v4: the Name rides after the RigidBody payload — length +
+            // bytes, at most NAME_MAX. The bytes stay in the image
+            // (name_at/name_len); the consumer copies them into the
+            // arena.
             let nlen_u, nl1 = binary::read_u32le(r);
             if !nl1 {
                 return recs, parse_fail(ERR_FORMAT, "scene file: truncated Name length");
@@ -2291,6 +2468,20 @@ fn parse_scene(data: const u8[:]) -> SceneRec[>..], i32 {
                 return recs, parse_fail(ERR_FORMAT, "scene file: truncated Name payload");
             }
             rec.name_len = nlen;
+        }
+        if (mask & COMP_EDITOR) != 0 {
+            // M6-T5: the editor state rides after the Name payload —
+            // two 0/1 bytes (visible, locked).
+            let ev, e1 = binary::read_u8(r);
+            let el, e2 = binary::read_u8(r);
+            if !e1 || !e2 {
+                return recs, parse_fail(ERR_FORMAT, "scene file: truncated Editor payload");
+            }
+            if ev > 1 || el > 1 {
+                return recs, parse_fail(ERR_FORMAT, "scene file: Editor flag not 0/1");
+            }
+            rec.ed.visible = ev == 1;
+            rec.ed.locked = el == 1;
         }
         rec.t = t;
         rec.mr = mr;
@@ -2481,11 +2672,17 @@ fn save() -> u8[>..] {
             binary::write_i32le(out, rb.layer);
         }
         if (mask & COMP_NAME) != 0 {
-            // v4: the inline small string rides last (the last COMP_*
-            // bit) — length + bytes, at most NAME_MAX.
+            // v4: the inline small string rides before the Editor
+            // payload — length + bytes, at most NAME_MAX.
             let s = g_names[i];
             binary::write_u32le(out, s.len as u32);
             for b in 0..s.len { out.push(s[b]); }
+        }
+        if (mask & COMP_EDITOR) != 0 {
+            // M6-T5: the editor state rides last — two 0/1 bytes
+            // (visible, locked).
+            binary::write_u8(out, if g_editors[i].visible { 1 } else { 0 });
+            binary::write_u8(out, if g_editors[i].locked { 1 } else { 0 });
         }
     }
     return out;
@@ -2541,6 +2738,7 @@ fn load(data: const u8[:]) -> i32 {
             while z < recs[k].name_len { nb[z] = data[recs[k].name_at + z]; z += 1; }
             g_names[slot as i64] = nb;
         }
+        if (mask & COMP_EDITOR) != 0 { g_editors[slot as i64] = recs[k].ed; }
     }
     let vcode = link_hierarchy();
     if vcode != 0 { clear(); return vcode; }
@@ -2663,6 +2861,7 @@ fn prefab_instantiate(data: const u8[:], pos: vec3<f64>, rot: quat<f64>,
             while z < recs[k].name_len { nb[z] = data[recs[k].name_at + z]; z += 1; }
             g_names[i] = nb;
         }
+        if (mask & COMP_EDITOR) != 0 { g_editors[i] = recs[k].ed; }
         if k == root_k { name_set(new_h[k], name); }
     }
     let vcode = link_hierarchy();
@@ -2690,6 +2889,7 @@ fn clear() {
     g_child_head = [];
     g_next_sibling = [];
     g_names = [];
+    g_editors = [];
     g_assets = [];
     g_free = [];
     g_env = Environment { .. };

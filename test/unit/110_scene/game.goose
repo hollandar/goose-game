@@ -453,10 +453,11 @@ fn main() {
     trailing.push(0);
     check("errors: trailing bytes -> ERR_FORMAT", scene::load(trailing) == scene::ERR_FORMAT);
 
-    // A hand-built file with an unknown component bit (bit 5): strict
+    // A hand-built file with an unknown component bit (bit 6): strict
     // rejects it instead of guessing. (Bit 2 was the unknown bit in v1;
     // M2-T1 made it COMP_LIGHT, M4-T4 made bit 3 COMP_RIGID_BODY, M5-T3
-    // made bit 4 COMP_NAME, so the test moves to the next free bit.)
+    // made bit 4 COMP_NAME, M6-T5 made bit 5 COMP_EDITOR — so the test
+    // moves to the next free bit.)
     var unknown_bit: u8[>..] = [];
     binary::write_u32le(unknown_bit, scene::SCENE_MAGIC);
     binary::write_u32le(unknown_bit, scene::SCENE_VERSION);
@@ -470,7 +471,7 @@ fn main() {
     binary::write_u32le(unknown_bit, 1); // one entity
     binary::write_u32le(unknown_bit, 0); // slot 0
     binary::write_u32le(unknown_bit, 1); // gen 1
-    binary::write_u32le(unknown_bit, 32); // mask: bit 5 — unknown
+    binary::write_u32le(unknown_bit, 64); // mask: bit 6 — unknown
     binary::write_u32le(unknown_bit, 0); // parent
     check("errors: unknown component bit -> ERR_FORMAT", scene::load(unknown_bit) == scene::ERR_FORMAT);
 

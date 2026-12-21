@@ -770,11 +770,28 @@ struct EdHit {
 /// comfortable grab at typical panel scales).
 const ED_HIT_PX: f64 = 16.0;
 
+/// M6-T5: the editor viewport's body draw — the hierarchy panel's
+/// visibility toggle's consumer (the Editor component's visible
+/// flag). Hidden entities skip their draw; the non-editor path keeps
+/// calling draw_body directly, so the golden gate's frames stay
+/// untouched.
+fn draw_body_v(sc: render::Swapchain&, p: render::Pipeline&, mesh: u64,
+             e:       u32, half: vec3<f64>, mat: const f32[:],
+             frame48: const f32[:], tex: const u64[:], samp: const u64[:],
+             lights: const f32[:]) {
+    if !scene::editor_visible(e) { return; }
+    draw_body(sc, p, mesh, e, half, mat, frame48, tex, samp, lights);
+}
+
 /// One pick-table row: entity `e` + its world AABB (the known half-
 /// extents through the cascade's world matrix — the construction 70_gizmo
 /// pins). A deleted/unknown entity simply does not enter the table.
 fn pick_add(out: editor::PickEntry[>..]&, e: u32, half: vec3<f64>) {
     if e == scene::ENTITY_NONE { return; }
+    // M6-T5: hidden entities leave the pick table — the cursor can't
+    // hover or click what the viewport doesn't draw (the hierarchy
+    // still lists them, dimmed, so they can be un-hidden).
+    if !scene::editor_visible(e) { return; }
     let wt, ok = scene::world_transform_get(e);
     if !ok { return; }
     let ab = geometry::aabb_transform(
@@ -1598,10 +1615,15 @@ fn main() {
                         // at the grab (the drag's drift-free base).
                         let lt, lok = scene::transform_get(ed_action_ent);
                         if lok {
-                            editor::gizmo_drag_begin(sel.drag, lt,
-                                          ed_action_handle, cur_x, cur_y);
-                            drag_flag = true;
                             sel.entity = ed_action_ent;
+                            // M6-T5: the lock toggle refuses the drag
+                            // (the selection + gizmo still show).
+                            if !scene::editor_locked(ed_action_ent) {
+                                editor::gizmo_drag_begin(sel.drag, lt,
+                                              ed_action_handle, cur_x,
+                                              cur_y);
+                                drag_flag = true;
+                            }
                         }
                     } else {
                         sel.entity = ed_action_ent;
@@ -1629,7 +1651,8 @@ fn main() {
                 } else {
                     sel.hover = scene::ENTITY_NONE;
                 }
-                if drag_flag && sel.drag.active && !st.captured {
+                if drag_flag && sel.drag.active && !st.captured
+                        && !scene::editor_locked(sel.entity) {
                     // The drag's transform: the pure function of the
                     // grab + the current cursor — written through
                     // transform_set (the snapshot base keeps it
@@ -1654,30 +1677,30 @@ fn main() {
                 render::begin_pass(sc, rp_s, fb_s, 0, 0, sw as u32,
                                sh as u32, 0.02, 0.02, 0.03, 1.0);
                 render::pipeline_new_frame(p_s);
-                draw_body(sc, p_s, cube_mesh.handle, lvl.floor, FLOOR_HALF,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.floor, FLOOR_HALF,
                           mat_floor, frame48, tex5, samp5, vlights);
-                draw_body(sc, p_s, cube_mesh.handle, lvl.wall_n, WALLN_HALF,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.wall_n, WALLN_HALF,
                           mat_wall, frame48, tex5, samp5, vlights);
-                draw_body(sc, p_s, cube_mesh.handle, lvl.wall_w, WALLW_HALF,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.wall_w, WALLW_HALF,
                           mat_wall, frame48, tex5, samp5, vlights);
-                draw_body(sc, p_s, cube_mesh.handle, lvl.ped, PED_HALF,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.ped, PED_HALF,
                           mat_ped, frame48, tex5, samp5, vlights);
-                draw_body(sc, p_s, cube_mesh.handle, lvl.post, POST_HALF,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.post, POST_HALF,
                           mat_post, frame48, tex5, samp5, vlights);
-                draw_body(sc, p_s, cube_mesh.handle, lvl.stopper,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.stopper,
                           STOPPER_HALF, mat_stop, frame48, tex5, samp5,
                           vlights);
-                draw_body(sc, p_s, cube_mesh.handle, lvl.plank, PLANK_HALF,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.plank, PLANK_HALF,
                           mat_plank, frame48, tex5, samp5, vlights);
-                draw_body(sc, p_s, cube_mesh.handle, lvl.marble,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.marble,
                           vec3<f64> { MARBLE_R, MARBLE_R, MARBLE_R },
                           mat_ball, frame48, tex5, samp5, vlights);
                 let orb_half = vec3<f64> { 0.13, 0.13, 0.13 };
-                draw_body(sc, p_s, cube_mesh.handle, lvl.orb1, orb_half,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.orb1, orb_half,
                           mat_orb, frame48, tex5, samp5, vlights);
-                draw_body(sc, p_s, cube_mesh.handle, lvl.orb2, orb_half,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.orb2, orb_half,
                           mat_orb, frame48, tex5, samp5, vlights);
-                draw_body(sc, p_s, cube_mesh.handle, lvl.orb3, orb_half,
+                draw_body_v(sc, p_s, cube_mesh.handle, lvl.orb3, orb_half,
                           mat_orb, frame48, tex5, samp5, vlights);
                 // The grid (the viewport's config): line segments on the
                 // XZ plane, lifted 1 cm above the floor's top face.
@@ -1738,7 +1761,7 @@ fn main() {
                 };
                 render::begin_pass(sc, rp_ui, fbp, 0, 0, sw as u32,
                                sh as u32, 0.05, 0.05, 0.06, 1.0);
-                if editor::shell_frame(shell, ec, sw, sh,
+                if editor::shell_frame(shell, sel, ec, sw, sh,
                        dt as f32, w.events) == imgui::ERR_OK {
                     render::pipeline_new_frame(pipe_ui);
                     let ncmds = imgui::draw_cmd_count(ec);

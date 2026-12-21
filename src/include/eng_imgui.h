@@ -184,6 +184,63 @@ int32_t eng_imgui_content_avail(uint64_t ctx, float* out_w, float* out_h);
 int32_t eng_imgui_cursor_screen_pos(uint64_t ctx, float* out_x,
                                     float* out_y);
 
+// --- Hierarchy-panel widgets (M6-T5, R-EDIT-3) --------------------------------------
+//
+// The tree view / selectable rows / text fields / row drag-and-drop —
+// the hierarchy panel's widget surface (the asset browser's when it
+// lands reuses it). All of these need a current window: call between
+// begin/end. ENG_ERR_BAD_ARG on a bad ctx.
+
+// A tree node (ImGui::TreeNodeEx): `flags` carries the raw
+// ImGuiTreeNodeFlags bits (Leaf = no arrow, always open; OpenOnArrow =
+// the label click does not toggle — the arrow only; SpanAvailWidth =
+// the hit box extends to the right edge). Returns 1 when the node is
+// open — the caller iterates its children and calls
+// eng_imgui_tree_pop — 0 when closed.
+int32_t eng_imgui_tree_node_ex(uint64_t ctx, EngStr label, int32_t flags);
+
+// Closes the tree node the previous eng_imgui_tree_node_ex opened
+// (ImGui::TreePop).
+int32_t eng_imgui_tree_pop(uint64_t ctx);
+
+// Was the last item hovered and clicked (ImGui::IsItemClicked)? 1 =
+// yes — the tree rows' click-to-select (a TreeNode's label click also
+// toggles it unless OpenOnArrow is set).
+int32_t eng_imgui_is_item_clicked(uint64_t ctx);
+
+// Pushes a style color (ImGui::PushStyleColor, ImGuiCol idx + RGBA
+// floats) — the selection highlight (ImGuiCol_Text = 0 tints the rows'
+// labels). Pop with eng_imgui_pop_style_color, in pairs.
+int32_t eng_imgui_push_style_color(uint64_t ctx, int32_t idx,
+                                   float r, float g, float b, float a);
+int32_t eng_imgui_pop_style_color(uint64_t ctx);
+
+// An editable text field (ImGui::InputText): `buf` is the caller's
+// writable byte slice — NUL-terminated in place, edited in place, up
+// to buf.len bytes (the caller keeps the capacity). Returns 1 when the
+// field edited this frame, 0 when not; the string reads back from buf
+// (up to its first NUL).
+int32_t eng_imgui_input_text(uint64_t ctx, EngStr label, EngU8Slice buf);
+
+// The row drag-and-drop (the reparent drag, M6-T5): the source side —
+// call after the row item; eng_imgui_begin_drag_drop_source returns 1
+// when the drag started, and the caller must then set the payload and
+// call eng_imgui_end_drag_drop_source.
+int32_t eng_imgui_begin_drag_drop_source(uint64_t ctx);
+// Sets the payload (the type string, <= 32 chars; the data is an i64 —
+// the dragged entity's handle). 1 = set.
+int32_t eng_imgui_set_drag_payload(uint64_t ctx, EngStr type, int64_t data);
+int32_t eng_imgui_end_drag_drop_source(uint64_t ctx);
+
+// The target side — call after the row item;
+// eng_imgui_begin_drag_drop_target returns 1 when the target is active
+// and the caller must then accept and call
+// eng_imgui_end_drag_drop_target.
+int32_t eng_imgui_begin_drag_drop_target(uint64_t ctx);
+// Accepts a payload of `type`: its i64 data, or -1 when absent.
+int64_t eng_imgui_accept_drag_payload(uint64_t ctx, EngStr type);
+int32_t eng_imgui_end_drag_drop_target(uint64_t ctx);
+
 // --- Editor shell (M6-T2, R-EDIT-1) ---------------------------------------------------
 //
 // The docking shell's widget surface: the main menu bar, the viewport

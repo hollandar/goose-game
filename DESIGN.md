@@ -684,6 +684,7 @@ free lists in a `slot_pool`-style structure.
 | `RigidBody` | body handle, mass, shape kind, friction/restitution, layer/mask | physics sync |
 | `CharacterController` | handle, capsule dims, slope/step params | physics+camera |
 | `Name` | `u8[..64]` inline small string | editor/hierarchy |
+| `Editor` | visible, locked (editor-only flags) | hierarchy panel (M6-T5) |
 
 Storage: **dense per-component-type arrays** (SoA-friendly, fixed-size
 elements — satisfies the Goose "variable-size arrays can't be indexed"
