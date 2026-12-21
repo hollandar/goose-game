@@ -560,6 +560,123 @@ int32_t eng_imgui_end_drag_drop_target(uint64_t ctx) {
     return ENG_OK;
 }
 
+// --- Inspector-panel widgets (M6-T6, R-EDIT-4) ------------------------------------------
+
+int32_t eng_imgui_drag_double(uint64_t ctx, EngStr label, double* v,
+                              float speed, double min, double max,
+                              EngStr format) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL || v == NULL) return ENG_ERR_BAD_ARG;
+    char buf[256];
+    if (!eng_imgui_cstr(label, buf, sizeof(buf), "drag label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    // format: empty/NULL slice -> ImGui's default (NULL).
+    const char* fmt = NULL;
+    char fmt_buf[32];
+    if (format.data != NULL && format.len > 0) {
+        if (!eng_imgui_cstr(format, fmt_buf, sizeof(fmt_buf),
+                            "drag format")) {
+            return ENG_ERR_BAD_ARG;
+        }
+        fmt = fmt_buf;
+    }
+    return ImGui::DragScalar(buf, ImGuiDataType_Double, (void*)v, speed,
+                             (const void*)&min, (const void*)&max, fmt)
+               ? 1 : 0;
+}
+
+int32_t eng_imgui_drag_i32(uint64_t ctx, EngStr label, int32_t* v,
+                           float speed, int32_t min, int32_t max) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL || v == NULL) return ENG_ERR_BAD_ARG;
+    char buf[256];
+    if (!eng_imgui_cstr(label, buf, sizeof(buf), "drag label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    return ImGui::DragScalar(buf, ImGuiDataType_S32, (void*)v, speed,
+                             (const void*)&min, (const void*)&max,
+                             NULL)
+               ? 1 : 0;
+}
+
+int32_t eng_imgui_color_edit3(uint64_t ctx, EngStr label, float col[3]) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL || col == NULL) return ENG_ERR_BAD_ARG;
+    char buf[256];
+    if (!eng_imgui_cstr(label, buf, sizeof(buf), "color label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    return ImGui::ColorEdit3(buf, col) ? 1 : 0;
+}
+
+int32_t eng_imgui_collapsing_header(uint64_t ctx, EngStr label,
+                                    int32_t flags) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL) return ENG_ERR_BAD_ARG;
+    char buf[256];
+    if (!eng_imgui_cstr(label, buf, sizeof(buf), "header label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    return ImGui::CollapsingHeader(buf, (ImGuiTreeNodeFlags)flags) ? 1 : 0;
+}
+
+int32_t eng_imgui_combo_begin(uint64_t ctx, EngStr label,
+                              EngStr preview) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL) return ENG_ERR_BAD_ARG;
+    char lbuf[256];
+    if (!eng_imgui_cstr(label, lbuf, sizeof(lbuf), "combo label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    // The preview arrives as a fixed buffer's full-length slice (the
+    // Goose side hands the whole array): the string is the bytes up
+    // to the first NUL — the same read-back input_text's buffer uses.
+    int64_t plen = preview.len;
+    for (int64_t i = 0; i < preview.len; ++i) {
+        if (preview.data[i] == '\0') { plen = i; break; }
+    }
+    EngStr pv = { preview.data, plen };
+    char pbuf[256];
+    if (!eng_imgui_cstr(pv, pbuf, sizeof(pbuf), "combo preview")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    return ImGui::BeginCombo(lbuf, pbuf) ? 1 : 0;
+}
+
+int32_t eng_imgui_selectable(uint64_t ctx, EngStr label,
+                             int32_t selected) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL) return ENG_ERR_BAD_ARG;
+    char buf[256];
+    if (!eng_imgui_cstr(label, buf, sizeof(buf), "selectable label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    return ImGui::Selectable(buf, selected != 0) ? 1 : 0;
+}
+
+void eng_imgui_combo_end(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return;
+    ImGui::EndCombo();
+}
+
+int32_t eng_imgui_key_ctrl(uint64_t ctx) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL) return ENG_ERR_BAD_ARG;
+    return ictx->IO.KeyCtrl ? 1 : 0;
+}
+
+int32_t eng_imgui_set_mods(uint64_t ctx, int32_t mods) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL) return ENG_ERR_BAD_ARG;
+    // The engine's MOD_* values match GLFW_MOD_* (input.goose).
+    ictx->IO.KeyShift = (mods & 0x0001) != 0;
+    ictx->IO.KeyCtrl  = (mods & 0x0002) != 0;
+    ictx->IO.KeyAlt   = (mods & 0x0004) != 0;
+    ictx->IO.KeySuper = (mods & 0x0008) != 0;
+    return ENG_OK;
+}
+
 // --- Editor shell (M6-T2, R-EDIT-1) ------------------------------------------------------
 
 int64_t eng_imgui_get_id(uint64_t ctx, EngStr id) {

@@ -241,6 +241,66 @@ int32_t eng_imgui_begin_drag_drop_target(uint64_t ctx);
 int64_t eng_imgui_accept_drag_payload(uint64_t ctx, EngStr type);
 int32_t eng_imgui_end_drag_drop_target(uint64_t ctx);
 
+// --- Inspector-panel widgets (M6-T6, R-EDIT-4) ---------------------------------------
+//
+// The typed field editors + the combo/selectable pair the inspector's
+// sections build on (the asset browser's when it lands reuses them).
+// All need a current window: call between begin/end. ENG_ERR_BAD_ARG on
+// a bad ctx.
+
+// A drag+text field bound to a double (ImGui::DragScalar,
+// ImGuiDataType_Double): drag (or Ctrl+Click for text input) adjusts
+// `v` in place; [min, max] bound the drag (min >= max: no bounds —
+// the (0.0, 0.0) convention). `format` is the display/parse format
+// (NULL: ImGui's default). Returns 1 when the value changed this
+// frame. ImGui clamps on drag; callers clamp on write-back too (the
+// inspector's write path is the tested one).
+int32_t eng_imgui_drag_double(uint64_t ctx, EngStr label, double* v,
+                              float speed, double min, double max,
+                              EngStr format);
+
+// The int sibling (ImGui::DragScalar, ImGuiDataType_S32) — layer/flags
+// fields. Returns 1 when changed.
+int32_t eng_imgui_drag_i32(uint64_t ctx, EngStr label, int32_t* v,
+                           float speed, int32_t min, int32_t max);
+
+// A color editor (ImGui::ColorEdit3): `col` is 3 editable floats
+// (RGB, in place). Returns 1 when changed.
+int32_t eng_imgui_color_edit3(uint64_t ctx, EngStr label, float col[3]);
+
+// A collapsing header (ImGui::CollapsingHeader): `flags` carries the
+// raw ImGuiTreeNodeFlags bits (DEFAULT_OPEN: the section starts open —
+// the inspector's sections do). Returns 1 when open (draw the
+// contents). No TreePop (the header doesn't push on the ID stack).
+int32_t eng_imgui_collapsing_header(uint64_t ctx, EngStr label,
+                                    int32_t flags);
+
+// The combo pair (ImGui::BeginCombo/EndCombo): begin with the label +
+// the preview text (a NUL-terminated buffer's slice — read up to its
+// NUL). 1 = open — submit the items (eng_imgui_selectable) and call
+// eng_imgui_combo_end; 0 = closed (end is NOT called — ImGui's
+// contract); negative = error (guard callers with == 1).
+int32_t eng_imgui_combo_begin(uint64_t ctx, EngStr label,
+                              EngStr preview);
+// A selectable row inside an open combo: `selected` carries the
+// current selection (read-only highlight); returns 1 when clicked —
+// the caller records the choice.
+int32_t eng_imgui_selectable(uint64_t ctx, EngStr label,
+                             int32_t selected);
+void eng_imgui_combo_end(uint64_t ctx);
+
+// The held-modifier state (io.KeyCtrl — the panels' Ctrl+Click
+// multi-select). Call between begin/end: 1 = Ctrl held at the last
+// fed key/mouse event.
+int32_t eng_imgui_key_ctrl(uint64_t ctx);
+
+// Feeds the modifier snapshot (io.KeyShift/KeyCtrl/KeyAlt/KeySuper)
+// from an event's mods bitmask (the engine's MOD_* values match
+// GLFW_MOD_*). Call before feeding a key/mouse event whose mods differ
+// from the last feed (feed_event does this per event) — ImGui reads
+// the held state at click time.
+int32_t eng_imgui_set_mods(uint64_t ctx, int32_t mods);
+
 // --- Editor shell (M6-T2, R-EDIT-1) ---------------------------------------------------
 //
 // The docking shell's widget surface: the main menu bar, the viewport

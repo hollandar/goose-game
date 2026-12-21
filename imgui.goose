@@ -228,8 +228,17 @@ fn scroll(c: Context&, x: f32, y: f32) -> i32 {
 fn feed_event(c: Context&, ev: engine::Event) -> i32 {
     match ev {
         Cursor cu => { return mouse_pos(c, cu.x, cu.y); },
-        MouseButton b => { return mouse_button(c, b.button, b.action); },
-        Key k => { return key(c, k.key, k.action); },
+        MouseButton b => {
+            // The mods snapshot rides every key/mouse event — feed it
+            // first so io.Key* reflects the held state at click time
+            // (the panels' Ctrl+Click multi-select reads it).
+            set_mods(c, b.mods);
+            return mouse_button(c, b.button, b.action);
+        },
+        Key k => {
+            set_mods(c, k.mods);
+            return key(c, k.key, k.action);
+        },
         Char ch => { return char(c, ch.codepoint); },
         Scroll s => { return scroll(c, s.x, s.y); },
         _ => { return ERR_OK; },
@@ -485,6 +494,93 @@ fn accept_drag_payload(c: Context&, typ: const u8[:]) -> i64 {
 /// begin_drag_drop_target returned 1).
 fn end_drag_drop_target(c: Context&) {
     eng_imgui_end_drag_drop_target(c.ctx);
+}
+
+// === Inspector-panel widgets (M6-T6, R-EDIT-4) ==========================================
+//
+// The typed field editors + the combo/selectable pair — the inspector's
+// sections build on these (the asset browser reuses them when it
+// lands). drag_float/drag_int bound their drag with [min, max]
+// (min >= max: no bounds); the write path clamps again (the tested
+// one). combo_begin returns 1 when open — submit the selectables and
+// call combo_end (ImGui's contract: 0 = closed, no end).
+
+/// A drag+text field bound to a double (DragScalar Double): drag (or
+/// Ctrl+Click for text input) adjusts `v` in place; [min, max] bound
+/// the drag (min >= max: no bounds); `format` the display/parse format
+/// ("" : ImGui's default). Returns 1 when changed this frame.
+/// Example:
+///     if imgui::drag_float(c, "Pos X", t.pos.x, 1.0, 0.0, 0.0, "%.3f") != 0 { ... }
+fn drag_float(c: Context&, label: const u8[:], v: f64&, speed: f32,
+              min: f64, max: f64, format: const u8[:]) -> i32 {
+    return eng_imgui_drag_double(c.ctx, label, v, speed, min, max,
+                                 format);
+}
+
+/// The int sibling (DragScalar S32) — layer/flags fields. Returns 1
+/// when changed.
+/// Example:
+///     if imgui::drag_int(c, "Layer", rb.layer, 1.0, -1, 1023) != 0 { ... }
+fn drag_int(c: Context&, label: const u8[:], v: i32&, speed: f32,
+            min: i32, max: i32) -> i32 {
+    return eng_imgui_drag_i32(c.ctx, label, v, speed, min, max);
+}
+
+/// A color editor (ColorEdit3): `col` is 3 editable RGB floats, in
+/// place. Returns 1 when changed.
+/// Example:
+///     var col: f32[3] = [lt.color.x, lt.color.y, lt.color.z];
+///     if imgui::color_edit3(c, "Color", col) != 0 { ... }
+fn color_edit3(c: Context&, label: const u8[:], col: f32[:]) -> i32 {
+    return eng_imgui_color_edit3(c.ctx, label, col);
+}
+
+/// A collapsing header (CollapsingHeader): `flags` carries the raw
+/// ImGuiTreeNodeFlags bits (TREE_NODE_DEFAULT_OPEN: the section starts
+/// open — the inspector's sections do). 1 = open (draw the contents)
+/// — the section chrome. No TreePop.
+/// Example:
+///     if imgui::collapsing_header(c, "Transform", imgui::TREE_NODE_DEFAULT_OPEN) != 0 { ... }
+fn collapsing_header(c: Context&, label: const u8[:], flags: i32) -> i32 {
+    return eng_imgui_collapsing_header(c.ctx, label, flags);
+}
+
+/// Opens a combo (BeginCombo): `preview` shows the current choice (a
+/// NUL-terminated buffer's slice — read up to its NUL). Returns 1 when
+/// open — submit the items (selectable) and call combo_end; 0 when
+/// closed (do NOT call combo_end — ImGui's contract); negative on
+/// error (guard with == 1, never != 0).
+/// Example:
+///     if imgui::combo_begin(c, "Mesh", preview) == 1 {
+///         for idx in 1..count { ... selectable ... }
+///         imgui::combo_end(c);
+///     }
+fn combo_begin(c: Context&, label: const u8[:], preview: const u8[:]) -> i32 {
+    return eng_imgui_combo_begin(c.ctx, label, preview);
+}
+
+/// A selectable row inside an open combo: `selected` highlights the
+/// current choice; 1 = clicked (the caller records the choice).
+fn selectable(c: Context&, label: const u8[:], selected: i32) -> i32 {
+    return eng_imgui_selectable(c.ctx, label, selected);
+}
+
+/// Closes an open combo (EndCombo) — only after combo_begin returned 1.
+fn combo_end(c: Context&) {
+    eng_imgui_combo_end(c.ctx);
+}
+
+/// The held-modifier state (io.KeyCtrl — the panels' Ctrl+Click
+/// multi-select): 1 = Ctrl held at the last fed key/mouse event.
+fn key_ctrl(c: Context&) -> i32 {
+    return eng_imgui_key_ctrl(c.ctx);
+}
+
+/// Feeds the modifier snapshot (io.KeyShift/Ctrl/Alt/Super) from an
+/// event's mods bitmask — call before feeding a key/mouse event (the
+/// shell's feed_event does). The engine's MOD_* match GLFW_MOD_*.
+fn set_mods(c: Context&, mods: i32) -> i32 {
+    return eng_imgui_set_mods(c.ctx, mods);
 }
 
 // === Editor shell (M6-T2, R-EDIT-1) ============================================================
@@ -875,6 +971,15 @@ extern fn eng_imgui_end_drag_drop_source(ctx: u64) -> i32 = "eng_imgui_end_drag_
 extern fn eng_imgui_begin_drag_drop_target(ctx: u64) -> i32 = "eng_imgui_begin_drag_drop_target";
 extern fn eng_imgui_accept_drag_payload(ctx: u64, typ: const u8[:]) -> i64 = "eng_imgui_accept_drag_payload";
 extern fn eng_imgui_end_drag_drop_target(ctx: u64) -> i32 = "eng_imgui_end_drag_drop_target";
+extern fn eng_imgui_drag_double(ctx: u64, label: const u8[:], v: f64&, speed: f32, min: f64, max: f64, format: const u8[:]) -> i32 = "eng_imgui_drag_double";
+extern fn eng_imgui_drag_i32(ctx: u64, label: const u8[:], v: i32&, speed: f32, min: i32, max: i32) -> i32 = "eng_imgui_drag_i32";
+extern fn eng_imgui_color_edit3(ctx: u64, label: const u8[:], col: f32[:]) -> i32 = "eng_imgui_color_edit3";
+extern fn eng_imgui_collapsing_header(ctx: u64, label: const u8[:], flags: i32) -> i32 = "eng_imgui_collapsing_header";
+extern fn eng_imgui_combo_begin(ctx: u64, label: const u8[:], preview: const u8[:]) -> i32 = "eng_imgui_combo_begin";
+extern fn eng_imgui_selectable(ctx: u64, label: const u8[:], selected: i32) -> i32 = "eng_imgui_selectable";
+extern fn eng_imgui_combo_end(ctx: u64) = "eng_imgui_combo_end";
+extern fn eng_imgui_key_ctrl(ctx: u64) -> i32 = "eng_imgui_key_ctrl";
+extern fn eng_imgui_set_mods(ctx: u64, mods: i32) -> i32 = "eng_imgui_set_mods";
 extern fn eng_imgui_get_id(ctx: u64, id: const u8[:]) -> i64 = "eng_imgui_get_id";
 extern fn eng_imgui_dockspace_over_viewport(ctx: u64, id: i64, flags: i32) -> i64 = "eng_imgui_dockspace_over_viewport";
 extern fn eng_imgui_begin_main_bar(ctx: u64) -> i32 = "eng_imgui_begin_main_bar";

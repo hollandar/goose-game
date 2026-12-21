@@ -193,7 +193,13 @@ struct Shell {
     hier_filter:      u8[128] = [0; 128],
     hier_name_buf:    u8[128] = [0; 128],
     hier_rename_from: u32     = scene::ENTITY_NONE,
-    layout:           u8[>..], // layout file path (shell_init sets it) — the
+    // M6-T6's inspector Name field (R-EDIT-4's inline Name): its own
+    // buffer + the selection it was loaded from (the hierarchy's
+    // rename field keeps its own — two InputTexts never share a
+    // buffer).
+    insp_name_buf:  u8[128] = [0; 128],
+    insp_name_from: u32     = scene::ENTITY_NONE,
+    layout:         u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
 }
 
@@ -341,8 +347,9 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
     return imgui::ERR_OK;
 }
 
-/// The four panels — the hierarchy is live (M6-T5); the rest are
-/// placeholders until their tasks land (M6-T6+).
+/// The four panels — the hierarchy (M6-T5) and the inspector (M6-T6)
+/// are live; the browser/console stay placeholders until their tasks
+/// land (M6-T7/T9).
 /// A hidden panel is not submitted at all: ImGui keeps its settings
 /// (position/dock) for the next show, and the ini round-trips the
 /// hidden state as "absent" (50_editor asserts both).
@@ -355,13 +362,13 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
     }
     if s.show_inspector != 0 {
         if imgui::begin(c, PANEL_INSPECTOR) != 0 {
-            imgui::text(c, "component editor (M6-T5)");
+            draw_inspector(s, c, sel);
         }
         imgui::end(c);
     }
     if s.show_browser != 0 {
         if imgui::begin(c, PANEL_BROWSER) != 0 {
-            imgui::text(c, "asset browser (M6-T6)");
+            imgui::text(c, "asset browser (M6-T7)");
         }
         imgui::end(c);
     }
@@ -1559,6 +1566,12 @@ struct Selection {
     mode:   i32       = GIZMO_TRANSLATE,    // the gizmo's mode
     snap:   f64       = 0.0,                // the snap increment (0 = off)
     drag:   GizmoDrag = GizmoDrag { .. },
+    // M6-T6 (R-EDIT-4's multi-select): the additional selections
+    // (Ctrl+Click). The primary (`entity`) owns the gizmo + the
+    // inspector's values; the extras narrow the inspector to the
+    // SHARED components (insp_shared_mask). The struct's one
+    // resizable field — it rides last.
+    extra: u32[>..] = [],
 }
 
 /// A clean selection state.
@@ -1566,6 +1579,103 @@ struct Selection {
 ///     var sel = editor::selection_new();
 fn selection_new() -> Selection {
     return Selection { .. };
+}
+
+// === Selection multi-select (M6-T6, R-EDIT-4) =========================================
+//
+// The primary (`entity`) owns the gizmo + the inspector's displayed
+// values; `extra` holds the Ctrl+Click additions. The panels' click
+// paths route through sel_select/sel_toggle (the hierarchy rows read
+// io.KeyCtrl; the viewport's click reads the event's mods) — the pure
+// helpers below are the 208 test's surface.
+
+/// The number of selected entities (the primary when set + the extras).
+/// Example:
+///     editor::sel_count(sel);
+fn sel_count(sel: Selection&) -> i64 {
+    var n: i64 = 0;
+    if sel.entity != scene::ENTITY_NONE { n = 1; }
+    return n + sel.extra.len;
+}
+
+/// Plain click-select: `e` becomes the sole selection (the extras go).
+/// Example:
+///     editor::sel_select(sel, e);
+fn sel_select(sel: Selection&, e: u32) {
+    sel.entity = e;
+    sel.extra.clear();
+}
+
+/// Ctrl+Click toggle: `e` joins or leaves the selection. Toggling the
+/// primary off promotes the first extra (the gizmo keeps an owner while
+/// anything is selected); toggling off a non-primary removes it.
+/// Example:
+///     editor::sel_toggle(sel, e);
+fn sel_toggle(sel: Selection&, e: u32) {
+    if e == sel.entity {
+        sel.entity = scene::ENTITY_NONE;
+        if sel.extra.len > 0 {
+            sel.entity = sel.extra[0];
+            sel_remove_at(sel, 0);
+        }
+        return;
+    }
+    var i: i64 = 0;
+    while i < sel.extra.len {
+        if sel.extra[i] == e {
+            sel_remove_at(sel, i);
+            return;
+        }
+        i += 1;
+    }
+    sel.extra.push(e);
+}
+
+/// Removes the extra at `i` (the shift-down; the caller bounds-checks).
+fn sel_remove_at(sel: Selection&, i: i64) {
+    var j = i;
+    while j < sel.extra.len - 1 {
+        sel.extra[j] = sel.extra[j + 1];
+        j += 1;
+    }
+    sel.extra.pop();
+}
+
+/// Is `e` selected (the primary or an extra)?
+/// Example:
+///     editor::sel_contains(sel, e);
+fn sel_contains(sel: Selection&, e: u32) -> bool {
+    if e == sel.entity { return true; }
+    var i: i64 = 0;
+    while i < sel.extra.len {
+        if sel.extra[i] == e { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+/// Clears the selection (the primary + the extras; the hover is the
+/// caller's — the delete paths clear it too).
+/// Example:
+///     editor::sel_clear(sel);
+fn sel_clear(sel: Selection&) {
+    sel.entity = scene::ENTITY_NONE;
+    sel.extra.clear();
+}
+
+/// The inspector's effective primary: `entity` when valid, else the
+/// first valid extra (a stale primary — deleted behind the panel's
+/// back — falls through instead of blanking the panel), else NONE.
+/// Example:
+///     let e = editor::insp_primary(sel);
+fn insp_primary(sel: Selection&) -> u32 {
+    if scene::entity_valid(sel.entity) { return sel.entity; }
+    var i: i64 = 0;
+    while i < sel.extra.len {
+        if scene::entity_valid(sel.extra[i]) { return sel.extra[i]; }
+        i += 1;
+    }
+    return scene::ENTITY_NONE;
 }
 
 // === Hierarchy panel (M6-T5, R-EDIT-3) ================================================
@@ -1803,7 +1913,15 @@ fn hier_row(c: imgui::Context&, e: u32, sel: Selection&, flat: bool) -> i32 {
         flags = imgui::TREE_NODE_LEAF | imgui::TREE_NODE_SPAN_AVAIL;
     }
     let open = imgui::tree_node_ex(c, label, flags);
-    if imgui::is_item_clicked(c) != 0 { sel.entity = e; }
+    if imgui::is_item_clicked(c) != 0 {
+        // M6-T6: Ctrl+Click multi-selects (io.KeyCtrl — the feed
+        // carries the mods snapshot); a plain click selects alone.
+        if imgui::key_ctrl(c) != 0 {
+            sel_toggle(sel, e);
+        } else {
+            sel_select(sel, e);
+        }
+    }
     if imgui::begin_drag_drop_source(c) != 0 {
         imgui::set_drag_payload(c, HIER_PAYLOAD, e); // u32 -> i64 implicit
         imgui::end_drag_drop_source(c);
@@ -1881,17 +1999,24 @@ fn draw_hierarchy(s: Shell&, c: imgui::Context&, sel: Selection&) {
     while z < flen { flt[z] = s.hier_filter[z]; z += 1; }
 
     imgui::separator(c);
-    // Create / delete.
+    // Create / delete. Delete removes EVERY selected entity (the
+    // primary + the extras — the multi-select's delete), then clears
+    // the selection + hover.
     if imgui::button(c, "+ Entity") != 0 {
         let e = hier_create();
-        if e != scene::ENTITY_NONE { sel.entity = e; }
+        if e != scene::ENTITY_NONE { sel_select(sel, e); }
     }
-    if sel.entity != scene::ENTITY_NONE
-            && imgui::button(c, "Delete") != 0 {
-        if hier_delete(sel.entity) {
-            sel.entity = scene::ENTITY_NONE;
-            sel.hover = scene::ENTITY_NONE;
+    if sel_count(sel) > 0 && imgui::button(c, "Delete") != 0 {
+        if sel.entity != scene::ENTITY_NONE {
+            hier_delete(sel.entity);
         }
+        var i: i64 = 0;
+        while i < sel.extra.len {
+            hier_delete(sel.extra[i]);
+            i += 1;
+        }
+        sel_clear(sel);
+        sel.hover = scene::ENTITY_NONE;
     }
     // The rename field: loaded from the selection's name whenever the
     // selection changes (hier_rename_from tracks the load); edits
@@ -1937,4 +2062,533 @@ fn draw_hierarchy(s: Shell&, c: imgui::Context&, sel: Selection&) {
             i += 1;
         }
     }
+}
+
+// === Inspector panel (M6-T6, R-EDIT-4) ================================================
+//
+// Typed widgets per component field of the selection — numbers with
+// drag+clamp, vectors, quats, colors, enums, checkboxes, the asset
+// pickers — with live apply through the scene setters. The pure
+// surface the 208 test drives: insp_clamp, insp_asset_kind/
+// insp_asset_matches/insp_asset_list, insp_shared_mask, the name
+// helpers, and the insp_apply_* write-backs (the widget change path:
+// ImGui edits the local, the section writes the component back through
+// these — the clamp lives here, the tested one). The submission
+// surface: draw_inspector + the insp_section_* functions (the shell
+// calls draw_inspector between begin(PANEL_INSPECTOR)/end).
+//
+// Multi-select: the sections render for the SHARED components only
+// (insp_shared_mask over the primary + the extras); the values shown
+// are the primary's (insp_primary — a stale primary falls through to
+// the first valid extra). The gizmo stays single-entity (the primary).
+
+// The asset picker's kind filter — the extension classification of the
+// scene asset table (R-ENT-4's path+hash entries).
+const INSP_ASSET_MESH: i32 = 0;  // .glb / .gltf
+const INSP_ASSET_MAT:  i32 = 1;  // .mat
+const INSP_ASSET_TEX:  i32 = 2;  // image files
+const INSP_ASSET_ANIM: i32 = 3;  // animation SOURCES: the glTF files —
+// clips live inside them (anim::clip_load), so ANIM shares MESH's
+// extensions; M8's AnimationPlayer picker consumes the kind when the
+// component lands.
+const INSP_ASSET_OTHER: i32 = 4;
+
+/// The small-positive floor the inspector's widgets clamp to —
+/// degenerate/negative scale inverts faces and a non-positive light
+/// range fails light_set (the scene stores any float; the editor
+/// refuses).
+const INSP_SCALE_MIN: f64 = 0.0001;
+/// The "unbounded above" stand-in (DragScalar bounds both ends; a
+/// 1e30 ceiling is unreachable in practice).
+const INSP_NO_MAX: f64 = 1e30;
+/// The drag fields' display/parse format.
+const INSP_FMT: const u8[:] = "%.3f";
+
+/// Clamps `v` into [lo, hi] (lo > hi: unchanged — the caller's bound
+/// order is theirs).
+/// Example:
+///     editor::insp_clamp(-5.0, 0.0, 10.0); // 0.0
+fn insp_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if lo > hi { return v; }
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+/// Case-insensitive extension match: does `path` end in `.<ext>`?
+/// (The dot must precede the extension — "noglob" is not a .glb.)
+/// Example:
+///     editor::insp_ext_is("models/a.GLB", "glb"); // true
+fn insp_ext_is(path: const u8[:], ext: const u8[:]) -> bool {
+    if ext.len == 0 || ext.len + 1 > path.len { return false; }
+    if path[path.len - ext.len - 1] != 46 { return false; } // '.'
+    var i: i64 = 0;
+    while i < ext.len {
+        if hier_tolower(path[path.len - ext.len + i]) != hier_tolower(ext[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// The asset kind by extension (INSP_ASSET_*; OTHER when none match).
+/// Example:
+///     editor::insp_asset_kind("mats/brick.mat"); // INSP_ASSET_MAT
+fn insp_asset_kind(path: const u8[:]) -> i32 {
+    if insp_ext_is(path, "glb") || insp_ext_is(path, "gltf") {
+        return INSP_ASSET_MESH;
+    }
+    if insp_ext_is(path, "mat") { return INSP_ASSET_MAT; }
+    if insp_ext_is(path, "png") || insp_ext_is(path, "jpg")
+            || insp_ext_is(path, "jpeg") || insp_ext_is(path, "tga")
+            || insp_ext_is(path, "bmp") {
+        return INSP_ASSET_TEX;
+    }
+    return INSP_ASSET_OTHER;
+}
+
+/// Does `path` belong to the picker's `kind`? ANIM matches the glTF
+/// files (the clip sources — see INSP_ASSET_ANIM); the rest compare
+/// the extension classification.
+/// Example:
+///     editor::insp_asset_matches("sky.png", editor::INSP_ASSET_TEX);
+fn insp_asset_matches(path: const u8[:], kind: i32) -> bool {
+    if kind == INSP_ASSET_ANIM {
+        return insp_ext_is(path, "glb") || insp_ext_is(path, "gltf");
+    }
+    return insp_asset_kind(path) == kind;
+}
+
+/// Appends the asset-table indices (1-based) whose path matches `kind`
+/// (slot order; returns the number appended). The picker's list.
+/// Example:
+///     var idxs: u32[>..] = [];
+///     editor::insp_asset_list(editor::INSP_ASSET_MESH, idxs);
+fn insp_asset_list(kind: i32, out: u32[>..]&) -> i64 {
+    let start = out.len;
+    var i: u32 = 1;
+    while i <= scene::asset_count() {
+        let p = scene::asset_path(i);
+        if insp_asset_matches(p, kind) { out.push(i); }
+        i += 1;
+    }
+    return out.len - start;
+}
+
+/// The component bits the selection SHARES (present on the primary
+/// AND every valid extra — a stale extra is skipped, not intersected;
+/// the section renderer submits only these). 0 with no valid selection.
+/// Example:
+///     let mask = editor::insp_shared_mask(sel);
+fn insp_shared_mask(sel: Selection&) -> u32 {
+    let e = insp_primary(sel);
+    if e == scene::ENTITY_NONE { return 0; }
+    var mask = scene::component_mask(e);
+    var i: i64 = 0;
+    while i < sel.extra.len {
+        let x = sel.extra[i];
+        if scene::entity_valid(x) { mask &= scene::component_mask(x); }
+        i += 1;
+    }
+    return mask & scene::COMP_ALL;
+}
+
+/// Copies a fixed buffer's string (up to the first NUL) into a new
+/// dynamic slice — the InputText buffer -> scene name handoff.
+/// Example:
+///     let name = editor::insp_buf_slice(s.insp_name_buf);
+fn insp_buf_slice(buf: u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    let n = hier_buf_len(buf);
+    out.resize(n, 0);
+    var i: i64 = 0;
+    while i < n { out[i] = buf[i]; i += 1; }
+    return out;
+}
+
+/// The light kind's label (the combo preview + options).
+fn insp_light_kind_name(kind: i32) -> const u8[:] {
+    if kind == scene::LIGHT_POINT { return "Point"; }
+    if kind == scene::LIGHT_SPOT { return "Spot"; }
+    return "Directional";
+}
+
+/// The RigidBody shape kind's label.
+fn insp_shape_name(shape: i32) -> const u8[:] {
+    if shape == scene::SHAPE_SPHERE { return "Sphere"; }
+    if shape == scene::SHAPE_CAPSULE { return "Capsule"; }
+    return "Box";
+}
+
+/// The RigidBody motion type's label.
+fn insp_motion_name(motion: i32) -> const u8[:] {
+    if motion == scene::MOTION_KINEMATIC { return "Kinematic"; }
+    if motion == scene::MOTION_DYNAMIC { return "Dynamic"; }
+    return "Static";
+}
+
+// --- The write-backs (the widget change path — the tested clamp lives here) -------------
+
+/// Transform write-back: the scale components clamp to the inspector's
+/// floor (degenerate/negative scale inverts faces); the rest stores
+/// as-is through transform_set.
+/// Example:
+///     editor::insp_apply_transform(e, t);
+fn insp_apply_transform(e: u32, t: scene::Transform&) -> i32 {
+    t.scale.x = insp_clamp(t.scale.x, INSP_SCALE_MIN, INSP_NO_MAX);
+    t.scale.y = insp_clamp(t.scale.y, INSP_SCALE_MIN, INSP_NO_MAX);
+    t.scale.z = insp_clamp(t.scale.z, INSP_SCALE_MIN, INSP_NO_MAX);
+    return scene::transform_set(e, t);
+}
+
+/// Light write-back: intensity floors at 0; range floors at the
+/// small-positive floor (light_set rejects a non-positive range for the
+/// non-directional kinds — the floor keeps the write-back valid); the
+/// spot cone half-angles clamp to [0, 90] degrees with the outer never
+/// below the inner (light_set's ordering). The widget bounds mirror
+/// these — the write path is the tested one.
+/// Example:
+///     editor::insp_apply_light(e, lt);
+fn insp_apply_light(e: u32, lt: scene::Light&) -> i32 {
+    lt.intensity = insp_clamp(lt.intensity, 0.0, INSP_NO_MAX);
+    lt.range = insp_clamp(lt.range, INSP_SCALE_MIN, INSP_NO_MAX);
+    lt.inner_deg = insp_clamp(lt.inner_deg, 0.0, 90.0);
+    lt.outer_deg = insp_clamp(lt.outer_deg, lt.inner_deg, 90.0);
+    return scene::light_set(e, lt);
+}
+
+/// RigidBody write-back. The < 0 sentinels (shape-derived mass, the
+/// Jolt defaults, the derived layer) pass through untouched — the
+/// widgets' floors (0) keep new negatives out, so a sentinel survives
+/// a sibling field's edit; an edit OF the sentinel field replaces it
+/// with the widget's value.
+/// Example:
+///     editor::insp_apply_rigid_body(e, rb);
+fn insp_apply_rigid_body(e: u32, rb: scene::RigidBody&) -> i32 {
+    return scene::rigid_body_set(e, rb);
+}
+
+/// MeshRenderer write-back. mesh_renderer_set validates the indices
+/// (0 or a live asset-table index — ERR_NO_ASSET otherwise; the
+/// picker only offers live indices, so the guard is belt-and-
+/// suspenders here).
+/// Example:
+///     editor::insp_apply_mesh_renderer(e, mr);
+fn insp_apply_mesh_renderer(e: u32, mr: scene::MeshRenderer&) -> i32 {
+    return scene::mesh_renderer_set(e, mr);
+}
+
+// --- The widget sections --------------------------------------------------------------
+
+/// The three-option enum combo (the light kind, the shape, the
+/// motion): `preview` shows the current option's label; the options'
+/// values are 0/1/2. Returns the (possibly new) value.
+/// Example:
+///     let k = insp_combo3(c, "Kind", lt.kind, "Directional", "Point", "Spot", prev);
+fn insp_combo3(c: imgui::Context&, label: const u8[:], cur: i32,
+               n0: const u8[:], n1: const u8[:], n2: const u8[:],
+               preview: const u8[:]) -> i32 {
+    var result = cur;
+    if imgui::combo_begin(c, label, preview) == 1 {
+        var s0: i32 = if cur == 0 { 1 } else { 0 };
+        var s1: i32 = if cur == 1 { 1 } else { 0 };
+        var s2: i32 = if cur == 2 { 1 } else { 0 };
+        if imgui::selectable(c, n0, s0) != 0 { result = 0; }
+        if imgui::selectable(c, n1, s1) != 0 { result = 1; }
+        if imgui::selectable(c, n2, s2) != 0 { result = 2; }
+        imgui::combo_end(c);
+    }
+    return result;
+}
+
+/// The asset picker (R-EDIT-4's pickers): the combo lists "(none)" +
+/// every asset of `kind` (insp_asset_list); the preview shows the
+/// current asset's path. Returns the (possibly new) 1-based index
+/// (0 = none). The selection updates the caller's field — the section
+/// writes it back through the apply helpers.
+/// Example:
+///     mr.mesh = insp_asset_picker(c, "Mesh", editor::INSP_ASSET_MESH, mr.mesh);
+fn insp_asset_picker(c: imgui::Context&, label: const u8[:], kind: i32,
+                     cur: u32) -> u32 {
+    var prev: u8[256] = [0; 256];
+    if cur != 0 {
+        hier_buf_load(prev, scene::asset_path(cur));
+    } else {
+        hier_buf_load(prev, "(none)");
+    }
+    var result = cur;
+    if imgui::combo_begin(c, label, prev) == 1 {
+        var s0: i32 = if cur == 0 { 1 } else { 0 };
+        if imgui::selectable(c, "(none)", s0) != 0 { result = 0; }
+        var idxs: u32[>..] = [];
+        insp_asset_list(kind, idxs);
+        var i: i64 = 0;
+        while i < idxs.len {
+            let idx = idxs[i];
+            var s: i32 = if cur == idx { 1 } else { 0 };
+            if imgui::selectable(c, scene::asset_path(idx), s) != 0 {
+                result = idx;
+            }
+            i += 1;
+        }
+        imgui::combo_end(c);
+    }
+    return result;
+}
+
+/// Transform: pos/rot/scale drags (pos/rot unbounded; scale floored
+/// at INSP_SCALE_MIN) + the read-only parent (the hierarchy owns the
+/// reparenting). Any widget change writes the whole component back
+/// (insp_apply_transform — the scale clamp).
+fn insp_section_transform(c: imgui::Context&, e: u32) {
+    if imgui::collapsing_header(c, "Transform", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    var t, ok = scene::transform_get(e);
+    if !ok { return; }
+    var changed = false;
+    var px = t.pos.x;
+    var py = t.pos.y;
+    var pz = t.pos.z;
+    if imgui::drag_float(c, "Pos X", px, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
+    if imgui::drag_float(c, "Pos Y", py, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
+    if imgui::drag_float(c, "Pos Z", pz, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
+    var rx = t.rot.x;
+    var ry = t.rot.y;
+    var rz = t.rot.z;
+    var rw = t.rot.w;
+    if imgui::drag_float(c, "Rot X", rx, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
+    if imgui::drag_float(c, "Rot Y", ry, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
+    if imgui::drag_float(c, "Rot Z", rz, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
+    if imgui::drag_float(c, "Rot W", rw, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
+    var sx = t.scale.x;
+    var sy = t.scale.y;
+    var sz = t.scale.z;
+    if imgui::drag_float(c, "Scale X", sx, 1.0, INSP_SCALE_MIN, INSP_NO_MAX, INSP_FMT) != 0 { changed = true; }
+    if imgui::drag_float(c, "Scale Y", sy, 1.0, INSP_SCALE_MIN, INSP_NO_MAX, INSP_FMT) != 0 { changed = true; }
+    if imgui::drag_float(c, "Scale Z", sz, 1.0, INSP_SCALE_MIN, INSP_NO_MAX, INSP_FMT) != 0 { changed = true; }
+    if t.parent != scene::ENTITY_NONE {
+        let pn, pok = scene::name_get(t.parent);
+        if pok && pn.len > 0 {
+            var s: u8[>..] = [];
+            format(s, "Parent: ", pn);
+            imgui::text(c, s);
+        }
+    }
+    if changed {
+        t.pos = vec3<f64> { px, py, pz };
+        t.rot = quat<f64> { rx, ry, rz, rw };
+        t.scale = vec3<f64> { sx, sy, sz };
+        insp_apply_transform(e, t);
+    }
+}
+
+/// MeshRenderer: the mesh/material asset pickers + the shadow flags'
+/// checkboxes (bit0 cast / bit1 receive).
+fn insp_section_mesh(c: imgui::Context&, e: u32) {
+    if imgui::collapsing_header(c, "Mesh Renderer", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    var mr, ok = scene::mesh_renderer_get(e);
+    if !ok { return; }
+    var changed = false;
+    var mesh = insp_asset_picker(c, "Mesh", INSP_ASSET_MESH, mr.mesh);
+    if mesh != mr.mesh { mr.mesh = mesh; changed = true; }
+    var mat = insp_asset_picker(c, "Material", INSP_ASSET_MAT, mr.material);
+    if mat != mr.material { mr.material = mat; changed = true; }
+    var cast: i32 = if (mr.flags & 1) != 0 { 1 } else { 0 };
+    if imgui::checkbox(c, "Cast Shadows", cast) != 0 {
+        if cast != 0 {
+            if (mr.flags & 1) == 0 { mr.flags += 1; }
+        } else {
+            if (mr.flags & 1) != 0 { mr.flags -= 1; }
+        }
+        changed = true;
+    }
+    var recv: i32 = if (mr.flags & 2) != 0 { 1 } else { 0 };
+    if imgui::checkbox(c, "Receive Shadows", recv) != 0 {
+        if recv != 0 {
+            if (mr.flags & 2) == 0 { mr.flags += 2; }
+        } else {
+            if (mr.flags & 2) != 0 { mr.flags -= 2; }
+        }
+        changed = true;
+    }
+    if changed { insp_apply_mesh_renderer(e, mr); }
+}
+
+/// Light: the kind combo, the color editor, the intensity/range/
+/// cone drags (bounded), the shadows checkbox.
+fn insp_section_light(c: imgui::Context&, e: u32) {
+    if imgui::collapsing_header(c, "Light", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    var lt, ok = scene::light_get(e);
+    if !ok { return; }
+    var changed = false;
+    var prev: u8[64] = [0; 64];
+    hier_buf_load(prev, insp_light_kind_name(lt.kind));
+    var kind = insp_combo3(c, "Kind", lt.kind, "Directional", "Point",
+                           "Spot", prev);
+    if kind != lt.kind { lt.kind = kind; changed = true; }
+    var col: f32[3] = [lt.color.x as f32, lt.color.y as f32,
+                       lt.color.z as f32];
+    if imgui::color_edit3(c, "Color", col) != 0 {
+        lt.color = vec3<f64> { col[0], col[1], col[2] };
+        changed = true;
+    }
+    var inten = lt.intensity;
+    if imgui::drag_float(c, "Intensity", inten, 1.0, 0.0, INSP_NO_MAX, INSP_FMT) != 0 {
+        lt.intensity = inten; changed = true;
+    }
+    var rng = lt.range;
+    if imgui::drag_float(c, "Range", rng, 1.0, INSP_SCALE_MIN, INSP_NO_MAX,
+                         INSP_FMT) != 0 {
+        lt.range = rng; changed = true;
+    }
+    var inner = lt.inner_deg;
+    if imgui::drag_float(c, "Inner Deg", inner, 1.0, 0.0, 90.0, INSP_FMT) != 0 {
+        lt.inner_deg = inner; changed = true;
+    }
+    var outer = lt.outer_deg;
+    if imgui::drag_float(c, "Outer Deg", outer, 1.0, 0.0, 90.0, INSP_FMT) != 0 {
+        lt.outer_deg = outer; changed = true;
+    }
+    var shad: i32 = if lt.shadows { 1 } else { 0 };
+    if imgui::checkbox(c, "Shadows", shad) != 0 {
+        lt.shadows = shad != 0; changed = true;
+    }
+    if changed { insp_apply_light(e, lt); }
+}
+
+/// RigidBody: the shape/motion combos, the dims drags, the
+/// mass/friction/restitution drags (floored at 0 — the < 0 sentinels
+/// pass through, see insp_apply_rigid_body), the layer drag (any int;
+/// < 0 = derive from the motion type).
+fn insp_section_rbody(c: imgui::Context&, e: u32) {
+    if imgui::collapsing_header(c, "Rigid Body", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    var rb, ok = scene::rigid_body_get(e);
+    if !ok { return; }
+    var changed = false;
+    var prev: u8[64] = [0; 64];
+    hier_buf_load(prev, insp_shape_name(rb.shape));
+    var shape = insp_combo3(c, "Shape", rb.shape, "Box", "Sphere",
+                            "Capsule", prev);
+    if shape != rb.shape { rb.shape = shape; changed = true; }
+    var dx = rb.dims.x;
+    var dy = rb.dims.y;
+    var dz = rb.dims.z;
+    if imgui::drag_float(c, "Dims X", dx, 1.0, 0.0, INSP_NO_MAX, INSP_FMT) != 0 {
+        rb.dims.x = dx; changed = true;
+    }
+    if imgui::drag_float(c, "Dims Y", dy, 1.0, 0.0, INSP_NO_MAX, INSP_FMT) != 0 {
+        rb.dims.y = dy; changed = true;
+    }
+    if imgui::drag_float(c, "Dims Z", dz, 1.0, 0.0, INSP_NO_MAX, INSP_FMT) != 0 {
+        rb.dims.z = dz; changed = true;
+    }
+    hier_buf_load(prev, insp_motion_name(rb.motion));
+    var motion = insp_combo3(c, "Motion", rb.motion, "Static",
+                             "Kinematic", "Dynamic", prev);
+    if motion != rb.motion { rb.motion = motion; changed = true; }
+    var mass = rb.mass;
+    if imgui::drag_float(c, "Mass", mass, 1.0, 0.0, INSP_NO_MAX, INSP_FMT) != 0 {
+        rb.mass = mass; changed = true;
+    }
+    var fric = rb.friction;
+    if imgui::drag_float(c, "Friction", fric, 1.0, 0.0, INSP_NO_MAX, INSP_FMT) != 0 {
+        rb.friction = fric; changed = true;
+    }
+    var rest = rb.restitution;
+    if imgui::drag_float(c, "Restitution", rest, 1.0, 0.0, INSP_NO_MAX, INSP_FMT) != 0 {
+        rb.restitution = rest; changed = true;
+    }
+    var layer = rb.layer;
+    // (0, 0): DragScalar's no-bounds convention (v_min == v_max == 0).
+    if imgui::drag_int(c, "Layer", layer, 1.0, 0, 0) != 0 {
+        rb.layer = layer; changed = true;
+    }
+    if changed { insp_apply_rigid_body(e, rb); }
+}
+
+/// Name (R-EDIT-4's inline Name): the InputText field — loaded from
+/// the selection's name on selection change (its own buffer: the
+/// hierarchy's rename field keeps its own), written through live
+/// (name_set truncates at NAME_MAX).
+fn insp_section_name(s: Shell&, c: imgui::Context&, e: u32) {
+    if imgui::collapsing_header(c, "Name", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    if s.insp_name_from != e {
+        s.insp_name_from = e;
+        // name_get's array is empty on a stale/unnamed entity — the
+        // empty buffer IS the unnamed state.
+        let nm, _ = scene::name_get(e);
+        hier_buf_load(s.insp_name_buf, nm);
+    }
+    if imgui::input_text(c, "Name##insp", s.insp_name_buf) != 0 {
+        scene::name_set(e, insp_buf_slice(s.insp_name_buf));
+    }
+}
+
+/// Editor: the visibility/lock toggles (the same component the
+/// hierarchy's toolbar writes — both panels stay in sync through it).
+fn insp_section_editor(c: imgui::Context&, e: u32) {
+    if imgui::collapsing_header(c, "Editor", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    var vis: i32 = if scene::editor_visible(e) { 1 } else { 0 };
+    if imgui::checkbox(c, "Visible", vis) != 0 {
+        scene::editor_set_visible(e, vis != 0);
+    }
+    var lck: i32 = if scene::editor_locked(e) { 1 } else { 0 };
+    if imgui::checkbox(c, "Locked", lck) != 0 {
+        scene::editor_set_locked(e, lck != 0);
+    }
+}
+
+/// Environment (the scene-level record — the inspector's texture
+/// picker's home): the sky texture picker (TEX kind) + the intensity
+/// drag + the cubemap checkbox. (The Euler rotation stays out: the
+/// gizmo owns rotation editing; the fields remain reachable through
+/// scene::environment_set.)
+fn insp_section_environment(c: imgui::Context&) {
+    if imgui::collapsing_header(c, "Environment", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    var env = scene::environment_get();
+    var changed = false;
+    var tex = insp_asset_picker(c, "Sky Texture", INSP_ASSET_TEX, env.tex);
+    if tex != env.tex { env.tex = tex; changed = true; }
+    var inten = env.intensity as f64;
+    if imgui::drag_float(c, "Intensity", inten, 1.0, 0.0, INSP_NO_MAX, INSP_FMT) != 0 {
+        env.intensity = inten as f32; changed = true;
+    }
+    var cube: i32 = if env.cubemap { 1 } else { 0 };
+    if imgui::checkbox(c, "Cubemap", cube) != 0 {
+        env.cubemap = cube != 0; changed = true;
+    }
+    if changed { scene::environment_set(env); }
+}
+
+/// The panel's content (the shell calls it between
+/// begin(PANEL_INSPECTOR)/end): the shared-component sections over
+/// the selection (insp_shared_mask — multi-select narrows to what
+/// every selected entity carries; the values are the primary's),
+/// then the scene-level Environment section.
+fn draw_inspector(s: Shell&, c: imgui::Context&, sel: Selection&) {
+    let e = insp_primary(sel);
+    if e == scene::ENTITY_NONE {
+        imgui::text(c, "no selection");
+        imgui::separator(c);
+        insp_section_environment(c);
+        return;
+    }
+    var hdr: u8[>..] = [];
+    format(hdr, "entity ", str(e));
+    imgui::text(c, hdr);
+    let n = sel_count(sel);
+    if n > 1 {
+        var note: u8[>..] = [];
+        format(note, str(n), " selected — shared components only");
+        imgui::text(c, note);
+    }
+    let mask = insp_shared_mask(sel);
+    if (mask & scene::COMP_TRANSFORM) != 0 { insp_section_transform(c, e); }
+    if (mask & scene::COMP_MESH_RENDERER) != 0 { insp_section_mesh(c, e); }
+    if (mask & scene::COMP_LIGHT) != 0 { insp_section_light(c, e); }
+    if (mask & scene::COMP_RIGID_BODY) != 0 { insp_section_rbody(c, e); }
+    if (mask & scene::COMP_NAME) != 0 { insp_section_name(s, c, e); }
+    if (mask & scene::COMP_EDITOR) != 0 { insp_section_editor(c, e); }
+    imgui::separator(c);
+    insp_section_environment(c);
 }

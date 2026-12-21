@@ -850,7 +850,7 @@ fn pick_aabb(entries: editor::PickEntry[>..]&, e: u32)
 ///                           sw as f64, sh as f64, cur_x, cur_y);
 fn ed_hit_test(vpcam: editor::Viewport, cam: camera::Camera,
                shell: editor::Shell&, entries: editor::PickEntry[>..]&,
-               sel:   editor::Selection, sw: f64, sh: f64,
+               sel:   editor::Selection&, sw: f64, sh: f64,
                mx: f64, my: f64) -> EdHit {
     var hit = EdHit { .. };
     if shell.vp_w <= 0.0 || shell.vp_h <= 0.0 { return hit; }
@@ -1143,7 +1143,7 @@ fn main() {
     var sel = editor::selection_new();
     var drag_flag = false;
     var pick_entries: editor::PickEntry[>..] = [];
-    var ed_action = 0;        // 0 none, 1 select, 2 drag
+    var ed_action = 0;        // 0 none, 1 select, 2 drag, 3 toggle (M6-T6)
     var ed_action_ent:    u32 = 0;
     var ed_action_handle: i32 = -1;
     var rp_ui = render::RenderPass { handle: 0, error: [] };
@@ -1319,7 +1319,15 @@ fn main() {
                                     ed_action_ent = hit.ent;
                                     ed_action_handle = hit.handle;
                                 } else if hit.kind == 1 {
-                                    ed_action = 1;
+                                    // M6-T6: Ctrl+Click toggles the
+                                    // entity into/out of the selection
+                                    // (the event's mods snapshot); a
+                                    // plain click selects alone.
+                                    if (b.mods & input::MOD_CONTROL) != 0 {
+                                        ed_action = 3;
+                                    } else {
+                                        ed_action = 1;
+                                    }
                                     ed_action_ent = hit.ent;
                                 } else {
                                     inp.capture_pressed = true;
@@ -1625,8 +1633,11 @@ fn main() {
                                 drag_flag = true;
                             }
                         }
+                    } else if ed_action == 3 {
+                        // M6-T6: the Ctrl+Click toggle (multi-select).
+                        editor::sel_toggle(sel, ed_action_ent);
                     } else {
-                        sel.entity = ed_action_ent;
+                        editor::sel_select(sel, ed_action_ent);
                     }
                     ed_action = 0;
                     ed_action_ent = 0;
