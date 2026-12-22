@@ -1053,6 +1053,14 @@ fn main() {
     let mat_plank = mat_color(0.30, 0.68, 0.33);
     let mat_ball = mat_color(0.25, 0.75, 0.85);
     let mat_orb = mat_color(1.00, 0.85, 0.25);
+    // The physics debug overlay's material (M6-T10; 04_physics's /
+    // 194's: emissive 4 — clamps to white on the direct path; zero
+    // lights -> exact). The overlay draws flat, unlit.
+    var mat_dbg: f32[16] = [1.0, 1.0, 1.0, 1.0,
+                            0.0, 1.0,
+                            0.0, 0.0,
+                            4.0, 4.0, 4.0, 0.0,
+                            1.0, 1.0, 0.0, 0.0];
     // The editor grid (M6-T3): green (albedo AND emissive — reads under
     // the sun and in shadow alike) + the world lift 1 cm above the
     // floor's top face (the grid's own plane is y = 0; a coplanar grid
@@ -1918,6 +1926,19 @@ fn main() {
                                           vlights);
                         }
                     }
+                }
+                // --- M6-T10's physics debug overlay (R-EDIT-9): the
+                // editor's Physics panel toggles the cvar; the call is
+                // a no-op while it's off (debug_draw's own gate — the
+                // non-editor golden path never sets it, so the hash is
+                // untouched). After the bodies + the selection overlay
+                // (the same pass, the same frame's interpolated render
+                // poses — the wireframes line up with the meshes). ---
+                if physics::debug_draw(sc, p_s, d.handle, world, mat_dbg,
+                                       frame48, tex5, samp5, vlights) != 0 {
+                    print("FATAL: debug_draw: ", render::last_error());
+                    engine::shutdown();
+                    exit(1);
                 }
                 render::end_pass(sc);
                 render::barrier_color_read(sc, vg.hdr);

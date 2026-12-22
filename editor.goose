@@ -51,6 +51,7 @@ import render; // the viewport's offscreen chain (M6-T3)
 import assets; // texture/sampler/mesh lifecycle (M6-T3 viewport GPU);
 // registry_load/hash + file_hash/file_mtime (the
 // browser's import + re-import — M6-T7)
+import physics; // the debug overlay's cvar (M6-T10's Physics panel)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "editor" }
@@ -61,6 +62,7 @@ const PANEL_HIERARCHY: u8[:] = "Hierarchy"; // scene tree — M6-T5
 const PANEL_INSPECTOR: u8[:] = "Inspector"; // component editor — M6-T6
 const PANEL_BROWSER:   u8[:] = "Browser";   // asset tree — M6-T7
 const PANEL_MATERIALS: u8[:] = "Materials"; // material editor — M6-T8
+const PANEL_PHYSICS:   u8[:] = "Physics";   // physics debug — M6-T10
 const PANEL_CONSOLE:   u8[:] = "Console";   // log console — M6-T9
 const PANEL_VIEWPORT:  u8[:] = "Viewport";  // the 3D viewport — M6-T3
 
@@ -80,6 +82,9 @@ const INSPECTOR_FRAC: f32 = 0.5;
 // browser keeps its spot above the inspector; materials lands at the
 // column's bottom.
 const MATS_FRAC: f32 = 0.42;
+// M6-T10: the Physics panel's share of the Materials node — physics
+// lands at the column's bottom (below Materials).
+const PHYSICS_FRAC: f32 = 0.42;
 
 // === Layout persistence (R-EDIT-13) ====================================
 
@@ -225,8 +230,13 @@ struct Shell {
     mat_path_buf:    u8[128] = [0; 128],
     mat_preview_tex: i64,
     mat_status:      i32,
-    frame:           i64 = 0,
-    layout:          u8[>..], // layout file path (shell_init sets it) — the
+    // M6-T10's Physics panel (R-EDIT-9/10 partial): the panel's
+    // visibility (the View menu's checkbox). The panel's other state
+    // is stateless — the debug cvar lives in physics (M4-T9's
+    // debug_draw_set) and the body list reads the scene every frame.
+    show_physics: i32,
+    frame:        i64 = 0,
+    layout:       u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
 }
 
@@ -248,7 +258,9 @@ fn shell_new() -> Shell {
         show_materials:  1,
         mat:             default<assets::Material>(),
         mat_preview_tex: 0, mat_status: 0,
-        layout:          [],
+        // M6-T10's Physics panel (the same rule).
+        show_physics: 1,
+        layout:       [],
         // The hierarchy state takes its struct defaults (the zero-
         // filled buffers + no selection — shell_new lists the fields
         // it sets; the partial literal fills the rest).
@@ -358,7 +370,15 @@ fn build_default_layout(c: imgui::Context&, root: i64,
                                    MATS_FRAC, at, other);
     if rc != imgui::ERR_OK { return rc; }
     let browser_node = other; // top: the browser
-    let mats_node = at;       // bottom: the Materials panel
+    let mats_split = at;      // bottom: materials + physics (M6-T10)
+    // M6-T10: the Physics panel splits off the Materials node — the
+    // same DOWN-split rule: the at-dir (bottom) node gets PHYSICS_FRAC,
+    // the other side (Materials) the rest.
+    rc = imgui::dock_builder_split(c, mats_split, imgui::DIR_DOWN,
+                                   PHYSICS_FRAC, at, other);
+    if rc != imgui::ERR_OK { return rc; }
+    let mats_node = other; // top: the Materials panel
+    let phys_node = at;    // bottom: the Physics panel
     // The windows don't exist yet on the first frame: the docks land in
     // their settings and apply at the first begin (DockBuilderDockWindow).
     rc = imgui::dock_builder_dock_window(c, hier_node, PANEL_HIERARCHY);
@@ -368,6 +388,8 @@ fn build_default_layout(c: imgui::Context&, root: i64,
     rc = imgui::dock_builder_dock_window(c, browser_node, PANEL_BROWSER);
     if rc != imgui::ERR_OK { return rc; }
     rc = imgui::dock_builder_dock_window(c, mats_node, PANEL_MATERIALS);
+    if rc != imgui::ERR_OK { return rc; }
+    rc = imgui::dock_builder_dock_window(c, phys_node, PANEL_PHYSICS);
     if rc != imgui::ERR_OK { return rc; }
     rc = imgui::dock_builder_dock_window(c, console_node, PANEL_CONSOLE);
     if rc != imgui::ERR_OK { return rc; }
@@ -419,6 +441,7 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
         imgui::checkbox(c, "Inspector", s.show_inspector);
         imgui::checkbox(c, "Browser", s.show_browser);
         imgui::checkbox(c, "Materials", s.show_materials);
+        imgui::checkbox(c, "Physics", s.show_physics);
         imgui::checkbox(c, "Console", s.show_console);
         imgui::end_menu(c);
     }
@@ -454,6 +477,12 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
     if s.show_materials != 0 {
         if imgui::begin(c, PANEL_MATERIALS) != 0 {
             draw_materials(s, c);
+        }
+        imgui::end(c);
+    }
+    if s.show_physics != 0 {
+        if imgui::begin(c, PANEL_PHYSICS) != 0 {
+            draw_physics(c, sel);
         }
         imgui::end(c);
     }
@@ -629,10 +658,10 @@ const PLAY_PAUSED:  i32 = 2; // the session holds — GAME time frozen
 /// snapshot are untouched.
 const PLAY_ERR_STATE: i32 = -1;
 
-var g_play_state:  i32 = PLAY_STOPPED;
-var g_play_edited: bool = false; // the session saw an edit (the prompt gate)
-var g_play_prompt: bool = false; // the stop prompt waits for the choice
-var g_play_snap:   u8[>..] = []; // the pre-play scene image (scene::save)
+var g_play_state:  i32     = PLAY_STOPPED;
+var g_play_edited: bool    = false; // the session saw an edit (the prompt gate)
+var g_play_prompt: bool    = false; // the stop prompt waits for the choice
+var g_play_snap:   u8[>..] = [];    // the pre-play scene image (scene::save)
 
 /// The play state: PLAY_STOPPED / PLAY_PLAYING / PLAY_PAUSED. The root
 /// gates its game block on it (anything but STOPPED runs the sim); the
@@ -700,7 +729,7 @@ fn play_resume() -> i32 {
 ///     editor::play_toggle_pause();
 fn play_toggle_pause() -> i32 {
     if g_play_state == PLAY_PLAYING { return play_pause(); }
-    if g_play_state == PLAY_PAUSED  { return play_resume(); }
+    if g_play_state == PLAY_PAUSED { return play_resume(); }
     return PLAY_ERR_STATE;
 }
 
@@ -3848,5 +3877,89 @@ fn draw_materials(s: Shell&, c: imgui::Context&) {
             if iw > 256.0 { iw = 256.0; }
             imgui::image(c, s.mat_preview_tex, iw, iw);
         }
+    }
+}
+
+// === Physics debug panel (M6-T10, R-EDIT-9/10 partial) =====================
+//
+// The panel's three surfaces (PLAN M6-T10):
+//   - the debug-draw toggle: M4-T9's cvar (physics::debug_draw_set —
+//     the same one 04_physics's F3 key flips); the root's viewport
+//     scene pass calls physics::debug_draw every frame, which is a
+//     no-op while the cvar is off (the golden path never sets it),
+//   - the physics step-rate readout: the engine's fixed-step
+//     accumulator's rate (DEFAULT_FIXED_STEP_HZ) + the last frame's
+//     step count (last_fixed_steps — what the game block's tick took),
+//   - the per-body inspector shortcut: every scene entity carrying a
+//     RigidBody, one selectable row each (the label carries the shape);
+//     a click selects the entity (the inspector + the gizmo follow —
+//     sel_select's plain-click rule).
+// The panel holds no state of its own: the cvar lives in physics, the
+// body list reads the scene every frame (phys_body_list).
+
+/// The scene's rigid-body entities in slot order — the Physics panel's
+/// per-body list (the inspector-shortcut surface). Entities without a
+/// RigidBody component are skipped; free slots never appear (the
+/// scene's own validity gate).
+/// Example:
+///     let bodies = editor::phys_body_list();
+fn phys_body_list() -> u32[>..] {
+    var out: u32[>..] = [];
+    var i:   i64      = 0;
+    let n = scene::entity_count();
+    while i < n {
+        let e = scene::entity_at(i as u32);
+        if e == scene::ENTITY_NONE { continue; }
+        if scene::has_component(e, scene::COMP_RIGID_BODY) {
+            out.push(e);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+/// The Physics panel's content: the debug-draw toggle, the step-rate
+/// readout, the per-body list. The debug checkbox's storage is a
+/// frame-local mirror of the cvar (the checkbox edits an i32; the
+/// write-back below pushes it — idempotent, and the cvar survives the
+/// panel being hidden: the overlay stays as the user left it).
+/// Example:
+///     editor::draw_physics(c, sel); // draw_panels routes it
+fn draw_physics(c: imgui::Context&, sel: Selection&) {
+    // --- the debug overlay's cvar (M4-T9's debug_draw) -------------------
+    var dbg_on: i32 = 0;
+    if physics::debug_draw_enabled() { dbg_on = 1; }
+    imgui::checkbox(c, "Debug draw (shapes, contacts, constraints)",
+                    dbg_on);
+    physics::debug_draw_set(dbg_on != 0);
+    // --- the step rate (the engine's fixed-step accumulator) -------------
+    var hz = engine::DEFAULT_FIXED_STEP_HZ as i64;
+    var rate: u8[>..] = [];
+    format(rate, "Fixed step: 1/", str(hz), " s (", str(hz), " Hz)");
+    imgui::text(c, rate);
+    var steps: u8[>..] = [];
+    format(steps, "Steps last frame: ", str(engine::last_fixed_steps() as i64));
+    imgui::text(c, steps);
+    imgui::separator(c);
+    // --- the per-body list (the inspector shortcut) ----------------------
+    imgui::text(c, "Bodies (click to inspect)");
+    let bodies = phys_body_list();
+    var i: i64 = 0;
+    while i < bodies.len {
+        let e = bodies[i];
+        var rb, rok = scene::rigid_body_get(e);
+        var label: u8[>..] = [];
+        var nm, nok = scene::name_get(e);
+        if rok && nok && nm.len > 0 {
+            format(label, nm, " (", insp_shape_name(rb.shape), ")");
+        } else {
+            format(label, "entity ", str(e as i64), " (",
+                          insp_shape_name(rb.shape), ")");
+        }
+        if imgui::selectable(c, label, if sel.entity == e { 1 } else { 0 })
+                != 0 {
+            sel_select(sel, e);
+        }
+        i += 1;
     }
 }
