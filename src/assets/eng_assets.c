@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h> // eng_fs_mtime (M6-T7's mtime-poll re-import)
 
 #define ENG_ASSETS_MAX_IMAGES 64
 #define ENG_ASSETS_MAX_MIPS   32 // floor(log2(2^31)) + 1 + slack
@@ -129,6 +130,50 @@ static uint64_t eng_image_load_impl(EngStr data, const char* what) {
     a->height = h;
     a->bytes = (int64_t)w * h * 4;
     return (uint64_t)(slot + 1);
+}
+
+// eng_fs_mtime (M6-T7, R-ASSET-6): the file's st_mtim in ns. The
+// poll's change signal — the hash compare + reload follows a change.
+int64_t eng_fs_mtime(EngStr path) {
+    if (path.len <= 0 || path.data == NULL) {
+        eng__set_last_error("mtime path is empty");
+        return -1;
+    }
+    // Goose strings are not NUL-terminated: copy into a bounded buffer
+    // for stat (the same pattern eng_image_load uses for stdio).
+    char cbuf[512];
+    char* cpath = cbuf;
+    if ((size_t)path.len >= sizeof(cbuf)) {
+        cpath = (char*)malloc((size_t)path.len + 1);
+        if (!cpath) {
+            eng__set_last_error("path too long (allocation failed)");
+            return -1;
+        }
+    }
+    memcpy(cpath, path.data, (size_t)path.len);
+    cpath[path.len] = '\0';
+
+    struct stat st;
+    int rc = stat(cpath, &st);
+    if (cpath != cbuf) free(cpath);
+    if (rc != 0) {
+        char msg[600];
+        snprintf(msg, sizeof(msg), "stat failed for '%s'", cpath);
+        eng__set_last_error(msg);
+        return -1;
+    }
+#if defined(__APPLE__) && defined(__MACH__)
+    // macOS: st_mtimespec (APFS keeps nanoseconds).
+    return (int64_t)st.st_mtimespec.tv_sec * 1000000000LL
+           + (int64_t)st.st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+    // MSVC's stat keeps second precision only.
+    return (int64_t)st.st_mtime * 1000000000LL;
+#else
+    // POSIX.1-2008 (Linux glibc/musl): st_mtim carries the nanoseconds.
+    return (int64_t)st.st_mtim.tv_sec * 1000000000LL
+           + (int64_t)st.st_mtim.tv_nsec;
+#endif
 }
 
 uint64_t eng_image_load(EngStr path) {

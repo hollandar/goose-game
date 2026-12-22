@@ -22,6 +22,15 @@
 #include "eng_types.h"
 #include <stdint.h>
 
+// --- file utilities -----------------------------------------------------------
+
+// The file's last-modified time in nanoseconds since the epoch
+// (st_mtim; st_mtime * 1e9 where nanosecond mtimes are unavailable).
+// The editor's mtime-poll re-import (M6-T7, R-ASSET-6) watches it: a
+// changed mtime triggers the hash compare + reload. -1 = no such file
+// or stat failed (eng_last_error set).
+int64_t eng_fs_mtime(EngStr path);
+
 // --- images -------------------------------------------------------------------
 
 // Load an image file (PNG/JPEG/... — whatever stb_image decodes) as

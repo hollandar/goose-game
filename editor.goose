@@ -46,8 +46,11 @@ import mat;    // translate/scale (the gizmo's world matrices — M6-T4)
 import quat;   // angle_axis/mul (the gizmo's rotate drag — M6-T4)
 import geometry; // AABB/Ray (the picking primitives — M6-T4)
 import scene;  // Transform/ENTITY_NONE (the gizmo drag's output — M6-T4)
+import os;     // list_dir/is_dir (the browser's directory walk — M6-T7)
 import render; // the viewport's offscreen chain (M6-T3)
-import assets; // texture/sampler/mesh lifecycle (M6-T3 viewport GPU)
+import assets; // texture/sampler/mesh lifecycle (M6-T3 viewport GPU);
+                // registry_load/hash + file_hash/file_mtime (the
+                // browser's import + re-import — M6-T7)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "editor" }
@@ -56,7 +59,7 @@ fn name() -> u8[:] { "editor" }
 
 const PANEL_HIERARCHY: u8[:] = "Hierarchy"; // scene tree — M6-T5
 const PANEL_INSPECTOR: u8[:] = "Inspector"; // component editor — M6-T6
-const PANEL_BROWSER:   u8[:] = "Browser";   // asset tree — M6-T6
+const PANEL_BROWSER:   u8[:] = "Browser";   // asset tree — M6-T7
 const PANEL_CONSOLE:   u8[:] = "Console";   // log console — M6-T9
 const PANEL_VIEWPORT:  u8[:] = "Viewport";  // the 3D viewport — M6-T3
 
@@ -199,6 +202,13 @@ struct Shell {
     // buffer).
     insp_name_buf:  u8[128] = [0; 128],
     insp_name_from: u32     = scene::ENTITY_NONE,
+    // M6-T7's browser state (R-EDIT-5): the root field's buffer (the
+    // effective root — shell_init seeds "assets"; an empty field falls
+    // back to the same default), the filter field's buffer, and the
+    // frame counter the re-import poll gates on (BROWSER_POLL_FRAMES).
+    browser_root:   u8[128] = [0; 128],
+    browser_filter: u8[128] = [0; 128],
+    frame:          i64     = 0,
     layout:         u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
 }
@@ -233,6 +243,11 @@ fn shell_new() -> Shell {
 ///     check_rc(editor::shell_init(s, c, editor::layout_path("mygame")));
 fn shell_init(s: Shell&, c: imgui::Context&, path: const u8[:]) -> i32 {
     s.layout = path;
+    // The browser's root field: seed the default (an empty field falls
+    // back to it anyway — seeding keeps the InputText honest).
+    if hier_buf_len(s.browser_root) == 0 {
+        hier_buf_load(s.browser_root, "assets");
+    }
     let rc = imgui::set_docking(c, 1);
     if rc != imgui::ERR_OK { return rc; }
     if path.len == 0 {
@@ -347,9 +362,9 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
     return imgui::ERR_OK;
 }
 
-/// The four panels — the hierarchy (M6-T5) and the inspector (M6-T6)
-/// are live; the browser/console stay placeholders until their tasks
-/// land (M6-T7/T9).
+/// The four panels — the hierarchy (M6-T5), the inspector (M6-T6) and
+/// the browser (M6-T7) are live; the console stays a placeholder until
+/// M6-T9 lands.
 /// A hidden panel is not submitted at all: ImGui keeps its settings
 /// (position/dock) for the next show, and the ini round-trips the
 /// hidden state as "absent" (50_editor asserts both).
@@ -368,7 +383,7 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
     }
     if s.show_browser != 0 {
         if imgui::begin(c, PANEL_BROWSER) != 0 {
-            imgui::text(c, "asset browser (M6-T7)");
+            draw_browser(s, c);
         }
         imgui::end(c);
     }
@@ -454,6 +469,14 @@ fn shell_frame_once(s: Shell&, sel: Selection&, c: imgui::Context&,
     let ds = imgui::dockspace_over_viewport(c, root,
                                             imgui::DOCK_NODE_PASSTHRU_CENTRAL);
     if ds < 0 { return imgui::ERR_BAD_ARG; }
+    // The re-import watch (M6-T7, R-ASSET-6): poll the watch cache
+    // every BROWSER_POLL_FRAMES — with the browser closed too (an
+    // imported asset stays live). One stat per watched path; the hash
+    // compare + reload only fire on a changed mtime.
+    s.frame += 1;
+    if s.frame % BROWSER_POLL_FRAMES == 0 {
+        browser_poll();
+    }
     draw_menu_bar(s, c);
     draw_panels(s, sel, c);
     draw_viewport(s, c);
@@ -2391,8 +2414,36 @@ fn insp_section_mesh(c: imgui::Context&, e: u32) {
     var changed = false;
     var mesh = insp_asset_picker(c, "Mesh", INSP_ASSET_MESH, mr.mesh);
     if mesh != mr.mesh { mr.mesh = mesh; changed = true; }
+    // M6-T7's drag-to-assign: the browser's "ASSET" rows drop onto
+    // the picker rows (payload row -> the listing -> import + assign;
+    // the assignment writes the component, so the section's local
+    // re-reads instead of re-applying below).
+    if imgui::begin_drag_drop_target(c) != 0 {
+        let row = imgui::accept_drag_payload(c, BROWSER_PAYLOAD);
+        if row >= 0 {
+            let p = browser_line_at(g_browser_files, row);
+            if p.len > 0 && browser_assign_mesh(e, p) == 0 {
+                let mr2, ok2 = scene::mesh_renderer_get(e);
+                if ok2 { mr = mr2; }
+                changed = false;
+            }
+        }
+        imgui::end_drag_drop_target(c);
+    }
     var mat = insp_asset_picker(c, "Material", INSP_ASSET_MAT, mr.material);
     if mat != mr.material { mr.material = mat; changed = true; }
+    if imgui::begin_drag_drop_target(c) != 0 {
+        let row = imgui::accept_drag_payload(c, BROWSER_PAYLOAD);
+        if row >= 0 {
+            let p = browser_line_at(g_browser_files, row);
+            if p.len > 0 && browser_assign_mat(e, p) == 0 {
+                let mr2, ok2 = scene::mesh_renderer_get(e);
+                if ok2 { mr = mr2; }
+                changed = false;
+            }
+        }
+        imgui::end_drag_drop_target(c);
+    }
     var cast: i32 = if (mr.flags & 1) != 0 { 1 } else { 0 };
     if imgui::checkbox(c, "Cast Shadows", cast) != 0 {
         if cast != 0 {
@@ -2549,6 +2600,19 @@ fn insp_section_environment(c: imgui::Context&) {
     var changed = false;
     var tex = insp_asset_picker(c, "Sky Texture", INSP_ASSET_TEX, env.tex);
     if tex != env.tex { env.tex = tex; changed = true; }
+    // M6-T7's drag-to-assign (the sky slot — same re-read semantics
+    // as the MeshRenderer's pickers).
+    if imgui::begin_drag_drop_target(c) != 0 {
+        let row = imgui::accept_drag_payload(c, BROWSER_PAYLOAD);
+        if row >= 0 {
+            let p = browser_line_at(g_browser_files, row);
+            if p.len > 0 && browser_assign_env(p) == 0 {
+                env = scene::environment_get();
+                changed = false;
+            }
+        }
+        imgui::end_drag_drop_target(c);
+    }
     var inten = env.intensity as f64;
     if imgui::drag_float(c, "Intensity", inten, 1.0, 0.0, INSP_NO_MAX, INSP_FMT) != 0 {
         env.intensity = inten as f32; changed = true;
@@ -2591,4 +2655,544 @@ fn draw_inspector(s: Shell&, c: imgui::Context&, sel: Selection&) {
     if (mask & scene::COMP_EDITOR) != 0 { insp_section_editor(c, e); }
     imgui::separator(c);
     insp_section_environment(c);
+}
+
+// === Asset browser (M6-T7, R-EDIT-5 + R-ASSET-6) =======================================
+//
+// The project asset tree + the re-import watch. Pure surface (the 209
+// test drives): browser_collect (the file walk — an explicit-stack
+// DFS over list_dir, bytewise-sorted, hidden names skipped, depth-
+// capped; files-then-dirs per directory),
+// browser_import (registry_load + the scene table + the watch cache),
+// browser_poll (the mtime-poll: a changed mtime triggers the hash
+// compare; a changed hash reloads the registry + refreshes the table —
+// R-ASSET-6's "without restart"), browser_deps (the live-usage scan:
+// which entities' MeshRenderer mesh/material slots + the environment's
+// sky reference the path), browser_thumb (the CPU box-average
+// downscale — the texture thumbnail's pixel work) and browser_assign_*
+// (the drag-to-assign: import + set the slot).
+//
+// Deferred (GPU-only, untestable headless): the mesh turntable preview
+// and the on-screen thumbnails — the shell carries no device handle
+// yet; the offscreen pass exists (render::render_pass_create_offscreen)
+// and browser_thumb produces the pixels. A follow-up task wires them.
+//
+// Submission: draw_browser (the toolbar — the root + filter fields —
+// over the tree or the flat filter rows; every file row is the "ASSET"
+// drag source carrying its g_browser_files line index). The
+// inspector's picker rows are the drop targets (payload row -> path ->
+// import + assign).
+
+const BROWSER_PAYLOAD:     u8[:] = "ASSET"; // the drag payload type
+const BROWSER_MAX_DEPTH:   i64   = 16;      // collect's recursion cap
+const BROWSER_POLL_FRAMES: i64   = 30;      // the watch poll's cadence (~0.5s)
+
+// The listing draw_browser rebuilt this frame — one path per line
+// (DFS order, no trailing newline). The drag payload's row indices
+// resolve against it; the inspector's drop targets read it one frame
+// stale (the panels draw before the browser in draw_panels) — stable
+// between directory changes.
+var g_browser_files: u8[>..] = [];
+
+// The re-import watch cache (the editor's, not the scene's: the scene
+// table stores the hash, the watch stores the mtime it was last
+// verified at). Entries are added by browser_import; browser_poll
+// verifies them. (The AssetEntry pattern: bounded-view path + scalars
+// — array elements may not be resizable.)
+struct BrowserWatch {
+    mtime: i64,
+    idx:   u32,
+    path:  u8[..256] = "",
+}
+var g_watch: BrowserWatch[>..] = [];
+
+/// The effective browser root: the shell's field (NUL-truncated) or
+/// the "assets" default when empty.
+/// Example:
+///     let root = editor::browser_root_of(s);
+fn browser_root_of(s: Shell&) -> u8[:] {
+    let n = hier_buf_len(s.browser_root);
+    if n > 0 { return s.browser_root[0..n]; }
+    return "assets";
+}
+
+/// Splits a newline-joined buffer into line views (the os::list_dir
+/// format — no trailing empty line).
+fn browser_split(text: u8[:], out: u8[:][>..]&) {
+    var start: i64 = 0;
+    var i:     i64 = 0;
+    while i <= text.len {
+        if i == text.len || text[i] == 10 {
+            if i > start { out.push(text[start..i]); }
+            start = i + 1;
+        }
+        i += 1;
+    }
+}
+
+/// The path's final segment (after the last '/'; the whole path when
+/// none — an absolute path's basename).
+fn browser_basename(path: const u8[:]) -> u8[:] {
+    var i = path.len;
+    while i > 0 {
+        if path[i - 1] == 47 { return path[i..]; } // '/'
+        i -= 1;
+    }
+    return path;
+}
+
+/// The number of lines in a newline-joined buffer (0 when empty).
+fn browser_line_count(text: const u8[:]) -> i64 {
+    if text.len == 0 { return 0; }
+    var n: i64 = 1;
+    for i in 0..text.len {
+        if text[i] == 10 { n += 1; }
+    }
+    return n;
+}
+
+/// The nth line's view (no trailing '\n'; "" out of range).
+/// Example:
+///     let p = editor::browser_line_at(editor::g_browser_files, 0);
+fn browser_line_at(text: const u8[:], n: i64) -> u8[:] {
+    if n < 0 { return ""; }
+    var start: i64 = 0;
+    var line:  i64 = 0;
+    var i:     i64 = 0;
+    while i < text.len {
+        if line == n {
+            var end = i;
+            while end < text.len && text[end] != 10 { end += 1; }
+            return text[start..end];
+        }
+        if text[i] == 10 { line += 1; start = i + 1; }
+        i += 1;
+    }
+    if line == n && start < text.len { return text[start..text.len]; }
+    return "";
+}
+
+/// The line index of `path` in the joined buffer (-1 when absent) —
+/// the drag payload's row. Linear (editor-scale listings).
+/// Example:
+///     let row = editor::browser_row_of(editor::g_browser_files, path);
+fn browser_row_of(text: const u8[:], path: const u8[:]) -> i64 {
+    var start: i64 = 0;
+    var n:     i64 = 0;
+    var i:     i64 = 0;
+    while i <= text.len {
+        if i == text.len || text[i] == 10 {
+            if text[start..i] == path { return n; }
+            start = i + 1;
+            n += 1;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Appends the files under `root` to `files` (one path per line),
+/// hidden names ("." prefix) skipped, depth capped at
+/// BROWSER_MAX_DEPTH (deeper dirs are not visited). Per directory the
+/// order is files first, then subdirectories — each in list_dir's
+/// bytewise-sorted order — depth-first (a subdir's whole listing
+/// completes before the next sibling). Also fills `plan` with the
+/// display walk: one line per node, "d<depth>:<path>" for a directory,
+/// "f<depth>:<path>" for a file — the same order, so the file lines
+/// map 1:1 onto `files` (the drag payload's rows). A missing or
+/// unreadable root yields nothing. Returns the file count.
+/// Example:
+///     editor::browser_collect("assets", listing, plan);
+fn browser_collect(root: const u8[:], files: u8[>..]&, plan: u8[>..]&) -> i64 {
+    files.clear();
+    plan.clear();
+    // The iterative walk (the hierarchy's explicit-stack pattern —
+    // §7.8 bars dynamic locals across a recursive call): parallel
+    // stacks of dir paths (newline-joined) and depths; popping a dir
+    // lists it, emits its node lines and pushes its subdirs (reversed,
+    // so they pop in sorted order).
+    var st_paths:  u8[>..]  = [];
+    var st_depths: i64[>..] = [];
+    format(st_paths, root);
+    st_depths.push(0);
+    var n: i64 = 0;
+    while st_paths.len > 0 {
+        let dp = st_depths[st_depths.len - 1];
+        st_depths.pop();
+        // The last line of st_paths (paths carry no '\n') — copied
+        // out before the shrink (resize may reallocate the buffer).
+        let e = st_paths.len;
+        var s = e;
+        while s > 0 && st_paths[s - 1] != 10 { s -= 1; }
+        let dir: u8[>..] = [];
+        format(dir, st_paths[s..e]);
+        st_paths.resize(s);
+        if s > 0 { st_paths.resize(s - 1); } // drop the separator
+        var text: u8[>..] = [];
+        if !list_dir(dir, text) { continue; }
+        // The dir's node line (the display's tree chrome).
+        if plan.len > 0 { format(plan, "\n"); }
+        format(plan, "d", str(dp), ":", dir);
+        var names: u8[:][>..] = [];
+        browser_split(text, names);
+        var subs: u8[>..] = []; // the dir's subdirs (joined), pushed reversed below
+        var i:    i64     = 0;
+        while i < names.len {
+            let nm = names[i];
+            // Hidden entries stay out: the listing is the project's
+            // assets, not the filesystem dump.
+            if nm.len > 0 && nm[0] != 46 {
+                let full: u8[>..] = [];
+                format(full, dir, "/", nm);
+                if is_dir(full) {
+                    if dp + 1 <= BROWSER_MAX_DEPTH {
+                        if subs.len > 0 { format(subs, "\n"); }
+                        format(subs, full);
+                    }
+                } else {
+                    if files.len > 0 { format(files, "\n"); }
+                    format(files, full);
+                    if plan.len > 0 { format(plan, "\n"); }
+                    format(plan, "f", str(dp + 1), ":", full);
+                    n += 1;
+                }
+            }
+            i += 1;
+        }
+        // Push the subdirs in reverse (list_dir's order is sorted;
+        // LIFO pop must yield the first dir first).
+        if subs.len > 0 {
+            var sub_names: u8[:][>..] = [];
+            browser_split(subs, sub_names);
+            var j = sub_names.len - 1;
+            while j >= 0 {
+                if st_paths.len > 0 { st_paths.push(10); } // separator
+                format(st_paths, sub_names[j]);
+                st_depths.push(dp + 1);
+                j -= 1;
+            }
+        }
+    }
+    return n;
+}
+
+/// The plan line's node flag ('d' = dir, 'f' = file; 0 when empty).
+fn browser_plan_flag(ln: u8[:]) -> u8 {
+    if ln.len > 0 { return ln[0]; }
+    return 0;
+}
+
+/// The plan line's depth (the digits between the flag and the first
+/// ':').
+fn browser_plan_depth(ln: u8[:]) -> i64 {
+    var d: i64 = 0;
+    var j: i64 = 1;
+    while j < ln.len && ln[j] != 58 {
+        d = d * 10 + (ln[j] - 48);
+        j += 1;
+    }
+    return d;
+}
+
+/// The plan line's path (everything after the first ':').
+fn browser_plan_path(ln: u8[:]) -> u8[:] {
+    var j: i64 = 1;
+    while j < ln.len && ln[j] != 58 { j += 1; }
+    if j < ln.len { return ln[j + 1..]; }
+    return "";
+}
+
+/// Adds `path` to the watch cache (idempotent — an already-watched
+/// path is left alone; browser_import calls it).
+fn browser_watch_add(path: const u8[:], idx: u32) {
+    var i: i64 = 0;
+    while i < g_watch.len {
+        if g_watch[i].path == path { return; }
+        i += 1;
+    }
+    g_watch.push(BrowserWatch { mtime: assets::file_mtime(path),
+                                idx: idx, path: path });
+}
+
+/// Imports `path` into the editor: the registry loads it (CPU decode —
+/// the GPU upload rides the render side), the scene table gains the
+/// (path, hash) entry, and the watch cache starts tracking it. Returns
+/// the 1-based table index; 0 = load failed (unreadable / unsupported
+/// extension / decode error — logged by the registry).
+/// Example:
+///     let idx = editor::browser_import("models/prop.glb");
+fn browser_import(path: const u8[:]) -> u32 {
+    if !assets::registry_load(path) { return 0; }
+    let idx = scene::asset_add(path, assets::registry_hash(path));
+    if idx != 0 { browser_watch_add(path, idx); }
+    return idx;
+}
+
+/// The re-import poll (R-ASSET-6): every watched path's mtime is
+/// stat'ed; a changed mtime triggers the content-hash compare, and a
+/// changed hash reloads the registry (drop + re-read) + refreshes the
+/// table's hash (scene::asset_hash_set). A touch without a content
+/// change advances the watch only (the hash matched). Deleted files
+/// stay watched (they reload if they reappear changed).
+///
+/// The reload caveat: registry_unload destroys the entry only at
+/// refcount 0 — when another owner (a running game) holds a reference,
+/// the old doc survives the swap and the registry hash stays stale.
+/// The poll then leaves the watch's mtime alone and retries on the
+/// next pass (the table hash is only refreshed once the registry
+/// actually serves the new bytes — no split-brain between the two).
+/// Returns the number of assets reloaded.
+/// Example:
+///     editor::browser_poll();
+fn browser_poll() -> i64 {
+    var reloaded: i64 = 0;
+    var i:        i64 = 0;
+    while i < g_watch.len {
+        let path = g_watch[i].path;
+        let m = assets::file_mtime(path);
+        if m >= 0 && m != g_watch[i].mtime {
+            let h, ok = assets::file_hash(path);
+            if ok {
+                if h == assets::registry_hash(path) {
+                    // Touched, unchanged: the watch moves on.
+                    g_watch[i].mtime = m;
+                } else {
+                    // The bytes changed: reload + refresh the table.
+                    assets::registry_unload(path);
+                    if assets::registry_load(path)
+                            && assets::registry_hash(path) == h {
+                        scene::asset_hash_set(g_watch[i].idx, h);
+                        g_watch[i].mtime = m;
+                        reloaded += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return reloaded;
+}
+
+/// Drops every watch entry (the test's reset; the editor keeps its
+/// watches for the process lifetime).
+fn browser_watch_clear() {
+    g_watch.clear();
+    g_browser_files.clear();
+}
+
+/// The dependency view (R-EDIT-5's "which scenes/materials use an
+/// asset"): the live scene's usage of `path` — every entity whose
+/// MeshRenderer mesh/material slot references it + the environment's
+/// sky. Appends one "name (role)" line per use; returns the count.
+/// (.mat sidecars arrive with M6-T8's material editor; glTF-embedded
+/// images have no file paths to reference.)
+/// Example:
+///     var uses: u8[>..] = [];
+///     editor::browser_deps("models/prop.glb", uses);
+fn browser_deps(path: const u8[:], out: u8[>..]&) -> i64 {
+    var n: i64 = 0;
+    var i: u32 = 0;
+    while i < scene::entity_count() {
+        let e = scene::entity_at(i);
+        let mr, mok = scene::mesh_renderer_get(e);
+        if mok {
+            if mr.mesh != 0 && scene::asset_path(mr.mesh) == path {
+                let nm, _ = scene::name_get(e);
+                if out.len > 0 { format(out, "\n"); }
+                if nm.len > 0 { format(out, nm); }
+                else { format(out, "entity ", str(e)); }
+                format(out, " (mesh)");
+                n += 1;
+            }
+            if mr.material != 0 && scene::asset_path(mr.material) == path {
+                let nm, _ = scene::name_get(e);
+                if out.len > 0 { format(out, "\n"); }
+                if nm.len > 0 { format(out, nm); }
+                else { format(out, "entity ", str(e)); }
+                format(out, " (material)");
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    let env = scene::environment_get();
+    if env.tex != 0 && scene::asset_path(env.tex) == path {
+        if out.len > 0 { format(out, "\n"); }
+        format(out, "environment (sky)");
+        n += 1;
+    }
+    return n;
+}
+
+/// The texture thumbnail's pixel work (R-EDIT-5's texture preview):
+/// box-average downscale of `w`x`h` RGBA8 `pixels` to `size`x`size`
+/// (the output is RGBA8, row-major). Source rects tile the input
+/// exactly (floor/ceil bounds); a source smaller than the destination
+/// upscales by nearest sampling. The GPU upload + imgui::image display
+//  ride with the viewport's device plumbing (deferred — see the section
+//  header); this is the tested half.
+/// Example:
+///     let thumb = editor::browser_thumb(px, iw, ih, 32);
+fn browser_thumb(pixels: u8[:], w: i64, h: i64, size: i64) -> u8[>..] {
+    var out: u8[>..] = [];
+    out.resize(size * size * 4, 0);
+    if w <= 0 || h <= 0 || size <= 0 || pixels.len < w * h * 4 {
+        return out;
+    }
+    var ty: i64 = 0;
+    while ty < size {
+        var tx: i64 = 0;
+        while tx < size {
+            // The destination texel's source rect (the exact tiling:
+            // every source pixel lands in exactly one texel).
+            var x0 = (tx * w) / size;
+            var x1 = ((tx + 1) * w + size - 1) / size; // ceil
+            var y0 = (ty * h) / size;
+            var y1 = ((ty + 1) * h + size - 1) / size;
+            if x1 <= x0 { x1 = x0 + 1; if x1 > w { x1 = w; x0 = w - 1; } }
+            if y1 <= y0 { y1 = y0 + 1; if y1 > h { y1 = h; y0 = h - 1; } }
+            var sr: i64 = 0;
+            var sg: i64 = 0;
+            var sb: i64 = 0;
+            var sa: i64 = 0;
+            var sy = y0;
+            while sy < y1 {
+                var sx = x0;
+                while sx < x1 {
+                    let o = (sy * w + sx) * 4;
+                    sr += pixels[o];
+                    sg += pixels[o + 1];
+                    sb += pixels[o + 2];
+                    sa += pixels[o + 3];
+                    sx += 1;
+                }
+                sy += 1;
+            }
+            let cnt = (x1 - x0) * (y1 - y0);
+            let o = (ty * size + tx) * 4;
+            out[o] = (sr / cnt) as u8;
+            out[o + 1] = (sg / cnt) as u8;
+            out[o + 2] = (sb / cnt) as u8;
+            out[o + 3] = (sa / cnt) as u8;
+            tx += 1;
+        }
+        ty += 1;
+    }
+    return out;
+}
+
+// --- The drag-to-assign (the import + set-slot helpers the drop
+// targets and the tests drive) ------------------------------------------------
+
+/// Imports `path` + assigns it to the entity's MeshRenderer mesh slot
+/// (creating the component when absent). The table index; 0 = import
+/// failed (ERR_NO_ASSET) or the setter rejected.
+/// Example:
+///     editor::browser_assign_mesh(e, "models/prop.glb");
+fn browser_assign_mesh(e: u32, path: const u8[:]) -> i32 {
+    let idx = browser_import(path);
+    if idx == 0 { return scene::ERR_NO_ASSET; }
+    var mr, ok = scene::mesh_renderer_get(e);
+    if !ok { mr = scene::MeshRenderer { .. }; }
+    mr.mesh = idx;
+    return scene::mesh_renderer_set(e, mr);
+}
+
+/// Imports `path` + assigns it to the entity's MeshRenderer material
+/// slot (same create-when-absent semantics).
+/// Example:
+///     editor::browser_assign_mat(e, "mats/brick.mat");
+fn browser_assign_mat(e: u32, path: const u8[:]) -> i32 {
+    let idx = browser_import(path);
+    if idx == 0 { return scene::ERR_NO_ASSET; }
+    var mr, ok = scene::mesh_renderer_get(e);
+    if !ok { mr = scene::MeshRenderer { .. }; }
+    mr.material = idx;
+    return scene::mesh_renderer_set(e, mr);
+}
+
+/// Imports `path` + assigns it to the environment's sky texture.
+/// Example:
+///     editor::browser_assign_env("tex/sky.png");
+fn browser_assign_env(path: const u8[:]) -> i32 {
+    let idx = browser_import(path);
+    if idx == 0 { return scene::ERR_NO_ASSET; }
+    var env = scene::environment_get();
+    env.tex = idx;
+    return scene::environment_set(env);
+}
+
+// --- The submission surface ---------------------------------------------------
+
+/// One file row: the basename + the "ASSET" drag source (the payload
+/// is the row's line index in g_browser_files — the inspector's drop
+/// targets resolve it against the listing).
+fn browser_row(c: imgui::Context&, path: const u8[:], row: i64) {
+    imgui::text(c, browser_basename(path));
+    if imgui::begin_drag_drop_source(c) != 0 {
+        imgui::set_drag_payload(c, BROWSER_PAYLOAD, row);
+        imgui::end_drag_drop_source(c);
+    }
+}
+
+/// The panel's content (the shell calls it between
+/// begin(PANEL_BROWSER)/end): the toolbar (the root + filter fields)
+/// over the tree, or the flat filter rows (every file whose NAME
+/// matches — hier_match's case-insensitive substring). Rebuilds
+/// g_browser_files + the walk plan every frame (the drag payload's
+/// rows resolve against g_browser_files; directory listings are
+/// stable frame-to-frame, so the inspector's drop targets — drawn
+/// before this panel — read a consistent one-frame-stale listing).
+fn draw_browser(s: Shell&, c: imgui::Context&) {
+    imgui::input_text(c, "Root##browser", s.browser_root);
+    imgui::input_text(c, "Filter##browser", s.browser_filter);
+    var plan: u8[>..] = [];
+    browser_collect(browser_root_of(s), g_browser_files, plan);
+    let filter = browser_trunc(s.browser_filter);
+    if filter.len > 0 {
+        // Flat rows: every file whose basename matches the filter.
+        let nf = browser_line_count(g_browser_files);
+        var n: i64 = 0;
+        while n < nf {
+            let p = browser_line_at(g_browser_files, n);
+            if hier_match(browser_basename(p), filter) {
+                browser_row(c, p, n);
+            }
+            n += 1;
+        }
+        return;
+    }
+    // The tree: walk the plan's lines, tracking how deep the open
+    // nodes go (open_to). A node at depth d shows while open_to >= d;
+    // opening a dir pushes open_to to d + 1, closing sets it to d.
+    // ImGui's TreeNodeEx owns the open state (hashed against the ID
+    // stack — same-name dirs in different parents stay distinct).
+    let np = browser_line_count(plan);
+    var open_to: i64 = 0;
+    var i:       i64 = 0;
+    while i < np {
+        let ln = browser_line_at(plan, i);
+        let d = browser_plan_depth(ln);
+        while open_to > d { imgui::tree_pop(c); open_to -= 1; }
+        let p = browser_plan_path(ln);
+        if browser_plan_flag(ln) == 102 { // 'f'
+            if open_to >= d {
+                browser_row(c, p, browser_row_of(g_browser_files, p));
+            }
+        } else if open_to >= d {
+            let open = imgui::tree_node_ex(c, browser_basename(p),
+                                           imgui::TREE_NODE_DEFAULT_OPEN);
+            if open != 0 { open_to = d + 1; } else { open_to = d; }
+        }
+        i += 1;
+    }
+    while open_to > 0 { imgui::tree_pop(c); open_to -= 1; }
+}
+
+/// The fixed buffer's NUL-truncated slice (browser_root_of/browser_trunc
+/// share the hier_buf_len read).
+fn browser_trunc(buf: u8[:]) -> u8[:] {
+    let n = hier_buf_len(buf);
+    if n > 0 { return buf[0..n]; }
+    return "";
 }

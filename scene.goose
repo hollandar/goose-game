@@ -1901,6 +1901,18 @@ fn asset_hash(idx: u32) -> u64 {
     return g_assets[(idx - 1) as i64].hash;
 }
 
+/// Update the content hash at `idx` (1-based) — the re-import's table
+/// refresh (M6-T7, R-ASSET-6): after the registry reloads changed file
+/// bytes, the table's hash follows. 0 = out of range; the index itself
+/// (and every MeshRenderer/environment reference) stays valid.
+/// Example:
+///     scene::asset_hash_set(idx, assets::file_hash(path));
+fn asset_hash_set(idx: u32, hash: u64) -> i32 {
+    if idx == 0 || idx > g_assets.len as u32 { return ERR_BAD_ARG; }
+    g_assets[(idx - 1) as i64].hash = hash;
+    return 0;
+}
+
 // === Environment record ===========================================================
 
 /// The scene's environment record (a copy — mutate via environment_set).

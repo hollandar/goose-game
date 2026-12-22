@@ -40,6 +40,7 @@ fn name() -> u8[:] { "assets" }
 
 extern fn eng_image_load(path: const u8[:]) -> u64 = "eng_image_load";
 extern fn eng_image_load_mem(data: const u8[:]) -> u64 = "eng_image_load_mem";
+extern fn eng_fs_mtime(path: const u8[:]) -> i64 = "eng_fs_mtime";
 extern fn eng_image_width(image: u64) -> i32 = "eng_image_width";
 extern fn eng_image_height(image: u64) -> i32 = "eng_image_height";
 extern fn eng_image_bytes(image: u64) -> i64 = "eng_image_bytes";
@@ -1506,6 +1507,17 @@ fn file_hash(path: const u8[:]) -> u64, bool {
         h = h * 1099511628211;
     }
     return h, true;
+}
+
+/// The file's last-modified time in nanoseconds since the epoch
+/// (-1 when stat fails — missing file included). The editor's
+/// mtime-poll re-import (M6-T7, R-ASSET-6) watches it: a changed
+/// mtime triggers the file_hash compare + reload, so a touch without
+/// a content change costs one stat, not one re-import.
+/// Example:
+///     let t = assets::file_mtime("models/prop.glb");
+fn file_mtime(path: const u8[:]) -> i64 {
+    return eng_fs_mtime(path);
 }
 
 fn registry_log(level: i32, msg: const u8[:]) {
