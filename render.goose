@@ -205,6 +205,7 @@ extern fn eng_vk_swapchain_acquire(swapchain: u64, timeout_ns: i64) -> i64 = "en
 extern fn eng_vk_swapchain_present(swapchain: u64, image_index: i64) -> i32 = "eng_vk_swapchain_present";
 extern fn eng_vk_swapchain_begin_frame(swapchain: u64, timeout_ns: i64) -> i64 = "eng_vk_swapchain_begin_frame";
 extern fn eng_vk_swapchain_end_frame(swapchain: u64, image_index: i64) -> i32 = "eng_vk_swapchain_end_frame";
+extern fn eng_vk_swapchain_gpu_frame_ns(swapchain: u64) -> i64 = "eng_vk_swapchain_gpu_frame_ns";
 extern fn eng_vk_swapchain_wait_idle(swapchain: u64, timeout_ns: i64) -> i32 = "eng_vk_swapchain_wait_idle";
 extern fn eng_vk_swapchain_info(swapchain: u64, out: SwapchainInfo&) -> i32 = "eng_vk_swapchain_info";
 
@@ -384,6 +385,21 @@ fn begin_frame(sc: Swapchain&, timeout_ns: i64) -> i64 {
 fn end_frame(sc: Swapchain&, image_index: i64) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
     return eng_vk_swapchain_end_frame(sc.handle, image_index);
+}
+
+/// The GPU frame time in nanoseconds (M6-T11, R-EDIT-10): the most
+/// recent begin_frame's resolved timestamp pair — the frame K frames
+/// ago (the pipelining floor's freshness; the pool brackets each
+/// frame's command-buffer recording, present latency excluded).
+/// -1 = the device reports no timestamp support, the pair is not
+/// resolved yet, or the handle is bad — never an error (the profiler
+/// overlay shows "n/a"). Graceful by design: swapchain creation never
+/// fails over it.
+/// Example:
+///     let gpu_ns = render::gpu_frame_ns(sc);
+fn gpu_frame_ns(sc: Swapchain&) -> i64 {
+    if sc.handle == 0 { return -1; }
+    return eng_vk_swapchain_gpu_frame_ns(sc.handle);
 }
 
 /// Wait until every submitted frame of `sc` has completed (all pending
@@ -1904,7 +1920,7 @@ fn imgui_pipeline_destroy(p: Pipeline&) {
 ///                        cx, cy, cw, ch, fb_w, fb_h);
 fn imgui_draw(sc: Swapchain&, p: Pipeline&, verts: const u8[:],
               indices: const u8[:], texture: u64, sampler: u64,
-              clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32,
+              clip_x:  i32, clip_y: i32, clip_w: i32, clip_h: i32,
               vp_w: i32, vp_h: i32) -> i32 {
     if sc.handle == 0 || p.handle == 0 { return ERR_BAD_ARG; }
     return eng_render_imgui_draw(sc.handle, p.handle, verts, indices,

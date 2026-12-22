@@ -59,6 +59,7 @@ import engine.physics;
 import engine.camera;
 import engine.imgui;
 import engine.editor;
+import engine.profiler; // the CPU timers + history rings (M6-T11)
 import engine.geometry; // aabb_transform — the pick table's world bounds
 import quat;   // compose — the per-body world matrices
 import vec;    // vec3<f64> / vec4<f64>
@@ -1126,6 +1127,9 @@ fn main() {
     // The cap: headless runs (the CI goldens) and degraded runs must
     // terminate; a rendered windowed run stays uncapped.
     var capped = engine::headless() || !rendered;
+    // M6-T11: --stats outside the editor prints a stats line every 60
+    // frames (the editor shows the Stats panel instead).
+    let stats_cli = cfg.stats;
 
     // --- editor mode (opt-in: --editor / config "editor") -------------------------
     // M6-T2's entry + M6-T3's viewport: the editor shell (menu bar +
@@ -1145,6 +1149,9 @@ fn main() {
     var vpcam = editor::viewport_new();
     var grid_mesh = default<assets::GpuMesh>();
     var shell = editor::shell_new();
+    // M6-T11: --stats shows the profiler's Stats panel at startup (the
+    // View menu toggles it from here on).
+    if cfg.stats { shell.show_stats = 1; }
     var vg = default<editor::ViewportGpu>();
     // M6-T8's material preview: a dedicated offscreen chain at the
     // preview's size + the preview sphere (a failed build leaves the
@@ -1292,6 +1299,11 @@ fn main() {
             engine::request_close();
         }
 
+        // M6-T11: the frame's draw counters start empty (the record at
+        // the frame's end reads them; the Stats panel / --stats show
+        // them).
+        render::stats_reset();
+
         // The hash frame: iteration f's start holds the state after
         // exactly f ticks (iterations 0..f-1 each stepped once) — at
         // 600 that is the gate. The golden saves one frame late
@@ -1361,8 +1373,10 @@ fn main() {
         // 1. Input: fold this frame's snapshot, then update — queries
         //    read the one stable snapshot (R-INP-7). engine::run has
         //    already pumped the window before the block.
+        profiler::begin("input");
         input::feed_all(w.events);
         input::update();
+        profiler::end("input");
         var inp = camera::FrameInput { .. };
         let sf, sf_ok = input::action_state("move_forward");
         let sb, sb_ok = input::action_state("move_back");
@@ -1563,13 +1577,16 @@ fn main() {
         // 7. The sim: the tick (the step(s) + the interpolated render
         //    poses — what the draw shows is what the hash counts).
         if playing {
+            profiler::begin("physics");
             physics::tick(world, steps, alpha);
+            profiler::end("physics");
             total_steps = total_steps + steps as i64;
         }
 
         // 8. The collection: live Store<Pickup> entries within
         //    PICK_RADIUS of the feet retire + delete; the bus carries
         //    the deaths (the drain below scores them).
+        profiler::begin("scene");
         let orbs: u32[3] = [lvl.orb1, lvl.orb2, lvl.orb3];
         var oi: i64 = 0;
         // Stopped: the collection halts (the at-rest scene is the
@@ -1609,6 +1626,7 @@ fn main() {
             won = true;
             print("win: all 3 pickups collected at frame ", f);
         }
+        profiler::end("scene");
 
         // 10. The flashlight: the action toggles it (windowed); the
         //     headless script flips it twice (off at frame 150, on at
@@ -1667,6 +1685,7 @@ fn main() {
                 var fb = render::Framebuffer {
                     handle: fbh[idx as i32], error: [],
                 };
+                profiler::begin("render");
                 render::begin_pass(sc, rp, fb, 0, 0, sc.width as u32,
                                    sc.height as u32, 0.0, 0.0, 0.0, 1.0);
                 render::pipeline_new_frame(pipe);
@@ -1711,6 +1730,7 @@ fn main() {
                 draw_body(sc, pipe, cube_mesh.handle, lvl.orb3, orb_half,
                           mat_orb, frame48, tex5, samp5, lights);
                 render::end_pass(sc);
+                profiler::end("render");
                 render::readback_record(rb, sc, idx as i32);
             }
         }
@@ -1862,6 +1882,7 @@ fn main() {
                 var rp_s = editor::viewport_rp_scene(vg);
                 var fb_s = editor::viewport_fb_scene(vg);
                 var p_s = editor::viewport_pipe_scene(vg);
+                profiler::begin("render");
                 render::begin_pass(sc, rp_s, fb_s, 0, 0, sw as u32,
                                sh as u32, 0.02, 0.02, 0.03, 1.0);
                 render::pipeline_new_frame(p_s);
@@ -1962,6 +1983,7 @@ fn main() {
                 };
                 render::begin_pass(sc, rp_ui, fbp, 0, 0, sw as u32,
                                sh as u32, 0.05, 0.05, 0.06, 1.0);
+                profiler::begin("imgui");
                 if editor::shell_frame(shell, sel, ec, sw, sh,
                        dt as f32, w.events) == imgui::ERR_OK {
                     render::pipeline_new_frame(pipe_ui);
@@ -1998,9 +2020,28 @@ fn main() {
                         kc += 1;
                     }
                 }
+                profiler::end("imgui");
                 render::end_pass(sc);
+                profiler::end("render");
                 render::readback_record(rb, sc, eidx as i32);
             }
+        }
+        // 13. The profiler (M6-T11, R-EDIT-10): sample this frame into
+        //     the rings — the frame time (the unscaled clock), the GPU
+        //     frame time (the timestamp pair; -1 = n/a) and the draw
+        //     counters (reset at the frame's top). The editor's Stats
+        //     panel reads the rings; --stats prints a line headless.
+        var pst = default<render::RenderStats>();
+        render::stats_get(pst);
+        profiler::record(engine::unscaled_dt() * 1000.0,
+                         render::gpu_frame_ns(sc) as f64 / 1000000.0,
+                         pst.draw_calls, pst.triangles);
+        if !editor_mode && stats_cli && engine::frame_count() % 60 == 0 {
+            print("stats: f", str(engine::frame_count()),
+                  " cpu_us ", str((profiler::last_frame_ms() * 1000.0) as i64),
+                  " gpu_ns ", str(render::gpu_frame_ns(sc)),
+                  " draws ", str(pst.draw_calls),
+                  " tris ", str(pst.triangles));
         }
         f = f + 1;
     } };

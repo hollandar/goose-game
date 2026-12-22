@@ -535,6 +535,19 @@ fn color_edit3(c: Context&, label: const u8[:], col: f32[:]) -> i32 {
     return eng_imgui_color_edit3(c.ctx, label, col);
 }
 
+/// A history graph (PlotLines): `values` is the sample ring, oldest
+/// first (len 0 draws an empty graph); vmin/vmax are the scale bounds
+/// (equal = ImGui's autoscale). The frame size is fixed (full width x
+/// 60 px — the profiler overlay's row height); the caller owns the
+/// layout. 1 = submitted (PlotLines' own bool is a click flag a graph
+/// has no use for).
+/// Example:
+///     imgui::plot_lines(c, "frame ms", vals, 0.0, 33.0);
+fn plot_lines(c: Context&, label: const u8[:], values: f32[:],
+              vmin: f32, vmax: f32) -> i32 {
+    return eng_imgui_plot_lines(c.ctx, label, values, vmin, vmax);
+}
+
 /// A collapsing header (CollapsingHeader): `flags` carries the raw
 /// ImGuiTreeNodeFlags bits (TREE_NODE_DEFAULT_OPEN: the section starts
 /// open — the inspector's sections do). 1 = open (draw the contents)
@@ -974,6 +987,7 @@ extern fn eng_imgui_end_drag_drop_target(ctx: u64) -> i32 = "eng_imgui_end_drag_
 extern fn eng_imgui_drag_double(ctx: u64, label: const u8[:], v: f64&, speed: f32, min: f64, max: f64, format: const u8[:]) -> i32 = "eng_imgui_drag_double";
 extern fn eng_imgui_drag_i32(ctx: u64, label: const u8[:], v: i32&, speed: f32, min: i32, max: i32) -> i32 = "eng_imgui_drag_i32";
 extern fn eng_imgui_color_edit3(ctx: u64, label: const u8[:], col: f32[:]) -> i32 = "eng_imgui_color_edit3";
+extern fn eng_imgui_plot_lines(ctx: u64, label: const u8[:], values: f32[:], vmin: f32, vmax: f32) -> i32 = "eng_imgui_plot_lines";
 extern fn eng_imgui_collapsing_header(ctx: u64, label: const u8[:], flags: i32) -> i32 = "eng_imgui_collapsing_header";
 extern fn eng_imgui_combo_begin(ctx: u64, label: const u8[:], preview: const u8[:]) -> i32 = "eng_imgui_combo_begin";
 extern fn eng_imgui_selectable(ctx: u64, label: const u8[:], selected: i32) -> i32 = "eng_imgui_selectable";

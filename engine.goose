@@ -413,6 +413,7 @@ struct Config {
     vulkan_device: const u8[:] = "", // substring device-name override ("")
     scene:         const u8[:] = "",    // scene file to load at startup ("")
     editor:        bool        = false, // start in editor mode (M6)
+    stats:         bool        = false, // show the profiler/stats overlay at startup (M6-T11)
 }
 
 /// The R-PLAT-5 default config.
@@ -422,6 +423,7 @@ fn default_config() -> Config {
     Config {
         title:      "engine", width: 1280, height: 720, vsync: true,
         validation: false, vulkan_device: "", scene: "", editor: false,
+        stats:      false,
     }
 }
 
@@ -437,7 +439,8 @@ fn default_config() -> Config {
 //     { "window": { "title": ..., "width": ..., "height": ...,
 //                   "vsync": ... },
 //       "validation": ..., "vulkan_device": ..., "scene": ...,
-//       "editor": ..., "log_level": "debug|info|warn|error" }
+//       "editor": ..., "stats": ...,
+//       "log_level": "debug|info|warn|error" }
 //
 // log_level is engine state, not a Config field: it is applied to the
 // logging globals as it is parsed (and save_config_file writes the
@@ -544,6 +547,8 @@ fn load_config_file(cfg: Config&, path: const u8[:]) -> bool {
     if scok { cfg.scene = cfg_str(sc); }
     let ed, edok = json::as_bool(json::member(root, "editor"));
     if edok { cfg.editor = ed; }
+    let stats_b, stats_ok = json::as_bool(json::member(root, "stats"));
+    if stats_ok { cfg.stats = stats_b; }
 
     let ll, ll_ok = json::as_string(json::member(root, "log_level"));
     if ll_ok {
@@ -571,6 +576,7 @@ fn save_config_file(cfg: Config&, path: const u8[:]) -> bool {
     format(out, "\", \"scene\": \"");
     json_escape(out, cfg.scene);
     format(out, "\", \"editor\": ", if cfg.editor { "true" } else { "false" });
+    format(out, ", \"stats\": ", if cfg.stats { "true" } else { "false" });
     format(out, ", \"log_level\": \"", level_json(log_level()), "\"}\n");
     return write_file(path, out);
 }
@@ -623,6 +629,7 @@ fn config_apply_arg(cfg: Config&, arg: const u8[:]) -> i32 {
     if body == "validation" { cfg.validation = true; return 1; }
     if body == "no-validation" { cfg.validation = false; return 1; }
     if body == "editor" { cfg.editor = true; return 1; }
+    if body == "stats" { cfg.stats = true; return 1; }
     return 0;
 }
 

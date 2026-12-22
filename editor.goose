@@ -52,6 +52,7 @@ import assets; // texture/sampler/mesh lifecycle (M6-T3 viewport GPU);
 // registry_load/hash + file_hash/file_mtime (the
 // browser's import + re-import — M6-T7)
 import physics; // the debug overlay's cvar (M6-T10's Physics panel)
+import profiler; // the CPU timers + history rings (M6-T11's Stats panel)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "editor" }
@@ -63,6 +64,7 @@ const PANEL_INSPECTOR: u8[:] = "Inspector"; // component editor — M6-T6
 const PANEL_BROWSER:   u8[:] = "Browser";   // asset tree — M6-T7
 const PANEL_MATERIALS: u8[:] = "Materials"; // material editor — M6-T8
 const PANEL_PHYSICS:   u8[:] = "Physics";   // physics debug — M6-T10
+const PANEL_STATS:     u8[:] = "Stats";     // profiler overlay — M6-T11
 const PANEL_CONSOLE:   u8[:] = "Console";   // log console — M6-T9
 const PANEL_VIEWPORT:  u8[:] = "Viewport";  // the 3D viewport — M6-T3
 
@@ -235,8 +237,17 @@ struct Shell {
     // is stateless — the debug cvar lives in physics (M4-T9's
     // debug_draw_set) and the body list reads the scene every frame.
     show_physics: i32,
-    frame:        i64 = 0,
-    layout:       u8[>..], // layout file path (shell_init sets it) — the
+    // M6-T11's Stats panel (R-EDIT-10): the panel's visibility (the
+    // View menu's checkbox; --stats / "stats": true shows it at
+    // startup). A floating overlay window (not a dock node — the
+    // right column's six-panel stack leaves the docked panels
+    // degenerate; the spec's "overlay window" is the floating kind),
+    // at ImGui's default placement until the user drags it (the ini
+    // remembers). The panel is stateless — the timers + history rings
+    // live in profiler, the graphs read them every frame.
+    show_stats: i32,
+    frame:      i64 = 0,
+    layout:     u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
 }
 
@@ -260,7 +271,9 @@ fn shell_new() -> Shell {
         mat_preview_tex: 0, mat_status: 0,
         // M6-T10's Physics panel (the same rule).
         show_physics: 1,
-        layout:       [],
+        // M6-T11's Stats panel starts hidden (--stats shows it).
+        show_stats: 0,
+        layout:     [],
         // The hierarchy state takes its struct defaults (the zero-
         // filled buffers + no selection — shell_new lists the fields
         // it sets; the partial literal fills the rest).
@@ -442,6 +455,7 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
         imgui::checkbox(c, "Browser", s.show_browser);
         imgui::checkbox(c, "Materials", s.show_materials);
         imgui::checkbox(c, "Physics", s.show_physics);
+        imgui::checkbox(c, "Stats", s.show_stats);
         imgui::checkbox(c, "Console", s.show_console);
         imgui::end_menu(c);
     }
@@ -483,6 +497,12 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
     if s.show_physics != 0 {
         if imgui::begin(c, PANEL_PHYSICS) != 0 {
             draw_physics(c, sel);
+        }
+        imgui::end(c);
+    }
+    if s.show_stats != 0 {
+        if imgui::begin(c, PANEL_STATS) != 0 {
+            draw_stats(c);
         }
         imgui::end(c);
     }
@@ -3961,5 +3981,102 @@ fn draw_physics(c: imgui::Context&, sel: Selection&) {
             sel_select(sel, e);
         }
         i += 1;
+    }
+}
+
+// === The Stats panel (M6-T11, R-EDIT-10) ==================================
+//
+// The profiler overlay: the frame readouts (frame ms, GPU ms, draw
+// calls, triangles) and the history graphs — the frame-time ring, the
+// GPU-time ring and one ring per engine system (profiler's EMA
+// histories). A floating window (the spec's "overlay window": not a
+// dock node — ImGui's default placement until the user drags it; the
+// ini remembers), hidden until --stats / the View menu shows it. The
+// panel is stateless: the timers + rings live in profiler (the root
+// brackets the systems and records once per frame); the panel just
+// reads them every frame.
+
+/// The system-table index's name (profiler's fixed set, in order).
+fn stats_sys_name(i: i64) -> const u8[:] {
+    if i == 0 { return "scene"; }
+    if i == 1 { return "render"; }
+    if i == 2 { return "physics"; }
+    if i == 3 { return "anim"; }
+    if i == 4 { return "input"; }
+    return "imgui";
+}
+
+/// A millisecond value as "12.34" (two decimals, truncating) — the
+/// Stats panel's readout (Goose has no float formatting; this is the
+/// overlay's own). Negative values carry a minus sign.
+fn stats_fmt_ms(v: f64) -> u8[>..] {
+    var x = v;
+    var neg = x < 0.0;
+    if neg { x = -x; }
+    let scaled = (x * 100.0) as i64; // the cast truncates the fraction
+    let ip = scaled / 100;
+    let fp = scaled % 100;
+    var out: u8[>..] = [];
+    if neg { out.append("-"); }
+    format(out, str(ip), ".");
+    if fp < 10 { out.append("0"); }
+    format(out, str(fp));
+    return out;
+}
+
+/// A history ring as f32 (PlotLines' input; the rings are f64).
+fn stats_f32(src: f64[:]) -> f32[>..] {
+    var out: f32[>..] = [];
+    var i:   i64      = 0;
+    while i < src.len {
+        out.push(src[i] as f32);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// The Stats panel's content: the readouts, then the frame-time and
+/// GPU-time graphs, then the per-system breakdown (one EMA ms readout +
+/// history graph per engine system). Every graph autoscales (the
+/// shim's vmin >= vmax contract).
+/// Example:
+///     editor::draw_stats(c); // draw_panels routes it
+fn draw_stats(c: imgui::Context&) {
+    // --- the readouts ------------------------------------------------------
+    var line: u8[>..] = [];
+    format(line, "Frame: ", stats_fmt_ms(profiler::last_frame_ms()),
+                  " ms");
+    imgui::text(c, line);
+    var gl: u8[>..] = [];
+    if profiler::last_gpu_ms() < 0.0 {
+        format(gl, "GPU: n/a");
+    } else {
+        format(gl, "GPU: ", stats_fmt_ms(profiler::last_gpu_ms()), " ms");
+    }
+    imgui::text(c, gl);
+    var dl: u8[>..] = [];
+    format(dl, "Draws: ", str(profiler::draws()),
+                  "   Tris: ", str(profiler::tris()));
+    imgui::text(c, dl);
+    imgui::separator(c);
+    // --- the frame-time + GPU-time graphs -----------------------------------
+    imgui::text(c, "Frame time (ms)");
+    var fr = stats_f32(profiler::history_frame());
+    imgui::plot_lines(c, "frame", fr, 0.0, 0.0);
+    imgui::text(c, "GPU time (ms)");
+    var gr = stats_f32(profiler::history_gpu());
+    imgui::plot_lines(c, "gpu", gr, 0.0, 0.0);
+    imgui::separator(c);
+    // --- the per-system breakdown (profiler's fixed table, in order) --------
+    imgui::text(c, "Systems (EMA ms)");
+    var i: i64 = 0;
+    while i < profiler::NSYS {
+        let nm = stats_sys_name(i);
+        var row: u8[>..] = [];
+        format(row, nm, "  ", stats_fmt_ms(profiler::ms(nm)), " ms");
+        imgui::text(c, row);
+        var ring = stats_f32(profiler::history_sys(nm));
+        imgui::plot_lines(c, nm, ring, 0.0, 0.0);
+        i = i + 1;
     }
 }

@@ -129,6 +129,20 @@ typedef struct EngVkSwapchain {
     int32_t     current_image; // image index acquired for current_slot
     EngVkSwapchainInfo info; // last-known flat state (extent, format, ...)
     int32_t suboptimal;      // last acquire/present said SUBOPTIMAL
+    // M6-T11 (R-EDIT-10): the GPU timestamp queries — two per
+    // frames-in-flight slot (frame start + end; the pool outlives
+    // recreates like the command pool does). begin_frame stamps the
+    // start + resolves the slot's PREVIOUS frame (its fence was just
+    // waited on, so the results are available — a pure CPU read, no
+    // staging buffer, no extra submit; the value is K frames fresh,
+    // the pipelining floor). end_frame stamps the end. ts_ok = 0 when
+    // the device reports no timestamp support (timestampPeriod == 0)
+    // or the pool creation failed — every read degrades to -1.
+    VkQueryPool ts_pool;
+    double      ts_period_ns;    // ns per timestamp tick (0 = unknown)
+    int32_t     ts_ok;           // 1 = the pool is live
+    int32_t     ts_valid[ENG_VK_FRAMES_IN_FLIGHT]; // slot stamped at least once
+    int64_t     gpu_ns_resolved; // last begin_frame's resolved GPU ns (-1)
 #endif
 } EngVkSwapchain;
 
@@ -1191,6 +1205,29 @@ uint64_t eng_vk_swapchain_create(uint64_t instance, uint64_t surface,
     vsc->current_slot = -1;
     vsc->current_image = -1;
     vsc->info = info;
+    // M6-T11: the GPU timestamp pool (R-EDIT-10). Best-effort: a device
+    // without timestamp support (timestampPeriod == 0) or a failed pool
+    // creation degrades to gpu_frame_ns() == -1 — the overlay shows
+    // "n/a", nothing else changes. timestampPeriod is the spec's ns
+    // tick (VkPhysicalDeviceLimits).
+    vsc->gpu_ns_resolved = -1;
+    {
+        VkPhysicalDeviceProperties pdp;
+        vkGetPhysicalDeviceProperties(vsc->pd, &pdp);
+        if (pdp.limits.timestampPeriod > 0.0f) {
+            VkQueryPoolCreateInfo qci;
+            memset(&qci, 0, sizeof(qci));
+            qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qci.queryCount = 2 * ENG_VK_FRAMES_IN_FLIGHT;
+            VkQueryPool qp = VK_NULL_HANDLE;
+            if (vkCreateQueryPool(vd->dev, &qci, NULL, &qp) == VK_SUCCESS) {
+                vsc->ts_pool = qp;
+                vsc->ts_period_ns = (double)pdp.limits.timestampPeriod;
+                vsc->ts_ok = 1;
+            }
+        }
+    }
     return (uint64_t)(slot + 1);
 #endif
 }
@@ -1233,6 +1270,13 @@ void eng_vk_swapchain_destroy(uint64_t swapchain) {
     if (vsc->cmd_pool != VK_NULL_HANDLE) {
         vkDestroyCommandPool(vsc->dev, vsc->cmd_pool, NULL);
         vsc->cmd_pool = VK_NULL_HANDLE;
+    }
+    // M6-T11: the timestamp pool (its last frame's submit was waited on
+    // above too — no query is in flight).
+    if (vsc->ts_pool != VK_NULL_HANDLE) {
+        vkDestroyQueryPool(vsc->dev, vsc->ts_pool, NULL);
+        vsc->ts_pool = VK_NULL_HANDLE;
+        vsc->ts_ok = 0;
     }
 #else
     (void)swapchain;
@@ -1563,7 +1607,43 @@ int64_t eng_vk_swapchain_begin_frame(uint64_t swapchain, int64_t timeout_ns) {
         eng__set_last_error(msg);
         return ENG_ERR_VK_CALL;
     }
+    // M6-T11: resolve the slot's previous frame's GPU timestamps (its
+    // fence was waited on above — the submit completed, so the results
+    // are available: a non-blocking CPU read), then stamp THIS frame's
+    // start. The previous frame's queries are the slot's last submit's
+    // (frame K ago) — the pipelining floor's freshness.
+    if (vsc->ts_ok) {
+        if (vsc->ts_valid[slot]) {
+            uint64_t ts[2] = { 0, 0 };
+            if (vkGetQueryPoolResults(vsc->dev, vsc->ts_pool,
+                    (uint32_t)(slot * 2), 2, sizeof(ts), ts,
+                    sizeof(uint64_t), VK_QUERY_RESULT_64_BIT)
+                    == VK_SUCCESS) {
+                vsc->gpu_ns_resolved =
+                    (int64_t)((double)(ts[1] - ts[0]) * vsc->ts_period_ns);
+            }
+        }
+        vkCmdWriteTimestamp(vsc->frame_cb[slot],
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            vsc->ts_pool, (uint32_t)(slot * 2));
+    }
     return (int64_t)index;
+#endif
+}
+
+// M6-T11 (R-EDIT-10): the GPU frame time in nanoseconds — the most
+// recent begin_frame's resolved timestamp pair (the frame K ago, the
+// pipelining floor's freshness). -1 = unsupported / not yet resolved /
+// bad handle (the overlay shows "n/a"; callers must not treat it as an
+// error).
+int64_t eng_vk_swapchain_gpu_frame_ns(uint64_t swapchain) {
+#ifndef ENGINE_HAS_VULKAN
+    (void)swapchain;
+    return -1;
+#else
+    EngVkSwapchain* vsc = eng_vk_find_sc(swapchain);
+    if (!vsc || vsc->sc == VK_NULL_HANDLE) return -1;
+    return vsc->gpu_ns_resolved;
 #endif
 }
 
@@ -1592,6 +1672,16 @@ int32_t eng_vk_swapchain_end_frame(uint64_t swapchain, int64_t image_index) {
     // single graphics queue, so queue order keeps the binary semaphores'
     // signal/consume pairing intact across K-frame reuse (standard
     // frames-in-flight pattern).
+    // M6-T11: stamp the frame's end — BOTTOM_OF_PIPE runs it after every
+    // command recorded in the frame's CB (all passes), so the pair
+    // brackets the GPU's frame work (present latency excluded, by
+    // design: this is the render time, not the display's).
+    if (vsc->ts_ok) {
+        vkCmdWriteTimestamp(vsc->frame_cb[slot],
+                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            vsc->ts_pool, (uint32_t)(slot * 2 + 1));
+        vsc->ts_valid[slot] = 1;
+    }
     VkResult re = vkEndCommandBuffer(vsc->frame_cb[slot]);
     if (re != VK_SUCCESS) {
         vsc->current_slot = -1;

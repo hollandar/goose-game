@@ -20,6 +20,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cfloat> // FLT_MAX (PlotEx's autoscale bound — M6-T11)
 #include <math.h>
 #include <vector>
 
@@ -608,6 +609,28 @@ int32_t eng_imgui_color_edit3(uint64_t ctx, EngStr label, float col[3]) {
         return ENG_ERR_BAD_ARG;
     }
     return ImGui::ColorEdit3(buf, col) ? 1 : 0;
+}
+
+int32_t eng_imgui_plot_lines(uint64_t ctx, EngStr label, EngF32Slice values,
+                             float vmin, float vmax) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL) return ENG_ERR_BAD_ARG;
+    if (values.len > 0 && values.data == NULL) return ENG_ERR_BAD_ARG;
+    char buf[256];
+    if (!eng_imgui_cstr(label, buf, sizeof(buf), "plot label")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    // The overlay's row: full width x 60 px (the frame_size's height).
+    // values_offset 0 = the ring is passed oldest-first (the profiler
+    // owns the order); no overlay text (the readout sits beside it).
+    // vmin >= vmax = autoscale (PlotEx's contract: FLT_MAX bounds make
+    // it fit the data; equal finite bounds would flat-line it).
+    float lo = vmin;
+    float hi = vmax;
+    if (!(vmin < vmax)) { lo = FLT_MAX; hi = FLT_MAX; }
+    ImGui::PlotLines(buf, values.data, (int)values.len, 0, NULL,
+                     lo, hi, ImVec2(0.0f, 60.0f));
+    return 1;
 }
 
 int32_t eng_imgui_collapsing_header(uint64_t ctx, EngStr label,

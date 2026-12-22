@@ -268,6 +268,16 @@ int32_t eng_imgui_drag_i32(uint64_t ctx, EngStr label, int32_t* v,
 // (RGB, in place). Returns 1 when changed.
 int32_t eng_imgui_color_edit3(uint64_t ctx, EngStr label, float col[3]);
 
+// M6-T11 (R-EDIT-10): a history graph (ImGui::PlotLines) — the
+// profiler overlay's per-system time histories. `values` is the
+// sample ring (oldest first; len 0 draws an empty graph); vmin/vmax
+// are the scale bounds (equal = ImGui's autoscale). The frame size is
+// fixed (0 x 60 px — the overlay's row height); the overlay owns the
+// layout. Returns 1 on success (PlotLines' own bool is a click flag a
+// graph has no use for); ENG_ERR_BAD_ARG on a bad context/label.
+int32_t eng_imgui_plot_lines(uint64_t ctx, EngStr label, EngF32Slice values,
+                             float vmin, float vmax);
+
 // A collapsing header (ImGui::CollapsingHeader): `flags` carries the
 // raw ImGuiTreeNodeFlags bits (DEFAULT_OPEN: the section starts open —
 // the inspector's sections do). Returns 1 when open (draw the

@@ -170,6 +170,15 @@ int32_t eng_vk_swapchain_present(uint64_t swapchain, int64_t image_index);
 int64_t eng_vk_swapchain_begin_frame(uint64_t swapchain, int64_t timeout_ns);
 int32_t eng_vk_swapchain_end_frame(uint64_t swapchain, int64_t image_index);
 
+// M6-T11 (R-EDIT-10): the GPU frame time in nanoseconds — the most
+// recent begin_frame's resolved timestamp pair (the frame K frames ago,
+// the pipelining floor's freshness; the timestamp pool brackets each
+// frame's command-buffer recording). -1 = the device reports no
+// timestamp support, the pair is not resolved yet, or the handle is
+// bad — never an error to the caller (the profiler overlay shows
+// "n/a"). Graceful by design: swapchain creation never fails over it.
+int64_t eng_vk_swapchain_gpu_frame_ns(uint64_t swapchain);
+
 // Wait until every submitted frame of this swapchain has completed (all
 // pending fences signalled; M0-T9). ENG_OK / ENG_ERR_BAD_ARG /
 // ENG_ERR_VK_CALL (timeout included, with eng_last_error).
