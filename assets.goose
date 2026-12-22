@@ -1348,6 +1348,27 @@ fn mat_read_i32(node: json::Node?) -> i32, bool {
     return v as i32, true;
 }
 
+/// M6-T8 (R-ASSET-7 robustness): warn about keys the schema does not
+/// know. The strict parser reads the fields it knows and ignores the
+/// rest — but a silent drop hides typos and files written by a newer
+/// schema, so every unrecognized key gets a LOG_WARN (the load still
+/// succeeds on the known subset: an old editor reads a newer .mat's
+/// known fields instead of refusing the file). `k0..k4` are the
+/// section's known keys; sections with fewer keys repeat the last one
+/// (the duplicate comparisons are harmless).
+fn mat_warn_unknown(obj: json::Node&, section: const u8[:],
+                    k0: const u8[:], k1: const u8[:], k2: const u8[:],
+                    k3: const u8[:], k4: const u8[:]) {
+    json::each(obj) { item =>
+        if item.key != k0 && item.key != k1 && item.key != k2
+                && item.key != k3 && item.key != k4 {
+            registry_log(engine::LOG_WARN,
+                         str("mat: unknown \"", section, "\" key \"",
+                             item.key, "\" ignored"));
+        }
+    };
+}
+
 /// Parse .mat JSON text (strict — see the section header).
 fn mat_load_text(text: const u8[:]) -> Material, bool {
     mat_check_layout();
@@ -1358,12 +1379,16 @@ fn mat_load_text(text: const u8[:]) -> Material, bool {
         registry_log(engine::LOG_ERROR, str("mat: ", err));
         return material_default(), false;
     }
+    mat_warn_unknown(root, "root", "params", "textures", "variant",
+                     "variant", "variant");
     var m = material_default();
     let params = json::member(root, "params");
     guard params else {
         registry_log(engine::LOG_ERROR, "mat: no \"params\" object");
         return material_default(), false;
     }
+    mat_warn_unknown(params, "params", "base_color", "metal_rough",
+                     "emissive", "tiling", "offset");
     if !mat_read_arr(json::member(params, "base_color"), m, MAT_F_BASE_COLOR, 4)
         || !mat_read_arr(json::member(params, "metal_rough"), m, MAT_F_METAL_ROUGH, 2)
         || !mat_read_arr(json::member(params, "emissive"), m, MAT_F_EMISSIVE, 3)
@@ -1378,6 +1403,8 @@ fn mat_load_text(text: const u8[:]) -> Material, bool {
         registry_log(engine::LOG_ERROR, "mat: no \"textures\" object");
         return material_default(), false;
     }
+    mat_warn_unknown(tex, "textures", "base_color", "metal_rough",
+                     "normal", "occlusion", "emissive");
     let tbc, tbcok = mat_read_i32(json::member(tex, "base_color"));
     let tmr, tmrok = mat_read_i32(json::member(tex, "metal_rough"));
     let tno, tnook = mat_read_i32(json::member(tex, "normal"));

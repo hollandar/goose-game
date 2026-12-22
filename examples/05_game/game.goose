@@ -138,6 +138,10 @@ const FLASH_INT:    f64       = 3.5;
 const FLASH_RANGE:  f64       = 9.0;
 const LIGHT_BUDGET: i64       = 8; // light_list_build's permutation size
 
+// M6-T8: the material preview chain's pixel size (square — the
+// Materials panel displays it at native size or smaller).
+const MAT_PREVIEW_PX: i32 = 256;
+
 // --- the hash + hex helpers (04_physics') ----------------------------------------
 
 fn mat4_f32(m: vec4<f64>[4]) -> f32[16] {
@@ -1134,6 +1138,14 @@ fn main() {
     var grid_mesh = default<assets::GpuMesh>();
     var shell = editor::shell_new();
     var vg = default<editor::ViewportGpu>();
+    // M6-T8's material preview: a dedicated offscreen chain at the
+    // preview's size + the preview sphere (a failed build leaves the
+    // handles at 0 — the draw branch skips the preview image then) +
+    // the static preview camera's frame block + the identity world.
+    var pv = default<editor::ViewportGpu>();
+    var pv_sphere = default<assets::GpuMesh>();
+    var pframe: f32[48] = [0.0; 48];
+    var pworld: f32[16] = [0.0; 16];
     // M6-T4's selection/gizmo state (the cursor-free editor interaction):
     // the selection bundle, the gizmo's meshes, the in-progress drag,
     // the per-frame pick table, and the deferred click (the event loop's
@@ -1196,6 +1208,41 @@ fn main() {
             exit(1);
         }
         shell.viewport_tex = vg.ldr as i64;
+        // M6-T8: the material preview chain + sphere + the static
+        // preview camera's frame block (a three-quarter view of the
+        // unit sphere at the origin; the square aspect matches the
+        // square chain). The preview draws under the scene's light
+        // list (the material editor's point: the material as the scene
+        // sees it). A failed chain/sphere build degrades to no preview
+        // image — the panels still run.
+        pv = editor::viewport_gpu_new(d, MAT_PREVIEW_PX, MAT_PREVIEW_PX);
+        pv_sphere = editor::mat_preview_mesh_new(d.handle);
+        var pcap = camera::Camera {
+            pos:        vec3<f64> { 0.0, 0.55, 2.3 },
+            yaw:        0.0,
+            pitch:      -atan2(0.55, 2.3), // look down at the origin
+            fov_deg:    45.0,
+            near:       0.1,
+            far:        20.0,
+            ortho:      false,
+            ortho_size: 5.0,
+            flags:      camera::F_CAM_MAIN,
+        };
+        let pvf = mat4_f32(camera::view(pcap));
+        let ppf = mat4_f32(camera::projection(pcap, 1.0));
+        var pk: i64 = 0;
+        while pk < 16 {
+            pframe[pk] = pvf[pk];
+            pframe[pk + 16] = ppf[pk];
+            pk += 1;
+        }
+        pframe[40] = pcap.pos.x as f32;
+        pframe[41] = pcap.pos.y as f32;
+        pframe[42] = pcap.pos.z as f32;
+        pworld[0] = 1.0;
+        pworld[5] = 1.0;
+        pworld[10] = 1.0;
+        pworld[15] = 1.0;
         grid_mesh = editor::grid_mesh_new(d.handle, vpcam.grid_size,
                                           vpcam.grid_spacing);
         // The gizmo/outline meshes (M6-T4): a failed build leaves the
@@ -1611,6 +1658,44 @@ fn main() {
                 frame48[42] = src.pos.z as f32;
                 let vpm = mul(proj, view);
                 let vlights = scene::light_list_build(vpm, LIGHT_BUDGET);
+                // --- M6-T8: the material preview — the panel's edited
+                // material on the sphere -> the preview chain -> the
+                // panel's image (Shell.mat_preview_tex). Before the
+                // shell frame: the UI's edits this frame land in the
+                // preview the next frame (the browser listing's
+                // one-frame-stale precedent). A failed chain/sphere
+                // build (or a hidden panel) zeroes the texture — the
+                // panel skips the image. ---
+                if shell.show_materials != 0 && pv.ok
+                        && pv_sphere.handle != 0 {
+                    var rp_ps = editor::viewport_rp_scene(pv);
+                    var fb_ps = editor::viewport_fb_scene(pv);
+                    var p_ps = editor::viewport_pipe_scene(pv);
+                    render::begin_pass(sc, rp_ps, fb_ps, 0, 0,
+                          MAT_PREVIEW_PX as u32, MAT_PREVIEW_PX as u32,
+                          0.02, 0.02, 0.03, 1.0);
+                    render::pipeline_new_frame(p_ps);
+                    editor::mat_preview_draw(sc, p_ps, pv_sphere.handle,
+                          shell.mat, pframe, pworld, vlights);
+                    render::end_pass(sc);
+                    render::barrier_color_read(sc, pv.hdr);
+                    var rp_pl = editor::viewport_rp_ldr(pv);
+                    var fb_pl = editor::viewport_fb_ldr(pv);
+                    var p_pl = editor::viewport_pipe_tonemap(pv);
+                    var ptone:  f32[4]   = [1.0, 0.0, 0.0, 0.0];
+                    var ptex1:  u64[>..] = [pv.hdr];
+                    var psamp1: u64[>..] = [pv.post_samp];
+                    render::begin_pass(sc, rp_pl, fb_pl, 0, 0,
+                          MAT_PREVIEW_PX as u32, MAT_PREVIEW_PX as u32,
+                          0.0, 0.0, 0.0, 1.0);
+                    render::pipeline_new_frame(p_pl);
+                    render::draw_post(sc, p_pl, ptone, ptex1, psamp1);
+                    render::end_pass(sc);
+                    render::barrier_color_read(sc, pv.ldr);
+                    shell.mat_preview_tex = pv.ldr as i64;
+                } else {
+                    shell.mat_preview_tex = 0;
+                }
                 // --- M6-T4's picking/selection: the per-frame pick
                 // table, the deferred click (the event loop's hit-test
                 // result), the hover pick, and the drag apply. The
@@ -1858,12 +1943,17 @@ fn main() {
     }
 
     // The editor teardown (after the wait_idle above — the viewport's
-    // targets may still be in flight): the offscreen chain, the overlay
+    // targets may still be in flight): the offscreen chain, the
+    // material preview chain + sphere (M6-T8), the overlay
     // pass + framebuffers, the atlas + its sampler, the imgui context;
     // then the grid mesh (handle 0 — the no-device failure path — is
     // skipped).
     if editor_mode {
         editor::viewport_gpu_destroy(vg);
+        // M6-T8: the material preview chain + sphere (the chain's
+        // destroy is zero-guarded — a failed build tears down cleanly).
+        editor::viewport_gpu_destroy(pv);
+        if pv_sphere.handle != 0 { assets::mesh_destroy(pv_sphere); }
         editor::gizmo_meshes_destroy(gizmo_meshes);
         var ivt: i64 = 0;
         while ivt < fbh_ui.len {

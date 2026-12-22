@@ -49,8 +49,8 @@ import scene;  // Transform/ENTITY_NONE (the gizmo drag's output — M6-T4)
 import os;     // list_dir/is_dir (the browser's directory walk — M6-T7)
 import render; // the viewport's offscreen chain (M6-T3)
 import assets; // texture/sampler/mesh lifecycle (M6-T3 viewport GPU);
-                // registry_load/hash + file_hash/file_mtime (the
-                // browser's import + re-import — M6-T7)
+// registry_load/hash + file_hash/file_mtime (the
+// browser's import + re-import — M6-T7)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "editor" }
@@ -60,6 +60,7 @@ fn name() -> u8[:] { "editor" }
 const PANEL_HIERARCHY: u8[:] = "Hierarchy"; // scene tree — M6-T5
 const PANEL_INSPECTOR: u8[:] = "Inspector"; // component editor — M6-T6
 const PANEL_BROWSER:   u8[:] = "Browser";   // asset tree — M6-T7
+const PANEL_MATERIALS: u8[:] = "Materials"; // material editor — M6-T8
 const PANEL_CONSOLE:   u8[:] = "Console";   // log console — M6-T9
 const PANEL_VIEWPORT:  u8[:] = "Viewport";  // the 3D viewport — M6-T3
 
@@ -75,6 +76,10 @@ const CONSOLE_FRAC:   f32 = 0.24;
 const PANELS_FRAC:    f32 = 0.26;
 const HIERARCHY_FRAC: f32 = 0.34;
 const INSPECTOR_FRAC: f32 = 0.5;
+// M6-T8: the Materials panel's share of the browser's node — the
+// browser keeps its spot above the inspector; materials lands at the
+// column's bottom.
+const MATS_FRAC: f32 = 0.42;
 
 // === Layout persistence (R-EDIT-13) ====================================
 
@@ -208,28 +213,51 @@ struct Shell {
     // frame counter the re-import poll gates on (BROWSER_POLL_FRAMES).
     browser_root:   u8[128] = [0; 128],
     browser_filter: u8[128] = [0; 128],
-    frame:          i64     = 0,
-    layout:         u8[>..], // layout file path (shell_init sets it) — the
+    // M6-T8's material editor state (R-EDIT-7): the panel's visibility,
+    // the material being edited (the param widgets write through it;
+    // the root renders the preview sphere from it), the Save/Load
+    // path field's buffer (shell_init seeds the default), the preview's
+    // display texture (the root's offscreen preview chain's LDR target
+    // as an ImGui texture ID; 0 = no preview — the panel skips the
+    // image), and the last Save/Load's status (MAT_ST_*).
+    show_materials:  i32,
+    mat:             assets::Material,
+    mat_path_buf:    u8[128] = [0; 128],
+    mat_preview_tex: i64,
+    mat_status:      i32,
+    frame:           i64 = 0,
+    layout:          u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
 }
 
-/// A fresh shell: all four panels visible, the default layout pending,
+/// A fresh shell: all five panels visible, the default layout pending,
 /// the first frame queued to settle (warmup — see shell_frame), no
 /// layout path (shell_init supplies both), no viewport (the root sets
 /// viewport_tex once its offscreen chain exists — M6-T3).
 /// Example:
 ///     var s = editor::shell_new();
 fn shell_new() -> Shell {
-    return Shell {
+    var s = Shell {
         show_hierarchy:  1, show_inspector: 1,
         show_browser:    1, show_console: 1,
-        default_pending: true, warmup: 1, layout: [],
+        default_pending: true, warmup: 1,
         viewport_tex:    0,
         vp_x:            0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0,
+        // M6-T8's material editor state (the fields' declaration
+        // order — the literal must follow it).
+        show_materials:  1,
+        mat:             default<assets::Material>(),
+        mat_preview_tex: 0, mat_status: 0,
+        layout:          [],
         // The hierarchy state takes its struct defaults (the zero-
         // filled buffers + no selection — shell_new lists the fields
         // it sets; the partial literal fills the rest).
     };
+    // M6-T8: the edited material starts at the engine default (the
+    // zero-filled block would be a black, non-metal, zero-roughness
+    // surface — not a useful starting point).
+    s.mat = assets::material_default();
+    return s;
 }
 
 /// Prepare for shell use: remember `path`, enable docking, and restore
@@ -247,6 +275,12 @@ fn shell_init(s: Shell&, c: imgui::Context&, path: const u8[:]) -> i32 {
     // back to it anyway — seeding keeps the InputText honest).
     if hier_buf_len(s.browser_root) == 0 {
         hier_buf_load(s.browser_root, "assets");
+    }
+    // M6-T8: the material editor's Save/Load path field — same rule
+    // (an empty field falls back to MAT_PATH_DEFAULT; seeding keeps
+    // the InputText honest).
+    if hier_buf_len(s.mat_path_buf) == 0 {
+        hier_buf_load(s.mat_path_buf, MAT_PATH_DEFAULT);
     }
     let rc = imgui::set_docking(c, 1);
     if rc != imgui::ERR_OK { return rc; }
@@ -267,9 +301,9 @@ fn shell_init(s: Shell&, c: imgui::Context&, path: const u8[:]) -> i32 {
 }
 
 /// The default dock layout (PLAN M6-T2): root -> console strip at the
-/// bottom -> right column -> hierarchy / inspector / browser. The center
-/// is the viewport area: when `viewport` is set (the shell carries a
-/// viewport texture — M6-T3) the Viewport panel docks there and fills
+/// bottom -> right column -> hierarchy / inspector / browser /
+/// materials. The center is the viewport area: when `viewport` is set
+/// (the shell carries a viewport texture — M6-T3) the Viewport panel docks there and fills
 /// the node; otherwise the center is left empty and the dockspace's
 /// passthrough-central-node flag keeps it transparent (the scene shows
 /// through). DockBuilder's contract (imgui.cpp): run BEFORE the frame's
@@ -315,7 +349,16 @@ fn build_default_layout(c: imgui::Context&, root: i64,
                                    INSPECTOR_FRAC, at, other);
     if rc != imgui::ERR_OK { return rc; }
     let insp_node = other;    // top of the rest
-    let browser_node = at;    // bottom of the rest
+    let browser_nd = at;    // bottom of the rest
+    // M6-T8: the Materials panel splits off the browser's node — the
+    // browser keeps its spot (below the inspector), materials lands at
+    // the column's bottom. Same DOWN-split rule: the at-dir (bottom)
+    // node gets MATS_FRAC, the other side (the browser) the rest.
+    rc = imgui::dock_builder_split(c, browser_nd, imgui::DIR_DOWN,
+                                   MATS_FRAC, at, other);
+    if rc != imgui::ERR_OK { return rc; }
+    let browser_node = other; // top: the browser
+    let mats_node = at;       // bottom: the Materials panel
     // The windows don't exist yet on the first frame: the docks land in
     // their settings and apply at the first begin (DockBuilderDockWindow).
     rc = imgui::dock_builder_dock_window(c, hier_node, PANEL_HIERARCHY);
@@ -323,6 +366,8 @@ fn build_default_layout(c: imgui::Context&, root: i64,
     rc = imgui::dock_builder_dock_window(c, insp_node, PANEL_INSPECTOR);
     if rc != imgui::ERR_OK { return rc; }
     rc = imgui::dock_builder_dock_window(c, browser_node, PANEL_BROWSER);
+    if rc != imgui::ERR_OK { return rc; }
+    rc = imgui::dock_builder_dock_window(c, mats_node, PANEL_MATERIALS);
     if rc != imgui::ERR_OK { return rc; }
     rc = imgui::dock_builder_dock_window(c, console_node, PANEL_CONSOLE);
     if rc != imgui::ERR_OK { return rc; }
@@ -355,6 +400,7 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
         imgui::checkbox(c, "Hierarchy", s.show_hierarchy);
         imgui::checkbox(c, "Inspector", s.show_inspector);
         imgui::checkbox(c, "Browser", s.show_browser);
+        imgui::checkbox(c, "Materials", s.show_materials);
         imgui::checkbox(c, "Console", s.show_console);
         imgui::end_menu(c);
     }
@@ -362,9 +408,9 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
     return imgui::ERR_OK;
 }
 
-/// The four panels — the hierarchy (M6-T5), the inspector (M6-T6) and
-/// the browser (M6-T7) are live; the console stays a placeholder until
-/// M6-T9 lands.
+/// The panels — the hierarchy (M6-T5), the inspector (M6-T6), the
+/// browser (M6-T7) and the material editor (M6-T8) are live; the
+/// console stays a placeholder until M6-T9 lands.
 /// A hidden panel is not submitted at all: ImGui keeps its settings
 /// (position/dock) for the next show, and the ini round-trips the
 /// hidden state as "absent" (50_editor asserts both).
@@ -384,6 +430,12 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
     if s.show_browser != 0 {
         if imgui::begin(c, PANEL_BROWSER) != 0 {
             draw_browser(s, c);
+        }
+        imgui::end(c);
+    }
+    if s.show_materials != 0 {
+        if imgui::begin(c, PANEL_MATERIALS) != 0 {
+            draw_materials(s, c);
         }
         imgui::end(c);
     }
@@ -3195,4 +3247,362 @@ fn browser_trunc(buf: u8[:]) -> u8[:] {
     let n = hier_buf_len(buf);
     if n > 0 { return buf[0..n]; }
     return "";
+}
+
+// === Material editor (M6-T8, R-EDIT-7 + R-ASSET-7) =================================
+//
+// The reflection-driven param UI + the live preview's CPU side. The
+// param rows are generated from the spec functions below: one entry
+// per reflected block field (the float indices ARE the Slang
+// reflection's std140 offsets / 4 — assets::MAT_F_*, generated by
+// tools/gen_reflection.py from shaders/reflection.json), and the kind
+// picks the widget (ColorEdit3 / drag scalar / drag vec2 pair). Adding
+// a field to the shader's material block + a spec entry lights it up
+// in the panel with no other UI code.
+//
+// The preview: mat_preview_mesh_new builds the unit UV sphere; the
+// root renders it with the edited material through its own offscreen
+// chain (the viewport's pattern — viewport_gpu_new at the preview's
+// size) and hands the LDR target back as Shell.mat_preview_tex. The
+// panel shows it as an image; parameter edits land in this frame's UI
+// and the preview shows them the next frame (the browser listing's
+// one-frame-stale precedent). mat_preview_draw binds the pipeline's
+// fallback textures: the .mat's slots carry glTF image indices
+// (ADR-05's convention — indices into the source .glb's image table),
+// not GPU handles, so mapping a slot to a live texture needs the
+// registry's per-glb grouping (future work); the panel edits the
+// indices as integers until then.
+//
+// The Save/Load pair writes/reads the .mat sidecar through the
+// registry's file I/O (assets::mat_save_file's atomic write /
+// mat_load_file); the unknown-key warnings (M6-T8) ride with the
+// parser, so a file from a newer schema loads its known subset with a
+// logged warning instead of failing.
+
+/// mat_editor_save/load's result, recorded in Shell.mat_status.
+const MAT_ST_NONE:   i32 = 0;
+const MAT_ST_SAVED:  i32 = 1;
+const MAT_ST_LOADED: i32 = 2;
+const MAT_ST_FAIL:   i32 = -1;
+
+/// The Save/Load path field's fallback (an empty field saves/loads
+/// here — the browser root's fallback rule).
+const MAT_PATH_DEFAULT: u8[:] = "assets/edited.mat";
+
+/// The param widget kinds (MatParam.kind).
+const MAT_PK_COLOR: i32 = 0;   // ColorEdit3 (the rgb; a 4th component
+// rides untouched — base_color's alpha)
+const MAT_PK_SCALAR: i32 = 1;  // drag scalar, clamped [lo, hi]
+const MAT_PK_VEC2:   i32 = 2;  // two drag scalars, clamped [lo, hi]
+
+/// The reflected block field count (mat_param's domain).
+const MAT_PARAM_COUNT: i64 = 6;
+
+/// One param row's spec: the widget kind, the float index into
+/// Material.params (the reflection's std140 offset / 4 — the
+/// assets::MAT_F_* constants), the component count, and the scalar
+/// clamp range. The label comes from mat_param_name (a struct cannot
+/// carry a view field — the label is a const slice).
+struct MatParam {
+    kind: i32,
+    idx:  i64,
+    n:    i64,
+    lo:   f64,
+    hi:   f64,
+}
+
+/// The i-th param row's spec (0..MAT_PARAM_COUNT — the std140 block's
+/// fields in layout order). Out of range: a zeroed spec (n = 0 draws
+/// nothing; the panel's loop stays in range).
+/// Example:
+///     let p = editor::mat_param(0); // Base Color: MAT_PK_COLOR @ 0
+fn mat_param(i: i64) -> MatParam {
+    if i == 0 {
+        return MatParam { kind: MAT_PK_COLOR,
+                          idx: assets::MAT_F_BASE_COLOR, n: 4,
+                          lo: 0.0, hi: 1.0 };
+    }
+    if i == 1 {
+        return MatParam { kind: MAT_PK_SCALAR,
+                          idx: assets::MAT_F_METAL_ROUGH, n: 1,
+                          lo: 0.0, hi: 1.0 };
+    }
+    if i == 2 {
+        return MatParam { kind: MAT_PK_SCALAR,
+                          idx: assets::MAT_F_METAL_ROUGH + 1, n: 1,
+                          lo: 0.0, hi: 1.0 };
+    }
+    if i == 3 {
+        return MatParam { kind: MAT_PK_COLOR,
+                          idx: assets::MAT_F_EMISSIVE, n: 3,
+                          lo: 0.0, hi: 1.0 };
+    }
+    if i == 4 {
+        return MatParam { kind: MAT_PK_VEC2,
+                          idx: assets::MAT_F_TILING, n: 2,
+                          lo: 0.0, hi: 32.0 };
+    }
+    if i == 5 {
+        return MatParam { kind: MAT_PK_VEC2,
+                          idx: assets::MAT_F_OFFSET, n: 2,
+                          lo: -8.0, hi: 8.0 };
+    }
+    return MatParam { kind: MAT_PK_SCALAR, idx: 0, n: 0,
+                      lo: 0.0, hi: 0.0 };
+}
+
+/// The i-th param row's label (mat_param's domain).
+/// Example:
+///     editor::mat_param_name(0); // "Base Color"
+fn mat_param_name(i: i64) -> u8[:] {
+    if i == 0 { return "Base Color"; }
+    if i == 1 { return "Metallic"; }
+    if i == 2 { return "Roughness"; }
+    if i == 3 { return "Emissive"; }
+    if i == 4 { return "Tiling"; }
+    if i == 5 { return "Offset"; }
+    return "";
+}
+
+/// The path field's effective value: the buffer's NUL-terminated text,
+/// or MAT_PATH_DEFAULT when empty (the browser root's fallback rule).
+/// Example:
+///     let p = editor::mat_editor_path(s);
+fn mat_editor_path(s: Shell&) -> u8[:] {
+    let t = browser_trunc(s.mat_path_buf);
+    if t.len > 0 { return t; }
+    return MAT_PATH_DEFAULT;
+}
+
+/// Save the edited material to the path field's file (atomic write —
+/// the registry's mat_save_file). MAT_ST_SAVED on success, MAT_ST_FAIL
+/// + a logged reason otherwise; Shell.mat_status records the result
+/// for the panel's status line.
+/// Example:
+///     if editor::mat_editor_save(s) == editor::MAT_ST_FAIL { ... }
+fn mat_editor_save(s: Shell&) -> i32 {
+    let path = mat_editor_path(s);
+    let st = if assets::mat_save_file(path, s.mat) {
+        MAT_ST_SAVED
+    } else {
+        MAT_ST_FAIL
+    };
+    s.mat_status = st;
+    return st;
+}
+
+/// Load the path field's file into the edited material (the registry's
+/// mat_load_file — strict parse, unknown keys warn and are ignored).
+/// MAT_ST_LOADED on success (Shell.mat replaced by the file's
+/// material), MAT_ST_FAIL + a logged reason otherwise.
+/// Example:
+///     if editor::mat_editor_load(s) == editor::MAT_ST_LOADED { ... }
+fn mat_editor_load(s: Shell&) -> i32 {
+    let path = mat_editor_path(s);
+    let m, ok = assets::mat_load_file(path);
+    if !ok {
+        s.mat_status = MAT_ST_FAIL;
+        return MAT_ST_FAIL;
+    }
+    s.mat = m;
+    s.mat_status = MAT_ST_LOADED;
+    return MAT_ST_LOADED;
+}
+
+/// The preview sphere's tessellation (stacks x slots — 97_pbr_sphere's
+/// generator at preview resolution; the panel's image is at most 256px
+/// across, so the faceting stays sub-pixel).
+const MAT_PREVIEW_STACKS: i64 = 24;
+const MAT_PREVIEW_SLOTS:  i64 = 32;
+
+/// The preview's unit UV sphere in the engine's 48-byte interleaved
+/// format {pos:3, nrm:3, tan:4, uv:2}: analytic normals, tangents
+/// along +theta (handedness +1), UV in [0,1]^2 — 97_pbr_sphere's
+/// generator. The upload is fenced before the return (the grid's
+/// create+wait shape — the async staging ring must fence before the
+/// first draw). A failed upload leaves the handle at 0; a failed wait
+/// returns the empty mesh (the grid's clean-failure shape — a no-op
+/// draw) — the preview shows nothing either way; the panels still run.
+/// Destroy with assets::mesh_destroy.
+/// Example:
+///     var sphere = editor::mat_preview_mesh_new(d.handle);
+fn mat_preview_mesh_new(device: u64) -> assets::GpuMesh {
+    let vcount = (MAT_PREVIEW_STACKS + 1) * (MAT_PREVIEW_SLOTS + 1);
+    var verts: f32[>..] = [];
+    verts.resize(vcount * assets::MESH_VERTEX_FLOATS, 0.0);
+    var si: i64 = 0;
+    while si <= MAT_PREVIEW_STACKS {
+        let phi = PI * si / MAT_PREVIEW_STACKS as f64;
+        var sl: i64 = 0;
+        while sl <= MAT_PREVIEW_SLOTS {
+            let theta = 2.0 * PI * sl / MAT_PREVIEW_SLOTS as f64;
+            let v = si * (MAT_PREVIEW_SLOTS + 1) + sl;
+            let o = v * assets::MESH_VERTEX_FLOATS;
+            let sp = sin(phi);
+            let cp = cos(phi);
+            let st = sin(theta);
+            let ct = cos(theta);
+            verts[o] = (sp * ct) as f32;
+            verts[o + 1] = cp as f32;
+            verts[o + 2] = (sp * st) as f32;
+            verts[o + 3] = (sp * ct) as f32; // the unit normal
+            verts[o + 4] = cp as f32;
+            verts[o + 5] = (sp * st) as f32;
+            verts[o + 6] = (-st) as f32; // tangent along +theta
+            verts[o + 7] = 0.0;
+            verts[o + 8] = ct as f32;
+            verts[o + 9] = 1.0; // handedness
+            // f64 division (i64/i64 would truncate).
+            verts[o + 10] = ((sl as f64) / MAT_PREVIEW_SLOTS) as f32;
+            verts[o + 11] = (1.0 - (si as f64) / MAT_PREVIEW_STACKS) as f32;
+            sl += 1;
+        }
+        si += 1;
+    }
+    var idx: u32[>..] = [];
+    idx.resize(MAT_PREVIEW_STACKS * MAT_PREVIEW_SLOTS * 6, 0);
+    var k: i64 = 0;
+    si = 0;
+    while si < MAT_PREVIEW_STACKS {
+        var sl: i64 = 0;
+        while sl < MAT_PREVIEW_SLOTS {
+            let v00 = si * (MAT_PREVIEW_SLOTS + 1) + sl;
+            let v01 = v00 + 1;
+            let v10 = v00 + (MAT_PREVIEW_SLOTS + 1);
+            let v11 = v10 + 1;
+            idx[k] = v00 as u32;     idx[k + 1] = v10 as u32;
+            idx[k + 2] = v01 as u32; idx[k + 3] = v01 as u32;
+            idx[k + 4] = v10 as u32; idx[k + 5] = v11 as u32;
+            k += 6;
+            sl += 1;
+        }
+        si += 1;
+    }
+    let m = assets::mesh_upload(device, verts, vcount, idx, idx.len);
+    if m.handle != 0 && !assets::mesh_wait(m) {
+        assets::mesh_destroy(m);
+        var empty:     f32[>..] = [];
+        var empty_idx: u32[>..] = [];
+        return assets::mesh_upload(device, empty, 0, empty_idx, 0);
+    }
+    return m;
+}
+
+/// One preview draw: the sphere with the material's reflected block
+/// through the mesh pipeline (the root's preview chain's scene pass).
+/// The texture/sampler slots bind handle 0 — the pipeline's fallbacks
+/// (white / flat normal; the .mat slots are glTF image indices, not
+/// GPU handles — see the section header). draw_mesh's ERR_* propagate.
+/// Example:
+///     editor::mat_preview_draw(sc, pipe, sphere.handle, s.mat,
+///                              frame, world, lights);
+fn mat_preview_draw(sc: render::Swapchain&, p: render::Pipeline&,
+                    mesh:  u64, m: assets::Material&,
+                    frame: const f32[:], world: const f32[:],
+                    lights: const f32[:]) -> i32 {
+    var tex5:  u64[>..] = [0, 0, 0, 0, 0];
+    var samp5: u64[>..] = [0, 0, 0, 0, 0];
+    return render::draw_mesh(sc, p, mesh, m.params, frame, tex5, samp5,
+                             world, lights);
+}
+
+/// The Materials panel (M6-T8): the Save/Load row + status, the
+/// generated param rows (mat_param/mat_param_name over the reflected
+/// block), the texture slot indices, the variant selector, and the
+/// preview image (when the root's preview chain handed back a
+/// texture — Shell.mat_preview_tex; 0 skips the image, the CPU-only
+/// mode). The widgets write Shell.mat in place — the root renders the
+/// preview from it the next frame.
+/// Example:
+///     // draw_panels submits it inside begin(PANEL_MATERIALS).
+fn draw_materials(s: Shell&, c: imgui::Context&) {
+    // --- the path field + Save/Load ---------------------------------------
+    imgui::input_text(c, "Path", s.mat_path_buf);
+    if imgui::button(c, "Save") != 0 {
+        mat_editor_save(s);
+    }
+    if imgui::button(c, "Load") != 0 {
+        mat_editor_load(s);
+    }
+    if s.mat_status == MAT_ST_SAVED {
+        imgui::text(c, "saved");
+    } else if s.mat_status == MAT_ST_LOADED {
+        imgui::text(c, "loaded");
+    } else if s.mat_status == MAT_ST_FAIL {
+        imgui::text(c, "save/load failed (see log)");
+    }
+    imgui::separator(c);
+    // --- the generated param rows ------------------------------------------
+    var i: i64 = 0;
+    while i < MAT_PARAM_COUNT {
+        let p = mat_param(i);
+        let name = mat_param_name(i);
+        if p.kind == MAT_PK_COLOR {
+            // ColorEdit3 edits the rgb; a 4th component (base_color's
+            // alpha) rides untouched.
+            var col: f32[3] = [s.mat.params[p.idx],
+                               s.mat.params[p.idx + 1],
+                               s.mat.params[p.idx + 2]];
+            if imgui::color_edit3(c, name, col) != 0 {
+                s.mat.params[p.idx] = col[0];
+                s.mat.params[p.idx + 1] = col[1];
+                s.mat.params[p.idx + 2] = col[2];
+            }
+        } else if p.kind == MAT_PK_SCALAR {
+            var v: f64 = s.mat.params[p.idx];
+            if imgui::drag_float(c, name, v, 0.005, p.lo, p.hi,
+                                 INSP_FMT) != 0 {
+                s.mat.params[p.idx] = v as f32;
+            }
+        } else {
+            // VEC2: two clamped drag scalars ("Tiling X" / "Y").
+            var vx: f64     = s.mat.params[p.idx];
+            var vy: f64     = s.mat.params[p.idx + 1];
+            var lx: u8[>..] = [];
+            format(lx, name, " X");
+            var ly: u8[>..] = [];
+            format(ly, name, " Y");
+            if imgui::drag_float(c, lx, vx, 0.01, p.lo, p.hi,
+                                 INSP_FMT) != 0 {
+                s.mat.params[p.idx] = vx as f32;
+            }
+            if imgui::drag_float(c, ly, vy, 0.01, p.lo, p.hi,
+                                 INSP_FMT) != 0 {
+                s.mat.params[p.idx + 1] = vy as f32;
+            }
+        }
+        i += 1;
+    }
+    imgui::separator(c);
+    // --- the texture slots --------------------------------------------------
+    // glTF image indices (ADR-05 — indices into the source .glb's
+    // image table; -1 = slot empty). The mapping to live GPU textures
+    // is future work (the section header); the panel edits the indices.
+    imgui::text(c, "Textures (glTF image idx, -1 = none)");
+    imgui::drag_int(c, "Base Color", s.mat.tex.base_color, 1.0, -1, 4095);
+    imgui::drag_int(c, "Metal-Rough", s.mat.tex.metal_rough, 1.0, -1, 4095);
+    imgui::drag_int(c, "Normal", s.mat.tex.normal, 1.0, -1, 4095);
+    imgui::drag_int(c, "Occlusion", s.mat.tex.occlusion, 1.0, -1, 4095);
+    imgui::drag_int(c, "Emissive", s.mat.tex.emissive, 1.0, -1, 4095);
+    // --- the variant selector -------------------------------------------------
+    // The shader permutations the reflection knows (material.slang
+    // carries 'default' today — the list grows with the permutations).
+    if imgui::combo_begin(c, "Variant", "default") == 1 {
+        let cur: i32 = if s.mat.variant == 0 { 1 } else { 0 };
+        if imgui::selectable(c, "default", cur) != 0 {
+            s.mat.variant = 0;
+        }
+        imgui::combo_end(c);
+    }
+    // --- the preview image ----------------------------------------------------
+    if s.mat_preview_tex != 0 {
+        var sz = imgui::ContentSize { w: 0, h: 0 };
+        if imgui::content_avail(c, sz) == imgui::ERR_OK && sz.w > 0.0 {
+            // Square (the preview chain is square), capped at the
+            // chain's native size — the image never upscales past it.
+            var iw = sz.w;
+            if iw > 256.0 { iw = 256.0; }
+            imgui::image(c, s.mat_preview_tex, iw, iw);
+        }
+    }
 }
