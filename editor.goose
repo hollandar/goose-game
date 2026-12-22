@@ -396,6 +396,24 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
         }
         imgui::end_menu(c);
     }
+    // M6-T9's play modes (R-EDIT-6): the session state machine — Play
+    // snapshots the scene and runs the game block, Pause freezes game
+    // time, Stop restores the pre-play state (the prompt handles the
+    // edited-session choice). The wrong-state clicks are no-ops
+    // (PLAY_ERR_STATE).
+    if imgui::begin_menu(c, "Play") != 0 {
+        if imgui::menu_item(c, "Play") != 0 {
+            play_begin();
+        }
+        if imgui::menu_item(c, if g_play_state == PLAY_PAUSED { "Resume" }
+                               else { "Pause" }) != 0 {
+            play_toggle_pause();
+        }
+        if imgui::menu_item(c, "Stop") != 0 {
+            play_stop_request();
+        }
+        imgui::end_menu(c);
+    }
     if imgui::begin_menu(c, "View") != 0 {
         imgui::checkbox(c, "Hierarchy", s.show_hierarchy);
         imgui::checkbox(c, "Inspector", s.show_inspector);
@@ -531,6 +549,9 @@ fn shell_frame_once(s: Shell&, sel: Selection&, c: imgui::Context&,
     }
     draw_menu_bar(s, c);
     draw_panels(s, sel, c);
+    // M6-T9's stop prompt (the discard/commit choice — a floating
+    // window, submitted only while the session waits for it).
+    draw_play_prompt(c);
     draw_viewport(s, c);
     return imgui::frame_render(c);
 }
@@ -570,6 +591,201 @@ fn shell_frame(s: Shell&, sel: Selection&, c: imgui::Context&,
         if rc != imgui::ERR_OK { return rc; }
     }
     return imgui::ERR_OK;
+}
+
+// === Play modes (M6-T9, R-EDIT-6) =====================================================
+//
+// The play state machine + the pre-play snapshot. Play runs the game
+// block against the current scene; Pause freezes GAME time (the engine's
+// pause — frames keep being delivered and the render loop runs on,
+// R-LOOP-2); Stop restores the pre-play state: the scene from the byte
+// snapshot (scene::save's image — the f64 transform round-trip is
+// lossless, and the slots+generations ride as-is so handles taken
+// before the session stay valid), the physics via the root's
+// reset+reload (world_reset + re-attach — the root owns the world), and
+// time (unpause + scale 1.0).
+//
+// The edit policy (R-EDIT-6): edits made during play — the panels'
+// write paths and the root's gizmo drag call play_mark_edit — mark the
+// session. Stop with a marked session opens the discard/commit prompt
+// (the floating window draw_play_prompt submits from the shell frame)
+// instead of restoring straight away: Discard reloads the snapshot,
+// Keep keeps the played scene, Cancel stays in the session. An unmarked
+// Stop restores immediately (the world-side reset still runs — the root
+// observes the STOPPED transition).
+//
+// The state is app-level module state (like the scene itself): one play
+// session per process. The play UI (the menu bar's Play menu + the
+// prompt window) drives it; the root's loop reads play_state() to gate
+// the game block and runs the world-side restore on the transition.
+// 82_play_modes drives the machine CPU-side.
+
+const PLAY_STOPPED: i32 = 0; // editing at rest — the game block is idle
+const PLAY_PLAYING: i32 = 1; // the game block runs (game time flows)
+const PLAY_PAUSED:  i32 = 2; // the session holds — GAME time frozen
+
+/// An invalid transition for the current state (play_begin while a
+/// session runs, play_confirm without a prompt, ...): the state and the
+/// snapshot are untouched.
+const PLAY_ERR_STATE: i32 = -1;
+
+var g_play_state:  i32 = PLAY_STOPPED;
+var g_play_edited: bool = false; // the session saw an edit (the prompt gate)
+var g_play_prompt: bool = false; // the stop prompt waits for the choice
+var g_play_snap:   u8[>..] = []; // the pre-play scene image (scene::save)
+
+/// The play state: PLAY_STOPPED / PLAY_PLAYING / PLAY_PAUSED. The root
+/// gates its game block on it (anything but STOPPED runs the sim); the
+/// menu bar labels the Pause item from it.
+/// Example:
+///     if editor::play_state() == editor::PLAY_STOPPED { ... }
+fn play_state() -> i32 { return g_play_state; }
+
+/// Did the session see an edit? (The stop prompt's gate — an unmarked
+/// stop restores without asking.) Always false outside a session.
+/// Example:
+///     if editor::play_edited() { ... }
+fn play_edited() -> bool { return g_play_edited; }
+
+/// Is the stop prompt open (waiting for the discard/commit choice)?
+/// Example:
+///     if editor::play_prompt_open() { ... }
+fn play_prompt_open() -> bool { return g_play_prompt; }
+
+/// Start a play session: snapshot the scene (the byte image Stop's
+/// discard restores), then clean the time state (unpause, scale 1.0)
+/// and go. The world side (physics re-attach, the game's own state) is
+/// the root's — it observes the STOPPED->PLAYING transition. PLAY_ERR_STATE
+/// while a session runs.
+/// Example:
+///     if editor::play_begin() == 0 { ... }
+fn play_begin() -> i32 {
+    if g_play_state != PLAY_STOPPED { return PLAY_ERR_STATE; }
+    g_play_snap = scene::save();
+    g_play_edited = false;
+    g_play_prompt = false;
+    engine::unpause();
+    engine::set_time_scale(1.0);
+    g_play_state = PLAY_PLAYING;
+    return 0;
+}
+
+/// Pause the session (PLAYING only): GAME time freezes — the block's
+/// dt goes to exactly 0 and the fixed-step accumulator stops — while
+/// frames keep being delivered (R-LOOP-2: the render/editor time runs
+/// on). PLAY_ERR_STATE outside PLAYING.
+/// Example:
+///     editor::play_pause();
+fn play_pause() -> i32 {
+    if g_play_state != PLAY_PLAYING { return PLAY_ERR_STATE; }
+    engine::pause();
+    g_play_state = PLAY_PAUSED;
+    return 0;
+}
+
+/// Resume a paused session (PLAY_PAUSED only). PLAY_ERR_STATE outside
+/// PLAY_PAUSED.
+/// Example:
+///     editor::play_resume();
+fn play_resume() -> i32 {
+    if g_play_state != PLAY_PAUSED { return PLAY_ERR_STATE; }
+    engine::unpause();
+    g_play_state = PLAY_PLAYING;
+    return 0;
+}
+
+/// The pause key's route: pause when playing, resume when paused.
+/// PLAY_ERR_STATE while stopped (nothing to pause).
+/// Example:
+///     editor::play_toggle_pause();
+fn play_toggle_pause() -> i32 {
+    if g_play_state == PLAY_PLAYING { return play_pause(); }
+    if g_play_state == PLAY_PAUSED  { return play_resume(); }
+    return PLAY_ERR_STATE;
+}
+
+/// Mark the session as edited (R-EDIT-6's policy gate): the panels'
+/// write paths and the root's gizmo drag call it after a successful
+/// scene write. A no-op outside a session (play_begin clears the flag).
+/// Example:
+///     scene::transform_set(e, t);
+///     editor::play_mark_edit();
+fn play_mark_edit() {
+    if g_play_state != PLAY_STOPPED { g_play_edited = true; }
+}
+
+/// Apply the stop: restore the scene when `discard` (the snapshot's
+/// byte-exact reload — a failed load logs and stops anyway; the world
+/// side is the root's reset path), clear the session, and clean the
+/// time state.
+fn play_apply_stop(discard: bool) -> i32 {
+    if discard {
+        if scene::load(g_play_snap) != 0 {
+            // The snapshot is scene::save()'s own output — a failure
+            // here means the image was corrupted mid-session; the
+            // session ends either way (the root still resets the world).
+            engine::log("play: snapshot restore failed",
+                        engine::LOG_ERROR, "editor");
+        }
+    }
+    g_play_state = PLAY_STOPPED;
+    g_play_edited = false;
+    g_play_prompt = false;
+    g_play_snap = [];
+    engine::unpause();
+    engine::set_time_scale(1.0);
+    return 0;
+}
+
+/// Request the stop. Unmarked session: restore straight away. Marked
+/// session: open the prompt (the choice lands via play_confirm; Cancel
+/// via play_cancel_prompt keeps the session). PLAY_ERR_STATE while
+/// stopped.
+/// Example:
+///     editor::play_stop_request();
+fn play_stop_request() -> i32 {
+    if g_play_state == PLAY_STOPPED { return PLAY_ERR_STATE; }
+    if g_play_edited {
+        g_play_prompt = true;
+        return 0;
+    }
+    return play_apply_stop(true);
+}
+
+/// Answer the stop prompt: `discard` reloads the pre-play snapshot,
+/// otherwise the played scene (edits included) is kept — both end the
+/// session and reset the time state. PLAY_ERR_STATE without a prompt.
+/// Example:
+///     editor::play_confirm(true);  // discard the play edits
+fn play_confirm(discard: bool) -> i32 {
+    if !g_play_prompt { return PLAY_ERR_STATE; }
+    return play_apply_stop(discard);
+}
+
+/// Close the stop prompt without choosing — the session continues
+/// (the state and the edits stand). PLAY_ERR_STATE without a prompt.
+/// Example:
+///     editor::play_cancel_prompt();
+fn play_cancel_prompt() -> i32 {
+    if !g_play_prompt { return PLAY_ERR_STATE; }
+    g_play_prompt = false;
+    return 0;
+}
+
+/// The stop prompt (drawn from the shell frame while it's open): the
+/// discard/commit choice R-EDIT-6 asks for. A plain floating window
+/// (the shim has no modal surface) — the session keeps running behind
+/// it until the choice lands.
+fn draw_play_prompt(c: imgui::Context&) {
+    if !g_play_prompt { return; }
+    if imgui::begin(c, "Stop Play?") != 0 {
+        imgui::text(c, "The scene was edited during play.");
+        imgui::text(c, "Discard the edits, or keep them?");
+        if imgui::button(c, "Discard edits") != 0 { play_confirm(true); }
+        if imgui::button(c, "Keep edits") != 0 { play_confirm(false); }
+        if imgui::button(c, "Cancel") != 0 { play_cancel_prompt(); }
+    }
+    imgui::end(c);
 }
 
 // === Viewport camera & navigation (M6-T3, R-EDIT-2 nav / R-CAM-4) ================
@@ -1923,6 +2139,7 @@ fn hier_create() -> u32 {
     if e == scene::ENTITY_NONE { return e; }
     scene::transform_set(e, scene::Transform { .. });
     scene::name_set(e, "Entity");
+    play_mark_edit();
     return e;
 }
 
@@ -1934,7 +2151,9 @@ fn hier_create() -> u32 {
 ///         sel.entity = scene::ENTITY_NONE;
 ///     }
 fn hier_delete(e: u32) -> bool {
-    return scene::entity_delete(e);
+    let ok = scene::entity_delete(e);
+    if ok { play_mark_edit(); }
+    return ok;
 }
 
 /// Rename an entity (the panel's name field; truncates at NAME_MAX
@@ -1942,7 +2161,9 @@ fn hier_delete(e: u32) -> bool {
 /// Example:
 ///     editor::hier_rename(e, "crate_stack");
 fn hier_rename(e: u32, name: const u8[:]) -> i32 {
-    return scene::name_set(e, name);
+    let rc = scene::name_set(e, name);
+    if rc == 0 { play_mark_edit(); }
+    return rc;
 }
 
 /// The reparent drag's drop: `src` becomes a child of `target`,
@@ -1958,7 +2179,9 @@ fn hier_drop(src: u32, target: u32) -> i32 {
         return scene::ERR_NO_ENTITY;
     }
     if src == target { return scene::ERR_BAD_ARG; }
-    return scene::set_parent(src, target, true);
+    let rc = scene::set_parent(src, target, true);
+    if rc == 0 { play_mark_edit(); }
+    return rc;
 }
 
 /// Submit one row: the label (tinted — the selection gets an accent,
@@ -2117,11 +2340,13 @@ fn draw_hierarchy(s: Shell&, c: imgui::Context&, sel: Selection&) {
         // locked ones; both wired in the root).
         var vis: i32 = if scene::editor_visible(sel.entity) { 1 } else { 0 };
         if imgui::checkbox(c, "Visible", vis) != 0 {
-            scene::editor_set_visible(sel.entity, vis != 0);
+            let rc = scene::editor_set_visible(sel.entity, vis != 0);
+            if rc == 0 { play_mark_edit(); }
         }
         var lck: i32 = if scene::editor_locked(sel.entity) { 1 } else { 0 };
         if imgui::checkbox(c, "Locked", lck) != 0 {
-            scene::editor_set_locked(sel.entity, lck != 0);
+            let rc = scene::editor_set_locked(sel.entity, lck != 0);
+            if rc == 0 { play_mark_edit(); }
         }
     }
     imgui::separator(c);
@@ -2314,7 +2539,9 @@ fn insp_apply_transform(e: u32, t: scene::Transform&) -> i32 {
     t.scale.x = insp_clamp(t.scale.x, INSP_SCALE_MIN, INSP_NO_MAX);
     t.scale.y = insp_clamp(t.scale.y, INSP_SCALE_MIN, INSP_NO_MAX);
     t.scale.z = insp_clamp(t.scale.z, INSP_SCALE_MIN, INSP_NO_MAX);
-    return scene::transform_set(e, t);
+    let rc = scene::transform_set(e, t);
+    if rc == 0 { play_mark_edit(); }
+    return rc;
 }
 
 /// Light write-back: intensity floors at 0; range floors at the
@@ -2330,7 +2557,9 @@ fn insp_apply_light(e: u32, lt: scene::Light&) -> i32 {
     lt.range = insp_clamp(lt.range, INSP_SCALE_MIN, INSP_NO_MAX);
     lt.inner_deg = insp_clamp(lt.inner_deg, 0.0, 90.0);
     lt.outer_deg = insp_clamp(lt.outer_deg, lt.inner_deg, 90.0);
-    return scene::light_set(e, lt);
+    let rc = scene::light_set(e, lt);
+    if rc == 0 { play_mark_edit(); }
+    return rc;
 }
 
 /// RigidBody write-back. The < 0 sentinels (shape-derived mass, the
@@ -2341,7 +2570,9 @@ fn insp_apply_light(e: u32, lt: scene::Light&) -> i32 {
 /// Example:
 ///     editor::insp_apply_rigid_body(e, rb);
 fn insp_apply_rigid_body(e: u32, rb: scene::RigidBody&) -> i32 {
-    return scene::rigid_body_set(e, rb);
+    let rc = scene::rigid_body_set(e, rb);
+    if rc == 0 { play_mark_edit(); }
+    return rc;
 }
 
 /// MeshRenderer write-back. mesh_renderer_set validates the indices
@@ -2351,7 +2582,9 @@ fn insp_apply_rigid_body(e: u32, rb: scene::RigidBody&) -> i32 {
 /// Example:
 ///     editor::insp_apply_mesh_renderer(e, mr);
 fn insp_apply_mesh_renderer(e: u32, mr: scene::MeshRenderer&) -> i32 {
-    return scene::mesh_renderer_set(e, mr);
+    let rc = scene::mesh_renderer_set(e, mr);
+    if rc == 0 { play_mark_edit(); }
+    return rc;
 }
 
 // --- The widget sections --------------------------------------------------------------
@@ -2623,7 +2856,8 @@ fn insp_section_name(s: Shell&, c: imgui::Context&, e: u32) {
         hier_buf_load(s.insp_name_buf, nm);
     }
     if imgui::input_text(c, "Name##insp", s.insp_name_buf) != 0 {
-        scene::name_set(e, insp_buf_slice(s.insp_name_buf));
+        let rc = scene::name_set(e, insp_buf_slice(s.insp_name_buf));
+        if rc == 0 { play_mark_edit(); }
     }
 }
 
@@ -2633,11 +2867,13 @@ fn insp_section_editor(c: imgui::Context&, e: u32) {
     if imgui::collapsing_header(c, "Editor", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
     var vis: i32 = if scene::editor_visible(e) { 1 } else { 0 };
     if imgui::checkbox(c, "Visible", vis) != 0 {
-        scene::editor_set_visible(e, vis != 0);
+        let rc = scene::editor_set_visible(e, vis != 0);
+        if rc == 0 { play_mark_edit(); }
     }
     var lck: i32 = if scene::editor_locked(e) { 1 } else { 0 };
     if imgui::checkbox(c, "Locked", lck) != 0 {
-        scene::editor_set_locked(e, lck != 0);
+        let rc = scene::editor_set_locked(e, lck != 0);
+        if rc == 0 { play_mark_edit(); }
     }
 }
 
@@ -2673,7 +2909,9 @@ fn insp_section_environment(c: imgui::Context&) {
     if imgui::checkbox(c, "Cubemap", cube) != 0 {
         env.cubemap = cube != 0; changed = true;
     }
-    if changed { scene::environment_set(env); }
+    if changed {
+        if scene::environment_set(env) == 0 { play_mark_edit(); }
+    }
 }
 
 /// The panel's content (the shell calls it between
@@ -3147,7 +3385,9 @@ fn browser_assign_mesh(e: u32, path: const u8[:]) -> i32 {
     var mr, ok = scene::mesh_renderer_get(e);
     if !ok { mr = scene::MeshRenderer { .. }; }
     mr.mesh = idx;
-    return scene::mesh_renderer_set(e, mr);
+    let rc = scene::mesh_renderer_set(e, mr);
+    if rc == 0 { play_mark_edit(); }
+    return rc;
 }
 
 /// Imports `path` + assigns it to the entity's MeshRenderer material
@@ -3160,7 +3400,9 @@ fn browser_assign_mat(e: u32, path: const u8[:]) -> i32 {
     var mr, ok = scene::mesh_renderer_get(e);
     if !ok { mr = scene::MeshRenderer { .. }; }
     mr.material = idx;
-    return scene::mesh_renderer_set(e, mr);
+    let rc = scene::mesh_renderer_set(e, mr);
+    if rc == 0 { play_mark_edit(); }
+    return rc;
 }
 
 /// Imports `path` + assigns it to the environment's sky texture.
@@ -3171,7 +3413,9 @@ fn browser_assign_env(path: const u8[:]) -> i32 {
     if idx == 0 { return scene::ERR_NO_ASSET; }
     var env = scene::environment_get();
     env.tex = idx;
-    return scene::environment_set(env);
+    let rc = scene::environment_set(env);
+    if rc == 0 { play_mark_edit(); }
+    return rc;
 }
 
 // --- The submission surface ---------------------------------------------------

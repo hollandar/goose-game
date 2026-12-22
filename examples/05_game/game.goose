@@ -1158,6 +1158,7 @@ fn main() {
     var ed_action = 0;        // 0 none, 1 select, 2 drag, 3 toggle (M6-T6)
     var ed_action_ent:    u32 = 0;
     var ed_action_handle: i32 = -1;
+    var prev_play = editor::PLAY_STOPPED; // M6-T9: the session's last state
     var rp_ui = render::RenderPass { handle: 0, error: [] };
     var pipe_ui = render::Pipeline { handle: 0, uniform_size: 0, error: [] };
     var fbh_ui: u64[>..] = [];
@@ -1296,6 +1297,58 @@ fn main() {
                   " flash=", if flash_on { 1 } else { 0 },
                   " won=", if won { 1 } else { 0 });
         }
+
+        // 0. Play-mode transitions (M6-T9, R-EDIT-6): the editor's play
+        //    UI owns the state machine + the scene snapshot; the game
+        //    owns the world side. A session start/end (STOPPED <->
+        //    PLAYING/PAUSED) resets it: the physics re-attaches from
+        //    the current (start) or restored/kept (stop) scene — the
+        //    R-reset template minus the file reload — and the game
+        //    state re-seeds for a fresh session. (R-reset mid-session
+        //    restarts the world against the reloaded level; the
+        //    session's snapshot still anchors a later Stop.)
+        if editor_mode {
+            let ps = editor::play_state();
+            if ps != prev_play {
+                let from = prev_play;
+                prev_play = ps;
+                let was_stopped = from == editor::PLAY_STOPPED;
+                let is_stopped = ps == editor::PLAY_STOPPED;
+                if was_stopped != is_stopped {
+                    physics::world_reset(world);
+                    ph = attach_physics(world, lvl);
+                    camera::fp_bind_physics(st, world, ph.ch);
+                    store = scene::store_new<Pickup>();
+                    scene::store_set(store, lvl.orb1,
+                                     Pickup { value: 10, collected: false });
+                    scene::store_set(store, lvl.orb2,
+                                     Pickup { value: 20, collected: false });
+                    scene::store_set(store, lvl.orb3,
+                                     Pickup { value: 30, collected: false });
+                    dir = Director { .. };
+                    score = 0;
+                    won = false;
+                    flash_on = true;
+                    prev_marble = MARBLE_POS;
+                    var lt, lok = scene::light_get(lvl.flash);
+                    if lok {
+                        lt.intensity = FLASH_INT;
+                        scene::light_set(lvl.flash, lt);
+                    }
+                    if is_stopped {
+                        // The selection rode the session — clear it (a
+                        // discarded play entity may be selected).
+                        editor::sel_clear(sel);
+                        sel.hover = scene::ENTITY_NONE;
+                    }
+                }
+            }
+        }
+        // The game block runs only during a session (the editor's edit
+        // mode is at rest); non-editor runs are always "playing" (the
+        // golden path is untouched).
+        let playing = !editor_mode
+                || editor::play_state() != editor::PLAY_STOPPED;
 
         // 1. Input: fold this frame's snapshot, then update — queries
         //    read the one stable snapshot (R-INP-7). engine::run has
@@ -1462,8 +1515,18 @@ fn main() {
         //    Headless: FIXED_DT per frame (the sim's clock); windowed:
         //    the scaled game dt (pause freezes, slow-mo stretches).
         let cam_dt = if headless { FIXED_DT } else { dt };
+        // The navigation clock (M6-T9): the unscaled one while the
+        // session is stopped or paused (R-LOOP-2: the editor/render
+        // time runs on — the viewport keeps flying at wall speed), the
+        // game clock while playing.
+        let nav_dt = if !editor_mode
+                || editor::play_state() == editor::PLAY_PLAYING {
+            cam_dt
+        } else {
+            engine::unscaled_dt()
+        };
         let feet0 = physics::character_get_position(world, ph.ch);
-        var scripted = f < HASH_FRAME && !interrupted;
+        var scripted = playing && f < HASH_FRAME && !interrupted;
         if scripted {
             let marble_t, mok = scene::transform_get(lvl.marble);
             let mp = if mok { marble_t.pos } else { MARBLE_POS };
@@ -1477,25 +1540,34 @@ fn main() {
 
         // 5. The character: camera::update's physics mode drives it
         //    (the gravity/jump policy + the camera riding the feet).
-        camera::update(cam, st, inp, cam_dt);
+        //    Stopped: dt 0 — the capture toggle still runs (the
+        //    viewport's focus follows it) but the character stays put.
+        camera::update(cam, st, inp, if playing { cam_dt } else { 0.0 });
 
         // 6. The kick policy (before the step — the impulse lands in
         //    THIS frame's tick, the 04_physics order).
         let feet = physics::character_get_position(world, ph.ch);
-        prev_marble = kick_marble(world, ph.ch, lvl.marble, ph.marble_h,
-                                  feet, prev_marble);
+        if playing {
+            prev_marble = kick_marble(world, ph.ch, lvl.marble, ph.marble_h,
+                                      feet, prev_marble);
+        }
 
         // 7. The sim: the tick (the step(s) + the interpolated render
         //    poses — what the draw shows is what the hash counts).
-        physics::tick(world, steps, alpha);
-        total_steps = total_steps + steps as i64;
+        if playing {
+            physics::tick(world, steps, alpha);
+            total_steps = total_steps + steps as i64;
+        }
 
         // 8. The collection: live Store<Pickup> entries within
         //    PICK_RADIUS of the feet retire + delete; the bus carries
         //    the deaths (the drain below scores them).
         let orbs: u32[3] = [lvl.orb1, lvl.orb2, lvl.orb3];
         var oi: i64 = 0;
-        while oi < 3 {
+        // Stopped: the collection halts (the at-rest scene is the
+        // edit surface — a pickup must not retire behind the editor's
+        // back).
+        while playing && oi < 3 {
             let e = orbs[oi];
             let p, pok = scene::store_get(store, e);
             if pok && !p.collected {
@@ -1534,33 +1606,42 @@ fn main() {
         //     headless script flips it twice (off at frame 150, on at
         //     frame 300 — both directions + the light path under CI,
         //     and the golden frame carries the flashlight's pool).
-        //     The light rides the camera.
-        input::when_pressed("flashlight") {
-            flash_on = !flash_on;
-            var lt, lok = scene::light_get(lvl.flash);
-            if lok {
-                lt.intensity = if flash_on { FLASH_INT } else { 0.0 };
-                scene::light_set(lvl.flash, lt);
+        //     The light rides the camera. (M6-T9: the whole section is
+        //     session-gated — the at-rest scene keeps its lights.)
+        if playing {
+            input::when_pressed("flashlight") {
+                flash_on = !flash_on;
+                var lt, lok = scene::light_get(lvl.flash);
+                if lok {
+                    lt.intensity = if flash_on { FLASH_INT } else { 0.0 };
+                    scene::light_set(lvl.flash, lt);
+                }
+            };
+            if headless && (f == 150 || f == 300) {
+                flash_on = !flash_on;
+                var lt, lok = scene::light_get(lvl.flash);
+                if lok {
+                    lt.intensity = if flash_on { FLASH_INT } else { 0.0 };
+                    scene::light_set(lvl.flash, lt);
+                }
             }
-        };
-        if headless && (f == 150 || f == 300) {
-            flash_on = !flash_on;
-            var lt, lok = scene::light_get(lvl.flash);
-            if lok {
-                lt.intensity = if flash_on { FLASH_INT } else { 0.0 };
-                scene::light_set(lvl.flash, lt);
-            }
+            var ft = scene::Transform { .. };
+            ft.pos = cam.pos;
+            scene::transform_set(lvl.flash, ft);
         }
-        var ft = scene::Transform { .. };
-        ft.pos = cam.pos;
-        scene::transform_set(lvl.flash, ft);
 
         // 11. The time services (the skeleton's two-liners): the pause
         //     toggle freezes game time (dt exactly 0); the slow-mo
         //     hook holds quarter speed while pressed.
         input::when_pressed("pause") {
-            if engine::is_paused() { engine::unpause(); }
-            else { engine::pause(); }
+            if editor_mode {
+                // M6-T9: the play UI owns the pause in editor mode —
+                // the session state follows the engine's pause.
+                editor::play_toggle_pause();
+            } else {
+                if engine::is_paused() { engine::unpause(); }
+                else { engine::pause(); }
+            }
         };
         let sm, sm_ok = input::action_state("slowmo");
         if sm_ok {
@@ -1635,7 +1716,7 @@ fn main() {
         //      below; 0 = the font atlas).
         if editor_mode && rendered {
             vpcam.focused = st.captured;
-            editor::viewport_update(vpcam, cam, inp, cam_dt);
+            editor::viewport_update(vpcam, cam, inp, nav_dt);
             let eidx = engine::frame_image_index();
             if eidx >= 0 && eidx < fbh_ui.len {
                 // The view source (R-CAM-4): the editor camera, or the
@@ -1761,6 +1842,9 @@ fn main() {
                     nt_t.rot = nt.rot;
                     nt_t.scale = nt.scale;
                     scene::transform_set(sel.entity, nt_t);
+                    // M6-T9: the drag is a play-session edit (the
+                    // stop prompt's gate).
+                    editor::play_mark_edit();
                 }
                 // 1. The scene -> the viewport's HDR target (the same
                 //    bodies + materials as the non-editor draw — the
