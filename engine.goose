@@ -76,8 +76,13 @@ fn init(cfg: Config) -> bool {
     // built first and assigned after (copy(): variable-size, §4.1).
     let pref = cfg.vulkan_device;
     let validation = cfg.validation;
+    // M6-T12's debug-build flag (Config.debug / --debug): extracted
+    // with the other bools before cfg dies at open() (same §5.1 rule
+    // as the strings — the whole struct's views end there).
+    let dbg = cfg.debug;
     let w = open(cfg); // cfg dies here
     eng_init();
+    set_debug_build(dbg);
     let d = render::init(validation, pref);
     g_window = copy(w);
     g_device = copy(d);
@@ -183,11 +188,11 @@ fn shutdown() {
 //
 // Goose v1 function values cannot be stored (§7.6: "storing them,
 // returning them, or putting them in data is a compile error"), so sinks
-// are DATA, not callbacks: the file sink is a path in a global. M6's
-// editor console (R-EDIT-11) will read messages through a ring buffer or
-// the file sink rather than registering a callback. PLAN's "thread-safe
-// single-writer queue drained by pump" is deferred to M4 (the first
-// threading consumer): the engine is main-thread-only today (engine.build),
+// are DATA, not callbacks: the file sink is a path in a global. The
+// editor console (R-EDIT-11) reads the capture ring below — the ring-
+// buffer half of this note, M6-T12. PLAN's "thread-safe single-writer
+// queue drained by pump" is deferred to M4 (the first threading
+// consumer): the engine is main-thread-only today (engine.build),
 // so a queue would only defer writes and weaken crash-safety.
 //
 // Levels are i32 constants (no FFI/enum friction), categories are an i64
@@ -235,15 +240,35 @@ fn log(msg: const u8[:], level: i32, category: const u8[:]) {
     log_at(level, category, msg, LOG_CAT_DEFAULT);
 }
 
-/// Log `msg` at an explicit level + category mask — the full facade.
+/// Log `msg` at an explicit level + category mask — the full facade
+/// without a source location (log_src_at carries one).
 /// Levels: LOG_DEBUG/LOG_INFO/LOG_WARN/LOG_ERROR; masks: the LOG_CAT_*
 /// constants (or any bits the game defines). Messages below the current
 /// level (log_set_level) or outside the category mask
-/// (log_set_category_mask) are dropped before any sink runs. Accepted
-/// messages go to the console (stderr) and, when enabled, the file sink.
+/// (log_set_category_mask) are dropped from the sinks — but every
+/// message is captured in the console ring regardless (M6-T12: the
+/// console's own filters govern what it displays). Accepted messages go
+/// to the console (stderr) and, when enabled, the file sink.
 /// Example:
 ///     engine::log_at(engine::LOG_WARN, "physics", "deep contact", engine::LOG_CAT_PHYSICS);
 fn log_at(level: i32, category: const u8[:], msg: const u8[:], cat_mask: i64) {
+    log_src_at(level, category, msg, cat_mask, "");
+}
+
+/// The full logging facade with a source location: like log_at, but the
+/// captured entry also carries `src` — the console shows it as a second
+/// column ("file:line"; "" = none). Goose does not expose the caller's
+/// source position, so the location is caller-supplied (R-EDIT-11's
+/// "where available"). The sinks' behavior is log_at's exactly.
+/// Example:
+///     engine::log_src_at(engine::LOG_WARN, "physics", "deep contact",
+///                        engine::LOG_CAT_PHYSICS, "physics.goose:88");
+fn log_src_at(level: i32, category: const u8[:], msg: const u8[:],
+              cat_mask: i64, src: const u8[:]) {
+    // Capture first (before the sinks' filters): the console ring holds
+    // every level/category the run logged — the editor's console panel
+    // filters for display (M6-T12, R-EDIT-11).
+    console_capture(level, category, msg, cat_mask, src, false);
     if level < g_log_level { return; }
     if (cat_mask & g_log_cat_mask) == 0 { return; }
     var line: u8[>..] = [];
@@ -305,6 +330,375 @@ fn log_set_category_mask(mask: i64) { g_log_cat_mask = mask; }
 /// Get the current category mask.
 fn log_category_mask() -> i64 { return g_log_cat_mask; }
 
+// === Console: the capture ring + display filters (M6-T12, R-EDIT-11) =========
+//
+// The editor's console panel (editor.goose's draw_console) is a VIEW on
+// the log backend above: every message that passes through log_at /
+// log_src_at is captured in a bounded ring — before the sinks' filters,
+// so the console's own level/category/search filters govern what it
+// displays while log_set_level only quiets the sinks.
+//
+// The ring is a hard-capped CIRCULAR buffer (CONSOLE_MAX entries; the
+// oldest is overwritten when full — O(1), no shifting) over FIXED
+// storage: parallel fixed arrays + fixed text/src pools (.bss). The
+// capture path never resizes a global — verified against goose
+// v2026.6's §5.1 borrow checker, which refuses a resizable-global
+// mutation while any slice-bearing value is live (every json::each
+// loop in the codebase holds one across its log calls). The pools
+// compact when exhausted (the dropped entries' bytes are reclaimed) and
+// reset when even that leaves no room — bounded by design (~256 KB).
+//
+// Assertions capture through the same ring: check() records a failed
+// invariant as an ERROR entry tagged ASSERT, and — in debug builds
+// (debug_build(); Config.debug / --debug / set_debug_build) — raises
+// the break flag the editor shell consumes (it auto-opens the console:
+// the break-into-editor). Goose's `assert` keyword kills the process
+// (gs_abort), so the engine's assertion shape is capture-and-continue,
+// never abort.
+//
+// Source locations ("file:line where available"): Goose exposes no
+// caller source position, so locations are caller-supplied —
+// log_src_at / the capture carry an explicit src string and the panel
+// shows it as a second column when present (R-EDIT-11's "where
+// available").
+//
+// The state persists across engine::shutdown (like the sinks' log
+// config — a session's console survives an init/run cycle); tests use
+// console_clear for isolation.
+//
+// Example:
+//     engine::log_at(engine::LOG_WARN, "physics", "deep contact",
+//                    engine::LOG_CAT_PHYSICS);
+//     guard engine::check(world != 0, "world missing") else { return; }
+//     // the panel reads: console_count(), console_passes(i),
+//     // console_level/text/src/is_assert(i)
+
+/// The ring's cap: a hard CONSOLE_MAX-entry circular buffer (the
+/// oldest entry is overwritten when full — O(1) per capture).
+const CONSOLE_MAX: i64 = 512;
+
+/// The text pool's size (the "category: message" bytes; ~384 B/entry
+/// average across the cap) and the source pool's (the "file:line"
+/// bytes — short, 1/3 of the text pool).
+const CONSOLE_POOL_TEXT: i64 = 196608;
+const CONSOLE_POOL_SRC:  i64 = 65536;
+
+/// The search box's text capacity (the panel's filter buffer).
+const CONSOLE_SEARCH_CAP: i64 = 128;
+
+// The ring (fixed parallel arrays — one slot per entry; entry i reads
+// slot (head + i) % CONSOLE_MAX, i = 0 the oldest). The text and the
+// source live in the fixed pools with per-entry offsets — arrays of
+// structs with a resizable field are rejected by the compiler, and the
+// capture path must never resize a global (§5.1, see the section
+// header; verified against goose v2026.6).
+var g_con_level:  i32[512] = [0; 512];
+var g_con_mask:   i64[512] = [0; 512];
+var g_con_assert: u8[512]  = [0; 512]; // 1 = a failed check's capture
+var g_con_off:    i64[512] = [0; 512];
+var g_con_len:    i64[512] = [0; 512];
+var g_con_soff:   i64[512] = [0; 512];
+var g_con_slen:   i64[512] = [0; 512];
+var g_con_head:   i64      = 0; // the oldest entry's slot
+var g_con_count:  i64      = 0; // live entries (<= CONSOLE_MAX)
+
+// The pools (fixed .bss — zero-filled; the offsets above index them).
+var g_con_pool:  u8[196608] = [0; 196608];
+var g_con_spool: u8[65536]  = [0; 65536];
+var g_con_used:  i64        = 0; // the text pool's high-water mark
+var g_con_sused: i64        = 0; // the source pool's high-water mark
+
+// The out-of-range reads' empty answer (a returned slice must root in
+// a real value — "return []" is a reference into a temporary).
+var g_con_empty: u8[1] = [0];
+
+// The display filters (the console panel's controls write these; the
+// getters read them — tests exercise the same surface). The search is
+// fixed too (the capture-adjacent writes must never resize a global).
+var g_con_min_level:  i32     = LOG_DEBUG; // show entries at/above this
+var g_con_cat_mask:   i64     = LOG_CAT_ALL; // entries whose mask ANDs zero hide
+var g_con_search:     u8[128] = [0; 128];
+var g_con_search_len: i64     = 0;
+
+// The break flag (check raises it in debug builds; the editor shell
+// consumes it — auto-opening the console — and clears it) and the
+// debug-build flag (Config.debug / --debug / set_debug_build; default
+// false = release-like: assertions capture but never interrupt).
+var g_con_broke:   bool = false;
+var g_debug_build: bool = false;
+
+/// Reset the ring + the pools (the counters only — the pool bytes are
+/// garbage once the offsets reset; console_clear's core).
+fn console_reset() {
+    g_con_head = 0;
+    g_con_count = 0;
+    g_con_used = 0;
+    g_con_sused = 0;
+}
+
+/// Copy the live entries' text/src to the pool fronts (the compaction
+/// reclaims the overwritten entries' bytes; new offsets <= old, so the
+/// forward byte copies never clobber a live source).
+fn console_compact() {
+    var i: i64 = 0;
+    var w: i64 = 0;
+    while i < g_con_count {
+        let slot = (g_con_head + i) % CONSOLE_MAX;
+        let o = g_con_off[slot];
+        let l = g_con_len[slot];
+        var j: i64 = 0;
+        while j < l {
+            g_con_pool[w + j] = g_con_pool[o + j];
+            j = j + 1;
+        }
+        g_con_off[slot] = w;
+        w = w + l;
+        i = i + 1;
+    }
+    g_con_used = w;
+    i = 0;
+    w = 0;
+    while i < g_con_count {
+        let slot = (g_con_head + i) % CONSOLE_MAX;
+        let o = g_con_soff[slot];
+        let l = g_con_slen[slot];
+        var j: i64 = 0;
+        while j < l {
+            g_con_spool[w + j] = g_con_spool[o + j];
+            j = j + 1;
+        }
+        g_con_soff[slot] = w;
+        w = w + l;
+        i = i + 1;
+    }
+    g_con_sused = w;
+}
+
+/// Append `s` to the text pool; returns its offset.
+fn console_pool_text(s: const u8[:]) -> i64 {
+    var off = g_con_used;
+    var i: i64 = 0;
+    while i < s.len {
+        g_con_pool[g_con_used + i] = s[i];
+        i = i + 1;
+    }
+    g_con_used = g_con_used + s.len;
+    return off;
+}
+
+/// Append `s` to the source pool; returns its offset.
+fn console_pool_src(s: const u8[:]) -> i64 {
+    var off = g_con_sused;
+    var i: i64 = 0;
+    while i < s.len {
+        g_con_spool[g_con_sused + i] = s[i];
+        i = i + 1;
+    }
+    g_con_sused = g_con_sused + s.len;
+    return off;
+}
+
+/// Capture one entry (the sinks for log_src_at / check). The text is
+/// stored as "category: message"; the src as-is ("" = none). Oversized
+/// entries truncate to the pools' capacities (the console displays what
+/// fits; the sinks keep the full line — so the post-reset write always
+/// fits). The ring is circular (the oldest entry's slot is overwritten
+/// when full); the pools compact when exhausted and reset when even
+/// that leaves no room (bounded by design).
+fn console_capture(level: i32, category: const u8[:], msg: const u8[:],
+                   cat_mask: i64, src: const u8[:], is_assert: bool) {
+    // The clamped text + src (see the doc).
+    var text: u8[>..] = [];
+    format(text, category, ": ");
+    let room = CONSOLE_POOL_TEXT - text.len;
+    if msg.len <= room {
+        text.append(msg);
+    } else if room > 0 {
+        text.append(msg[0..room]);
+    }
+    var src_c = src;
+    if src.len > CONSOLE_POOL_SRC { src_c = src[0..CONSOLE_POOL_SRC]; }
+    // The pool room — compact first, reset if still short (the ring
+    // restarts; the console's history is the bounded part of the
+    // contract). With the clamps above, the post-reset write fits.
+    if g_con_used + text.len > CONSOLE_POOL_TEXT ||
+       g_con_sused + src_c.len > CONSOLE_POOL_SRC {
+        console_compact();
+        if g_con_used + text.len > CONSOLE_POOL_TEXT ||
+           g_con_sused + src_c.len > CONSOLE_POOL_SRC {
+            console_reset();
+        }
+    }
+    // The slot (circular: full -> the oldest's slot, then head advances).
+    var slot = g_con_head;
+    if g_con_count < CONSOLE_MAX {
+        slot = (g_con_head + g_con_count) % CONSOLE_MAX;
+        g_con_count = g_con_count + 1;
+    } else {
+        g_con_head = (g_con_head + 1) % CONSOLE_MAX;
+    }
+    g_con_level[slot] = level;
+    g_con_mask[slot] = cat_mask;
+    g_con_assert[slot] = if is_assert { 1 } else { 0 };
+    g_con_off[slot] = console_pool_text(text);
+    g_con_len[slot] = text.len;
+    g_con_soff[slot] = console_pool_src(src_c);
+    g_con_slen[slot] = src_c.len;
+}
+
+/// The captured entries currently in the ring (the panel iterates
+/// 0..count; capped at CONSOLE_MAX — the oldest drop when full).
+fn console_count() -> i64 { return g_con_count; }
+
+/// Entry `i`'s level (LOG_* constant; out of range reads LOG_DEBUG).
+fn console_level(i: i64) -> i32 {
+    if i < 0 || i >= g_con_count { return LOG_DEBUG; }
+    return g_con_level[(g_con_head + i) % CONSOLE_MAX];
+}
+
+/// Entry `i`'s text ("category: message"; out of range reads empty).
+fn console_text(i: i64) -> u8[:] {
+    if i < 0 || i >= g_con_count { return g_con_empty[0..0]; }
+    let slot = (g_con_head + i) % CONSOLE_MAX;
+    return g_con_pool[g_con_off[slot]..g_con_off[slot] + g_con_len[slot]];
+}
+
+/// Entry `i`'s source location ("file:line"; "" = none — out of range
+/// reads empty).
+fn console_src(i: i64) -> u8[:] {
+    if i < 0 || i >= g_con_count { return g_con_empty[0..0]; }
+    let slot = (g_con_head + i) % CONSOLE_MAX;
+    return g_con_spool[g_con_soff[slot]..g_con_soff[slot] + g_con_slen[slot]];
+}
+
+/// Was entry `i` captured by a failed check (the ASSERT tag — the
+/// panel tints those rows bright red)?
+fn console_is_assert(i: i64) -> bool {
+    if i < 0 || i >= g_con_count { return false; }
+    return g_con_assert[(g_con_head + i) % CONSOLE_MAX] != 0;
+}
+
+/// Empty the ring (the console's Clear button; tests reset state). The
+/// pools' high-water marks reset with it; the filters + the break flag
+/// survive (they're session state).
+fn console_clear() { console_reset(); }
+
+/// Set the console's minimum display level (entries below are hidden;
+/// LOG_DEBUG shows everything captured). Independent of the sinks'
+/// log_set_level.
+fn console_set_min_level(level: i32) { g_con_min_level = level; }
+/// Get the console's minimum display level.
+fn console_min_level() -> i32 { return g_con_min_level; }
+
+/// Set the console's display category mask (entries whose mask ANDs
+/// this zero are hidden).
+fn console_set_cat_mask(mask: i64) { g_con_cat_mask = mask; }
+/// Get the console's display category mask.
+fn console_cat_mask() -> i64 { return g_con_cat_mask; }
+
+/// Set the search substring (case-sensitive; matches the entry's text
+/// or source; "" shows all) — the console's search box writes this.
+/// Truncated to CONSOLE_SEARCH_CAP bytes.
+fn console_set_search(s: const u8[:]) {
+    let n = min(s.len, CONSOLE_SEARCH_CAP);
+    var i: i64 = 0;
+    while i < n {
+        g_con_search[i] = s[i];
+        i = i + 1;
+    }
+    g_con_search_len = n;
+}
+/// Get the search substring.
+fn console_search() -> u8[:] {
+    return g_con_search[0..g_con_search_len];
+}
+
+/// Does entry `i` pass the display filters (the panel draws exactly the
+/// entries this returns true for; tests assert the same)? Level >= the
+/// console's min level, the entry's mask ANDs the console's mask
+/// non-zero, and the search (when non-empty) is a case-sensitive
+/// substring of the entry's text or source.
+fn console_passes(i: i64) -> bool {
+    if i < 0 || i >= g_con_count { return false; }
+    let slot = (g_con_head + i) % CONSOLE_MAX;
+    if g_con_level[slot] < g_con_min_level { return false; }
+    if (g_con_mask[slot] & g_con_cat_mask) == 0 { return false; }
+    if g_con_search_len > 0 &&
+       !console_contains(i, g_con_search[0..g_con_search_len]) {
+        return false;
+    }
+    return true;
+}
+
+/// Case-sensitive substring search over entry `i`'s text or source
+/// (the search filter's matcher; naive O(n*m) — console rows are
+/// short). Out-of-range entries never contain.
+fn console_contains(i: i64, needle: const u8[:]) -> bool {
+    if i < 0 || i >= g_con_count { return false; }
+    let slot = (g_con_head + i) % CONSOLE_MAX;
+    if console_slice_has(
+        g_con_pool[g_con_off[slot]..g_con_off[slot] + g_con_len[slot]],
+        needle) {
+        return true;
+    }
+    return console_slice_has(
+        g_con_spool[g_con_soff[slot]..g_con_soff[slot] + g_con_slen[slot]],
+        needle);
+}
+
+/// Does `hay` contain `needle` (empty needle = yes)?
+fn console_slice_has(hay: const u8[:], needle: const u8[:]) -> bool {
+    if needle.len == 0 { return true; }
+    if needle.len > hay.len { return false; }
+    var i: i64 = 0;
+    while i + needle.len <= hay.len {
+        var j: i64 = 0;
+        var ok = true;
+        while j < needle.len {
+            if hay[i + j] != needle[j] { ok = false; break; }
+            j = j + 1;
+        }
+        if ok { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Was a debug-build assertion captured since the last acknowledge?
+/// The editor shell consumes this (auto-opening the console — the
+/// break-into-editor) and clears it with console_ack_break.
+fn console_broke() -> bool { return g_con_broke; }
+/// Acknowledge the break (clear the flag — the editor does this when it
+/// auto-opens the console).
+fn console_ack_break() { g_con_broke = false; }
+
+/// The engine's assertion facade (R-EDIT-11's capture half): when
+/// `cond` is false, capture an ERROR entry tagged ASSERT (the console
+/// shows it) and — in debug builds (debug_build()) — raise the break
+/// flag (the editor auto-opens the console: the break-into-editor).
+/// Returns `cond`, so callers `guard` on it; never aborts (Goose's
+/// `assert` keyword kills the process — this is the capture-and-
+/// continue shape the editor needs).
+/// Example:
+///     guard engine::check(world != 0, "world missing") else {
+///         return ERR_BAD_ARG;
+///     }
+fn check(cond: bool, msg: const u8[:]) -> bool {
+    if cond { return true; }
+    console_capture(LOG_ERROR, "engine", msg, LOG_CAT_DEFAULT, "", true);
+    if g_debug_build { g_con_broke = true; }
+    return false;
+}
+
+/// Is the engine in debug-build mode? (Config.debug / --debug /
+/// set_debug_build.) Debug builds raise the console's break flag on
+/// captured assertions (the editor breaks into the console); the
+/// default (false) is release-like: assertions capture but never
+/// interrupt.
+fn debug_build() -> bool { return g_debug_build; }
+/// Set the debug-build flag (tests; games wire their own debug
+/// configuration through Config.debug).
+fn set_debug_build(on: bool) { g_debug_build = on; }
 /// Append the engine version as text (e.g. "v0.1.0") to `out`.
 /// Example:
 ///     var v: u8[>..] = [];
@@ -414,6 +808,7 @@ struct Config {
     scene:         const u8[:] = "",    // scene file to load at startup ("")
     editor:        bool        = false, // start in editor mode (M6)
     stats:         bool        = false, // show the profiler/stats overlay at startup (M6-T11)
+    debug:         bool        = false, // debug-build mode: captured assertions break into the editor console (M6-T12)
 }
 
 /// The R-PLAT-5 default config.
@@ -424,6 +819,7 @@ fn default_config() -> Config {
         title:      "engine", width: 1280, height: 720, vsync: true,
         validation: false, vulkan_device: "", scene: "", editor: false,
         stats:      false,
+        debug:      false,
     }
 }
 
@@ -439,7 +835,7 @@ fn default_config() -> Config {
 //     { "window": { "title": ..., "width": ..., "height": ...,
 //                   "vsync": ... },
 //       "validation": ..., "vulkan_device": ..., "scene": ...,
-//       "editor": ..., "stats": ...,
+//       "editor": ..., "stats": ..., "debug": ...,
 //       "log_level": "debug|info|warn|error" }
 //
 // log_level is engine state, not a Config field: it is applied to the
@@ -549,6 +945,8 @@ fn load_config_file(cfg: Config&, path: const u8[:]) -> bool {
     if edok { cfg.editor = ed; }
     let stats_b, stats_ok = json::as_bool(json::member(root, "stats"));
     if stats_ok { cfg.stats = stats_b; }
+    let dbg_b, dbg_ok = json::as_bool(json::member(root, "debug"));
+    if dbg_ok { cfg.debug = dbg_b; }
 
     let ll, ll_ok = json::as_string(json::member(root, "log_level"));
     if ll_ok {
@@ -577,6 +975,7 @@ fn save_config_file(cfg: Config&, path: const u8[:]) -> bool {
     json_escape(out, cfg.scene);
     format(out, "\", \"editor\": ", if cfg.editor { "true" } else { "false" });
     format(out, ", \"stats\": ", if cfg.stats { "true" } else { "false" });
+    format(out, ", \"debug\": ", if cfg.debug { "true" } else { "false" });
     format(out, ", \"log_level\": \"", level_json(log_level()), "\"}\n");
     return write_file(path, out);
 }
@@ -630,6 +1029,7 @@ fn config_apply_arg(cfg: Config&, arg: const u8[:]) -> i32 {
     if body == "no-validation" { cfg.validation = false; return 1; }
     if body == "editor" { cfg.editor = true; return 1; }
     if body == "stats" { cfg.stats = true; return 1; }
+    if body == "debug" { cfg.debug = true; return 1; }
     return 0;
 }
 

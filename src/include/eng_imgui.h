@@ -278,6 +278,38 @@ int32_t eng_imgui_color_edit3(uint64_t ctx, EngStr label, float col[3]);
 int32_t eng_imgui_plot_lines(uint64_t ctx, EngStr label, EngF32Slice values,
                              float vmin, float vmax);
 
+// M6-T12 (R-EDIT-11): a child window — the console's scrollable entry
+// list. `id` names it (##-prefixed IDs stay out of the label system);
+// w/h are the frame_size (0 = fill the remainder — the console's
+// shape). Returns 1 when open (the child never collapses);
+// ENG_ERR_BAD_ARG on a bad context/empty id.
+int32_t eng_imgui_begin_child(uint64_t ctx, EngStr id, float w, float h);
+
+// Closes the child window the previous eng_imgui_begin_child opened.
+int32_t eng_imgui_end_child(uint64_t ctx);
+
+// M6-T12: scroll so the next submitted item stays visible (the
+// console's follow-the-tail: called after the last row). 1 =
+// submitted; ENG_ERR_BAD_ARG on a bad context.
+int32_t eng_imgui_set_scroll_here_y(uint64_t ctx);
+
+// M6-T12: put the next item on the same line as the previous one
+// (SameLine — the console toolbar's horizontal layout). `offset` 0 =
+// the default style gap. 1 = submitted; ENG_ERR_BAD_ARG on a bad
+// context.
+int32_t eng_imgui_same_line(uint64_t ctx, float offset);
+
+// M6-T12: the system clipboard's text (the console's Copy button).
+// eng_imgui_set_clipboard replaces the clipboard (any payload length —
+// the shim NUL-terminates an ImGui-allocator copy for the duration of
+// the call; SetClipboardText copies internally). 1 = set.
+// eng_imgui_clipboard_into copies the clipboard into `out` (up to
+// out.len bytes) and returns the full length (the eng_last_error_into
+// pattern — the caller resizes to min(n, cap)); an empty clipboard
+// reads as 0, a bad context/-1 signals the error.
+int32_t eng_imgui_set_clipboard(uint64_t ctx, EngStr text);
+int64_t eng_imgui_clipboard_into(uint64_t ctx, EngU8Slice out);
+
 // A collapsing header (ImGui::CollapsingHeader): `flags` carries the
 // raw ImGuiTreeNodeFlags bits (DEFAULT_OPEN: the section starts open —
 // the inspector's sections do). Returns 1 when open (draw the

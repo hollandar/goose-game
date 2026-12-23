@@ -246,8 +246,16 @@ struct Shell {
     // remembers). The panel is stateless — the timers + history rings
     // live in profiler, the graphs read them every frame.
     show_stats: i32,
-    frame:      i64 = 0,
-    layout:     u8[>..], // layout file path (shell_init sets it) — the
+    // M6-T12's console state (R-EDIT-11): follow-the-tail (new entries
+    // scroll into view — on by default) + the ring count at the last
+    // frame (follow's change detector; the capture ring itself lives in
+    // engine — the console section) + the search box's text (the
+    // InputText widget's buffer — the engine's filter is the store).
+    console_follow:     i32,
+    console_last_count: i64,
+    console_search_buf: u8[128] = [0; 128],
+    frame:              i64     = 0,
+    layout:             u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
 }
 
@@ -273,7 +281,10 @@ fn shell_new() -> Shell {
         show_physics: 1,
         // M6-T11's Stats panel starts hidden (--stats shows it).
         show_stats: 0,
-        layout:     [],
+        // M6-T12's console: follow on, no entries seen yet.
+        console_follow:     1,
+        console_last_count: 0,
+        layout:             [],
         // The hierarchy state takes its struct defaults (the zero-
         // filled buffers + no selection — shell_new lists the fields
         // it sets; the partial literal fills the rest).
@@ -508,7 +519,7 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
     }
     if s.show_console != 0 {
         if imgui::begin(c, PANEL_CONSOLE) != 0 {
-            imgui::text(c, "log console (M6-T9)");
+            draw_console(s, c);
         }
         imgui::end(c);
     }
@@ -631,6 +642,14 @@ fn shell_frame_once(s: Shell&, sel: Selection&, c: imgui::Context&,
 fn shell_frame(s: Shell&, sel: Selection&, c: imgui::Context&,
                width: i32, height: i32,
                dt: f32, evs: const engine::Event[:]) -> i32 {
+    // M6-T12's break-into-editor (R-EDIT-11): a debug-build assertion
+    // capture (engine::check under debug_build) raised the break flag —
+    // auto-open the console so the ASSERT row is in view, and ack (the
+    // flag fires once per capture; the red row is the signal).
+    if engine::console_broke() {
+        s.show_console = 1;
+        engine::console_ack_break();
+    }
     var rc = shell_frame_once(s, sel, c, width, height, dt, evs);
     if rc != imgui::ERR_OK { return rc; }
     var noevs: engine::Event[>..] = [];
@@ -4078,5 +4097,183 @@ fn draw_stats(c: imgui::Context&) {
         var ring = stats_f32(profiler::history_sys(nm));
         imgui::plot_lines(c, nm, ring, 0.0, 0.0);
         i = i + 1;
+    }
+}
+
+// === The Console panel (M6-T12, R-EDIT-11) =================================
+//
+// The log console: a VIEW on the engine's capture ring (engine.goose's
+// console section — every log_at/log_src_at/check message lands there,
+// bounded). The toolbar carries the display filters (the min-level +
+// category combos, the search box) and the actions (Clear empties the
+// ring, Copy puts the visible rows on the system clipboard); the list
+// is a scrollable child window of level-tinted rows — the source
+// location as a second column where the entry carries one, failed
+// checks tagged ASSERT in bright red. Follow (on by default) keeps new
+// entries in view.
+//
+// The panel is stateless as to messages (the ring is the only store;
+// the Shell holds the follow state + the search box's text). The
+// filters write the engine's console state directly — tests exercise
+// the same surface (console_passes et al) without drawing. The search
+// box pushes its text to the engine on edits (InputText edits the
+// buffer in place — the hier_filter pattern); a programmatic
+// console_set_search filters without typing (the box's stale text is
+// cosmetic).
+
+/// The level filter's label ("Debug" shows everything captured — the
+/// console's min level defaults to LOG_DEBUG).
+fn console_level_label(level: i32) -> const u8[:] {
+    if level <= engine::LOG_DEBUG { return "Debug"; }
+    if level <= engine::LOG_INFO { return "Info"; }
+    if level <= engine::LOG_WARN { return "Warn"; }
+    return "Error";
+}
+
+/// The category filter's option index for a mask (0 = All; the three
+/// known single-bit categories; an unknown mask reads as All — the
+/// combo offers the engine's set, games' custom bits pass under All).
+fn console_cat_index(mask: i64) -> i64 {
+    if mask == engine::LOG_CAT_DEFAULT { return 1; }
+    if mask == engine::LOG_CAT_GFX { return 2; }
+    if mask == engine::LOG_CAT_PHYSICS { return 3; }
+    return 0;
+}
+
+/// The category filter's option label (the index's name).
+fn console_cat_label(i: i64) -> const u8[:] {
+    if i == 1 { return "Engine"; }
+    if i == 2 { return "Gfx"; }
+    if i == 3 { return "Physics"; }
+    return "All";
+}
+
+/// The visible rows as clipboard text (Copy's payload): one
+/// "LEVEL  category: message  [src]" line each, in ring order.
+fn console_copy_text() -> u8[>..] {
+    var out: u8[>..] = [];
+    var i:   i64     = 0;
+    while i < engine::console_count() {
+        if engine::console_passes(i) {
+            if engine::console_is_assert(i) {
+                format(out, "ASSERT  ", engine::console_text(i));
+            } else {
+                format(out, engine::level_name(engine::console_level(i)),
+                      "  ", engine::console_text(i));
+            }
+            var src = engine::console_src(i);
+            if src.len > 0 { format(out, "  [", src, "]"); }
+            out.append("\n");
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// The Console panel's content (draw_panels routes it): the toolbar
+/// (filters + actions) over the scrollable entry list. See the section
+/// header.
+/// Example:
+///     editor::draw_console(s, c);
+fn draw_console(s: Shell&, c: imgui::Context&) {
+    // --- the toolbar: level + category combos, the follow toggle --------
+    let lvl = engine::console_min_level();
+    if imgui::combo_begin(c, "Level##console", console_level_label(lvl)) == 1 {
+        var l: i32 = engine::LOG_DEBUG;
+        while l <= engine::LOG_ERROR {
+            var sel0: i32 = if lvl == l { 1 } else { 0 };
+            if imgui::selectable(c, console_level_label(l), sel0) != 0 {
+                engine::console_set_min_level(l);
+            }
+            l = l + 1;
+        }
+        imgui::combo_end(c);
+    }
+    imgui::same_line(c, 0.0);
+    let cat = engine::console_cat_mask();
+    if imgui::combo_begin(c, "Cat##console",
+                          console_cat_label(console_cat_index(cat))) == 1 {
+        var k: i64 = 0;
+        while k < 4 {
+            var sel1: i32 = if console_cat_index(cat) == k { 1 } else { 0 };
+            if imgui::selectable(c, console_cat_label(k), sel1) != 0 {
+                if k == 1 { engine::console_set_cat_mask(engine::LOG_CAT_DEFAULT); }
+                else if k == 2 { engine::console_set_cat_mask(engine::LOG_CAT_GFX); }
+                else if k == 3 { engine::console_set_cat_mask(engine::LOG_CAT_PHYSICS); }
+                else { engine::console_set_cat_mask(engine::LOG_CAT_ALL); }
+            }
+            k = k + 1;
+        }
+        imgui::combo_end(c);
+    }
+    imgui::same_line(c, 0.0);
+    imgui::checkbox(c, "Follow", s.console_follow);
+
+    // --- the search box + the actions ------------------------------------
+    // The box edits s.console_search_buf in place; on an edit the text
+    // (up to the NUL InputText maintains — the hier_filter pattern)
+    // pushes to the engine's filter.
+    if imgui::input_text(c, "Search##console", s.console_search_buf) != 0 {
+        let n = hier_buf_len(s.console_search_buf);
+        engine::console_set_search(s.console_search_buf[0..n]);
+    }
+    if imgui::button(c, "Clear") != 0 {
+        engine::console_clear();
+        s.console_last_count = 0;
+    }
+    imgui::same_line(c, 0.0);
+    if imgui::button(c, "Copy") != 0 {
+        imgui::set_clipboard(c, console_copy_text());
+    }
+
+    // --- the entry list (the scrollable child) ----------------------------
+    imgui::separator(c);
+    if imgui::begin_child(c, "##console_log", 0.0, 0.0) > 0 {
+        var i: i64 = 0;
+        var drew = false;
+        while i < engine::console_count() {
+            if engine::console_passes(i) {
+                // The row tint (the dark style's palette): asserts burn
+                // bright red, errors red, warnings amber, debug dimmed,
+                // info neutral.
+                var r: f32 = 0.80;
+                var g: f32 = 0.80;
+                var b: f32 = 0.80;
+                let el = engine::console_level(i);
+                if engine::console_is_assert(i) {
+                    r = 1.00; g = 0.15; b = 0.15;
+                } else if el <= engine::LOG_DEBUG {
+                    r = 0.50; g = 0.50; b = 0.50;
+                } else if el <= engine::LOG_INFO {
+                    r = 0.80; g = 0.80; b = 0.80;
+                } else if el <= engine::LOG_WARN {
+                    r = 1.00; g = 0.85; b = 0.20;
+                } else {
+                    r = 1.00; g = 0.30; b = 0.30;
+                }
+                imgui::push_style_color(c, imgui::COL_TEXT, r, g, b, 1.0);
+                var row: u8[>..] = [];
+                if engine::console_is_assert(i) {
+                    format(row, "ASSERT  ", engine::console_text(i));
+                } else {
+                    format(row, engine::level_name(el), "  ",
+                          engine::console_text(i));
+                }
+                var src = engine::console_src(i);
+                if src.len > 0 { format(row, "  [", src, "]"); }
+                imgui::text(c, row);
+                imgui::pop_style_color(c);
+                drew = true;
+            }
+            i = i + 1;
+        }
+        if !drew { imgui::text(c, "(no matching messages)"); }
+        // Follow: a changed count scrolls the new tail into view.
+        if s.console_follow != 0 &&
+           engine::console_count() != s.console_last_count {
+            imgui::set_scroll_here_y(c);
+        }
+        s.console_last_count = engine::console_count();
+        imgui::end_child(c);
     }
 }

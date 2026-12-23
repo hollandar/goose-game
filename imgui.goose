@@ -548,6 +548,66 @@ fn plot_lines(c: Context&, label: const u8[:], values: f32[:],
     return eng_imgui_plot_lines(c.ctx, label, values, vmin, vmax);
 }
 
+/// A child window (BeginChild): a scrollable region inside the current
+/// window — the console's entry list. `id` names it (##-prefixed ids
+/// stay out of the label system); w/h are the frame_size (0 = fill
+/// the window's remainder — the console's shape). The scrollbar appears
+/// when the content overflows. 1 = open (a child never collapses);
+/// negative = error (close the end_child pair on error paths).
+/// Example:
+///     if imgui::begin_child(c, "##log", 0, 0) > 0 {
+///         ... rows ...
+///         imgui::end_child(c);
+///     }
+fn begin_child(c: Context&, id: const u8[:], w: f32, h: f32) -> i32 {
+    return eng_imgui_begin_child(c.ctx, id, w, h);
+}
+
+/// Closes the child window the previous begin_child opened.
+fn end_child(c: Context&) {
+    eng_imgui_end_child(c.ctx);
+}
+
+/// Scroll so the next submitted item stays visible (SetScrollHereY):
+/// the console's follow-the-tail — call it after the last row while
+/// following. 1 = submitted; negative = error.
+fn set_scroll_here_y(c: Context&) -> i32 {
+    return eng_imgui_set_scroll_here_y(c.ctx);
+}
+
+/// Put the next item on the same line as the previous one (SameLine):
+/// the console toolbar's horizontal layout. `offset` 0 = the default
+/// style gap. 1 = submitted; negative = error.
+/// Example:
+///     imgui::button(c, "Clear");
+///     imgui::same_line(c, 0.0);
+///     imgui::button(c, "Copy");
+fn same_line(c: Context&, offset: f32) -> i32 {
+    return eng_imgui_same_line(c.ctx, offset);
+}
+
+/// Replace the system clipboard's text with `text` (any length — the
+/// shim NUL-terminates a private copy for the call). 1 = set; negative
+/// = error. The console's Copy button.
+/// Example:
+///     imgui::set_clipboard(c, lines);
+fn set_clipboard(c: Context&, text: const u8[:]) -> i32 {
+    return eng_imgui_set_clipboard(c.ctx, text);
+}
+
+/// The system clipboard's text (the Copy button's round-trip; tests
+/// read it back). An empty clipboard reads as an empty array.
+/// Example:
+///     let text = imgui::clipboard(c);
+fn clipboard(c: Context&) -> u8[>..] {
+    var out: u8[>..] = [];
+    out.resize(4096, 0);
+    let n = eng_imgui_clipboard_into(c.ctx, out);
+    if n < 0 { return []; }
+    out.resize(min(n, 4096));
+    return out;
+}
+
 /// A collapsing header (CollapsingHeader): `flags` carries the raw
 /// ImGuiTreeNodeFlags bits (TREE_NODE_DEFAULT_OPEN: the section starts
 /// open — the inspector's sections do). 1 = open (draw the contents)
@@ -988,6 +1048,12 @@ extern fn eng_imgui_drag_double(ctx: u64, label: const u8[:], v: f64&, speed: f3
 extern fn eng_imgui_drag_i32(ctx: u64, label: const u8[:], v: i32&, speed: f32, min: i32, max: i32) -> i32 = "eng_imgui_drag_i32";
 extern fn eng_imgui_color_edit3(ctx: u64, label: const u8[:], col: f32[:]) -> i32 = "eng_imgui_color_edit3";
 extern fn eng_imgui_plot_lines(ctx: u64, label: const u8[:], values: f32[:], vmin: f32, vmax: f32) -> i32 = "eng_imgui_plot_lines";
+extern fn eng_imgui_begin_child(ctx: u64, id: const u8[:], w: f32, h: f32) -> i32 = "eng_imgui_begin_child";
+extern fn eng_imgui_end_child(ctx: u64) -> i32 = "eng_imgui_end_child";
+extern fn eng_imgui_set_scroll_here_y(ctx: u64) -> i32 = "eng_imgui_set_scroll_here_y";
+extern fn eng_imgui_same_line(ctx: u64, offset: f32) -> i32 = "eng_imgui_same_line";
+extern fn eng_imgui_set_clipboard(ctx: u64, text: const u8[:]) -> i32 = "eng_imgui_set_clipboard";
+extern fn eng_imgui_clipboard_into(ctx: u64, out: u8[:]) -> i64 = "eng_imgui_clipboard_into";
 extern fn eng_imgui_collapsing_header(ctx: u64, label: const u8[:], flags: i32) -> i32 = "eng_imgui_collapsing_header";
 extern fn eng_imgui_combo_begin(ctx: u64, label: const u8[:], preview: const u8[:]) -> i32 = "eng_imgui_combo_begin";
 extern fn eng_imgui_selectable(ctx: u64, label: const u8[:], selected: i32) -> i32 = "eng_imgui_selectable";

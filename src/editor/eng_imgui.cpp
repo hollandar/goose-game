@@ -633,6 +633,83 @@ int32_t eng_imgui_plot_lines(uint64_t ctx, EngStr label, EngF32Slice values,
     return 1;
 }
 
+// M6-T12 (R-EDIT-11): a child window — the console's scrollable entry
+// list. `id` names it (##-prefixed IDs stay hidden from the label
+// system); w/h are the frame_size (0 = fill the remainder, the
+// console's shape). Returns 1 when open (always — the child never
+// collapses); ENG_ERR_BAD_ARG on a bad context/empty id.
+int32_t eng_imgui_begin_child(uint64_t ctx, EngStr id, float w, float h) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL) return ENG_ERR_BAD_ARG;
+    char buf[256];
+    if (!eng_imgui_cstr(id, buf, sizeof(buf), "child id")) {
+        return ENG_ERR_BAD_ARG;
+    }
+    ImGui::BeginChild(buf, ImVec2(w, h), 0);
+    return 1;
+}
+
+int32_t eng_imgui_end_child(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    ImGui::EndChild();
+    return ENG_OK;
+}
+
+// M6-T12: scroll so the next submitted item stays visible (the
+// console's follow-the-tail: called after the last row). Void in
+// ImGui; 1 = submitted.
+int32_t eng_imgui_set_scroll_here_y(uint64_t ctx) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    ImGui::SetScrollHereY();
+    return 1;
+}
+
+// M6-T12: put the next item on the same line as the previous one
+// (the console toolbar's horizontal layout). `offset` 0 = the default
+// style gap. 1 = submitted; ENG_ERR_BAD_ARG on a bad context.
+int32_t eng_imgui_same_line(uint64_t ctx, float offset) {
+    if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;
+    ImGui::SameLine(offset);
+    return 1;
+}
+
+// M6-T12: the system clipboard's text (the console's Copy button).
+// Set replaces the clipboard (the payload may be any length — the
+// shim NUL-terminates an ImGui-allocator copy for the duration of the
+// call; SetClipboardText copies internally); the getter copies up to
+// out.len and returns the full length (the eng_last_error_into
+// pattern — the caller resizes to min(n, cap)). An empty clipboard
+// reads as len 0.
+int32_t eng_imgui_set_clipboard(uint64_t ctx, EngStr text) {
+    ImGuiContext* ictx = eng_imgui_find(ctx);
+    if (ictx == NULL) return ENG_ERR_BAD_ARG;
+    if (text.len < 0 || (text.len > 0 && text.data == NULL)) {
+        eng__set_last_error("imgui: clipboard bad payload");
+        return ENG_ERR_BAD_ARG;
+    }
+    char* buf = (char*)IM_ALLOC((size_t)text.len + 1);
+    if (buf == NULL) {
+        eng__set_last_error("imgui: clipboard out of memory");
+        return ENG_ERR_BAD_ARG;
+    }
+    if (text.len > 0) memcpy(buf, text.data, (size_t)text.len);
+    buf[text.len] = '\0';
+    ImGui::SetClipboardText(buf); // void in 1.93 (platform IO; no status)
+    IM_FREE(buf);
+    return 1;
+}
+
+int64_t eng_imgui_clipboard_into(uint64_t ctx, EngU8Slice out) {
+    if (!eng_imgui_find(ctx)) return -1;
+    if (out.data == NULL || out.len < 0) return -1;
+    const char* text = ImGui::GetClipboardText();
+    if (text == NULL) return 0;
+    int64_t full = (int64_t)strlen(text);
+    int64_t n = full < out.len ? full : out.len;
+    if (n > 0) memcpy(out.data, text, (size_t)n);
+    return full;
+}
+
 int32_t eng_imgui_collapsing_header(uint64_t ctx, EngStr label,
                                     int32_t flags) {
     ImGuiContext* ictx = eng_imgui_find(ctx);
