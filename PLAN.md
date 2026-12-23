@@ -1816,6 +1816,6 @@ Milestone overview:
 | ADR-07 | M5-T2 | Generic per-type component stores vs side tables |
 | ADR-08 | M5-T10 | Game reload workflow feasibility |
 | ADR-09 | M6-T1 | cimgui vs hand-rolled ImGui shim |
-| ADR-10 | M6-T14 | Slang runtime hot-reload ship/no-ship |
+| ADR-10 | M6-T14 | Slang runtime hot-reload ship/no-ship — v1 = build-time-only + editor restart (R-EDIT-7's fallback); in-process path proven byte-exact (~40 ms/recompile, 3 CLI behaviors replicated) and scoped as the v1.1 upgrade behind a reflection-drift guard |
 | ADR-11 | M6-T16 | Editor native exclusion mechanism verification |
 | ADR-12 | M2-T4 | Spot & point shadow strategy — spot = shared 2D atlas tiles (per-light targets / cube maps rejected); point shadows deferred to v1.1 |
