@@ -1149,6 +1149,10 @@ fn main() {
     var vpcam = editor::viewport_new();
     var grid_mesh = default<assets::GpuMesh>();
     var shell = editor::shell_new();
+    // M6-T13: the keybinding panel's Save writes the game's profile
+    // ($XDG_CONFIG_HOME/05_game/bindings.json — the file setup_input
+    // loads at the next launch, so a rebind survives).
+    editor::kb_set_profile(shell, GAME_NAME);
     // M6-T11: --stats shows the profiler's Stats panel at startup (the
     // View menu toggles it from here on).
     if cfg.stats { shell.show_stats = 1; }

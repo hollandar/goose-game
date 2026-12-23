@@ -38,6 +38,8 @@ namespace editor;
 
 import std;    // format/str (the log-facade pattern)
 import engine; // Event (shell_frame's input feed), log
+import input;  // the action/binding tables (the keybinding panel's
+// read + rebind surface — M6-T13, R-EDIT-12)
 import imgui;  // the M6-T1 shim surface — every widget call below
 import camera; // the free-fly editor camera + FP controller (M6-T3 viewport)
 import vec;    // vec3 (the editor camera's start pose), cross (the camera's up)
@@ -66,6 +68,7 @@ const PANEL_MATERIALS: u8[:] = "Materials"; // material editor — M6-T8
 const PANEL_PHYSICS:   u8[:] = "Physics";   // physics debug — M6-T10
 const PANEL_STATS:     u8[:] = "Stats";     // profiler overlay — M6-T11
 const PANEL_CONSOLE:   u8[:] = "Console";   // log console — M6-T9
+const PANEL_KEYBINDS:  u8[:] = "Keybinds";  // keybinding panel — M6-T13
 const PANEL_VIEWPORT:  u8[:] = "Viewport";  // the 3D viewport — M6-T3
 
 // The dockspace's stable root ID (GetID hash — deterministic across
@@ -254,8 +257,30 @@ struct Shell {
     console_follow:     i32,
     console_last_count: i64,
     console_search_buf: u8[128] = [0; 128],
-    frame:              i64     = 0,
-    layout:             u8[>..], // layout file path (shell_init sets it) — the
+    // M6-T13's keybinding panel state (R-EDIT-12): the panel's
+    // visibility (the View menu's checkbox), the bindings profile the
+    // Save button writes to (bindings_path's <profile> component — the
+    // root seeds the game's name; "" = no profile, Save reports it),
+    // the capture-next-input state (kb_cap_active gates the poll; the
+    // action handle + the binding being replaced ride along — the
+    // rebind flow is unbind-then-bind), the conflict flag (the action
+    // whose last rebind hit ERR_CONFLICT — the row tints red; a
+    // successful rebind or a new arm clears it), the context filter's
+    // combo index (0 = All), and the last Save/Reset's status
+    // (KB_ST_* + the path/message buffer).
+    show_keybinds: i32,
+    kb_profile:    u8[64] = [0; 64],
+    kb_cap_active: i32,
+    kb_cap_action: u32,
+    kb_cap_src:    i32,
+    kb_cap_code:   i32,
+    kb_cap_mods:   i32,
+    kb_conflict:   u32,
+    kb_ctx_filter: i64,
+    kb_status:     i32,
+    kb_status_buf: u8[128] = [0; 128],
+    frame:         i64     = 0,
+    layout:        u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
 }
 
@@ -284,7 +309,13 @@ fn shell_new() -> Shell {
         // M6-T12's console: follow on, no entries seen yet.
         console_follow:     1,
         console_last_count: 0,
-        layout:             [],
+        // M6-T13's keybinding panel starts hidden (the View menu shows
+        // it); no profile, no capture, no conflict, All contexts.
+        show_keybinds: 0,
+        kb_cap_active: 0, kb_cap_action: 0,
+        kb_cap_src:    0, kb_cap_code: 0, kb_cap_mods: 0,
+        kb_conflict:   0, kb_ctx_filter: 0, kb_status: 0,
+        layout:        [],
         // The hierarchy state takes its struct defaults (the zero-
         // filled buffers + no selection — shell_new lists the fields
         // it sets; the partial literal fills the rest).
@@ -468,6 +499,7 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
         imgui::checkbox(c, "Physics", s.show_physics);
         imgui::checkbox(c, "Stats", s.show_stats);
         imgui::checkbox(c, "Console", s.show_console);
+        imgui::checkbox(c, "Keybinds", s.show_keybinds);
         imgui::end_menu(c);
     }
     imgui::end_main_bar(c);
@@ -520,6 +552,12 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
     if s.show_console != 0 {
         if imgui::begin(c, PANEL_CONSOLE) != 0 {
             draw_console(s, c);
+        }
+        imgui::end(c);
+    }
+    if s.show_keybinds != 0 {
+        if imgui::begin(c, PANEL_KEYBINDS) != 0 {
+            draw_keybinds(s, c);
         }
         imgui::end(c);
     }
@@ -607,6 +645,10 @@ fn shell_frame_once(s: Shell&, sel: Selection&, c: imgui::Context&,
     if s.frame % BROWSER_POLL_FRAMES == 0 {
         browser_poll();
     }
+    // M6-T13's capture-next-input poll (R-EDIT-12): an armed rebind
+    // collects its input whenever the press lands — panel visibility
+    // or not (a capture armed and then hidden still completes).
+    kb_poll_capture(s);
     draw_menu_bar(s, c);
     draw_panels(s, sel, c);
     // M6-T9's stop prompt (the discard/commit choice — a floating
@@ -4275,5 +4317,507 @@ fn draw_console(s: Shell&, c: imgui::Context&) {
         }
         s.console_last_count = engine::console_count();
         imgui::end_child(c);
+    }
+}
+
+// === The Keybinds panel (M6-T13, R-EDIT-12) ==================================
+//
+// The keybinding panel: a VIEW on the input module's action/binding
+// tables (M5-T5's rebinding backend — the panel never touches the
+// tables' internals, only input's API). The toolbar carries the
+// context filter (All + the distinct contexts across the actions — an
+// action with no contexts is always active and shows in every context
+// view, matching ctx_active's rule), Reset-to-defaults and Save. The
+// list is one row per action (its name + context tags) over one subrow
+// per binding (a readable "Shift+F"-style label + the Rebind button).
+//
+// The capture-next-input UX (R-EDIT-12): Rebind arms input's capture
+// (capture_arm — the next key/mouse press is swallowed, it does not
+// fire its action); the shell's frame loop polls (kb_poll_capture) and
+// applies the press through kb_rebind — the M5-T5 unbind-then-bind
+// flow, which RESTORES the old binding when the new one is rejected
+// (a conflict leaves the action exactly as it was). A rejected rebind
+// tints the action's row red (kb_conflict — the holder is already
+// named in the log by input's conflict logger); a successful rebind or
+// a fresh arm clears the flag. Cancel disarms (Esc cannot: the armed
+// press swallows it — the button is the honest cancel).
+//
+// Persistence mirrors M5-T5: Save writes the ACTIVE set to the
+// profile's bindings.json (bindings_path's rule — the root seeds the
+// game's name, so a rebind survives the next launch's load); Reset
+// restores the pristine defaults (the defaults table is untouched by
+// save/load — M5-T5's contract). The panel is stateless as to
+// bindings (the input tables are the only store; the Shell holds the
+// capture + filter + status state).
+//
+// Example:
+//     editor::draw_keybinds(s, c); // draw_panels routes it
+
+/// The last Save/Reset's status (kb_status; the status line renders
+/// it with kb_status_buf's path/message).
+const KB_ST_NONE:       i32 = 0;
+const KB_ST_SAVED:      i32 = 1;
+const KB_ST_RESET:      i32 = 2;
+const KB_ST_FAIL:       i32 = -1;
+const KB_ST_NO_PROFILE: i32 = -2;
+
+/// The context filter's cap (the distinct-context list; the combo
+/// offers the engine's realistic set — a game with more contexts than
+/// this sees its first KB_CTX_MAX in first-appearance order).
+const KB_CTX_MAX: i64 = 32;
+
+/// The binding's readable label: keys as "Ctrl+Shift+F" (the modifier
+/// mask in a fixed order + the key's name), mouse/cursor/scroll as
+/// "<source> N" (the capture only yields keys/mouse, so those labels
+/// are display-only). The fallback for an unnamed key code is
+/// "key N" — raw input can carry anything (the list never lies).
+/// Example:
+///     let l = editor::kb_binding_label(b);
+fn kb_binding_label(b: input::Binding) -> u8[>..] {
+    var out: u8[>..] = [];
+    if b.src == input::SRC_KEY {
+        if (b.mods & input::MOD_CONTROL) != 0 { out.append("Ctrl+"); }
+        if (b.mods & input::MOD_SHIFT) != 0 { out.append("Shift+"); }
+        if (b.mods & input::MOD_ALT) != 0 { out.append("Alt+"); }
+        if (b.mods & input::MOD_SUPER) != 0 { out.append("Super+"); }
+        out.append(kb_key_name(b.code));
+        return out;
+    }
+    if b.src == input::SRC_MOUSE {
+        format(out, "Mouse ", b.code + 1); // GLFW's 0-based -> 1-based
+        return out;
+    }
+    if b.src == input::SRC_CURSOR {
+        format(out, "Cursor ", if b.code == input::COMP_X { "X" } else { "Y" });
+        return out;
+    }
+    format(out, "Scroll ", if b.code == input::COMP_X { "X" } else { "Y" });
+    return out;
+}
+
+/// A key code's display name (letters/digits ASCII, the named GLFW
+/// specials, "key N" as the fallback).
+fn kb_key_name(code: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if code >= input::KEY_A && code <= input::KEY_Z {
+        out.append([code as u8]); // ASCII: the uppercase letter
+        return out;
+    }
+    if code >= input::KEY_0 && code <= input::KEY_9 {
+        out.append([code as u8]); // ASCII: the digit
+        return out;
+    }
+    if code == input::KEY_SPACE { return "Space"; }
+    if code == input::KEY_APOSTROPHE { return "'"; }
+    if code == input::KEY_COMMA { return ","; }
+    if code == input::KEY_MINUS { return "-"; }
+    if code == input::KEY_PERIOD { return "."; }
+    if code == input::KEY_SLASH { return "/"; }
+    if code == input::KEY_SEMICOLON { return ";"; }
+    if code == input::KEY_EQUAL { return "="; }
+    if code == input::KEY_BACKSLASH { return "\\"; }
+    if code == input::KEY_RIGHT_BRACKET { return "]"; }
+    if code == input::KEY_GRAVE_ACCENT { return "`"; }
+    if code == input::KEY_ESCAPE { return "Esc"; }
+    if code == input::KEY_ENTER { return "Enter"; }
+    if code == input::KEY_TAB { return "Tab"; }
+    if code == input::KEY_BACKSPACE { return "Backspace"; }
+    if code == input::KEY_INSERT { return "Insert"; }
+    if code == input::KEY_DELETE { return "Delete"; }
+    if code == input::KEY_RIGHT { return "Right"; }
+    if code == input::KEY_LEFT { return "Left"; }
+    if code == input::KEY_DOWN { return "Down"; }
+    if code == input::KEY_UP { return "Up"; }
+    if code == input::KEY_PAGE_UP { return "PageUp"; }
+    if code == input::KEY_PAGE_DOWN { return "PageDown"; }
+    if code == input::KEY_HOME { return "Home"; }
+    if code == input::KEY_END { return "End"; }
+    if code >= input::KEY_F1 && code <= input::KEY_F12 {
+        format(out, "F", code - input::KEY_F1 + 1);
+        return out;
+    }
+    if code == input::KEY_LEFT_SHIFT { return "LShift"; }
+    if code == input::KEY_LEFT_CONTROL { return "LCtrl"; }
+    if code == input::KEY_LEFT_ALT { return "LAlt"; }
+    if code == input::KEY_LEFT_SUPER { return "LSuper"; }
+    if code == input::KEY_RIGHT_SHIFT { return "RShift"; }
+    if code == input::KEY_RIGHT_CONTROL { return "RCtrl"; }
+    if code == input::KEY_RIGHT_ALT { return "RAlt"; }
+    if code == input::KEY_RIGHT_SUPER { return "RSuper"; }
+    if code == input::KEY_MENU { return "Menu"; }
+    format(out, "key ", code);
+    return out;
+}
+
+// --- the context list (the filter's source) -----------------------------------
+
+/// Is `name` among the NUL-separated names in `packed`?
+fn kb_packed_has(packed: const u8[:], name: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i < packed.len {
+        var j: i64 = 0;
+        var ok = true;
+        while j < name.len && packed[i + j] == name[j]
+                && packed[i + j] != 0 {
+            j = j + 1;
+        }
+        if j == name.len && packed[i + j] == 0 { return true; }
+        // Skip past this NUL-terminated name.
+        while i < packed.len && packed[i] != 0 { i += 1; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// The distinct context names across all actions (first-appearance
+/// order, capped at KB_CTX_MAX — the filter combo's source).
+fn kb_contexts_collect() -> u8[>..] {
+    var out: u8[>..] = [];
+    var n:   i64     = 0;
+    var a:   i64     = 1;
+    while a <= input::action_count() && n < KB_CTX_MAX {
+        let h = a as u32;
+        var c: i64 = 0;
+        while c < input::context_count(h) {
+            let cname, ok = input::context_at(h, c);
+            if ok && !kb_packed_has(out, cname) {
+                out.append(cname);
+                out.append([0]);
+                n = n + 1;
+            }
+            c = c + 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+/// How many distinct contexts the actions carry (the filter combo's
+/// item count, minus the "All" entry).
+fn kb_context_count() -> i64 {
+    let packed = kb_contexts_collect();
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < packed.len {
+        if packed[i] == 0 { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// The `i`-th distinct context's name, written into `out`
+/// (NUL-terminated, truncated to out.len - 1 — the hier_buf_load
+/// pattern; the caller's buffer owns the bytes); false out of range.
+fn kb_context_at(i: i64, out: u8[:]) -> bool {
+    let packed = kb_contexts_collect();
+    if i < 0 { return false; }
+    var n:     i64 = 0;
+    var start: i64 = 0;
+    var k:     i64 = 0;
+    while k < packed.len {
+        if packed[k] == 0 {
+            if n == i {
+                hier_buf_load(out, packed[start..k]);
+                return true;
+            }
+            n = n + 1;
+            start = k + 1;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+/// Byte-equal slices (the context comparison has no shorter form —
+/// input::s_eq's shape; the names carry exact lens, no NULs).
+fn kb_bytes_eq(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    var k: i64 = 0;
+    while k < a.len {
+        if a[k] != b[k] { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+/// Does the action `a` show under the context filter `filter`
+/// (0 = All shows everything; otherwise the action's contexts must
+/// include the filter's context — an action with NO contexts is
+/// always active and shows in every view, matching ctx_active)?
+fn kb_action_shows(a: u32, filter: i64) -> bool {
+    if filter <= 0 { return true; }
+    if input::context_count(a) == 0 { return true; }
+    var cbuf: u8[32] = [0; 32];
+    if !kb_context_at(filter - 1, cbuf) { return true; }
+    let clen = hier_buf_len(cbuf);
+    var c: i64 = 0;
+    while c < input::context_count(a) {
+        let an, aok = input::context_at(a, c);
+        if aok && an.len == clen && kb_bytes_eq(an[..], cbuf[0..clen]) {
+            return true;
+        }
+        c = c + 1;
+    }
+    return false;
+}
+
+// --- the rebind flow (the panel's API surface — tests drive these) -------------
+
+/// Arm the capture-next-input for the action `a`'s binding `b` (the
+/// Rebind button): the shell's frame poll collects the next key/mouse
+/// press and applies it through kb_rebind. Arming clears the conflict
+/// flag (a fresh attempt) and discards any pending capture (input's
+/// capture_arm contract).
+/// Example:
+///     editor::kb_arm(s, fire, b);
+fn kb_arm(s: Shell&, a: u32, b: input::Binding) {
+    s.kb_cap_active = 1;
+    s.kb_cap_action = a;
+    s.kb_cap_src = b.src;
+    s.kb_cap_code = b.code;
+    s.kb_cap_mods = b.mods;
+    s.kb_conflict = 0;
+    input::capture_arm();
+}
+
+/// Cancel the armed capture (the panel's Cancel button — Esc cannot:
+/// the armed press swallows it).
+fn kb_cancel_capture(s: Shell&) {
+    s.kb_cap_active = 0;
+    input::capture_cancel();
+}
+
+/// Apply one rebind (the M5-T5 flow the panel drives): unbind the old
+/// binding, bind the new. A rejected bind (the conflict case) RESTORES
+/// the old — the action never ends up unbound by a failed rebind — and
+/// flags the action (s.kb_conflict — the row tints red; input's
+/// conflict logger already named the holder). A successful rebind
+/// clears the flag. Returns input::bind's result (0 = ok).
+/// Example:
+///     let rc = editor::kb_rebind(s, fire, 0, key, 0, 0, key_j, 0);
+fn kb_rebind(s: Shell&, a: u32, old_src: i32, old_code: i32, old_mods: i32,
+             src: i32, code: i32, mods: i32) -> i32 {
+    input::unbind(a, old_src, old_code, old_mods);
+    let rc = input::bind(a, src, code, mods);
+    if rc != 0 {
+        input::bind(a, old_src, old_code, old_mods); // restore
+        if rc == input::ERR_CONFLICT { s.kb_conflict = a; }
+        return rc;
+    }
+    s.kb_conflict = 0;
+    return 0;
+}
+
+/// The frame poll (shell_frame_once runs it every frame): while a
+/// capture is armed, collect the press once it lands and apply it
+/// through kb_rebind (the action + the old binding ride in the
+/// Shell's kb_cap_* fields). Panel visibility or not — a capture
+/// armed and then hidden still completes.
+/// Example:
+///     editor::kb_poll_capture(s); // every shell frame
+fn kb_poll_capture(s: Shell&) {
+    if s.kb_cap_active == 0 { return; }
+    let cap, ok = input::capture_take();
+    if !ok { return; }
+    let a = s.kb_cap_action;
+    let osrc = s.kb_cap_src;
+    let ocode = s.kb_cap_code;
+    let omods = s.kb_cap_mods;
+    s.kb_cap_active = 0;
+    kb_rebind(s, a, osrc, ocode, omods, cap.src, cap.code, cap.mods);
+}
+
+/// Save the active set to `path` (the Save button's core — the tests
+/// drive an explicit build/ path; kb_save resolves the profile's).
+/// Records the status (KB_ST_SAVED / KB_ST_FAIL + the path). Returns
+/// save_bindings' result.
+/// Example:
+///     let rc = editor::kb_save_to(s, "build/bindings-test.json");
+fn kb_save_to(s: Shell&, path: const u8[:]) -> i32 {
+    let rc = input::save_bindings(path);
+    if rc == 0 {
+        s.kb_status = KB_ST_SAVED;
+        hier_buf_load(s.kb_status_buf, path);
+    } else {
+        s.kb_status = KB_ST_FAIL;
+        var msg: u8[>..] = [];
+        format(msg, "save failed (", rc, ")");
+        hier_buf_load(s.kb_status_buf, msg);
+    }
+    return rc;
+}
+
+/// Save the active set to the profile's bindings.json
+/// (bindings_path's rule — $XDG_CONFIG_HOME or $HOME/.config +
+/// /<profile>/bindings.json). An empty profile reports
+/// KB_ST_NO_PROFILE (the root seeds the game's name). Returns
+/// kb_save_to's result (or KB_ST_NO_PROFILE's negative).
+/// Example:
+///     s.kb_profile = "05_game";
+///     editor::kb_save(s);
+fn kb_save(s: Shell&) -> i32 {
+    let prof = s.kb_profile[..];
+    if hier_buf_len(s.kb_profile) == 0 {
+        s.kb_status = KB_ST_NO_PROFILE;
+        hier_buf_load(s.kb_status_buf, "no profile set");
+        return KB_ST_NO_PROFILE;
+    }
+    let path = input::bindings_path(prof);
+    if path.len == 0 {
+        s.kb_status = KB_ST_FAIL;
+        hier_buf_load(s.kb_status_buf, "config dir unresolvable");
+        return KB_ST_FAIL;
+    }
+    return kb_save_to(s, path);
+}
+
+/// Reset the active set to the game's defaults (input's
+/// reset_to_defaults — the defaults table is the pristine set, save/
+/// load never touch it). Cancels an armed capture (the binding being
+/// replaced may be gone) and clears the conflict flag.
+/// Example:
+///     editor::kb_reset(s);
+fn kb_reset(s: Shell&) {
+    kb_cancel_capture(s);
+    input::reset_to_defaults();
+    s.kb_conflict = 0;
+    s.kb_status = KB_ST_RESET;
+    hier_buf_load(s.kb_status_buf, "defaults restored");
+}
+
+/// Set the panel's bindings profile (the root seeds the game's name —
+/// the Save button resolves it through bindings_path). Truncated to
+/// the buffer (63 bytes + NUL).
+/// Example:
+///     editor::kb_set_profile(shell, GAME_NAME);
+fn kb_set_profile(s: Shell&, name: const u8[:]) {
+    hier_buf_load(s.kb_profile, name);
+}
+
+// --- the panel ------------------------------------------------------------------
+
+/// The Keybinds panel's content (draw_panels routes it): the toolbar
+/// (context filter + Reset/Save + the status line), the capture
+/// indicator + Cancel, then one row per action (name + context tags +
+/// the conflict tint) over one subrow per binding (the label + the
+/// Rebind button). See the section header.
+/// Example:
+///     editor::draw_keybinds(s, c);
+fn draw_keybinds(s: Shell&, c: imgui::Context&) {
+    // --- the toolbar: the context filter combo + the actions ----------
+    let nctx = kb_context_count();
+    // The combo's preview: the filter's context name (the buffer
+    // pattern — cbuf owns the bytes; "All" is the default preview,
+    // overwritten in place when a context is selected).
+    var cbuf: u8[32] = [0; 32];
+    hier_buf_load(cbuf, "All");
+    if s.kb_ctx_filter > 0 && s.kb_ctx_filter <= nctx {
+        kb_context_at(s.kb_ctx_filter - 1, cbuf);
+    }
+    if imgui::combo_begin(c, "Context##kb", cbuf[..]) == 1 {
+        var sel_all: i32 = if s.kb_ctx_filter == 0 { 1 } else { 0 };
+        if imgui::selectable(c, "All", sel_all) != 0 {
+            s.kb_ctx_filter = 0;
+        }
+        var k: i64 = 0;
+        while k < nctx {
+            if kb_context_at(k, cbuf) {
+                var selk: i32 = if s.kb_ctx_filter == k + 1 { 1 } else { 0 };
+                if imgui::selectable(c, cbuf[..], selk) != 0 {
+                    s.kb_ctx_filter = k + 1;
+                }
+            }
+            k = k + 1;
+        }
+        imgui::combo_end(c);
+    }
+    imgui::same_line(c, 0.0);
+    if imgui::button(c, "Reset") != 0 { kb_reset(s); }
+    imgui::same_line(c, 0.0);
+    if imgui::button(c, "Save") != 0 { kb_save(s); }
+
+    // The status line (the last Save/Reset's outcome + the path).
+    if s.kb_status != KB_ST_NONE {
+        var line: u8[>..] = [];
+        if s.kb_status == KB_ST_SAVED {
+            format(line, "saved: ", s.kb_status_buf);
+        } else if s.kb_status == KB_ST_RESET {
+            format(line, "  ", s.kb_status_buf);
+        } else if s.kb_status == KB_ST_NO_PROFILE {
+            format(line, "  ", s.kb_status_buf);
+        } else {
+            format(line, "  ", s.kb_status_buf);
+        }
+        imgui::text(c, line);
+    }
+
+    // --- the capture indicator + Cancel ---------------------------------
+    if s.kb_cap_active != 0 {
+        var line: u8[>..] = [];
+        let an, aok = input::action_name(s.kb_cap_action);
+        format(line, "press an input to rebind ",
+              if aok { an[..] } else { "?" });
+        imgui::text(c, line);
+        imgui::same_line(c, 0.0);
+        if imgui::button(c, "Cancel##kb") != 0 { kb_cancel_capture(s); }
+    }
+
+    imgui::separator(c);
+
+    // --- the action rows -------------------------------------------------
+    var a: i64 = 1;
+    while a <= input::action_count() {
+        let h = a as u32;
+        let aname, aok = input::action_name(h);
+        if aok && kb_action_shows(h, s.kb_ctx_filter) {
+            // The action's row: the name + its context tags (or
+            // "always" — the context-free actions) + the conflict
+            // marker (the red tint rides the whole row below).
+            var head: u8[>..] = [];
+            format(head, aname[..]);
+            if input::context_count(h) == 0 {
+                format(head, "  (always)");
+            } else {
+                var cc: i64 = 0;
+                while cc < input::context_count(h) {
+                    let cn, cok = input::context_at(h, cc);
+                    if cok { format(head, " [", cn[..], "]"); }
+                    cc = cc + 1;
+                }
+            }
+            if s.kb_conflict == h { format(head, "  (conflict — input in use)"); }
+            let conflict = s.kb_conflict == h;
+            if conflict {
+                imgui::push_style_color(c, imgui::COL_TEXT,
+                                        1.0, 0.30, 0.30, 1.0);
+            }
+            imgui::text(c, head);
+            if conflict { imgui::pop_style_color(c); }
+
+            // The binding subrows (the label + the Rebind button).
+            var bi: i64 = 0;
+            while bi < input::binding_count(h) {
+                let b, bok = input::binding_at(h, bi);
+                if bok {
+                    var row: u8[>..] = [];
+                    format(row, "    ", kb_binding_label(b));
+                    let capturing = s.kb_cap_active != 0
+                            && s.kb_cap_action == h
+                            && s.kb_cap_src == b.src
+                            && s.kb_cap_code == b.code
+                            && s.kb_cap_mods == b.mods;
+                    if capturing { format(row, "   <- press input..."); }
+                    imgui::text(c, row);
+                    imgui::same_line(c, 0.0);
+                    var btn: u8[>..] = [];
+                    format(btn, "Rebind##kb", a, "_", bi);
+                    if imgui::button(c, btn) != 0 && !capturing {
+                        kb_arm(s, h, b);
+                    }
+                }
+                bi = bi + 1;
+            }
+        }
+        a = a + 1;
     }
 }

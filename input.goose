@@ -100,8 +100,8 @@ import std;
 import os;   // bindings.json file I/O + the config-dir env (M5-T5)
 import json; // bindings.json parse (M5-T5)
 import engine; // pump/Window/Event + log facade — sibling-module pattern
-               // (scene.goose does the same); engine does not import
-               // input, so there is no cycle.
+// (scene.goose does the same); engine does not import
+// input, so there is no cycle.
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "input" }
@@ -139,98 +139,98 @@ const ACT_REPEAT:  i32 = 2;
 
 // --- Modifier masks (GLFW's) ---------------------------------------------------
 
-const MOD_SHIFT:    i32 = 0x0001;
-const MOD_CONTROL:  i32 = 0x0002;
-const MOD_ALT:      i32 = 0x0004;
-const MOD_SUPER:    i32 = 0x0008;
+const MOD_SHIFT:     i32 = 0x0001;
+const MOD_CONTROL:   i32 = 0x0002;
+const MOD_ALT:       i32 = 0x0004;
+const MOD_SUPER:     i32 = 0x0008;
 const MOD_CAPS_LOCK: i32 = 0x0040;
 const MOD_NUM_LOCK:  i32 = 0x0080;
 
 // --- Key codes (GLFW's; the subset games bind against) -------------------------
 
-const KEY_SPACE:          i32 = 32;
-const KEY_APOSTROPHE:     i32 = 39;
-const KEY_COMMA:          i32 = 44;
-const KEY_MINUS:          i32 = 45;
-const KEY_PERIOD:         i32 = 46;
-const KEY_SLASH:          i32 = 47;
-const KEY_0:              i32 = 48;
-const KEY_1:              i32 = 49;
-const KEY_2:              i32 = 50;
-const KEY_3:              i32 = 51;
-const KEY_4:              i32 = 52;
-const KEY_5:              i32 = 53;
-const KEY_6:              i32 = 54;
-const KEY_7:              i32 = 55;
-const KEY_8:              i32 = 56;
-const KEY_9:              i32 = 57;
-const KEY_SEMICOLON:      i32 = 59;
-const KEY_EQUAL:          i32 = 61;
-const KEY_A:              i32 = 65;
-const KEY_B:              i32 = 66;
-const KEY_C:              i32 = 67;
-const KEY_D:              i32 = 68;
-const KEY_E:              i32 = 69;
-const KEY_F:              i32 = 70;
-const KEY_G:              i32 = 71;
-const KEY_H:              i32 = 72;
-const KEY_I:              i32 = 73;
-const KEY_J:              i32 = 74;
-const KEY_K:              i32 = 75;
-const KEY_L:              i32 = 76;
-const KEY_M:              i32 = 77;
-const KEY_N:              i32 = 78;
-const KEY_O:              i32 = 79;
-const KEY_P:              i32 = 80;
-const KEY_Q:              i32 = 81;
-const KEY_R:              i32 = 82;
-const KEY_S:              i32 = 83;
-const KEY_T:              i32 = 84;
-const KEY_U:              i32 = 85;
-const KEY_V:              i32 = 86;
-const KEY_W:              i32 = 87;
-const KEY_X:              i32 = 88;
-const KEY_Y:              i32 = 89;
-const KEY_Z:              i32 = 90;
-const KEY_LEFT_BRACKET:   i32 = 91;
-const KEY_BACKSLASH:      i32 = 92;
-const KEY_RIGHT_BRACKET:  i32 = 93;
-const KEY_GRAVE_ACCENT:   i32 = 96;
-const KEY_ESCAPE:         i32 = 256;
-const KEY_ENTER:          i32 = 257;
-const KEY_TAB:            i32 = 258;
-const KEY_BACKSPACE:      i32 = 259;
-const KEY_INSERT:         i32 = 260;
-const KEY_DELETE:         i32 = 261;
-const KEY_RIGHT:          i32 = 262;
-const KEY_LEFT:           i32 = 263;
-const KEY_DOWN:           i32 = 264;
-const KEY_UP:             i32 = 265;
-const KEY_PAGE_UP:        i32 = 266;
-const KEY_PAGE_DOWN:      i32 = 267;
-const KEY_HOME:           i32 = 268;
-const KEY_END:            i32 = 269;
-const KEY_F1:             i32 = 290;
-const KEY_F2:             i32 = 291;
-const KEY_F3:             i32 = 292;
-const KEY_F4:             i32 = 293;
-const KEY_F5:             i32 = 294;
-const KEY_F6:             i32 = 295;
-const KEY_F7:             i32 = 296;
-const KEY_F8:             i32 = 297;
-const KEY_F9:             i32 = 298;
-const KEY_F10:            i32 = 299;
-const KEY_F11:            i32 = 300;
-const KEY_F12:            i32 = 301;
-const KEY_LEFT_SHIFT:     i32 = 340;
-const KEY_LEFT_CONTROL:   i32 = 341;
-const KEY_LEFT_ALT:       i32 = 342;
-const KEY_LEFT_SUPER:     i32 = 343;
-const KEY_RIGHT_SHIFT:    i32 = 344;
-const KEY_RIGHT_CONTROL:  i32 = 345;
-const KEY_RIGHT_ALT:      i32 = 346;
-const KEY_RIGHT_SUPER:    i32 = 347;
-const KEY_MENU:           i32 = 348;
+const KEY_SPACE:         i32 = 32;
+const KEY_APOSTROPHE:    i32 = 39;
+const KEY_COMMA:         i32 = 44;
+const KEY_MINUS:         i32 = 45;
+const KEY_PERIOD:        i32 = 46;
+const KEY_SLASH:         i32 = 47;
+const KEY_0:             i32 = 48;
+const KEY_1:             i32 = 49;
+const KEY_2:             i32 = 50;
+const KEY_3:             i32 = 51;
+const KEY_4:             i32 = 52;
+const KEY_5:             i32 = 53;
+const KEY_6:             i32 = 54;
+const KEY_7:             i32 = 55;
+const KEY_8:             i32 = 56;
+const KEY_9:             i32 = 57;
+const KEY_SEMICOLON:     i32 = 59;
+const KEY_EQUAL:         i32 = 61;
+const KEY_A:             i32 = 65;
+const KEY_B:             i32 = 66;
+const KEY_C:             i32 = 67;
+const KEY_D:             i32 = 68;
+const KEY_E:             i32 = 69;
+const KEY_F:             i32 = 70;
+const KEY_G:             i32 = 71;
+const KEY_H:             i32 = 72;
+const KEY_I:             i32 = 73;
+const KEY_J:             i32 = 74;
+const KEY_K:             i32 = 75;
+const KEY_L:             i32 = 76;
+const KEY_M:             i32 = 77;
+const KEY_N:             i32 = 78;
+const KEY_O:             i32 = 79;
+const KEY_P:             i32 = 80;
+const KEY_Q:             i32 = 81;
+const KEY_R:             i32 = 82;
+const KEY_S:             i32 = 83;
+const KEY_T:             i32 = 84;
+const KEY_U:             i32 = 85;
+const KEY_V:             i32 = 86;
+const KEY_W:             i32 = 87;
+const KEY_X:             i32 = 88;
+const KEY_Y:             i32 = 89;
+const KEY_Z:             i32 = 90;
+const KEY_LEFT_BRACKET:  i32 = 91;
+const KEY_BACKSLASH:     i32 = 92;
+const KEY_RIGHT_BRACKET: i32 = 93;
+const KEY_GRAVE_ACCENT:  i32 = 96;
+const KEY_ESCAPE:        i32 = 256;
+const KEY_ENTER:         i32 = 257;
+const KEY_TAB:           i32 = 258;
+const KEY_BACKSPACE:     i32 = 259;
+const KEY_INSERT:        i32 = 260;
+const KEY_DELETE:        i32 = 261;
+const KEY_RIGHT:         i32 = 262;
+const KEY_LEFT:          i32 = 263;
+const KEY_DOWN:          i32 = 264;
+const KEY_UP:            i32 = 265;
+const KEY_PAGE_UP:       i32 = 266;
+const KEY_PAGE_DOWN:     i32 = 267;
+const KEY_HOME:          i32 = 268;
+const KEY_END:           i32 = 269;
+const KEY_F1:            i32 = 290;
+const KEY_F2:            i32 = 291;
+const KEY_F3:            i32 = 292;
+const KEY_F4:            i32 = 293;
+const KEY_F5:            i32 = 294;
+const KEY_F6:            i32 = 295;
+const KEY_F7:            i32 = 296;
+const KEY_F8:            i32 = 297;
+const KEY_F9:            i32 = 298;
+const KEY_F10:           i32 = 299;
+const KEY_F11:           i32 = 300;
+const KEY_F12:           i32 = 301;
+const KEY_LEFT_SHIFT:    i32 = 340;
+const KEY_LEFT_CONTROL:  i32 = 341;
+const KEY_LEFT_ALT:      i32 = 342;
+const KEY_LEFT_SUPER:    i32 = 343;
+const KEY_RIGHT_SHIFT:   i32 = 344;
+const KEY_RIGHT_CONTROL: i32 = 345;
+const KEY_RIGHT_ALT:     i32 = 346;
+const KEY_RIGHT_SUPER:   i32 = 347;
+const KEY_MENU:          i32 = 348;
 
 // Mouse buttons (GLFW's 0-based codes; the first three get the common
 // names).
@@ -242,20 +242,20 @@ const MOUSE_BUTTON_5: i32 = 4;
 const MOUSE_BUTTON_6: i32 = 5;
 const MOUSE_BUTTON_7: i32 = 6;
 const MOUSE_BUTTON_8: i32 = 7;
-const MOUSE_LEFT:   i32 = MOUSE_BUTTON_1;
-const MOUSE_RIGHT:  i32 = MOUSE_BUTTON_2;
-const MOUSE_MIDDLE: i32 = MOUSE_BUTTON_3;
+const MOUSE_LEFT:     i32 = MOUSE_BUTTON_1;
+const MOUSE_RIGHT:    i32 = MOUSE_BUTTON_2;
+const MOUSE_MIDDLE:   i32 = MOUSE_BUTTON_3;
 
 // --- Limits --------------------------------------------------------------------
 
-const NAME_MAX:    i64 = 32;  // action / context name capacity (inline)
-const ACTION_MAX:  i64 = 128; // action table
-const BIND_MAX:    i64 = 512; // binding table
-const CTX_MAX:     i64 = 1024;// action-context rows (ACTION_MAX * CTXS_PER_ACTION)
+const NAME_MAX:        i64 = 32;   // action / context name capacity (inline)
+const ACTION_MAX:      i64 = 128;  // action table
+const BIND_MAX:        i64 = 512;  // binding table
+const CTX_MAX:         i64 = 1024; // action-context rows (ACTION_MAX * CTXS_PER_ACTION)
 const CTXS_PER_ACTION: i64 = 8;
-const CTX_STACK_MAX:  i64 = 8; // context stack depth (base `game` + 7)
-const KEY_CODE_MAX:   i64 = 512; // key codes [0, 512) are tracked
-const MOUSE_CODE_MAX: i64 = 16;  // mouse buttons [0, 16) are tracked
+const CTX_STACK_MAX:   i64 = 8; // context stack depth (base `game` + 7)
+const KEY_CODE_MAX:    i64 = 512; // key codes [0, 512) are tracked
+const MOUSE_CODE_MAX:  i64 = 16;  // mouse buttons [0, 16) are tracked
 
 // --- Records -------------------------------------------------------------------
 
@@ -282,10 +282,10 @@ struct ActionDef {
 /// the required modifier mask (subset rule — see the header). `used`
 /// marks a live row; unbind clears it (the slot recycles).
 struct Binding {
-    action: u32 = 0,
-    src:    i32 = 0,
-    code:   i32 = 0,
-    mods:   i32 = 0,
+    action: u32  = 0,
+    src:    i32  = 0,
+    code:   i32  = 0,
+    mods:   i32  = 0,
     used:   bool = false,
 }
 
@@ -293,9 +293,9 @@ struct Binding {
 /// context (gating — R-INP-4, DESIGN §14; an action with NO contexts
 /// is active in ALL of them).
 struct ActionCtx {
-    action: u32 = 0,
+    action: u32      = 0,
     name:   u8[..32] = "",
-    used:   bool = false,
+    used:   bool     = false,
 }
 
 /// One entry of the context stack (M5-T6): index 0 is the base
@@ -333,30 +333,30 @@ var g_defaults: Binding[>..] = [];
 
 // Capture-next-input state (M5-T5): armed -> the next key/mouse press
 // is swallowed and recorded; take collects it (once).
-var g_cap_armed: bool   = false;
-var g_cap_have:  bool   = false;
+var g_cap_armed: bool    = false;
+var g_cap_have:  bool    = false;
 var g_cap:       Capture = Capture { .. };
 
 // Per-source physical state + frame-scoped edge latches. Key codes and
 // mouse buttons are separate namespaces (their own tables).
-var g_key_down:        bool[>..] = [];
-var g_key_pressed:     bool[>..] = [];
-var g_key_released:    bool[>..] = [];
-var g_key_mods:        i32[>..]  = []; // last press's mods (edge gating)
-var g_mouse_down:      bool[>..] = [];
-var g_mouse_pressed:   bool[>..] = [];
-var g_mouse_released:  bool[>..] = [];
-var g_mouse_mods:      i32[>..]  = [];
+var g_key_down:       bool[>..] = [];
+var g_key_pressed:    bool[>..] = [];
+var g_key_released:   bool[>..] = [];
+var g_key_mods:       i32[>..]  = []; // last press's mods (edge gating)
+var g_mouse_down:     bool[>..] = [];
+var g_mouse_pressed:  bool[>..] = [];
+var g_mouse_released: bool[>..] = [];
+var g_mouse_mods:     i32[>..]  = [];
 
 // Cursor deltas (computed from the shim's absolute positions) and
 // scroll accumulation — both consumed by the next update().
-var g_cursor_dx:      f64  = 0.0;
-var g_cursor_dy:      f64  = 0.0;
-var g_cursor_last_x:  f64  = 0.0;
-var g_cursor_last_y:  f64  = 0.0;
-var g_cursor_valid:   bool = false;
-var g_scroll_x:       f64  = 0.0;
-var g_scroll_y:       f64  = 0.0;
+var g_cursor_dx:     f64  = 0.0;
+var g_cursor_dy:     f64  = 0.0;
+var g_cursor_last_x: f64  = 0.0;
+var g_cursor_last_y: f64  = 0.0;
+var g_cursor_valid:  bool = false;
+var g_scroll_x:      f64  = 0.0;
+var g_scroll_y:      f64  = 0.0;
 
 // --- helpers --------------------------------------------------------------------
 
@@ -431,8 +431,8 @@ fn s_eq(a: const u8[:], b: const u8[:]) -> bool {
 
 /// The source kind's file name (bindings.json writes/reads these).
 fn src_name(src: i32) -> u8[:] {
-    if src == SRC_KEY    { return "key"; }
-    if src == SRC_MOUSE  { return "mouse"; }
+    if src == SRC_KEY { return "key"; }
+    if src == SRC_MOUSE { return "mouse"; }
     if src == SRC_CURSOR { return "cursor"; }
     if src == SRC_SCROLL { return "scroll"; }
     return "?";
@@ -440,8 +440,8 @@ fn src_name(src: i32) -> u8[:] {
 
 /// The source kind from its file name; -1 when unknown.
 fn src_from_name(s: const u8[:]) -> i32 {
-    if s_eq(s, "key")    { return SRC_KEY; }
-    if s_eq(s, "mouse")  { return SRC_MOUSE; }
+    if s_eq(s, "key") { return SRC_KEY; }
+    if s_eq(s, "mouse") { return SRC_MOUSE; }
     if s_eq(s, "cursor") { return SRC_CURSOR; }
     if s_eq(s, "scroll") { return SRC_SCROLL; }
     return -1;
@@ -529,7 +529,7 @@ fn action_add_context(a: u32, ctx: const u8[:]) -> i32 {
     if ctx.len == 0 || ctx.len > NAME_MAX { return ERR_BAD_ARG; }
     // Dedup + per-action cap.
     var mine: i64 = 0;
-    var i: i64 = 0;
+    var i:    i64 = 0;
     while i < g_actx.len {
         if g_actx[i].used && g_actx[i].action == a {
             if name_eq(g_actx[i].name, ctx) { return 0; } // already there
@@ -572,7 +572,7 @@ fn context_count(a: u32) -> i64 {
 fn context_at(a: u32, i: i64) -> u8[..32], bool {
     if i < 0 { return "", false; }
     var seen: i64 = 0;
-    var k: i64 = 0;
+    var k:    i64 = 0;
     while k < g_actx.len {
         if g_actx[k].used && g_actx[k].action == a {
             if seen == i { return g_actx[k].name, true; }
@@ -801,6 +801,48 @@ fn unbind(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
     return 0;
 }
 
+/// How many ACTIVE bindings the action `a` carries (0 for a bad
+/// handle — the table's enumeration is the editor's keybinding
+/// panel's read surface, M6-T13/R-EDIT-12; handles are per-run like
+/// action_define's).
+/// Example:
+///     if input::binding_count(fire) == 0 { ... }
+fn binding_count(a: u32) -> i64 {
+    let idx = a as i64 - 1;
+    if idx < 0 || idx >= g_defs.len || !g_defs[idx].used { return 0; }
+    var n: i64 = 0;
+    var i: i64 = 0;
+    while i < g_bindings.len {
+        if g_bindings[i].used && g_bindings[i].action == a { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+/// The action's `i`-th active binding (table order — the slot's
+/// insertion sequence); false for a bad handle or an out-of-range
+/// index. The editor's keybinding panel lists them per action
+/// (M6-T13, R-EDIT-12).
+/// Example:
+///     let b, ok = input::binding_at(fire, 0);
+fn binding_at(a: u32, i: i64) -> Binding, bool {
+    let idx = a as i64 - 1;
+    if idx < 0 || idx >= g_defs.len || !g_defs[idx].used {
+        return Binding { .. }, false;
+    }
+    if i < 0 { return Binding { .. }, false; }
+    var n: i64 = 0;
+    var k: i64 = 0;
+    while k < g_bindings.len {
+        if g_bindings[k].used && g_bindings[k].action == a {
+            if n == i { return g_bindings[k], true; }
+            n += 1;
+        }
+        k += 1;
+    }
+    return Binding { .. }, false;
+}
+
 // --- rebinding & persistence (M5-T5 — R-INP-3) ------------------------------------
 
 /// Register a game DEFAULT binding: active immediately AND remembered
@@ -872,7 +914,7 @@ fn save_bindings(path: const u8[:]) -> i32 {
     var out: u8[>..] = [];
     format(out, "{\n  \"version\": ", BINDINGS_VERSION, ",\n  \"bindings\": [");
     var rows: i64 = 0;
-    var i: i64 = 0;
+    var i:    i64 = 0;
     while i < g_bindings.len {
         let b = g_bindings[i];
         if b.used {
@@ -1058,10 +1100,10 @@ fn feed(ev: engine::Event) {
             // one-frame artifact).
             if k.action == ACT_PRESS && g_cap_armed {
                 g_cap_armed = false;
-                g_cap_have  = true;
-                g_cap.src   = SRC_KEY;
-                g_cap.code  = k.key;
-                g_cap.mods  = k.mods;
+                g_cap_have = true;
+                g_cap.src = SRC_KEY;
+                g_cap.code = k.key;
+                g_cap.mods = k.mods;
             } else {
                 let i = k.key as i64;
                 if i >= 0 && i < KEY_CODE_MAX {
@@ -1082,10 +1124,10 @@ fn feed(ev: engine::Event) {
         MouseButton b => {
             if b.action == ACT_PRESS && g_cap_armed {
                 g_cap_armed = false;
-                g_cap_have  = true;
-                g_cap.src   = SRC_MOUSE;
-                g_cap.code  = b.button;
-                g_cap.mods  = b.mods;
+                g_cap_have = true;
+                g_cap.src = SRC_MOUSE;
+                g_cap.code = b.button;
+                g_cap.mods = b.mods;
             } else {
                 let i = b.button as i64;
                 if i >= 0 && i < MOUSE_CODE_MAX {
