@@ -55,6 +55,7 @@ import assets; // texture/sampler/mesh lifecycle (M6-T3 viewport GPU);
 // browser's import + re-import — M6-T7)
 import physics; // the debug overlay's cvar (M6-T10's Physics panel)
 import profiler; // the CPU timers + history rings (M6-T11's Stats panel)
+import anim;    // the skeleton/clip/playback API (M6-T15's Animation panel)
 
 /// Module name, for import verification and diagnostics.
 fn name() -> u8[:] { "editor" }
@@ -69,6 +70,7 @@ const PANEL_PHYSICS:   u8[:] = "Physics";   // physics debug — M6-T10
 const PANEL_STATS:     u8[:] = "Stats";     // profiler overlay — M6-T11
 const PANEL_CONSOLE:   u8[:] = "Console";   // log console — M6-T9
 const PANEL_KEYBINDS:  u8[:] = "Keybinds";  // keybinding panel — M6-T13
+const PANEL_ANIM:      u8[:] = "Animation"; // animation preview — M6-T15
 const PANEL_VIEWPORT:  u8[:] = "Viewport";  // the 3D viewport — M6-T3
 
 // The dockspace's stable root ID (GetID hash — deterministic across
@@ -279,8 +281,23 @@ struct Shell {
     kb_ctx_filter: i64,
     kb_status:     i32,
     kb_status_buf: u8[128] = [0; 128],
-    frame:         i64     = 0,
-    layout:        u8[>..], // layout file path (shell_init sets it) — the
+    // M6-T15's animation preview panel state (R-EDIT-8): the panel's
+    // visibility (the View menu's checkbox; starts hidden), the
+    // selected skeleton/clip handles + the panel-owned playback
+    // instance (anim_select_skel/anim_select_clip rebuild it; the
+    // transport helpers drive it), the state machine the root hands
+    // the panel for the list view (0 = none — the section says so),
+    // and the preview's display texture (the root's second offscreen
+    // chain's LDR target as an ImGui texture ID; 0 = no preview — the
+    // panel skips the image, the material-preview precedent).
+    show_anim:        i32,
+    anim_skel:        u32,
+    anim_clip:        u32,
+    anim_pb:          u32,
+    anim_machine:     u32,
+    anim_preview_tex: i64,
+    frame:            i64 = 0,
+    layout:           u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
 }
 
@@ -315,7 +332,12 @@ fn shell_new() -> Shell {
         kb_cap_active: 0, kb_cap_action: 0,
         kb_cap_src:    0, kb_cap_code: 0, kb_cap_mods: 0,
         kb_conflict:   0, kb_ctx_filter: 0, kb_status: 0,
-        layout:        [],
+        // M6-T15's animation panel starts hidden (the View menu shows
+        // it); no skeleton/clip/playback/machine, no preview texture
+        // (the root's editor branch wires them).
+        show_anim:    0, anim_skel: 0, anim_clip: 0, anim_pb: 0,
+        anim_machine: 0, anim_preview_tex: 0,
+        layout:       [],
         // The hierarchy state takes its struct defaults (the zero-
         // filled buffers + no selection — shell_new lists the fields
         // it sets; the partial literal fills the rest).
@@ -500,6 +522,7 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
         imgui::checkbox(c, "Stats", s.show_stats);
         imgui::checkbox(c, "Console", s.show_console);
         imgui::checkbox(c, "Keybinds", s.show_keybinds);
+        imgui::checkbox(c, "Animation", s.show_anim);
         imgui::end_menu(c);
     }
     imgui::end_main_bar(c);
@@ -558,6 +581,12 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
     if s.show_keybinds != 0 {
         if imgui::begin(c, PANEL_KEYBINDS) != 0 {
             draw_keybinds(s, c);
+        }
+        imgui::end(c);
+    }
+    if s.show_anim != 0 {
+        if imgui::begin(c, PANEL_ANIM) != 0 {
+            draw_anim(s, c);
         }
         imgui::end(c);
     }
@@ -4819,5 +4848,334 @@ fn draw_keybinds(s: Shell&, c: imgui::Context&) {
             }
         }
         a = a + 1;
+    }
+}
+
+// === Animation preview panel (M6-T15, R-EDIT-8) ================================
+
+/// Two-decimal text for the panel's time/speed readouts (the
+/// stats_fmt_ms shape — format() carries no float verbs, so the
+/// fraction is split by hand).
+/// Example:
+///     var t = editor::anim_fmt2(0.375);  // "0.38" (truncated, not
+///     rounded — the same convention as the stats line)
+fn anim_fmt2(v: f32) -> u8[>..] {
+    var x = v as f64;
+    var neg = x < 0.0;
+    if neg { x = -x; }
+    let scaled = (x * 100.0) as i64; // the cast truncates the fraction
+    let ip = scaled / 100;
+    let fp = scaled % 100;
+    var out: u8[>..] = [];
+    if neg { out.append("-"); }
+    format(out, str(ip), ".");
+    if fp < 10 { out.append("0"); }
+    format(out, str(fp));
+    return out;
+}
+
+/// Rebuild the panel's playback for the selected clip: delete the old
+/// instance, then playback_new on (clip's skeleton, clip) — the
+/// defaults (stopped, speed 1.0, LOOP_ONCE, range [0, duration]) come
+/// back with every rebuild. The select helpers call it; the root
+/// never does.
+fn anim_rebuild(s: Shell&) {
+    if s.anim_pb != 0 {
+        anim::playback_delete(s.anim_pb);
+        s.anim_pb = 0;
+    }
+    if s.anim_clip == 0 || !anim::clip_valid(s.anim_clip) {
+        s.anim_clip = 0;
+        return;
+    }
+    let skel = anim::clip_skeleton(s.anim_clip);
+    if !anim::skeleton_valid(skel) {
+        s.anim_clip = 0;
+        return;
+    }
+    s.anim_skel = skel;
+    s.anim_pb = anim::playback_new(skel, s.anim_clip);
+}
+
+/// Select a clip: the panel's playback restarts on it (stopped at the
+/// range start — anim_rebuild's defaults). The clip combo's selection
+/// calls this; a root may call it to seed the panel.
+/// Example:
+///     editor::anim_select_clip(shell, clip);
+fn anim_select_clip(s: Shell&, clip: u32) {
+    if !anim::clip_valid(clip) { return; }
+    s.anim_clip = clip;
+    anim_rebuild(s);
+}
+
+/// Select a skeleton: the panel switches to its first bound clip (none
+/// -> no clip, no playback). The skeleton combo's selection calls
+/// this; a root may call it to seed the panel.
+/// Example:
+///     editor::anim_select_skel(shell, skel);
+fn anim_select_skel(s: Shell&, skel: u32) {
+    if !anim::skeleton_valid(skel) { return; }
+    s.anim_skel = skel;
+    var found: u32 = 0;
+    var i:     i64 = 1;
+    while i <= anim::clip_count() {
+        let h = i as u32;
+        if anim::clip_skeleton(h) == skel { found = h; break; }
+        i += 1;
+    }
+    if found != 0 {
+        anim_select_clip(s, found);
+    } else {
+        s.anim_clip = 0;
+        anim_rebuild(s);
+    }
+}
+
+/// Play/pause toggle: playing -> pause; stopped/paused -> play (a
+/// stop at the range end restarts from the start — playback_play's
+/// contract). The panel's Play/Pause button calls this.
+/// Example:
+///     editor::anim_toggle(shell);
+fn anim_toggle(s: Shell&) {
+    if s.anim_pb == 0 || !anim::playback_valid(s.anim_pb) { return; }
+    if anim::playback_state(s.anim_pb) == anim::PLAYBACK_PLAYING {
+        anim::playback_pause(s.anim_pb);
+    } else {
+        anim::playback_play(s.anim_pb);
+    }
+}
+
+/// Stop: paused, playhead back at the range start. The panel's Stop
+/// button calls this.
+/// Example:
+///     editor::anim_stop(shell);
+fn anim_stop(s: Shell&) {
+    if s.anim_pb != 0 && anim::playback_valid(s.anim_pb) {
+        anim::playback_stop(s.anim_pb);
+    }
+}
+
+/// Scrub: seek the playhead to `t` (playback_seek clamps to the
+/// range). The timeline drag calls this.
+/// Example:
+///     editor::anim_scrub(shell, 0.75);
+fn anim_scrub(s: Shell&, t: f32) {
+    if s.anim_pb != 0 && anim::playback_valid(s.anim_pb) {
+        anim::playback_seek(s.anim_pb, t);
+    }
+}
+
+/// Set the speed multiplier (negative plays backward). The speed drag
+/// calls this.
+/// Example:
+///     editor::anim_set_speed(shell, 2.0);
+fn anim_set_speed(s: Shell&, v: f32) {
+    if s.anim_pb != 0 && anim::playback_valid(s.anim_pb) {
+        anim::playback_set_speed(s.anim_pb, v);
+    }
+}
+
+/// Set the loop mode (LOOP_ONCE/LOOP_WRAP/LOOP_PINGPONG). The loop
+/// combo calls this.
+/// Example:
+///     editor::anim_set_loop(shell, anim::LOOP_WRAP);
+fn anim_set_loop(s: Shell&, mode: i32) {
+    if s.anim_pb != 0 && anim::playback_valid(s.anim_pb) {
+        anim::playback_set_loop(s.anim_pb, mode);
+    }
+}
+
+/// The Animation panel (M6-T15, R-EDIT-8): the skeleton/clip selects,
+/// the preview image (the root's second offscreen chain's LDR — Shell
+/// .anim_preview_tex; 0 skips it, the material-preview precedent),
+/// the transport (Play/Pause + Stop), the timeline scrub, the speed
+/// drag + loop combo, and the state-machine LIST view (R-EDIT-8's
+/// simplified-linear fallback — the graph editor is v1.1). The
+/// playback is the panel's own (anim_pb — anim_select_* rebuilds it);
+/// the machine (Shell.anim_machine, the root hands it over) is
+/// read-only here: its states list with the current one marked.
+/// Example:
+///     // draw_panels submits it inside begin(PANEL_ANIM).
+fn draw_anim(s: Shell&, c: imgui::Context&) {
+    // --- the selection row: the skeleton combo + the clip combo --------
+    // The skeleton combo: the preview is the selected skeleton's name
+    // (the buffer pattern — "Skeleton" is the fallback preview); the
+    // items are every live skeleton, labelled by name.
+    let nsk = anim::skeleton_live_count();
+    if nsk > 0 {
+        var sbuf: u8[64] = [0; 64];
+        hier_buf_load(sbuf, "Skeleton");
+        if s.anim_skel != 0 {
+            let nm = anim::skeleton_name(s.anim_skel);
+            if nm.len > 0 { hier_buf_load(sbuf, nm); }
+        }
+        if imgui::combo_begin(c, "Skeleton##anim", sbuf[..]) == 1 {
+            var i: i64 = 1;
+            while i <= nsk {
+                let h = i as u32;
+                var lbl: u8[>..] = [];
+                let nm = anim::skeleton_name(h);
+                if nm.len > 0 {
+                    format(lbl, nm[..]);
+                } else {
+                    format(lbl, "Skeleton ", i);
+                }
+                let sel_i: i32 = if s.anim_skel == h { 1 } else { 0 };
+                if imgui::selectable(c, lbl[..], sel_i) != 0 {
+                    anim_select_skel(s, h);
+                }
+                i += 1;
+            }
+            imgui::combo_end(c);
+        }
+    }
+    imgui::same_line(c, 0.0);
+    // The clip combo: only the clips bound to the selected skeleton
+    // (clip_skeleton's filter); the preview is the selected clip's
+    // name ("Clip" is the fallback).
+    if s.anim_skel != 0 {
+        var cbuf: u8[64] = [0; 64];
+        hier_buf_load(cbuf, "Clip");
+        if s.anim_clip != 0 {
+            let nm = anim::clip_name(s.anim_clip);
+            if nm.len > 0 { hier_buf_load(cbuf, nm); }
+        }
+        if imgui::combo_begin(c, "Clip##anim", cbuf[..]) == 1 {
+            var i: i64 = 1;
+            while i <= anim::clip_count() {
+                let h = i as u32;
+                if anim::clip_skeleton(h) == s.anim_skel {
+                    var lbl: u8[>..] = [];
+                    let nm = anim::clip_name(h);
+                    if nm.len > 0 {
+                        format(lbl, nm[..]);
+                    } else {
+                        format(lbl, "Clip ", i);
+                    }
+                    let sel_i: i32 = if s.anim_clip == h { 1 } else { 0 };
+                    if imgui::selectable(c, lbl[..], sel_i) != 0 {
+                        anim_select_clip(s, h);
+                    }
+                }
+                i += 1;
+            }
+            imgui::combo_end(c);
+        }
+    }
+
+    // --- the preview image (the root's second offscreen chain) -----------
+    if s.anim_preview_tex != 0 {
+        var sz = imgui::ContentSize { w: 0, h: 0 };
+        if imgui::content_avail(c, sz) == imgui::ERR_OK && sz.w > 0.0 {
+            // Square (the preview chain is square), capped at the
+            // chain's native size — the image never upscales past it.
+            var iw = sz.w;
+            if iw > 256.0 { iw = 256.0; }
+            imgui::image(c, s.anim_preview_tex, iw, iw);
+        }
+    }
+
+    if s.anim_pb != 0 && anim::playback_valid(s.anim_pb) {
+        // --- the transport: Play/Pause + Stop ----------------------------
+        let st = anim::playback_state(s.anim_pb);
+        if imgui::button(c, if st == anim::PLAYBACK_PLAYING
+                                { "Pause##anim" } else { "Play##anim" })
+                != 0 {
+            anim_toggle(s);
+        }
+        imgui::same_line(c, 0.0);
+        if imgui::button(c, "Stop##anim") != 0 { anim_stop(s); }
+
+        // --- the timeline scrub ------------------------------------------
+        // The drag reads the playhead every frame (it follows the
+        // playback); a drag seeks (clamped to the range).
+        let dur = anim::clip_duration(s.anim_clip);
+        var t: f64 = anim::playback_time(s.anim_pb);
+        if imgui::drag_float(c, "Timeline##anim", t, 0.05,
+                             0.0, dur, "%.2f") != 0 {
+            anim_scrub(s, t as f32);
+        }
+        var line: u8[>..] = [];
+        format(line, "t = ", anim_fmt2(anim::playback_time(s.anim_pb)),
+              " / ", anim_fmt2(dur), " s");
+        imgui::text(c, line);
+
+        // --- the speed drag + the loop combo ------------------------------
+        var sp: f64 = anim::playback_speed(s.anim_pb);
+        if imgui::drag_float(c, "Speed##anim", sp, 0.01,
+                             -4.0, 4.0, "%.2f") != 0 {
+            anim_set_speed(s, sp as f32);
+        }
+        var lbuf: u8[32] = [0; 32];
+        let lm = anim::playback_loop(s.anim_pb);
+        if lm == anim::LOOP_WRAP {
+            hier_buf_load(lbuf, "Wrap");
+        } else if lm == anim::LOOP_PINGPONG {
+            hier_buf_load(lbuf, "PingPong");
+        } else {
+            hier_buf_load(lbuf, "Once");
+        }
+        if imgui::combo_begin(c, "Loop##anim", lbuf[..]) == 1 {
+            if imgui::selectable(c, "Once",
+                                 if lm == anim::LOOP_ONCE { 1 } else { 0 })
+                    != 0 {
+                anim_set_loop(s, anim::LOOP_ONCE);
+            }
+            if imgui::selectable(c, "Wrap",
+                                 if lm == anim::LOOP_WRAP { 1 } else { 0 })
+                    != 0 {
+                anim_set_loop(s, anim::LOOP_WRAP);
+            }
+            if imgui::selectable(c, "PingPong",
+                                 if lm == anim::LOOP_PINGPONG { 1 }
+                                       else { 0 }) != 0 {
+                anim_set_loop(s, anim::LOOP_PINGPONG);
+            }
+            imgui::combo_end(c);
+        }
+
+        // --- the state line -----------------------------------------------
+        var sline: u8[>..] = [];
+        if st == anim::PLAYBACK_PLAYING {
+            format(sline, "state: playing");
+        } else if st == anim::PLAYBACK_PAUSED {
+            format(sline, "state: paused");
+        } else {
+            format(sline, "state: stopped");
+        }
+        if anim::playback_direction(s.anim_pb) < 0.0 {
+            format(sline, "  (reverse)");
+        }
+        imgui::text(c, sline);
+    } else {
+        imgui::text(c, "no clip selected");
+    }
+
+    // --- the state-machine list view (R-EDIT-8's linear fallback) ---------
+    imgui::separator(c);
+    if s.anim_machine != 0 && anim::machine_valid(s.anim_machine) {
+        imgui::text(c, "State machine");
+        let cur = anim::machine_state(s.anim_machine);
+        var i: i32 = 0;
+        while i < anim::machine_state_count(s.anim_machine) {
+            let nm = anim::machine_state_name(s.anim_machine, i);
+            let cl = anim::machine_state_clip(s.anim_machine, i);
+            var row: u8[>..] = [];
+            if i == cur {
+                format(row, "> ", nm[..]);
+            } else {
+                format(row, "  ", nm[..]);
+            }
+            let cn = anim::clip_name(cl);
+            if cn.len > 0 { format(row, "  (", cn[..], ")"); }
+            if i == cur {
+                format(row, "  t=",
+                      anim_fmt2(anim::machine_state_time(s.anim_machine)));
+            }
+            imgui::text(c, row);
+            i += 1;
+        }
+    } else {
+        imgui::text(c, "no state machine");
     }
 }

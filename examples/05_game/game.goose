@@ -55,6 +55,7 @@ import engine.scene;
 import engine.input;
 import engine.render;
 import engine.assets;
+import engine.anim;    // the skeleton/clip/playback API (M6-T15's Animation panel)
 import engine.physics;
 import engine.camera;
 import engine.imgui;
@@ -142,6 +143,14 @@ const LIGHT_BUDGET: i64       = 8; // light_list_build's permutation size
 // M6-T8: the material preview chain's pixel size (square — the
 // Materials panel displays it at native size or smaller).
 const MAT_PREVIEW_PX: i32 = 256;
+
+// M6-T15: the animation preview's square mini-viewport + the demo
+// rig (char.glb — the Walk/Idle clips on a skinned quad, 03_anim's
+// fixture). The editor branch loads it; the non-editor path never
+// touches it (the CI goldens run that path — byte-identical).
+const ANIM_PREVIEW_PX: i32         = 256;
+const CHAR_GLB:        const u8[:] =
+    embed_file("../../test/fixtures/gltf/char.glb");
 
 // --- the hash + hex helpers (04_physics') ----------------------------------------
 
@@ -1165,6 +1174,23 @@ fn main() {
     var pv_sphere = default<assets::GpuMesh>();
     var pframe: f32[48] = [0.0; 48];
     var pworld: f32[16] = [0.0; 16];
+    // M6-T15: the animation preview — the demo rig (char.glb: the
+    // skeleton + Walk/Idle clips + the panel's state machine), the
+    // second offscreen chain + its skin pipeline, the skinned mesh,
+    // the preview frame block + identity world + bone palette. A
+    // failed build degrades to no preview image (the panel's controls
+    // still run on whatever did load) — the material preview's
+    // precedent.
+    var adoc = default<assets::GltfDoc>();
+    var askel: u32 = 0;
+    var amac:  u32 = 0;
+    var anim_mesh = default<assets::GpuMesh>();
+    var apv = default<editor::ViewportGpu>();
+    var pipe_skin = render::Pipeline { handle: 0, uniform_size: 0,
+                                       error: [] };
+    var aframe: f32[48]   = [0.0; 48];
+    var aworld: f32[16]   = [0.0; 16];
+    var apal:   f32[1024] = [0.0; 1024];
     // M6-T4's selection/gizmo state (the cursor-free editor interaction):
     // the selection bundle, the gizmo's meshes, the in-progress drag,
     // the per-frame pick table, and the deferred click (the event loop's
@@ -1263,6 +1289,113 @@ fn main() {
         pworld[5] = 1.0;
         pworld[10] = 1.0;
         pworld[15] = 1.0;
+        // M6-T15: the animation preview rig — char.glb (03_anim's
+        // fixture: the Walk/Idle clips on a skinned quad). The
+        // skeleton + clips + the panel's state machine + the skinned
+        // mesh + the preview chain's skin pipeline + the frame block
+        // (the directional light 03_anim's: +Z toward the quad's
+        // face, white). Every failed step leaves its handle at 0 —
+        // the draw branch skips the preview image then.
+        adoc = assets::gltf_load_mem(CHAR_GLB);
+        if adoc.handle != 0 {
+            askel = anim::skeleton_load(adoc, 0);
+            if askel != 0 {
+                // Every animation in the document, in order; the first
+                // one seeds the panel.
+                var nac = assets::gltf_anim_count(adoc);
+                var ai:         i32 = 0;
+                var first_clip: u32 = 0;
+                while ai < nac {
+                    let cl = anim::clip_load(adoc, ai, askel);
+                    if cl != 0 && first_clip == 0 { first_clip = cl; }
+                    ai += 1;
+                }
+                // The panel's state machine: one state per bound clip
+                // (the list view's content — R-EDIT-8's linear
+                // fallback); the entry is the first.
+                amac = anim::machine_new(askel);
+                if amac != 0 {
+                    ai = 1;
+                    while ai <= anim::clip_count() {
+                        let cl = ai as u32;
+                        if anim::clip_skeleton(cl) == askel {
+                            let cn = anim::clip_name(cl);
+                            if cn.len > 0 {
+                                anim::machine_add_state(amac, cn, cl,
+                                      anim::LOOP_WRAP, 1.0);
+                            } else {
+                                var sn: u8[>..] = [];
+                                format(sn, "State ", ai);
+                                anim::machine_add_state(amac, sn, cl,
+                                      anim::LOOP_WRAP, 1.0);
+                            }
+                        }
+                        ai += 1;
+                    }
+                    anim::machine_set_entry(amac, 0);
+                }
+                if first_clip != 0 {
+                    editor::anim_select_clip(shell, first_clip);
+                }
+                shell.anim_machine = amac;
+                // The skinned mesh (03_anim's asset path).
+                let sverts = assets::gltf_prim_verts(adoc, 0, 0);
+                let sidx = assets::gltf_prim_indices(adoc, 0, 0);
+                let sskin = assets::gltf_prim_skin_verts(adoc, 0, 0);
+                anim_mesh = assets::mesh_upload_skin(d.handle, sverts, 4,
+                                                     sskin, sidx,
+                                                     sidx.len);
+                if anim_mesh.handle != 0
+                        && !assets::mesh_wait(anim_mesh) {
+                    print("WARN: anim preview mesh upload failed: ",
+                          assets::last_error());
+                }
+            }
+            // The preview chain + its skin pipeline (the palette rides
+            // draw_mesh's lights slot — the skin variant's binding).
+            apv = editor::viewport_gpu_new(d, ANIM_PREVIEW_PX,
+                                           ANIM_PREVIEW_PX);
+            if apv.ok {
+                var rp_as = editor::viewport_rp_scene(apv);
+                pipe_skin = render::mesh_pipeline_skin(d, rp_as);
+            }
+            // The frame block: the preview camera's view/proj + the
+            // directional light + cam_pos (150_skinning's 48-float
+            // layout). The camera: a slightly-elevated view of the rig
+            // at the origin (the material preview's framing shape).
+            var acam = camera::Camera {
+                pos:        vec3<f64> { 0.0, 0.5, 2.8 },
+                yaw:        0.0,
+                pitch:      -atan2(0.5, 2.8), // look down at the origin
+                fov_deg:    60.0,
+                near:       0.1,
+                far:        20.0,
+                ortho:      false,
+                ortho_size: 5.0,
+                flags:      camera::F_CAM_MAIN,
+            };
+            let avf = mat4_f32(camera::view(acam));
+            let apf = mat4_f32(camera::projection(acam, 1.0));
+            var ak: i64 = 0;
+            while ak < 16 {
+                aframe[ak] = avf[ak];
+                aframe[ak + 16] = apf[ak];
+                ak += 1;
+            }
+            aframe[32] = 0.0;
+            aframe[33] = 0.0;
+            aframe[34] = 1.0; // light_dir +Z (toward the quad's face)
+            aframe[36] = 1.0;
+            aframe[37] = 1.0;
+            aframe[38] = 1.0; // white light
+            aframe[40] = acam.pos.x as f32;
+            aframe[41] = acam.pos.y as f32;
+            aframe[42] = acam.pos.z as f32;
+            aworld[0] = 1.0;
+            aworld[5] = 1.0;
+            aworld[10] = 1.0;
+            aworld[15] = 1.0;
+        }
         grid_mesh = editor::grid_mesh_new(d.handle, vpcam.grid_size,
                                           vpcam.grid_spacing);
         // The gizmo/outline meshes (M6-T4): a failed build leaves the
@@ -1809,6 +1942,64 @@ fn main() {
                 } else {
                     shell.mat_preview_tex = 0;
                 }
+                // --- M6-T15: the animation preview — advance the
+                // panel's playback, then pose -> bone palette -> the
+                // skin pipeline -> the second offscreen chain -> the
+                // panel's image (Shell.anim_preview_tex). Same
+                // one-frame-stale precedent as the material preview
+                // (the UI's edits this frame land in the preview the
+                // next frame). A hidden panel, a failed rig, or a
+                // failed palette zeroes the texture — the panel skips
+                // the image. ---
+                if shell.show_anim != 0 && apv.ok
+                        && pipe_skin.handle != 0
+                        && anim_mesh.handle != 0 && shell.anim_pb != 0
+                        && anim::playback_valid(shell.anim_pb) {
+                    anim::playback_advance(shell.anim_pb, dt as f32);
+                    let pose = anim::playback_pose(shell.anim_pb);
+                    if anim::skeleton_palette(askel, pose, apal) {
+                        // White albedo, metallic 0, roughness 1
+                        // (03_anim's preview material).
+                        var amat: f32[16] = [1.0, 1.0, 1.0, 1.0,
+                                             0.0, 1.0,
+                                             0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                             1.0, 1.0, 0.0, 0.0];
+                        var atex5:  u64[>..] = [0, 0, 0, 0, 0];
+                        var asamp5: u64[>..] = [0, 0, 0, 0, 0];
+                        var rp_as = editor::viewport_rp_scene(apv);
+                        var fb_as = editor::viewport_fb_scene(apv);
+                        render::begin_pass(sc, rp_as, fb_as, 0, 0,
+                              ANIM_PREVIEW_PX as u32,
+                              ANIM_PREVIEW_PX as u32,
+                              0.02, 0.02, 0.03, 1.0);
+                        render::pipeline_new_frame(pipe_skin);
+                        render::draw_mesh(sc, pipe_skin, anim_mesh.handle,
+                                          amat, aframe, atex5, asamp5,
+                                          aworld, apal);
+                        render::end_pass(sc);
+                        render::barrier_color_read(sc, apv.hdr);
+                        var rp_al = editor::viewport_rp_ldr(apv);
+                        var fb_al = editor::viewport_fb_ldr(apv);
+                        var p_al = editor::viewport_pipe_tonemap(apv);
+                        var ptone_a: f32[4]   = [1.0, 0.0, 0.0, 0.0];
+                        var ptex_a:  u64[>..] = [apv.hdr];
+                        var psamp_a: u64[>..] = [apv.post_samp];
+                        render::begin_pass(sc, rp_al, fb_al, 0, 0,
+                              ANIM_PREVIEW_PX as u32,
+                              ANIM_PREVIEW_PX as u32,
+                              0.0, 0.0, 0.0, 1.0);
+                        render::pipeline_new_frame(p_al);
+                        render::draw_post(sc, p_al, ptone_a, ptex_a,
+                                          psamp_a);
+                        render::end_pass(sc);
+                        render::barrier_color_read(sc, apv.ldr);
+                        shell.anim_preview_tex = apv.ldr as i64;
+                    } else {
+                        shell.anim_preview_tex = 0;
+                    }
+                } else {
+                    shell.anim_preview_tex = 0;
+                }
                 // --- M6-T4's picking/selection: the per-frame pick
                 // table, the deferred click (the event loop's hit-test
                 // result), the hover pick, and the drag apply. The
@@ -2094,16 +2285,25 @@ fn main() {
 
     // The editor teardown (after the wait_idle above — the viewport's
     // targets may still be in flight): the offscreen chain, the
-    // material preview chain + sphere (M6-T8), the overlay
-    // pass + framebuffers, the atlas + its sampler, the imgui context;
-    // then the grid mesh (handle 0 — the no-device failure path — is
-    // skipped).
+    // material preview chain + sphere (M6-T8), the animation preview
+    // chain + rig (M6-T15), the overlay pass + framebuffers, the atlas
+    // + its sampler, the imgui context; then the grid mesh (handle 0 —
+    // the no-device failure path — is skipped).
     if editor_mode {
         editor::viewport_gpu_destroy(vg);
         // M6-T8: the material preview chain + sphere (the chain's
         // destroy is zero-guarded — a failed build tears down cleanly).
         editor::viewport_gpu_destroy(pv);
         if pv_sphere.handle != 0 { assets::mesh_destroy(pv_sphere); }
+        // M6-T15: the animation preview chain + skin pipeline +
+        // skinned mesh + the rig's document + the panel's state
+        // machine (the skeleton/clip arenas live for the process —
+        // they have no delete API).
+        editor::viewport_gpu_destroy(apv);
+        if pipe_skin.handle != 0 { render::pipeline_destroy(pipe_skin); }
+        if anim_mesh.handle != 0 { assets::mesh_destroy(anim_mesh); }
+        if amac != 0 { anim::machine_delete(amac); }
+        if adoc.handle != 0 { assets::gltf_destroy(adoc); }
         editor::gizmo_meshes_destroy(gizmo_meshes);
         var ivt: i64 = 0;
         while ivt < fbh_ui.len {

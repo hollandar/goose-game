@@ -75,7 +75,9 @@ struct Skeleton {
     ibm_off:     i64 = 0,   // g_ibms run start (16 floats per joint)
     bind_off:    i64 = 0,   // g_binds run start (M3-T2: 10 TRS floats per
     // joint — the decomposed bind-pose local transform)
-    name_off: i64 = 0,      // g_names run start (NUL-terminated blob)
+    name_off:  i64 = 0,     // g_names run start (NUL-terminated blob)
+    sname_off: i64 = 0,     // M6-T15: g_names run start (the NUL-terminated
+    // skin name skeleton_load pushes after the joint names — 0 = none)
 }
 
 /// One animation channel bound to a skeleton joint. A channel whose
@@ -104,6 +106,10 @@ struct Clip {
     track_off:    i64 = 0,  // g_tracks run start
     marker_count: i32 = 0,  // M3-T3: named marker count
     marker_off:   i64 = 0,  // g_markers run start
+    name_off:     i64 = 0,  // M6-T15: g_names run start (NUL-terminated
+    // glTF anim name — clip_load fills it; 0 = no name pushed)
+    skel: u32 = 0,          // M6-T15: bound skeleton handle (clip_load's
+    // skel arg — the animation panel's clip filter reads it)
 }
 
 /// One named marker on a clip (M3-T3, R-ANIM-3): an authored event
@@ -461,7 +467,9 @@ fn skeleton_build(joint_count: i32, parents: i32[:], ibms: f32[:],
 /// joint, every joint node must resolve, and every joint node must be
 /// reachable from some scene root — an unreachable joint is an orphan
 /// (its world transform can never be computed). Returns the skeleton
-/// handle (0 = failure; last_error() has the reason).
+/// handle (0 = failure; last_error() has the reason). The skeleton
+/// carries the skin's glTF name (M6-T15: skeleton_name reads it —
+/// pushed after the joint-name run, so joint names are undisturbed).
 /// Example:
 ///     var doc = assets::gltf_load(path);
 ///     var skel = anim::skeleton_load(doc, 0);   // skin 0
@@ -557,7 +565,18 @@ fn skeleton_load(doc: assets::GltfDoc, skin: i32) -> u32 {
             parents.push(-1);
         }
     }
-    return skeleton_build(joint_count, parents, ibms, names, nodes, binds);
+    let s = skeleton_build(joint_count, parents, ibms, names, nodes, binds);
+    if s == 0 { return 0; }
+    // M6-T15: the skeleton-level name — the skin's glTF name, pushed
+    // AFTER the joint-name run (name_off still points at the joints,
+    // so skeleton_joint_name is undisturbed). skeleton_build alone
+    // leaves sname_off at 0 (no name); skeleton_name reads this.
+    let snm = assets::gltf_skin_name(doc, skin);
+    let soff = g_names.len;
+    for i in 0..snm.len { g_names.push(snm[i]); }
+    g_names.push(0);
+    g_skeletons[(s - 1) as i64].sname_off = soff;
+    return s;
 }
 
 // === Skeleton accessors =========================================================
@@ -615,6 +634,26 @@ fn skeleton_joint_name(s: u32, j: i32) -> u8[>..] {
         while at < g_names.len && g_names[at] != 0 { at += 1; }
         at += 1; // skip the NUL
     }
+    while at < g_names.len && g_names[at] != 0 {
+        out.push(g_names[at]);
+        at += 1;
+    }
+    return out;
+}
+
+/// The skeleton's name — the glTF skin name skeleton_load stored
+/// (M6-T15: the animation panel's skeleton combo reads it). Empty for
+/// an invalid handle, an unnamed skin, or a skeleton built directly
+/// with skeleton_build (sname_off stays 0 — only skeleton_load fills
+/// it).
+/// Example:
+///     var nm = anim::skeleton_name(skel);  // "Rig" for the fixtures
+fn skeleton_name(s: u32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if !skeleton_valid(s) { return out; }
+    let skel = g_skeletons[(s - 1) as i64];
+    if skel.sname_off == 0 { return out; }
+    var at = skel.sname_off;
     while at < g_names.len && g_names[at] != 0 {
         out.push(g_names[at]);
         at += 1;
@@ -732,10 +771,20 @@ fn clip_load(doc: assets::GltfDoc, anim: i32, skel: u32) -> u32 {
     for i in 0..tracks.len { g_tracks.push(tracks[i]); }
     for i in 0..times_pool.len { g_times.push(times_pool[i]); }
     for i in 0..values_pool.len { g_values.push(values_pool[i]); }
+    // M6-T15: the clip's name — the glTF anim's name (empty when the
+    // fixture leaves it unnamed), NUL-terminated in g_names. Pushed
+    // before the Clip commit so name_off is the run's start; the
+    // animation panel's clip combo reads it via clip_name.
+    let aname = assets::gltf_anim_name(doc, anim);
+    let name_off = g_names.len;
+    for i in 0..aname.len { g_names.push(aname[i]); }
+    g_names.push(0);
     var clip = Clip {
         track_count: chan_count,
         duration:    duration,
         track_off:   g_tracks.len - tracks.len,
+        name_off:    name_off,
+        skel:        skel,
     };
     g_clips.push(clip);
     return g_clips.len as u32;
@@ -759,6 +808,40 @@ fn clip_track_count(c: u32) -> i32 {
 fn clip_duration(c: u32) -> f32 {
     if !clip_valid(c) { return 0.0; }
     return g_clips[(c - 1) as i64].duration;
+}
+
+/// The live clip count (M6-T15: the animation panel enumerates clips
+/// with this + clip_name/clip_skeleton — handles are 1-based).
+/// Example:
+///     var i: i64 = 1;
+///     while i <= anim::clip_count() { let c = i as u32; i += 1; }
+fn clip_count() -> i32 { return g_clips.len as i32; }
+
+/// The clip's name — the glTF anim name clip_load stored (empty for
+/// an invalid handle or an unnamed anim).
+/// Example:
+///     var nm = anim::clip_name(walk);  // "Walk" for the fixtures
+fn clip_name(c: u32) -> u8[>..] {
+    var out: u8[>..] = [];
+    if !clip_valid(c) { return out; }
+    let clip = g_clips[(c - 1) as i64];
+    if clip.name_off == 0 { return out; }
+    var at = clip.name_off;
+    while at < g_names.len && g_names[at] != 0 {
+        out.push(g_names[at]);
+        at += 1;
+    }
+    return out;
+}
+
+/// The skeleton handle the clip is bound to (clip_load binds every
+/// clip to exactly one skeleton; 0 for an invalid handle). The
+/// animation panel filters its clip list through this.
+/// Example:
+///     if anim::clip_skeleton(c) == skel { ... }
+fn clip_skeleton(c: u32) -> u32 {
+    if !clip_valid(c) { return 0; }
+    return g_clips[(c - 1) as i64].skel;
 }
 
 /// Track metadata (an invalid handle/index yields the default Track —
@@ -1291,6 +1374,24 @@ fn playback_time(pb: u32) -> f32 {
 fn playback_direction(pb: u32) -> f32 {
     if !playback_valid(pb) { return 1.0; }
     return g_playbacks[(pb - 1) as i64].dir;
+}
+
+/// The speed multiplier (0.0 for an invalid handle; negative plays
+/// backward). M6-T15: the animation panel's speed slider reads it.
+/// Example:
+///     var sp = anim::playback_speed(pb);
+fn playback_speed(pb: u32) -> f32 {
+    if !playback_valid(pb) { return 0.0; }
+    return g_playbacks[(pb - 1) as i64].speed;
+}
+
+/// The loop mode: LOOP_ONCE/LOOP_WRAP/LOOP_PINGPONG (LOOP_ONCE —
+/// playback_new's default — for an invalid handle).
+/// Example:
+///     if anim::playback_loop(pb) == anim::LOOP_WRAP { ... }
+fn playback_loop(pb: u32) -> i32 {
+    if !playback_valid(pb) { return LOOP_ONCE; }
+    return g_playbacks[(pb - 1) as i64].loop_mode;
 }
 
 /// The bound clip handle (0 for an invalid handle).
