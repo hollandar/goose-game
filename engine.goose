@@ -286,6 +286,8 @@ fn log_src_at(level: i32, category: const u8[:], msg: const u8[:],
 
 /// The level's name ("DEBUG"/"INFO "/"WARN "/"ERROR"; padded to 5 so
 /// console and file columns align).
+/// Example:
+///     let n = engine::level_name(engine::LOG_WARN);   // "WARN "
 fn level_name(level: i32) -> const u8[:] {
     if level <= LOG_DEBUG { return "DEBUG"; }
     if level <= LOG_INFO { return "INFO "; }
@@ -310,6 +312,8 @@ fn log_add_file_sink(path: const u8[:]) -> bool {
 }
 
 /// Disable the file sink (console keeps running).
+/// Example:
+///     engine::log_remove_file_sink();
 fn log_remove_file_sink() {
     g_log_file_on = false;
     g_log_file = [];
@@ -317,17 +321,27 @@ fn log_remove_file_sink() {
 
 /// Remove every sink (tests use this to reset between cases): the file
 /// sink is dropped; the console sink is unconditional.
+/// Example:
+///     engine::log_remove_all();
 fn log_remove_all() { log_remove_file_sink(); }
 
 /// Set the minimum level (messages below it are dropped everywhere).
+/// Example:
+///     engine::log_set_level(engine::LOG_WARN);
 fn log_set_level(level: i32) { g_log_level = level; }
 /// Get the current minimum level.
+/// Example:
+///     let lvl = engine::log_level();
 fn log_level() -> i32 { return g_log_level; }
 
 /// Set the category mask (a message passes when its mask AND this are
 /// non-zero). LOG_CAT_ALL passes everything.
+/// Example:
+///     engine::log_set_category_mask(engine::LOG_CAT_ALL);
 fn log_set_category_mask(mask: i64) { g_log_cat_mask = mask; }
 /// Get the current category mask.
+/// Example:
+///     let m = engine::log_category_mask();
 fn log_category_mask() -> i64 { return g_log_cat_mask; }
 
 // === Console: the capture ring + display filters (M6-T12, R-EDIT-11) =========
@@ -427,6 +441,7 @@ var g_con_search_len: i64     = 0;
 var g_con_broke:   bool = false;
 var g_debug_build: bool = false;
 
+// private: ring/pool plumbing — console_clear and console_capture drive it.
 /// Reset the ring + the pools (the counters only — the pool bytes are
 /// garbage once the offsets reset; console_clear's core).
 fn console_reset() {
@@ -436,6 +451,7 @@ fn console_reset() {
     g_con_sused = 0;
 }
 
+// private: pool compaction — console_capture calls it when the pools run low.
 /// Copy the live entries' text/src to the pool fronts (the compaction
 /// reclaims the overwritten entries' bytes; new offsets <= old, so the
 /// forward byte copies never clobber a live source).
@@ -474,6 +490,7 @@ fn console_compact() {
     g_con_sused = w;
 }
 
+// private: pool plumbing — console_capture appends through it.
 /// Append `s` to the text pool; returns its offset.
 fn console_pool_text(s: const u8[:]) -> i64 {
     var off = g_con_used;
@@ -486,6 +503,7 @@ fn console_pool_text(s: const u8[:]) -> i64 {
     return off;
 }
 
+// private: pool plumbing — console_capture appends through it.
 /// Append `s` to the source pool; returns its offset.
 fn console_pool_src(s: const u8[:]) -> i64 {
     var off = g_con_sused;
@@ -498,6 +516,8 @@ fn console_pool_src(s: const u8[:]) -> i64 {
     return off;
 }
 
+// private: the capture sink — log_src_at and check record through it;
+// games call those.
 /// Capture one entry (the sinks for log_src_at / check). The text is
 /// stored as "category: message"; the src as-is ("" = none). Oversized
 /// entries truncate to the pools' capacities (the console displays what
@@ -548,15 +568,21 @@ fn console_capture(level: i32, category: const u8[:], msg: const u8[:],
 
 /// The captured entries currently in the ring (the panel iterates
 /// 0..count; capped at CONSOLE_MAX — the oldest drop when full).
+/// Example:
+///     let n = engine::console_count();
 fn console_count() -> i64 { return g_con_count; }
 
 /// Entry `i`'s level (LOG_* constant; out of range reads LOG_DEBUG).
+/// Example:
+///     let lvl = engine::console_level(0);
 fn console_level(i: i64) -> i32 {
     if i < 0 || i >= g_con_count { return LOG_DEBUG; }
     return g_con_level[(g_con_head + i) % CONSOLE_MAX];
 }
 
 /// Entry `i`'s text ("category: message"; out of range reads empty).
+/// Example:
+///     let t = engine::console_text(0);
 fn console_text(i: i64) -> u8[:] {
     if i < 0 || i >= g_con_count { return g_con_empty[0..0]; }
     let slot = (g_con_head + i) % CONSOLE_MAX;
@@ -565,6 +591,8 @@ fn console_text(i: i64) -> u8[:] {
 
 /// Entry `i`'s source location ("file:line"; "" = none — out of range
 /// reads empty).
+/// Example:
+///     let s = engine::console_src(0);
 fn console_src(i: i64) -> u8[:] {
     if i < 0 || i >= g_con_count { return g_con_empty[0..0]; }
     let slot = (g_con_head + i) % CONSOLE_MAX;
@@ -573,6 +601,8 @@ fn console_src(i: i64) -> u8[:] {
 
 /// Was entry `i` captured by a failed check (the ASSERT tag — the
 /// panel tints those rows bright red)?
+/// Example:
+///     let a = engine::console_is_assert(0);
 fn console_is_assert(i: i64) -> bool {
     if i < 0 || i >= g_con_count { return false; }
     return g_con_assert[(g_con_head + i) % CONSOLE_MAX] != 0;
@@ -581,24 +611,36 @@ fn console_is_assert(i: i64) -> bool {
 /// Empty the ring (the console's Clear button; tests reset state). The
 /// pools' high-water marks reset with it; the filters + the break flag
 /// survive (they're session state).
+/// Example:
+///     engine::console_clear();
 fn console_clear() { console_reset(); }
 
 /// Set the console's minimum display level (entries below are hidden;
 /// LOG_DEBUG shows everything captured). Independent of the sinks'
 /// log_set_level.
+/// Example:
+///     engine::console_set_min_level(engine::LOG_INFO);
 fn console_set_min_level(level: i32) { g_con_min_level = level; }
 /// Get the console's minimum display level.
+/// Example:
+///     let lvl = engine::console_min_level();
 fn console_min_level() -> i32 { return g_con_min_level; }
 
 /// Set the console's display category mask (entries whose mask ANDs
 /// this zero are hidden).
+/// Example:
+///     engine::console_set_cat_mask(engine::LOG_CAT_ALL);
 fn console_set_cat_mask(mask: i64) { g_con_cat_mask = mask; }
 /// Get the console's display category mask.
+/// Example:
+///     let m = engine::console_cat_mask();
 fn console_cat_mask() -> i64 { return g_con_cat_mask; }
 
 /// Set the search substring (case-sensitive; matches the entry's text
 /// or source; "" shows all) — the console's search box writes this.
 /// Truncated to CONSOLE_SEARCH_CAP bytes.
+/// Example:
+///     engine::console_set_search("shader");
 fn console_set_search(s: const u8[:]) {
     let n = min(s.len, CONSOLE_SEARCH_CAP);
     var i: i64 = 0;
@@ -609,6 +651,8 @@ fn console_set_search(s: const u8[:]) {
     g_con_search_len = n;
 }
 /// Get the search substring.
+/// Example:
+///     let q = engine::console_search();
 fn console_search() -> u8[:] {
     return g_con_search[0..g_con_search_len];
 }
@@ -618,6 +662,10 @@ fn console_search() -> u8[:] {
 /// console's min level, the entry's mask ANDs the console's mask
 /// non-zero, and the search (when non-empty) is a case-sensitive
 /// substring of the entry's text or source.
+/// Example:
+///     for i in 0..engine::console_count() {
+///         if engine::console_passes(i) { print("row", i); }
+///     }
 fn console_passes(i: i64) -> bool {
     if i < 0 || i >= g_con_count { return false; }
     let slot = (g_con_head + i) % CONSOLE_MAX;
@@ -630,6 +678,8 @@ fn console_passes(i: i64) -> bool {
     return true;
 }
 
+// private: console_passes' search matcher — the panel filters via
+// console_passes.
 /// Case-sensitive substring search over entry `i`'s text or source
 /// (the search filter's matcher; naive O(n*m) — console rows are
 /// short). Out-of-range entries never contain.
@@ -646,6 +696,7 @@ fn console_contains(i: i64, needle: const u8[:]) -> bool {
         needle);
 }
 
+// private: console_contains' substring helper.
 /// Does `hay` contain `needle` (empty needle = yes)?
 fn console_slice_has(hay: const u8[:], needle: const u8[:]) -> bool {
     if needle.len == 0 { return true; }
@@ -667,9 +718,13 @@ fn console_slice_has(hay: const u8[:], needle: const u8[:]) -> bool {
 /// Was a debug-build assertion captured since the last acknowledge?
 /// The editor shell consumes this (auto-opening the console — the
 /// break-into-editor) and clears it with console_ack_break.
+/// Example:
+///     if engine::console_broke() { print("assertion break"); }
 fn console_broke() -> bool { return g_con_broke; }
 /// Acknowledge the break (clear the flag — the editor does this when it
 /// auto-opens the console).
+/// Example:
+///     engine::console_ack_break();
 fn console_ack_break() { g_con_broke = false; }
 
 /// The engine's assertion facade (R-EDIT-11's capture half): when
@@ -680,9 +735,8 @@ fn console_ack_break() { g_con_broke = false; }
 /// `assert` keyword kills the process — this is the capture-and-
 /// continue shape the editor needs).
 /// Example:
-///     guard engine::check(world != 0, "world missing") else {
-///         return ERR_BAD_ARG;
-///     }
+///     var world: u64 = 0;
+///     guard engine::check(world != 0, "world missing") else { return; }
 fn check(cond: bool, msg: const u8[:]) -> bool {
     if cond { return true; }
     console_capture(LOG_ERROR, "engine", msg, LOG_CAT_DEFAULT, "", true);
@@ -695,9 +749,13 @@ fn check(cond: bool, msg: const u8[:]) -> bool {
 /// captured assertions (the editor breaks into the console); the
 /// default (false) is release-like: assertions capture but never
 /// interrupt.
+/// Example:
+///     let dbg = engine::debug_build();
 fn debug_build() -> bool { return g_debug_build; }
 /// Set the debug-build flag (tests; games wire their own debug
 /// configuration through Config.debug).
+/// Example:
+///     engine::set_debug_build(true);
 fn set_debug_build(on: bool) { g_debug_build = on; }
 /// Append the engine version as text (e.g. "v0.1.0") to `out`.
 /// Example:
@@ -762,8 +820,12 @@ enum Event {
     Unknown { kind: i32 },    // a kind this decode doesn't know
 }
 
-// Decode one raw shim event. Pure — unit-testable without a window
-// (test/unit/10_event_decode feeds it a fake shim buffer).
+/// Decode one raw shim event. Pure — unit-testable without a window
+/// (test/unit/10_event_decode feeds it a fake shim buffer).
+/// Example:
+///     var r = engine::EngEventRaw { kind: 3, code: 65, action: 1,
+///                                   mods: 0, x: 0.0, y: 0.0 };
+///     let ev = engine::decode_event(r);   // Event.Key { key: 65, ... }
 fn decode_event(r: EngEventRaw) -> Event {
     match r.kind {
         EV_CLOSE => Event.Closed,
@@ -851,6 +913,9 @@ fn default_config() -> Config {
 /// Escape `s` for a JSON string (quotes, backslash, control chars as
 /// short escapes) and append it to `out` (without the surrounding
 /// quotes).
+/// Example:
+///     var out: u8[>..] = [];
+///     engine::json_escape(out, "say \"hi\"");   // out = "say \\"hi\\""
 fn json_escape(out: u8[>..]&, s: const u8[:]) {
     var i = 0;
     while i < s.len {
@@ -866,6 +931,8 @@ fn json_escape(out: u8[>..]&, s: const u8[:]) {
 }
 
 /// The level's JSON name ("debug"/"info"/"warn"/"error").
+/// Example:
+///     let s = engine::level_json(engine::LOG_WARN);   // "warn"
 fn level_json(level: i32) -> const u8[:] {
     if level <= LOG_DEBUG { return "debug"; }
     if level <= LOG_INFO { return "info"; }
@@ -875,6 +942,8 @@ fn level_json(level: i32) -> const u8[:] {
 
 /// Parse a level name ("debug"/"info"/"warn"/"error", case-insensitive);
 /// false for anything else.
+/// Example:
+///     let lvl, ok = engine::level_parse("WARN");
 fn level_parse(name: const u8[:]) -> i32, bool {
     var n: u8[>..] = [];
     // lower-case copy (ASCII only; config values are engine-controlled)
@@ -899,6 +968,9 @@ var g_config_arena: u8[>..] = [];
 
 /// Copy `s` into the config arena and return a view of the copy (valid
 /// for the process lifetime).
+/// Example:
+///     var cfg = engine::default_config();
+///     cfg.title = engine::cfg_str("my game");
 fn cfg_str(s: const u8[:]) -> const u8[:] {
     let off = g_config_arena.len;
     g_config_arena.append(s);
@@ -910,7 +982,8 @@ fn cfg_str(s: const u8[:]) -> const u8[:] {
 /// individual unknown/mistyped keys are skipped with a DEBUG log. A
 /// "log_level" key is applied to the logging globals as it is parsed.
 /// Example:
-///     guard engine::load_config_file(cfg, "game.json") else { ... }
+///     var cfg = engine::default_config();
+///     guard engine::load_config_file(cfg, "game.json") else { return; }
 fn load_config_file(cfg: Config&, path: const u8[:]) -> bool {
     var text: u8[>..] = [];
     if !read_file(path, text) {
@@ -961,6 +1034,7 @@ fn load_config_file(cfg: Config&, path: const u8[:]) -> bool {
 /// inverse of load_config_file, so save -> load round-trips. Overwrites
 /// `path`. Returns false when the write fails.
 /// Example:
+///     var cfg = engine::default_config();
 ///     engine::save_config_file(cfg, "game.json");
 fn save_config_file(cfg: Config&, path: const u8[:]) -> bool {
     var out: u8[>..] = [];
@@ -983,6 +1057,9 @@ fn save_config_file(cfg: Config&, path: const u8[:]) -> bool {
 /// Apply one CLI argument to `cfg`; returns 1 when applied, 0 when the
 /// flag is unknown (ignored, R-LOOP-6: unknown flags must not break a
 /// game that passes through foreign arguments).
+/// Example:
+///     var cfg = engine::default_config();
+///     let rc = engine::config_apply_arg(cfg, "--vsync");
 fn config_apply_arg(cfg: Config&, arg: const u8[:]) -> i32 {
     if !starts_with(arg, "--") { return 0; } // positional: ignored here
     let body = arg[2..];
@@ -1041,6 +1118,8 @@ fn config_apply_arg(cfg: Config&, arg: const u8[:]) -> i32 {
 /// slices: copy them into a `(const u8[:])[>..]` and pass `cli[..]` —
 /// examples/00_triangle shows the pattern.)
 /// Example:
+///     var cfg = engine::default_config();
+///     var cli = ["--vsync"];
 ///     engine::config_apply_args(cfg, cli[..]);
 fn config_apply_args(cfg: Config&, args: const (const u8[:])[:]) -> i64 {
     var n: i64 = 0;
@@ -1089,8 +1168,14 @@ let EVENT_ZERO: EngEventRaw =
 /// (DESIGN.md §14) — and return how many events were decoded. Sets
 /// w.closed on a CLOSE event or when the backend asks to close.
 /// Example:
+///     var w = engine::open(engine::default_config());
 ///     engine::pump(w);
-///     for ev in w.events { ... }
+///     for ev in w.events {
+///         match ev {
+///             Closed => print("window closed"),
+///             _ => print("event"),
+///         }
+///     }
 fn pump(w: Window&) -> i32 {
     w.events = [];
     if w.handle == 0 { return 0; }
@@ -1112,6 +1197,7 @@ fn pump(w: Window&) -> i32 {
 
 /// Destroy the window and invalidate the handle; closing twice is safe.
 /// Example:
+///     var w = engine::open(engine::default_config());
 ///     engine::close(w);
 fn close(w: Window&) {
     if w.handle != 0 {
@@ -1123,6 +1209,10 @@ fn close(w: Window&) {
 /// Test/debug hook (M0-T4): queue a RESIZE event through the same path
 /// the backend's framebuffer callback uses, so the queue -> drain round
 /// trip can be tested without a window manager resizing the window.
+/// Example:
+///     var w = engine::open(engine::default_config());
+///     engine::inject_resize(w, 800, 600);
+///     engine::pump(w);   // w.events gains a Resized
 fn inject_resize(w: Window&, width: i32, height: i32) {
     if w.handle != 0 {
         eng_window_inject_resize(w.handle, width, height);
@@ -1135,6 +1225,7 @@ fn inject_resize(w: Window&, width: i32, height: i32) {
 /// or an invalid size. The frame loop (M0-T8) pairs this with
 /// framebuffer_size to drive swapchain recreation.
 /// Example:
+///     var w = engine::open(engine::default_config());
 ///     engine::resize(w, 800, 600);
 fn resize(w: Window&, width: i32, height: i32) -> bool {
     if w.handle == 0 { return false; }
@@ -1145,8 +1236,9 @@ fn resize(w: Window&, width: i32, height: i32) -> bool {
 /// handle. Compare against the swapchain extent to decide recreation
 /// (M0-T8's frame loop does exactly this).
 /// Example:
+///     var w = engine::open(engine::default_config());
 ///     var fw: i32 = 0; var fh: i32 = 0;
-///     if engine::framebuffer_size(w, fw, fh) { ... }
+///     if engine::framebuffer_size(w, fw, fh) { print(fw, "x", fh); }
 fn framebuffer_size(w: Window&, out_w: i32&, out_h: i32&) -> bool {
     out_w = 0;
     out_h = 0;
@@ -1156,6 +1248,8 @@ fn framebuffer_size(w: Window&, out_w: i32&, out_h: i32&) -> bool {
 
 /// Terminate the windowing backend once no windows remain (clean process
 /// exit; safe with zero windows). The frame loop's shutdown calls this.
+/// Example:
+///     engine::window_term();
 fn window_term() { eng_window_term(); }
 
 // === Fixed-step accumulator (M0-T8; R-PHY-2 harness) ============================
@@ -1197,7 +1291,8 @@ fn acc_new(step_hz: f64) -> Accumulator {
 /// that many ticks; the remainder stays for the next call. Negative dt
 /// counts as 0.
 /// Example:
-///     let steps = engine::acc_advance(a, dt);
+///     var a = engine::acc_new(60.0);
+///     let steps = engine::acc_advance(a, 0.016);
 fn acc_advance(a: Accumulator&, dt: f64) -> i32 {
     let d = if dt < 0.0 { 0.0 } else { dt };
     a.carry = a.carry + d;
@@ -1214,6 +1309,7 @@ fn acc_advance(a: Accumulator&, dt: f64) -> i32 {
 /// step — render transforms lerp between previous and current physics
 /// state with it (M4; DESIGN §13).
 /// Example:
+///     var a = engine::acc_new(60.0);
 ///     let alpha = engine::acc_alpha(a);
 fn acc_alpha(a: Accumulator&) -> f64 {
     if a.step <= 0.0 { return 0.0; }
@@ -1221,6 +1317,8 @@ fn acc_alpha(a: Accumulator&) -> f64 {
 }
 
 /// Interpolation alpha of the most recent frame (0 outside a run).
+/// Example:
+///     let a = engine::interp_alpha();   // previous frame's carry
 fn interp_alpha() -> f64 { g_interp_alpha }
 
 /// Interpolation alpha of the CURRENT frame: the live accumulator's
@@ -1229,6 +1327,7 @@ fn interp_alpha() -> f64 { g_interp_alpha }
 /// it would still hold the previous frame's value here. The M4 physics
 /// tick reads this from inside the block.
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     engine::run() { dt => {
 ///         physics::tick(world, engine::last_fixed_steps(),
 ///                       engine::fixed_alpha());
@@ -1237,6 +1336,11 @@ fn fixed_alpha() -> f64 { return acc_alpha(g_fixed); }
 
 /// Fixed steps the most recent frame consumed (0 outside a run). The M4
 /// physics hook runs exactly this many ticks.
+/// Example:
+///     var world: u64 = physics::world_create();
+///     engine::run() { dt => {
+///         physics::tick(world, engine::last_fixed_steps(), dt);
+///     } };
 fn last_fixed_steps() -> i32 { g_last_steps }
 
 // === Frame-loop state (M0-T8) ===================================================
@@ -1316,7 +1420,7 @@ fn set_time_scale(s: f64) {
 /// window (test/unit/203_time); games rarely need it — the block
 /// receives the result directly.
 /// Example:
-///     let dt = engine::scaled_dt(raw);   // what the block would get
+///     let dt = engine::scaled_dt(0.016);   // what the block would get
 fn scaled_dt(raw: f64) -> f64 {
     if g_paused { return 0.0; }
     return raw * g_time_scale;
@@ -1341,7 +1445,7 @@ fn unpause() { g_paused = false; }
 /// editor/render clock (unscaled_dt) and frame delivery are not
 /// affected. Game code gates its own UI on it (a PAUSED overlay).
 /// Example:
-///     if engine::is_paused() { draw_paused_overlay(); }
+///     if engine::is_paused() { print("paused"); }
 fn is_paused() -> bool { return g_paused; }
 
 /// The UNSCALED dt of the most recent frame (R-LOOP-2): the clamped
@@ -1351,6 +1455,7 @@ fn is_paused() -> bool { return g_paused; }
 /// Clamped like the block's dt (MAX_FRAME_DT), so an alt-tab stall
 /// cannot jump it either.
 /// Example:
+///     var ui_anim_t: f64 = 0.0;
 ///     ui_anim_t = ui_anim_t + engine::unscaled_dt();
 fn unscaled_dt() -> f64 { return g_unscaled_dt; }
 
@@ -1412,7 +1517,12 @@ fn frame_image_index() -> i64 { g_frame_index }
 /// handle == 0: no window at all (engine::init failed past the
 /// window-only branch).
 /// Example:
-///     for ev in engine::window().events { ... }
+///     for ev in engine::window().events {
+///         match ev {
+///             Closed => print("window closed"),
+///             _ => print("event"),
+///         }
+///     }
 fn window() -> Window& { return g_window; }
 
 /// True when init fell back to VK_EXT_headless_surface (offscreen:
@@ -1460,7 +1570,7 @@ fn headless() -> bool { return g_headless; }
 ///     the unscaled clock (unscaled_dt) keep running (R-LOOP-2).
 /// Returns when the loop ends; call shutdown() after.
 /// Example:
-///     engine::run() { dt => { my_update(dt); } };
+///     engine::run() { dt => { print("frame", dt); } };
 fn run<F: fn(f64)>() {
     if g_window.handle == 0 && g_swapchain.handle == 0 {
         return; // init() failed or never ran (no window, no headless swapchain)
@@ -1534,6 +1644,8 @@ fn run<F: fn(f64)>() {
     }
 }
 
+// private: the resize / out-of-date path — run() calls it (and
+// check_resize does too); games never drive swapchain recreation.
 /// Recreate the swapchain at the window's current framebuffer size — the
 /// resize / out-of-date path. Minimized (0x0): nothing valid to recreate
 /// to, the restore triggers the recreate. A failed recreation stops the
@@ -1551,6 +1663,7 @@ fn recreate_swapchain() {
     }
 }
 
+// private: run()'s per-frame resize check — the frame loop drives it.
 /// Per-frame resize check: the window's framebuffer size vs. the last
 /// one seen. Only an actual change recreates — the swapchain extent can
 /// be clamped by the surface's capabilities, so comparing against it

@@ -97,6 +97,8 @@ import geometry; // Frustum + sphere overlap (the light-list cull, M2-T1)
 import render_bindings; // reflected light-list block layout (M2-T1)
 
 /// Module name, for import verification and diagnostics.
+/// Example:
+///     let n = scene::name();   // "scene"
 fn name() -> u8[:] { "scene" }
 
 // === Error codes ==============================================================
@@ -148,16 +150,23 @@ fn entity_pack(index: u32, generation: u32) -> u32 {
 }
 
 /// The slot index a handle names (meaningless unless entity_valid).
+/// Example:
+///     var e = scene::entity_new();
+///     let i = scene::entity_index(e);
 fn entity_index(e: u32) -> u32 { return e & ENTITY_INDEX_MASK; }
 
 /// The generation a handle carries (meaningless unless entity_valid).
+/// Example:
+///     var e = scene::entity_new();
+///     let g = scene::entity_generation(e);
 fn entity_generation(e: u32) -> u32 { return e >> ENTITY_GEN_SHIFT; }
 
 /// True when `e` names a live entity: the slot is used and the handle's
 /// generation matches the slot's current one. Every stale handle — a
 /// deleted entity, a never-created one, ENTITY_NONE — fails here (R-ENT-1).
 /// Example:
-///     if scene::entity_valid(e) { ... }
+///     var e = scene::entity_new();
+///     if scene::entity_valid(e) { }
 fn entity_valid(e: u32) -> bool {
     if e == ENTITY_NONE { return false; }
     let i = entity_index(e) as i64;
@@ -371,6 +380,7 @@ var g_env:  Environment = Environment { .. };
 
 // === Arena internals ============================================================
 
+// private: the slot pool's grow-or-fail primitive.
 /// Grow every slot-indexed array so slot `i` exists.
 fn slot_ensure(i: i64) {
     while g_slot_used.len <= i {
@@ -389,6 +399,7 @@ fn slot_ensure(i: i64) {
     }
 }
 
+// private: the slot pool's assign primitive.
 /// Take slot `i` with generation `gen`, clearing every component and
 /// link (the loader's assignment path and entity_new's tail).
 fn slot_assign(i: i64, gen: u32) {
@@ -450,6 +461,7 @@ fn entity_new() -> u32 {
 /// explicit physics::body_remove before the delete remains the
 /// immediate path. False for an invalid handle.
 /// Example:
+///     var e = scene::entity_new();
 ///     scene::entity_delete(e);
 fn entity_delete(e: u32) -> bool {
     if !entity_valid(e) { return false; }
@@ -483,6 +495,7 @@ fn entity_delete(e: u32) -> bool {
 /// handles are skipped, not fatal. Returns the number actually deleted
 /// (the delete-many path for level teardown and editor multi-select).
 /// Example:
+///     var selected: u32[>..] = [];
 ///     let n = scene::entity_delete_many(selected);
 fn entity_delete_many(list: const u32[:]) -> i32 {
     var n: i32 = 0;
@@ -496,6 +509,8 @@ fn entity_delete_many(list: const u32[:]) -> i32 {
 
 // === Child links (the cascade's bookkeeping) =====================================
 
+// private: hierarchy internals — link_hierarchy's
+// private: front-insertion primitive.
 /// Push `child` onto `parent`'s child list (front insertion; the order
 /// only walks the dirty cascade, never semantics).
 fn link_child_front(parent: u32, child: u32) {
@@ -505,6 +520,8 @@ fn link_child_front(parent: u32, child: u32) {
     g_child_head[pi] = child;
 }
 
+// private: hierarchy internals — the link/unlink
+// private: primitives.
 /// Remove `child` from `parent`'s child list (a no-op when absent).
 fn unlink_child(parent: u32, child: u32) {
     let pi = entity_index(parent) as i64;
@@ -524,6 +541,8 @@ fn unlink_child(parent: u32, child: u32) {
     }
 }
 
+// private: hierarchy internals — the deletion paths
+// private: detach subtrees through it.
 /// Every child of `e` becomes a root (parent NONE, sibling list cleared)
 /// and is marked dirty — its world just changed. `e`'s own child list is
 /// dropped. Used by entity_delete and transform_remove.
@@ -548,6 +567,7 @@ fn detach_children(e: u32) {
 /// stale handle. The hierarchy panel's tree walk reads the list through
 /// this + child_at (the links stay private to the cascade).
 /// Example:
+///     var parent = scene::entity_new();
 ///     let n = scene::child_count(parent);
 fn child_count(e: u32) -> i64 {
     if !entity_valid(e) { return 0; }
@@ -563,6 +583,7 @@ fn child_count(e: u32) -> i64 {
 /// The `i`-th child of `e` (head-insertion order; ENTITY_NONE when out
 /// of range or the handle is stale).
 /// Example:
+///     var parent = scene::entity_new();
 ///     let c0 = scene::child_at(parent, 0);
 fn child_at(e: u32, i: i64) -> u32 {
     if !entity_valid(e) || i < 0 { return ENTITY_NONE; }
@@ -576,6 +597,8 @@ fn child_at(e: u32, i: i64) -> u32 {
     return ENTITY_NONE;
 }
 
+// private: the dirty-cascade walker — write paths
+// private: mark subtrees through it.
 /// The cascade's mark half: Transform.dirty on `e` and its whole subtree.
 /// Any write that changes a world must dirty the subtree — that is what
 /// keeps "clean means consistent with all ancestors" true, the invariant
@@ -595,6 +618,8 @@ fn mark_subtree_dirty(e: u32) {
     }
 }
 
+// private: the world-matrix dirty-chain updater — the
+// private: Transform reads/writes route through it.
 /// The cascade's recompute half: bring `e`'s cached world up to date.
 /// Walk up to the first clean+valid entity (the anchor — its world is
 /// current) or the root, collecting the dirty chain; then recompute the
@@ -651,6 +676,8 @@ fn world_ensure(e: u32) -> bool {
 // === Entity & component queries ==================================================
 
 /// The number of live entities.
+/// Example:
+///     let n = scene::entity_count();
 fn entity_count() -> u32 {
     var n: i64 = 0;
     for i in 0..g_slot_used.len {
@@ -663,7 +690,7 @@ fn entity_count() -> u32 {
 /// ENTITY_NONE past the end — the iteration order save() uses, so a
 /// game can walk the scene deterministically.
 /// Example:
-///     for i in 0..scene::entity_count() { let e = scene::entity_at(i); ... }
+///     for i in 0..scene::entity_count() { let e = scene::entity_at(i); }
 fn entity_at(i: u32) -> u32 {
     var seen: i64 = 0;
     for s in 0..g_slot_used.len {
@@ -676,12 +703,18 @@ fn entity_at(i: u32) -> u32 {
 }
 
 /// The entity's component bitmask (0 for a stale handle).
+/// Example:
+///     var e = scene::entity_new();
+///     let m = scene::component_mask(e);
 fn component_mask(e: u32) -> u32 {
     if !entity_valid(e) { return 0; }
     return g_comp_mask[entity_index(e) as i64];
 }
 
 /// Whether `e` carries the component `bit` (a COMP_* constant).
+/// Example:
+///     var e = scene::entity_new();
+///     let has = scene::has_component(e, scene::COMP_TRANSFORM);
 fn has_component(e: u32, bit: u32) -> bool {
     return (component_mask(e) & bit) != 0;
 }
@@ -691,6 +724,7 @@ fn has_component(e: u32, bit: u32) -> bool {
 /// The entity's Transform (a copy). False = no entity or no such
 /// component (the error codes distinguish them on the write paths).
 /// Example:
+///     var e = scene::entity_new();
 ///     let t, ok = scene::transform_get(e);
 fn transform_get(e: u32) -> Transform, bool {
     if !entity_valid(e) { return Transform { .. }, false; }
@@ -708,6 +742,8 @@ fn transform_get(e: u32) -> Transform, bool {
 /// set marks `e`'s subtree dirty; the world cascade recomputes it on the
 /// next world_transform_get/world_update.
 /// Example:
+///     var e = scene::entity_new();
+///     var root = scene::entity_new();
 ///     var t = scene::Transform { .. };
 ///     t.pos = vec3<f64> { 1.0, 2.0, 3.0 };
 ///     t.parent = root;
@@ -752,6 +788,9 @@ fn transform_set(e: u32, t: Transform) -> i32 {
 /// children become roots (dirty), and the cached world goes with it.
 /// ERR_NO_ENTITY / ERR_NO_COMPONENT on a stale handle / missing
 /// component.
+/// Example:
+///     var e = scene::entity_new();
+///     scene::transform_remove(e);
 fn transform_remove(e: u32) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
     let i = entity_index(e) as i64;
@@ -767,6 +806,8 @@ fn transform_remove(e: u32) -> i32 {
 
 // === Reparenting (M5-T1, R-ENT-3) ================================================
 
+// private: world_ensure's matrix->TRS helper (the
+// private: relative-delta path).
 /// Decompose a matrix into local TRS (the keep_world reparent's other
 /// half: new_local = inverse(parent_world) * old_world, decomposed).
 /// glm's convention (01_scene's decompose_trs, f64 here): the column
@@ -818,6 +859,8 @@ fn decompose_trs(m: vec4<f64>[4]) -> Transform {
 /// singular parent world (a zero-scale column — its inverse does not
 /// exist) is ERR_BAD_ARG.
 /// Example:
+///     var child = scene::entity_new();
+///     var other_root = scene::entity_new();
 ///     scene::set_parent(child, other_root, true); // world preserved
 fn set_parent(e: u32, parent: u32, keep_world: bool) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
@@ -886,6 +929,7 @@ fn set_parent(e: u32, parent: u32, keep_world: bool) -> i32 {
 /// this is the only way to read a world, so the cache is never observed
 /// stale). False for a stale handle or a missing Transform.
 /// Example:
+///     var e = scene::entity_new();
 ///     let w, ok = scene::world_transform_get(e);
 ///     if ok { let m = w.matrix; }
 fn world_transform_get(e: u32) -> WorldTransform, bool {
@@ -913,6 +957,7 @@ fn world_update() {
 /// The entity's MeshRenderer (a copy). False = no entity or no such
 /// component.
 /// Example:
+///     var e = scene::entity_new();
 ///     let mr, ok = scene::mesh_renderer_get(e);
 fn mesh_renderer_get(e: u32) -> MeshRenderer, bool {
     if !entity_valid(e) { return MeshRenderer { .. }, false; }
@@ -925,6 +970,7 @@ fn mesh_renderer_get(e: u32) -> MeshRenderer, bool {
 /// a live asset-table index — add the assets before wiring components
 /// (ERR_NO_ASSET otherwise; ERR_NO_ENTITY on a stale handle).
 /// Example:
+///     var e = scene::entity_new();
 ///     scene::mesh_renderer_set(e, scene::MeshRenderer { mesh: 1, material: 2 });
 fn mesh_renderer_set(e: u32, mr: MeshRenderer) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
@@ -940,6 +986,9 @@ fn mesh_renderer_set(e: u32, mr: MeshRenderer) -> i32 {
 
 /// Remove the MeshRenderer. ERR_NO_ENTITY / ERR_NO_COMPONENT on a stale
 /// handle / missing component.
+/// Example:
+///     var e = scene::entity_new();
+///     scene::mesh_renderer_remove(e);
 fn mesh_renderer_remove(e: u32) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
     let i = entity_index(e) as i64;
@@ -953,6 +1002,7 @@ fn mesh_renderer_remove(e: u32) -> i32 {
 
 /// The entity's Light (a copy). False = no entity or no such component.
 /// Example:
+///     var e = scene::entity_new();
 ///     let lt, ok = scene::light_get(e);
 fn light_get(e: u32) -> Light, bool {
     if !entity_valid(e) { return Light { .. }, false; }
@@ -968,6 +1018,7 @@ fn light_get(e: u32) -> Light, bool {
 /// (when it has one) positions the light; light_list_build skips Light
 /// entities without a Transform.
 /// Example:
+///     var e = scene::entity_new();
 ///     var lt = scene::Light { .. };
 ///     lt.kind = scene::LIGHT_POINT;
 ///     lt.range = 8.0;
@@ -990,6 +1041,9 @@ fn light_set(e: u32, lt: Light) -> i32 {
 
 /// Remove the Light. ERR_NO_ENTITY / ERR_NO_COMPONENT on a stale handle
 /// / missing component.
+/// Example:
+///     var e = scene::entity_new();
+///     scene::light_remove(e);
 fn light_remove(e: u32) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
     let i = entity_index(e) as i64;
@@ -1010,6 +1064,7 @@ fn light_remove(e: u32) -> i32 {
 /// The entity's RigidBody (a copy). False = no entity or no such
 /// component.
 /// Example:
+///     var e = scene::entity_new();
 ///     let rb, ok = scene::rigid_body_get(e);
 fn rigid_body_get(e: u32) -> RigidBody, bool {
     if !entity_valid(e) { return RigidBody { .. }, false; }
@@ -1027,6 +1082,7 @@ fn rigid_body_get(e: u32) -> RigidBody, bool {
 /// (re)creation. Changing shape/mass/motion on an entity that already
 /// has a body: physics::body_remove first, then set + body_add again.
 /// Example:
+///     var e = scene::entity_new();
 ///     scene::rigid_body_set(e, scene::RigidBody {
 ///         shape: scene::SHAPE_CAPSULE,
 ///         dims:  vec3<f64> { 0.4, 0.9, 0.0 },  // radius, half-height
@@ -1046,6 +1102,9 @@ fn rigid_body_set(e: u32, rb: RigidBody) -> i32 {
 /// physics::body_remove destroys the body and removes the component in
 /// one step. ERR_NO_ENTITY / ERR_NO_COMPONENT on a stale handle /
 /// missing component.
+/// Example:
+///     var e = scene::entity_new();
+///     scene::rigid_body_remove(e);
 fn rigid_body_remove(e: u32) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
     let i = entity_index(e) as i64;
@@ -1071,6 +1130,7 @@ const NAME_MAX: i64 = 64;
 /// Set the entity's name (truncated to NAME_MAX bytes — the overflow
 /// is dropped, not rejected). ERR_NO_ENTITY on a stale handle.
 /// Example:
+///     var e = scene::entity_new();
 ///     scene::name_set(e, "crate_stack");
 fn name_set(e: u32, name: u8[:]) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
@@ -1089,6 +1149,7 @@ fn name_set(e: u32, name: u8[:]) -> i32 {
 /// The entity's name — false for a stale handle or an unnamed entity.
 /// The bytes are a copy (the arena may grow under the caller).
 /// Example:
+///     var e = scene::entity_new();
 ///     let n, ok = scene::name_get(e);
 fn name_get(e: u32) -> u8[>..], bool {
     var out: u8[>..] = []; // one result variable on every path (§7.3)
@@ -1104,6 +1165,9 @@ fn name_get(e: u32) -> u8[>..], bool {
 
 /// Remove the Name component (the bytes go with it). ERR_NO_ENTITY /
 /// ERR_NO_COMPONENT on a stale handle / unnamed entity.
+/// Example:
+///     var e = scene::entity_new();
+///     scene::name_remove(e);
 fn name_remove(e: u32) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
     let i = entity_index(e) as i64;
@@ -1119,6 +1183,7 @@ fn name_remove(e: u32) -> i32 {
 /// without the component (the caller applies the defaults: visible,
 /// unlocked — or reads editor_visible / editor_locked, which do).
 /// Example:
+///     var e = scene::entity_new();
 ///     let ed, ok = scene::editor_get(e);
 fn editor_get(e: u32) -> Editor, bool {
     var out = Editor { .. }; // one result variable on every path (§7.3)
@@ -1133,6 +1198,7 @@ fn editor_get(e: u32) -> Editor, bool {
 /// on a stale handle. The hierarchy's toggles go through
 /// editor_set_visible / editor_set_locked.
 /// Example:
+///     var e = scene::entity_new();
 ///     scene::editor_set(e, scene::Editor { visible: false, locked: true });
 fn editor_set(e: u32, ed: Editor) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
@@ -1146,6 +1212,7 @@ fn editor_set(e: u32, ed: Editor) -> i32 {
 /// visible, unlocked). ERR_NO_ENTITY / ERR_NO_COMPONENT on a stale
 /// handle / componentless entity.
 /// Example:
+///     var e = scene::entity_new();
 ///     scene::editor_remove(e);
 fn editor_remove(e: u32) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
@@ -1161,7 +1228,10 @@ fn editor_remove(e: u32) -> i32 {
 /// skips an entity only when this is false, so anything the toggles
 /// never touched renders exactly as before).
 /// Example:
-///     if !scene::editor_visible(e) { continue; }
+///     for i in 0..scene::entity_count() {
+///         let e = scene::entity_at(i);
+///         if !scene::editor_visible(e) { continue; }
+///     }
 fn editor_visible(e: u32) -> bool {
     if !entity_valid(e) { return true; }
     let i = entity_index(e) as i64;
@@ -1173,6 +1243,7 @@ fn editor_visible(e: u32) -> bool {
 /// or a componentless entity — the gizmo drags refuse to write a
 /// locked entity's transform, and nothing else changes).
 /// Example:
+///     var e = scene::entity_new();
 ///     if scene::editor_locked(e) { return; }
 fn editor_locked(e: u32) -> bool {
     if !entity_valid(e) { return false; }
@@ -1185,6 +1256,7 @@ fn editor_locked(e: u32) -> bool {
 /// field rides its current value, or the default without the
 /// component). ERR_NO_ENTITY on a stale handle.
 /// Example:
+///     var e = scene::entity_new();
 ///     scene::editor_set_visible(e, false);
 fn editor_set_visible(e: u32, v: bool) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
@@ -1200,6 +1272,7 @@ fn editor_set_visible(e: u32, v: bool) -> i32 {
 /// Set the lock (same add-on-first-write rule as editor_set_visible).
 /// ERR_NO_ENTITY on a stale handle.
 /// Example:
+///     var e = scene::entity_new();
 ///     scene::editor_set_locked(e, true);
 fn editor_set_locked(e: u32, l: bool) -> i32 {
     if !entity_valid(e) { return ERR_NO_ENTITY; }
@@ -1263,6 +1336,8 @@ fn find_by_name(name: u8[:]) -> u32 {
 // with 8); the overflow is dropped and warned about (stderr via
 // engine::log — stdout stays deterministic for expected.txt).
 
+// private: the light record's sun-direction helper
+// private: (the world matrix's third column).
 /// The entity's world +Z axis (the world matrix's third column),
 /// normalized — the direction TOWARD a directional light (it shines
 /// along -Z, the camera's forward convention). A degenerate linear part
@@ -1274,6 +1349,8 @@ fn world_axis_z(m: vec4<f64>[4]) -> vec3<f64> {
     return v / l;
 }
 
+// private: light-record packing — light_update's
+// private: write path builds records through it.
 /// Push one LightData record — the four float4s the shader declares
 /// (pos_dir, color, params, spot_dir) — onto the block. The scene
 /// stores f64; the block is the shader's f32 storage, so the casts
@@ -1326,6 +1403,7 @@ struct LightPick {
     outer_deg: f64       = 0.0,
 }
 
+// private: the light-pick walk — light_update shares it.
 /// The scene's Light components -> the lights light_list_build keeps,
 /// in block order (directional first, then point/spot, each group in
 /// ascending slot order), with everything the block packer and the
@@ -1412,9 +1490,19 @@ fn light_picks(vp: vec4<f64>[4], budget: i64) -> LightPick[>..], i64 {
 /// lit. Point lights never claim a slot in v1. Every other record is
 /// byte-identical to M2-T3a's output (120/130's pinned bytes).
 /// Example:
+///     var cam = camera::Camera { .. };
+///     var aspect: f64 = 16.0 / 9.0;
+///     var sc = render::Swapchain { .. };
+///     var pipe = render::Pipeline { .. };
+///     var mesh: u64 = 0;
+///     var mat: f32[>..] = [];
+///     var frame: f32[>..] = [];
+///     var tex: u64[>..] = [];
+///     var samp: u64[>..] = [];
+///     var world: f32[>..] = [];
 ///     let vp = camera::view_projection(cam, aspect);
-///     var block = scene::light_list_build(vp, 8);
-///     render::draw_mesh(sc, pipe, mesh, mat, frame, tex, samp, world, block);
+///     var lights = scene::light_list_build(vp, 8);
+///     render::draw_mesh(sc, pipe, mesh, mat, frame, tex, samp, world, lights);
 fn light_list_build(vp: vec4<f64>[4], budget: i64) -> f32[>..] {
     var out: f32[>..] = [];
     // Block header: count at float 0 (filled below), then the std430
@@ -1497,6 +1585,8 @@ struct ShadowView {
     params: f32[4] = [0.0, 0.0, 0.0, 0.0],
 }
 
+// private: shadow internals — the cascade path fits the sun
+// private: ortho through it.
 // The sun's ortho fit shared by shadow_fit (one cascade over the whole
 // frustum) and cascade_fit (one per slab): bound `pts` in the sun's
 // basis (look_at along -`tw`, up world +Z unless the sun looks straight
@@ -1578,6 +1668,9 @@ fn sun_ortho_fit(pts: const vec3<f64>[:], tw: vec3<f64>)
 /// shadow map's square edge; const_bias/slope_scale are the shader's
 /// bias terms (world meters / tan-slope multiplier).
 /// Example:
+///     var cam = camera::Camera { .. };
+///     var vp = camera::view_projection(cam, 16.0 / 9.0);
+///     var toward = vec3<f64> { 0.0, 0.0, -1.0 };
 ///     let sv = scene::shadow_fit(vp, toward, 2048, 0.02, 2.0);
 fn shadow_fit(vp: vec4<f64>[4], toward: vec3<f64>, map_size: i64,
               const_bias: f64, slope_scale: f64) -> ShadowView {
@@ -1659,6 +1752,10 @@ const CASCADE_BLEND_FRAC: f64 = 0.15;
 /// input (n out of range, zero toward, map_size < 1, degenerate
 /// projection) returns the zero-value struct (count 0).
 /// Example:
+///     var cam = camera::Camera { .. };
+///     var view = camera::view(cam);
+///     var proj = camera::projection(cam, 16.0 / 9.0);
+///     var toward = vec3<f64> { 0.0, 0.0, -1.0 };
 ///     let cv = scene::cascade_fit(view, proj, toward, 4, 1024, 0.03, 0.06);
 fn cascade_fit(view: vec4<f64>[4], proj: vec4<f64>[4], toward: vec3<f64>,
                n: i64, map_size: i64, const_bias: f64,
@@ -1780,6 +1877,8 @@ const SPOT_FOVY_MAX: f64 = 3.10669454;
 /// index with an inactive tile — light_list_build's slot assignment and
 /// this pack's never shift apart.
 /// Example:
+///     var cam = camera::Camera { .. };
+///     var vp = camera::view_projection(cam, 16.0 / 9.0);
 ///     let slots, dropped = scene::spot_shadow_pack(vp, 8, 4, 1024, 2,
 ///                                                   0.02, 0.05);
 fn spot_shadow_pack(vp: vec4<f64>[4], budget: i64, spot_budget: i64,
@@ -1879,9 +1978,13 @@ fn asset_add(path: const u8[:], hash: u64) -> u32 {
 }
 
 /// The number of assets in the table.
+/// Example:
+///     let n = scene::asset_count();
 fn asset_count() -> u32 { return g_assets.len as u32; }
 
 /// The index of `path`, or 0 when absent (asset_add's find half).
+/// Example:
+///     let i = scene::asset_find("assets/cube.mesh");
 fn asset_find(path: const u8[:]) -> u32 {
     for i in 0..g_assets.len {
         if g_assets[i].path == path { return (i + 1) as u32; }
@@ -1890,12 +1993,16 @@ fn asset_find(path: const u8[:]) -> u32 {
 }
 
 /// The path at `idx` (1-based; "" out of range).
+/// Example:
+///     let p = scene::asset_path(1);
 fn asset_path(idx: u32) -> u8[..256] {
     if idx == 0 || idx > g_assets.len as u32 { return ""; }
     return g_assets[(idx - 1) as i64].path;
 }
 
 /// The content hash at `idx` (1-based; 0 out of range or unknown).
+/// Example:
+///     let h = scene::asset_hash(1);
 fn asset_hash(idx: u32) -> u64 {
     if idx == 0 || idx > g_assets.len as u32 { return 0; }
     return g_assets[(idx - 1) as i64].hash;
@@ -1906,6 +2013,8 @@ fn asset_hash(idx: u32) -> u64 {
 /// bytes, the table's hash follows. 0 = out of range; the index itself
 /// (and every MeshRenderer/environment reference) stays valid.
 /// Example:
+///     var idx: u32 = 1;
+///     var path: u8[>..] = [];
 ///     scene::asset_hash_set(idx, assets::file_hash(path));
 fn asset_hash_set(idx: u32, hash: u64) -> i32 {
     if idx == 0 || idx > g_assets.len as u32 { return ERR_BAD_ARG; }
@@ -1916,6 +2025,8 @@ fn asset_hash_set(idx: u32, hash: u64) -> i32 {
 // === Environment record ===========================================================
 
 /// The scene's environment record (a copy — mutate via environment_set).
+/// Example:
+///     let env = scene::environment_get();
 fn environment_get() -> Environment { return g_env; }
 
 /// Replace the environment record. The tex index must be 0 (none) or a
@@ -2021,6 +2132,8 @@ const EVENT_MAX: i64 = 4096;
 
 var g_events: Event[..] = [..EVENT_MAX];
 
+// private: the event queue's kind validation — emit and
+// private: drain share it.
 /// Is `kind` in the typed set? (The single validation point for
 /// emit/drain — unknown kinds are rejected, never queued.)
 fn ev_kind_ok(kind: u32) -> bool {
@@ -2041,6 +2154,7 @@ fn ev_kind_ok(kind: u32) -> bool {
 ///                           ev.marker, ev.time);
 ///     }
 /// Example:
+///     var e = scene::entity_new();
 ///     scene::event_emit(scene::EV_ANIM_MARKER, e, 0, 0.25);
 fn event_emit(kind: u32, entity: u32, tag: i32, value: f32) -> i32 {
     if !ev_kind_ok(kind) { return ERR_BAD_ARG; }
@@ -2052,11 +2166,15 @@ fn event_emit(kind: u32, entity: u32, tag: i32, value: f32) -> i32 {
 }
 
 /// Pending events (all kinds) — diagnostic (the live-count pattern).
+/// Example:
+///     let n = scene::event_count();
 fn event_count() -> i32 { return g_events.len as i32; }
 
 /// The queue's capacity (M5-T7's pooling proof: it is chosen at
 /// construction and the drains consume in place, so this never moves
 /// in the steady state — the observable "allocation counter").
+/// Example:
+///     let c = scene::event_capacity();
 fn event_capacity() -> i64 { return g_events.cap; }
 
 /// Drain ALL pending events (emit order) and clear the queue — the
@@ -2104,6 +2222,7 @@ fn event_drain_kind(kind: u32) -> Event[>..] {
 /// drain (re-entrant emit is safe; re-entering a drain from inside a
 /// drain block is not — the outer loop's indices would go stale).
 /// Example:
+///     fn shoot(tag: u32) { }
 ///     scene::event_each() { ev =>
 ///         if ev.kind == scene::EV_ACTION_FIRED { shoot(ev.tag as u32); }
 ///     };
@@ -2131,6 +2250,7 @@ fn event_each<F>() {
 /// Emit-during-block rides the next drain (as `event_each`). An
 /// unknown kind runs the block zero times.
 /// Example:
+///     fn spawn_fx(entity: u32) { }
 ///     scene::event_each_kind(scene::EV_ENTITY_SPAWNED) { ev =>
 ///         spawn_fx(ev.entity);
 ///     };
@@ -2160,6 +2280,8 @@ fn event_each_kind<F>(kind: u32) {
 
 /// Drop all pending events (with the world — clear() calls this; the
 /// capacity stays, so the next frame's emits do not reallocate).
+/// Example:
+///     scene::event_clear();
 fn event_clear() { g_events.clear(); }
 
 // === Scene file format v4 (DESIGN §10.5) ==========================================
@@ -2257,6 +2379,8 @@ struct SceneRec {
 var g_parse_assets: AssetEntry[>..] = [];
 var g_parse_env:    Environment     = Environment { .. };
 
+// private: parse's failure funnel — ERROR log, staging
+// private: clear, code.
 /// Log `msg` at ERROR, clear the staging, return `code` — parse's
 /// failure funnel. The arena is the CALLER's to clean: load() cleared
 /// before parsing; prefab_instantiate() never touched it.
@@ -2275,6 +2399,7 @@ fn parse_fail(code: i32, msg: const u8[:]) -> i32 {
 /// or cyclic parents, out-of-range asset indices / Name lengths /
 /// slots / generations, trailing bytes).
 /// Example:
+///     var bytes: u8[>..] = [];
 ///     let recs, code = scene::parse_scene(bytes);
 ///     if code == 0 { /* inspect recs */ }
 fn parse_scene(data: const u8[:]) -> SceneRec[>..], i32 {
@@ -2546,6 +2671,8 @@ fn parse_scene(data: const u8[:]) -> SceneRec[>..], i32 {
     return recs, 0;
 }
 
+// private: the loader's arena validation — load() and
+// private: prefab_instantiate() call it.
 /// Validate the APPLIED arena hierarchy (every parent resolves to a live
 /// entity with a Transform; no cycles) and rebuild the child links (slot
 /// order, front insertion — the order only walks the dirty cascade, never
@@ -2700,6 +2827,8 @@ fn save() -> u8[>..] {
     return out;
 }
 
+// private: the loader's failure funnel — ERROR log,
+// private: wipe, code (load's failure paths).
 /// Log `msg` at ERROR, wipe the scene, return `code` — every load
 /// failure funnels through here, so a failed load never leaves a half
 /// -loaded scene behind.
@@ -2719,7 +2848,7 @@ fn load_fail(code: i32, msg: const u8[:]) -> i32 {
 /// os::read_file into a u8[>..], then scene::load(buf).
 /// Example:
 ///     var buf: u8[>..] = [];
-///     if os::read_file("level.scene", buf) { scene::load(buf); }
+///     if read_file("level.scene", buf) { scene::load(buf); }
 fn load(data: const u8[:]) -> i32 {
     clear();
     let recs, code = parse_scene(data);
@@ -2783,6 +2912,7 @@ fn load(data: const u8[:]) -> i32 {
 /// ERR_CAPACITY (the arena filled mid-instantiate — the entities made
 /// so far are deleted again, so a failed prefab leaves no trace).
 /// Example:
+///     var bytes: u8[>..] = [];
 ///     let inst, code = scene::prefab_instantiate(bytes,
 ///                             vec3<f64> { 1.0, 0.0, 2.0 },
 ///                             quat<f64> { 0.0, 0.0, 0.0, 1.0 },
@@ -2950,7 +3080,7 @@ struct Store<T> {
 
 /// Create an empty store for type T.
 /// Example:
-///     var pickups = scene::store_new<Pickup>();
+///     var pickups = scene::store_new<scene::Transform>();
 fn store_new<T>() -> Store<T> {
     return Store<T> { ents: [] };
 }
@@ -2959,7 +3089,9 @@ fn store_new<T>() -> Store<T> {
 /// false for a stale or never-existing handle — M5-T1's delete safety
 /// extends to game components: a dead entity cannot be written.
 /// Example:
-///     scene::store_set(pickups, e, Pickup { value: 10, collected: false });
+///     var pickups = scene::store_new<scene::Transform>();
+///     var e = scene::entity_new();
+///     scene::store_set(pickups, e, scene::Transform { .. });
 fn store_set<T>(s: Store<T>&, e: u32, v: T) -> bool {
     if !entity_valid(e) { return false; }
     let i = entity_index(e) as i64;
@@ -2975,6 +3107,9 @@ fn store_set<T>(s: Store<T>&, e: u32, v: T) -> bool {
 /// is stale, the slot was never written, or the slot was reused by another
 /// entity (the stamp no longer matches the handle's generation).
 /// Example:
+///     var pickups = scene::store_new<scene::Transform>();
+///     var e = scene::entity_new();
+///     fn collect(p: scene::Transform) { }
 ///     let p, ok = scene::store_get(pickups, e);
 ///     if ok { collect(p); }
 fn store_get<T>(s: Store<T>&, e: u32) -> T, bool {
@@ -2989,6 +3124,8 @@ fn store_get<T>(s: Store<T>&, e: u32) -> T, bool {
 /// reads empty until the next store_set). False for a stale handle or a
 /// slot that does not hold this entity's entry.
 /// Example:
+///     var pickups = scene::store_new<scene::Transform>();
+///     var e = scene::entity_new();
 ///     scene::store_remove(pickups, e);
 fn store_remove<T>(s: Store<T>&, e: u32) -> bool {
     if !entity_valid(e) { return false; }
@@ -2999,6 +3136,8 @@ fn store_remove<T>(s: Store<T>&, e: u32) -> bool {
     return true;
 }
 
+// private: the Store's liveness test — the count and
+// private: each_with walks share it.
 /// True when slot `i` holds a live entry: its stamp names an entity that
 /// is still valid. The liveness test the walks (count, each_with) share.
 fn store_live<T>(s: Store<T>&, i: i64) -> bool {
@@ -3008,6 +3147,8 @@ fn store_live<T>(s: Store<T>&, i: i64) -> bool {
 
 /// The number of live entries (stale and reused slots do not count).
 /// Example:
+///     var pickups = scene::store_new<scene::Transform>();
+///     fn spawn_more() { }
 ///     if scene::store_count(pickups) == 0 { spawn_more(); }
 fn store_count<T>(s: Store<T>&) -> i64 {
     var n: i64 = 0;
@@ -3022,6 +3163,7 @@ fn store_count<T>(s: Store<T>&) -> i64 {
 /// Empty the store (every slot reads empty). The arena is untouched —
 /// this drops only the game's component data.
 /// Example:
+///     var pickups = scene::store_new<scene::Transform>();
 ///     scene::store_clear(pickups);
 fn store_clear<T>(s: Store<T>&) {
     s.ents = [];
@@ -3035,8 +3177,11 @@ fn store_clear<T>(s: Store<T>&) {
 /// declared as a value parameter, or the call's argument binding breaks
 /// (ADR-07 records the trap).
 /// Example:
+///     var pickups = scene::store_new<scene::Transform>();
+///     var player: u32 = 0;
+///     fn near(a: u32, b: u32) -> bool { return a != b; }
 ///     scene::each_with(pickups) { e, p => {
-///         if !p.collected && near(player, e) { p.collected = true; }
+///         if near(player, e) { p.pos.y += 1.0; }
 ///     } };
 fn each_with<T, F>(s: Store<T>&) {
     var i: i64 = 0;

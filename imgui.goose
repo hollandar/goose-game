@@ -37,6 +37,8 @@ import os;     // write_stderr — the log facade's stderr (render.goose pattern
 import engine; // Event — feed_event's input (sibling-module pattern, input.goose)
 
 /// Module name, for import verification and diagnostics.
+/// Example:
+///     let n = imgui::name();   // "imgui"
 fn name() -> u8[:] { "imgui" }
 
 // The shim's error codes (eng_window.h; C macros do not cross into
@@ -62,6 +64,8 @@ extern fn eng_last_error_into(out: u8[:]) -> i64 = "eng_last_error_into";
 
 // The shim's last error message (the render.goose pattern: C copies up
 // to the buffer's length, returns the full length).
+/// Example:
+///     let e = imgui::last_error();   // "" when nothing failed
 fn last_error() -> u8[>..] {
     var text: u8[>..] = [];
     text.resize(256, 0);
@@ -70,6 +74,8 @@ fn last_error() -> u8[>..] {
     return text;
 }
 
+// private: the module's own failure logging — games read failures via
+// last_error.
 // Log an imgui failure reason to stderr (the render.goose pattern —
 // stderr keeps test stdout comparisons clean).
 fn log(prefix: const u8[:], reason: const u8[:]) {
@@ -110,6 +116,7 @@ fn context_create() -> Context {
 
 /// Destroy a context; destroying twice is safe.
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::context_destroy(c);
 fn context_destroy(c: Context&) {
     if c.ctx != 0 {
@@ -125,6 +132,10 @@ fn context_destroy(c: Context&) {
 /// input + build widgets between frame_start and frame_render.
 /// ERR_BAD_ARG on a bad context / non-positive size.
 /// Example:
+///     var c = imgui::context_create();
+///     var fb_w: i32 = 1280;
+///     var fb_h: i32 = 720;
+///     var dt: f32 = 0.016;
 ///     imgui::frame_start(c, fb_w, fb_h, dt);
 fn frame_start(c: Context&, width: i32, height: i32, dt: f32) -> i32 {
     return eng_imgui_frame_start(c.ctx, width, height, dt);
@@ -133,6 +144,7 @@ fn frame_start(c: Context&, width: i32, height: i32, dt: f32) -> i32 {
 /// End a frame: ImGui::Render() — finalizes the draw data (valid until
 /// the next frame_start). The draw_cmd_* export reads it.
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::frame_render(c);
 fn frame_render(c: Context&) -> i32 {
     return eng_imgui_frame_render(c.ctx);
@@ -143,6 +155,7 @@ fn frame_render(c: Context&) -> i32 {
 /// frame_start (the dock-space structures build on it); on/off both
 /// directions.
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::set_docking(c, 1);
 fn set_docking(c: Context&, on: i32) -> i32 {
     return eng_imgui_set_docking(c.ctx, on);
@@ -153,6 +166,7 @@ fn set_docking(c: Context&, on: i32) -> i32 {
 /// afterwards (layout persistence is the editor shell's job,
 /// R-EDIT-13/M6-T2). Call right before begin.
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::set_next_window_pos(c, 10, 10);
 fn set_next_window_pos(c: Context&, x: f32, y: f32) -> i32 {
     return eng_imgui_set_next_window_pos(c.ctx, x, y);
@@ -161,6 +175,7 @@ fn set_next_window_pos(c: Context&, x: f32, y: f32) -> i32 {
 /// Next window's size (pixels) — SetNextWindowSize, FirstUseEver (the
 /// same persistence rule as set_next_window_pos).
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::set_next_window_size(c, 200, 150);
 fn set_next_window_size(c: Context&, w: f32, h: f32) -> i32 {
     return eng_imgui_set_next_window_size(c.ctx, w, h);
@@ -179,6 +194,7 @@ fn set_next_window_size(c: Context&, w: f32, h: f32) -> i32 {
 
 /// Cursor position, window coordinates (CURSOR events).
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::mouse_pos(c, 100.0, 50.0);
 fn mouse_pos(c: Context&, x: f32, y: f32) -> i32 {
     return eng_imgui_mouse_pos(c.ctx, x, y);
@@ -188,6 +204,7 @@ fn mouse_pos(c: Context&, x: f32, y: f32) -> i32 {
 /// shim maps onto ImGuiMouseButton), `down` = GLFW's action (0
 /// release, 1 press, 2 repeat — nonzero = press).
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::mouse_button(c, 0, 1);   // left press
 fn mouse_button(c: Context&, button: i32, down: i32) -> i32 {
     return eng_imgui_mouse_button(c.ctx, button, down);
@@ -197,6 +214,7 @@ fn mouse_button(c: Context&, button: i32, down: i32) -> i32 {
 /// maps it; unmapped codes are ignored — eng_imgui.h), `down` =
 /// GLFW's action (nonzero = press).
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::key(c, 342, 1);          // LeftAlt press
 fn key(c: Context&, glfw_key: i32, down: i32) -> i32 {
     return eng_imgui_key(c.ctx, glfw_key, down);
@@ -205,6 +223,7 @@ fn key(c: Context&, glfw_key: i32, down: i32) -> i32 {
 /// Text input: a UTF-32 codepoint (CHAR events; out-of-Unicode values
 /// are ignored like unknown keys — input robustness).
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::char(c, 65);             // 'A'
 fn char(c: Context&, codepoint: i32) -> i32 {
     return eng_imgui_char(c.ctx, codepoint);
@@ -212,6 +231,7 @@ fn char(c: Context&, codepoint: i32) -> i32 {
 
 /// Scroll deltas (SCROLL events; ImGui's wheel signs match GLFW's).
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::scroll(c, 0.0, -1.0);    // scroll down
 fn scroll(c: Context&, x: f32, y: f32) -> i32 {
     return eng_imgui_scroll(c.ctx, x, y);
@@ -223,6 +243,8 @@ fn scroll(c: Context&, x: f32, y: f32) -> i32 {
 /// Scroll -> scroll. Events with no ImGui counterpart (Closed/Resized/
 /// Unknown) are ignored. ERR_BAD_ARG only from a bad context.
 /// Example (the editor shell's frame loop):
+///     var c = imgui::context_create();
+///     var w = engine::window();
 ///     let n = engine::pump(w);
 ///     for i in 0..n { imgui::feed_event(c, w.events[i]); }
 fn feed_event(c: Context&, ev: engine::Event) -> i32 {
@@ -252,6 +274,7 @@ fn feed_event(c: Context&, ev: engine::Event) -> i32 {
 /// (the pair brackets the frame's widgets). ERR_BAD_ARG on a bad
 /// context / empty name.
 /// Example:
+///     var c = imgui::context_create();
 ///     if imgui::begin(c, "Debug") != 0 { imgui::text(c, "hello"); }
 ///     imgui::end(c);
 fn begin(c: Context&, name: const u8[:]) -> i32 {
@@ -260,6 +283,7 @@ fn begin(c: Context&, name: const u8[:]) -> i32 {
 
 /// End the current window (balances begin).
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::end(c);
 fn end(c: Context&) {
     eng_imgui_end(c.ctx);
@@ -267,6 +291,7 @@ fn end(c: Context&) {
 
 /// Display text (UTF-8).
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::text(c, "frame budget: 3.2ms");
 fn text(c: Context&, s: const u8[:]) -> i32 {
     return eng_imgui_text(c.ctx, s);
@@ -274,7 +299,9 @@ fn text(c: Context&, s: const u8[:]) -> i32 {
 
 /// A button; returns 1 when clicked this frame.
 /// Example:
-///     if imgui::button(c, "Reload") != 0 { reload_scene(); }
+///     var c = imgui::context_create();
+///     var reloading = false;
+///     if imgui::button(c, "Reload") != 0 { reloading = true; }
 fn button(c: Context&, label: const u8[:]) -> i32 {
     return eng_imgui_button(c.ctx, label);
 }
@@ -282,6 +309,7 @@ fn button(c: Context&, label: const u8[:]) -> i32 {
 /// A checkbox bound to `v` (in/out: the checked state); returns 1 when
 /// the user toggled it this frame.
 /// Example:
+///     var c = imgui::context_create();
 ///     var show_grid: i32 = 1;
 ///     imgui::checkbox(c, "Show grid", show_grid);
 fn checkbox(c: Context&, label: const u8[:], v: i32&) -> i32 {
@@ -290,6 +318,7 @@ fn checkbox(c: Context&, label: const u8[:], v: i32&) -> i32 {
 
 /// A horizontal separator.
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::separator(c);
 fn separator(c: Context&) -> i32 {
     return eng_imgui_separator(c.ctx);
@@ -312,6 +341,9 @@ fn separator(c: Context&) -> i32 {
 /// still emits and the draw loop binds the font atlas, so the quad
 /// reads white. ERR_BAD_ARG on a bad context.
 /// Example:
+///     var c = imgui::context_create();
+///     var ldr_tex: i64 = 1;   // a loaded texture's handle (assets)
+///     var avail = imgui::ContentSize { w: 0.0, h: 0.0 };
 ///     imgui::image(c, ldr_tex, avail.w, avail.h);
 fn image(c: Context&, tex_id: i64, w: f32, h: f32) -> i32 {
     return eng_imgui_image(c.ctx, tex_id, w, h);
@@ -324,7 +356,11 @@ fn image(c: Context&, tex_id: i64, w: f32, h: f32) -> i32 {
 /// A degenerate rect (x1 <= x0 or y1 <= y0) is a clean no-op
 /// (ERR_OK — nothing to draw). ERR_BAD_ARG on a bad context.
 /// Example:
-///     imgui::bg_image(c, ldr_tex, 0.0, 0.0, W as f32, H as f32);
+///     var c = imgui::context_create();
+///     var ldr_tex: i64 = 1;   // a loaded texture's handle (assets)
+///     var W: i32 = 1280;
+///     var H: i32 = 720;
+///     imgui::bg_image(c, ldr_tex, 0.0, 0.0, W, H);
 fn bg_image(c: Context&, tex_id: i64, x0: f32, y0: f32,
             x1: f32, y1: f32) -> i32 {
     return eng_imgui_bg_image(c.ctx, tex_id, x0, y0, x1, y1);
@@ -335,6 +371,7 @@ fn bg_image(c: Context&, tex_id: i64, x0: f32, y0: f32,
 /// this (the image fills its dock node). Call between begin/end.
 /// ERR_BAD_ARG on a bad context.
 /// Example:
+///     var c = imgui::context_create();
 ///     var sz = imgui::ContentSize { w: 0, h: 0 };
 ///     imgui::content_avail(c, sz);
 ///     imgui::image(c, ldr_tex, sz.w, sz.h);
@@ -345,8 +382,9 @@ struct ContentSize {
 
 /// Fill `out` with the content region's remaining size (see above).
 /// Example:
-///     var sz = imgui::ContentSize { w: 0, h: 0 };
-///     if imgui::content_avail(c, sz) == imgui::ERR_OK { ... }
+///     var c = imgui::context_create();
+///     var sz = imgui::ContentSize { w: 0.0, h: 0.0 };
+///     imgui::content_avail(c, sz);   // sz.w / sz.h: the region left
 fn content_avail(c: Context&, out: ContentSize&) -> i32 {
     var w: f32 = 0;
     var h: f32 = 0;
@@ -370,6 +408,7 @@ struct CursorPos {
 /// image lands in (the app's mouse -> viewport-pixel mapping for
 /// picking/gizmos, M6-T4). Call between begin/end.
 /// Example:
+///     var c = imgui::context_create();
 ///     var p = imgui::CursorPos { x: 0.0, y: 0.0 };
 ///     imgui::begin(c, "Viewport");
 ///     imgui::cursor_screen_pos(c, p); // the image's top-left
@@ -413,8 +452,9 @@ const COL_TEXT: i32 = 0;
 /// children and calls tree_pop; 0 when closed. Negative = error (bad
 /// ctx / over-long label).
 /// Example:
-///     if imgui::tree_node_ex(c, name, imgui::TREE_NODE_OPEN_ON_ARROW) != 0 {
-///         ... children ...
+///     var c = imgui::context_create();
+///     if imgui::tree_node_ex(c, "Assets", imgui::TREE_NODE_OPEN_ON_ARROW) != 0 {
+///         imgui::text(c, "  player.mesh");
 ///         imgui::tree_pop(c);
 ///     }
 fn tree_node_ex(c: Context&, label: const u8[:], flags: i32) -> i32 {
@@ -422,6 +462,11 @@ fn tree_node_ex(c: Context&, label: const u8[:], flags: i32) -> i32 {
 }
 
 /// Closes the tree node the previous tree_node_ex opened.
+/// Example:
+///     var c = imgui::context_create();
+///     if imgui::tree_node_ex(c, "Assets", 0) > 0 {
+///         imgui::tree_pop(c);
+///     }
 fn tree_pop(c: Context&) {
     eng_imgui_tree_pop(c.ctx);
 }
@@ -429,18 +474,28 @@ fn tree_pop(c: Context&) {
 /// Was the last item hovered and clicked (IsItemClicked)? 1 = yes —
 /// the tree rows' click-to-select (a node's label click toggles it too
 /// unless TREE_NODE_OPEN_ON_ARROW is set). Negative = error.
+/// Example:
+///     var c = imgui::context_create();
+///     let clicked = imgui::is_item_clicked(c);   // 1 = clicked
 fn is_item_clicked(c: Context&) -> i32 {
     return eng_imgui_is_item_clicked(c.ctx);
 }
 
 /// Pushes a style color (PushStyleColor): the rows' labels tint with
 /// COL_TEXT while the selection highlight is up. Pop in pairs.
+/// Example:
+///     var c = imgui::context_create();
+///     imgui::push_style_color(c, imgui::COL_TEXT, 1.0, 1.0, 1.0, 1.0);
 fn push_style_color(c: Context&, idx: i32, r: f32, g: f32, b: f32,
                     a: f32) -> i32 {
     return eng_imgui_push_style_color(c.ctx, idx, r, g, b, a);
 }
 
 /// Pops the style color (see push_style_color).
+/// Example:
+///     var c = imgui::context_create();
+///     imgui::push_style_color(c, imgui::COL_TEXT, 1.0, 1.0, 1.0, 1.0);
+///     imgui::pop_style_color(c);
 fn pop_style_color(c: Context&) -> i32 {
     return eng_imgui_pop_style_color(c.ctx);
 }
@@ -451,6 +506,7 @@ fn pop_style_color(c: Context&) -> i32 {
 /// buf up to its first NUL). Returns 1 when the field edited this
 /// frame, 0 when not; negative = error.
 /// Example:
+///     var c = imgui::context_create();
 ///     var q: u8[>..] = [102, 105, 108, 116, 101, 114, 0]; // "filter\0"
 ///     imgui::input_text(c, "Filter##hier", q);
 fn input_text(c: Context&, label: const u8[:], buf: u8[:]) -> i32 {
@@ -460,6 +516,12 @@ fn input_text(c: Context&, label: const u8[:], buf: u8[:]) -> i32 {
 /// The drag source's begin (BeginDragDropSource): call after the row
 /// item; returns 1 when the drag started — the caller must then set the
 /// payload and call end_drag_drop_source. Negative = error.
+/// Example:
+///     var c = imgui::context_create();
+///     if imgui::begin_drag_drop_source(c) == 1 {
+///         imgui::set_drag_payload(c, "HIER", 42);
+///         imgui::end_drag_drop_source(c);
+///     }
 fn begin_drag_drop_source(c: Context&) -> i32 {
     return eng_imgui_begin_drag_drop_source(c.ctx);
 }
@@ -467,12 +529,22 @@ fn begin_drag_drop_source(c: Context&) -> i32 {
 /// Sets the drag payload (SetDragDropPayload): the type string (<= 32
 /// chars; the panels use "HIER") + the i64 data (the entity handle).
 /// 1 = set; negative = error.
+/// Example:
+///     // between a started source's begin and end:
+///     var c = imgui::context_create();
+///     imgui::set_drag_payload(c, "HIER", 42);   // the entity handle
 fn set_drag_payload(c: Context&, typ: const u8[:], data: i64) -> i32 {
     return eng_imgui_set_drag_payload(c.ctx, typ, data);
 }
 
 /// Ends the drag source (EndDragDropSource — only after
 /// begin_drag_drop_source returned 1).
+/// Example:
+///     var c = imgui::context_create();
+///     if imgui::begin_drag_drop_source(c) == 1 {
+///         imgui::set_drag_payload(c, "HIER", 42);
+///         imgui::end_drag_drop_source(c);
+///     }
 fn end_drag_drop_source(c: Context&) {
     eng_imgui_end_drag_drop_source(c.ctx);
 }
@@ -480,18 +552,36 @@ fn end_drag_drop_source(c: Context&) {
 /// The drag target's begin (BeginDragDropTarget): call after the row
 /// item; returns 1 when the target is active — the caller must then
 /// accept and call end_drag_drop_target. Negative = error.
+/// Example:
+///     var c = imgui::context_create();
+///     if imgui::begin_drag_drop_target(c) == 1 {
+///         let src = imgui::accept_drag_payload(c, "HIER");
+///         imgui::end_drag_drop_target(c);
+///     }
 fn begin_drag_drop_target(c: Context&) -> i32 {
     return eng_imgui_begin_drag_drop_target(c.ctx);
 }
 
 /// Accepts a payload of `typ`: its i64 data, or -1 when absent
 /// (AcceptDragDropPayload).
+/// Example:
+///     var c = imgui::context_create();
+///     if imgui::begin_drag_drop_target(c) == 1 {
+///         let src = imgui::accept_drag_payload(c, "HIER");   // -1 = none
+///         imgui::end_drag_drop_target(c);
+///     }
 fn accept_drag_payload(c: Context&, typ: const u8[:]) -> i64 {
     return eng_imgui_accept_drag_payload(c.ctx, typ);
 }
 
 /// Ends the drag target (EndDragDropTarget — only after
 /// begin_drag_drop_target returned 1).
+/// Example:
+///     var c = imgui::context_create();
+///     if imgui::begin_drag_drop_target(c) == 1 {
+///         let src = imgui::accept_drag_payload(c, "HIER");
+///         imgui::end_drag_drop_target(c);
+///     }
 fn end_drag_drop_target(c: Context&) {
     eng_imgui_end_drag_drop_target(c.ctx);
 }
@@ -510,7 +600,10 @@ fn end_drag_drop_target(c: Context&) {
 /// the drag (min >= max: no bounds); `format` the display/parse format
 /// ("" : ImGui's default). Returns 1 when changed this frame.
 /// Example:
-///     if imgui::drag_float(c, "Pos X", t.pos.x, 1.0, 0.0, 0.0, "%.3f") != 0 { ... }
+///     var c = imgui::context_create();
+///     var px: f64 = 1.0;
+///     var changed = false;
+///     if imgui::drag_float(c, "Pos X", px, 1.0, 0.0, 0.0, "%.3f") != 0 { changed = true; }
 fn drag_float(c: Context&, label: const u8[:], v: f64&, speed: f32,
               min: f64, max: f64, format: const u8[:]) -> i32 {
     return eng_imgui_drag_double(c.ctx, label, v, speed, min, max,
@@ -520,7 +613,10 @@ fn drag_float(c: Context&, label: const u8[:], v: f64&, speed: f32,
 /// The int sibling (DragScalar S32) — layer/flags fields. Returns 1
 /// when changed.
 /// Example:
-///     if imgui::drag_int(c, "Layer", rb.layer, 1.0, -1, 1023) != 0 { ... }
+///     var c = imgui::context_create();
+///     var layer: i32 = 0;
+///     var changed = false;
+///     if imgui::drag_int(c, "Layer", layer, 1.0, -1, 1023) != 0 { changed = true; }
 fn drag_int(c: Context&, label: const u8[:], v: i32&, speed: f32,
             min: i32, max: i32) -> i32 {
     return eng_imgui_drag_i32(c.ctx, label, v, speed, min, max);
@@ -529,8 +625,9 @@ fn drag_int(c: Context&, label: const u8[:], v: i32&, speed: f32,
 /// A color editor (ColorEdit3): `col` is 3 editable RGB floats, in
 /// place. Returns 1 when changed.
 /// Example:
-///     var col: f32[3] = [lt.color.x, lt.color.y, lt.color.z];
-///     if imgui::color_edit3(c, "Color", col) != 0 { ... }
+///     var c = imgui::context_create();
+///     var col: f32[3] = [1.0, 0.5, 0.25];
+///     imgui::color_edit3(c, "Color", col);   // edited in place
 fn color_edit3(c: Context&, label: const u8[:], col: f32[:]) -> i32 {
     return eng_imgui_color_edit3(c.ctx, label, col);
 }
@@ -542,6 +639,8 @@ fn color_edit3(c: Context&, label: const u8[:], col: f32[:]) -> i32 {
 /// layout. 1 = submitted (PlotLines' own bool is a click flag a graph
 /// has no use for).
 /// Example:
+///     var c = imgui::context_create();
+///     var vals: f32[4] = [0.0, 1.0, 2.0, 1.0];
 ///     imgui::plot_lines(c, "frame ms", vals, 0.0, 33.0);
 fn plot_lines(c: Context&, label: const u8[:], values: f32[:],
               vmin: f32, vmax: f32) -> i32 {
@@ -555,8 +654,9 @@ fn plot_lines(c: Context&, label: const u8[:], values: f32[:],
 /// when the content overflows. 1 = open (a child never collapses);
 /// negative = error (close the end_child pair on error paths).
 /// Example:
-///     if imgui::begin_child(c, "##log", 0, 0) > 0 {
-///         ... rows ...
+///     var c = imgui::context_create();
+///     if imgui::begin_child(c, "##log", 0.0, 0.0) > 0 {
+///         imgui::text(c, "row");
 ///         imgui::end_child(c);
 ///     }
 fn begin_child(c: Context&, id: const u8[:], w: f32, h: f32) -> i32 {
@@ -564,6 +664,11 @@ fn begin_child(c: Context&, id: const u8[:], w: f32, h: f32) -> i32 {
 }
 
 /// Closes the child window the previous begin_child opened.
+/// Example:
+///     var c = imgui::context_create();
+///     if imgui::begin_child(c, "##log", 0.0, 0.0) > 0 {
+///         imgui::end_child(c);
+///     }
 fn end_child(c: Context&) {
     eng_imgui_end_child(c.ctx);
 }
@@ -571,6 +676,9 @@ fn end_child(c: Context&) {
 /// Scroll so the next submitted item stays visible (SetScrollHereY):
 /// the console's follow-the-tail — call it after the last row while
 /// following. 1 = submitted; negative = error.
+/// Example:
+///     var c = imgui::context_create();
+///     imgui::set_scroll_here_y(c);   // after the last row, while following
 fn set_scroll_here_y(c: Context&) -> i32 {
     return eng_imgui_set_scroll_here_y(c.ctx);
 }
@@ -579,6 +687,7 @@ fn set_scroll_here_y(c: Context&) -> i32 {
 /// the console toolbar's horizontal layout. `offset` 0 = the default
 /// style gap. 1 = submitted; negative = error.
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::button(c, "Clear");
 ///     imgui::same_line(c, 0.0);
 ///     imgui::button(c, "Copy");
@@ -590,6 +699,8 @@ fn same_line(c: Context&, offset: f32) -> i32 {
 /// shim NUL-terminates a private copy for the call). 1 = set; negative
 /// = error. The console's Copy button.
 /// Example:
+///     var c = imgui::context_create();
+///     const lines: u8[:] = "line 1\nline 2";
 ///     imgui::set_clipboard(c, lines);
 fn set_clipboard(c: Context&, text: const u8[:]) -> i32 {
     return eng_imgui_set_clipboard(c.ctx, text);
@@ -598,6 +709,7 @@ fn set_clipboard(c: Context&, text: const u8[:]) -> i32 {
 /// The system clipboard's text (the Copy button's round-trip; tests
 /// read it back). An empty clipboard reads as an empty array.
 /// Example:
+///     var c = imgui::context_create();
 ///     let text = imgui::clipboard(c);
 fn clipboard(c: Context&) -> u8[>..] {
     var out: u8[>..] = [];
@@ -613,7 +725,10 @@ fn clipboard(c: Context&) -> u8[>..] {
 /// open — the inspector's sections do). 1 = open (draw the contents)
 /// — the section chrome. No TreePop.
 /// Example:
-///     if imgui::collapsing_header(c, "Transform", imgui::TREE_NODE_DEFAULT_OPEN) != 0 { ... }
+///     var c = imgui::context_create();
+///     if imgui::collapsing_header(c, "Transform", imgui::TREE_NODE_DEFAULT_OPEN) != 0 {
+///         imgui::text(c, "  pos: 0, 0, 0");
+///     }
 fn collapsing_header(c: Context&, label: const u8[:], flags: i32) -> i32 {
     return eng_imgui_collapsing_header(c.ctx, label, flags);
 }
@@ -624,8 +739,9 @@ fn collapsing_header(c: Context&, label: const u8[:], flags: i32) -> i32 {
 /// closed (do NOT call combo_end — ImGui's contract); negative on
 /// error (guard with == 1, never != 0).
 /// Example:
-///     if imgui::combo_begin(c, "Mesh", preview) == 1 {
-///         for idx in 1..count { ... selectable ... }
+///     var c = imgui::context_create();
+///     if imgui::combo_begin(c, "Mesh", "cube") == 1 {
+///         imgui::selectable(c, "cube", 1);
 ///         imgui::combo_end(c);
 ///     }
 fn combo_begin(c: Context&, label: const u8[:], preview: const u8[:]) -> i32 {
@@ -634,17 +750,32 @@ fn combo_begin(c: Context&, label: const u8[:], preview: const u8[:]) -> i32 {
 
 /// A selectable row inside an open combo: `selected` highlights the
 /// current choice; 1 = clicked (the caller records the choice).
+/// Example:
+///     var c = imgui::context_create();
+///     var choice = 0;
+///     if imgui::combo_begin(c, "Mesh", "cube") == 1 {
+///         if imgui::selectable(c, "cube", 1) == 1 { choice = 1; }
+///         imgui::combo_end(c);
+///     }
 fn selectable(c: Context&, label: const u8[:], selected: i32) -> i32 {
     return eng_imgui_selectable(c.ctx, label, selected);
 }
 
 /// Closes an open combo (EndCombo) — only after combo_begin returned 1.
+/// Example:
+///     var c = imgui::context_create();
+///     if imgui::combo_begin(c, "Mesh", "cube") == 1 {
+///         imgui::combo_end(c);
+///     }
 fn combo_end(c: Context&) {
     eng_imgui_combo_end(c.ctx);
 }
 
 /// The held-modifier state (io.KeyCtrl — the panels' Ctrl+Click
 /// multi-select): 1 = Ctrl held at the last fed key/mouse event.
+/// Example:
+///     var c = imgui::context_create();
+///     let ctrl = imgui::key_ctrl(c);   // 1 = Ctrl held
 fn key_ctrl(c: Context&) -> i32 {
     return eng_imgui_key_ctrl(c.ctx);
 }
@@ -652,6 +783,9 @@ fn key_ctrl(c: Context&) -> i32 {
 /// Feeds the modifier snapshot (io.KeyShift/Ctrl/Alt/Super) from an
 /// event's mods bitmask — call before feeding a key/mouse event (the
 /// shell's feed_event does). The engine's MOD_* match GLFW_MOD_*.
+/// Example:
+///     var c = imgui::context_create();
+///     imgui::set_mods(c, input::MOD_CONTROL);
 fn set_mods(c: Context&, mods: i32) -> i32 {
     return eng_imgui_set_mods(c.ctx, mods);
 }
@@ -671,6 +805,7 @@ fn set_mods(c: Context&, mods: i32) -> i32 {
 /// current window's ID stack, and outside a frame there is none. -1 on
 /// a bad context or outside a frame.
 /// Example:
+///     var c = imgui::context_create();
 ///     let root = imgui::get_id(c, "##editor_dockspace");
 fn get_id(c: Context&, id: const u8[:]) -> i64 {
     return eng_imgui_get_id(c.ctx, id);
@@ -684,6 +819,8 @@ fn get_id(c: Context&, id: const u8[:]) -> i64 {
 /// unsubmitted dockspace undocks its windows. Returns the dockspace ID
 /// (positive) or a negative error code.
 /// Example:
+///     var c = imgui::context_create();
+///     var root = imgui::get_id(c, "##editor_dockspace");
 ///     let ds = imgui::dockspace_over_viewport(c, root, imgui::DOCK_NODE_PASSTHRU_CENTRAL);
 fn dockspace_over_viewport(c: Context&, id: i64, flags: i32) -> i64 {
     return eng_imgui_dockspace_over_viewport(c.ctx, id, flags);
@@ -693,6 +830,7 @@ fn dockspace_over_viewport(c: Context&, id: i64, flags: i32) -> i64 {
 /// end_main_bar only then (ImGui's contract). The bar's window is
 /// "##MainMenuBar"; the viewport's work rect accounts for it.
 /// Example:
+///     var c = imgui::context_create();
 ///     if imgui::begin_main_bar(c) != 0 {
 ///         imgui::end_main_bar(c);
 ///     }
@@ -702,6 +840,7 @@ fn begin_main_bar(c: Context&) -> i32 {
 
 /// Close the main menu bar (balances a begin_main_bar that returned 1).
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::end_main_bar(c);
 fn end_main_bar(c: Context&) {
     eng_imgui_end_main_bar(c.ctx);
@@ -710,6 +849,7 @@ fn end_main_bar(c: Context&) {
 /// A menu inside the current menu bar (BeginMenu): 1 = open — call
 /// end_menu only then; submit the menu's items inside the pair.
 /// Example:
+///     var c = imgui::context_create();
 ///     if imgui::begin_menu(c, "File") != 0 {
 ///         imgui::menu_item(c, "Save Layout");
 ///         imgui::end_menu(c);
@@ -720,6 +860,7 @@ fn begin_menu(c: Context&, label: const u8[:]) -> i32 {
 
 /// Close the current menu (balances a begin_menu that returned 1).
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::end_menu(c);
 fn end_menu(c: Context&) {
     eng_imgui_end_menu(c.ctx);
@@ -727,7 +868,8 @@ fn end_menu(c: Context&) {
 
 /// A menu item; 1 = activated this frame.
 /// Example:
-///     if imgui::menu_item(c, "Save Layout") != 0 { layout_save(c, path); }
+///     var c = imgui::context_create();
+///     if imgui::menu_item(c, "Save Layout") != 0 { imgui::save_ini(c, "my_editor.ini"); }
 fn menu_item(c: Context&, label: const u8[:]) -> i32 {
     return eng_imgui_menu_item(c.ctx, label);
 }
@@ -739,6 +881,8 @@ fn menu_item(c: Context&, label: const u8[:]) -> i32 {
 /// contract); the shell runs it on the first frame only.
 /// ERR_BAD_ARG on a bad context / a non-positive node ID.
 /// Example:
+///     var c = imgui::context_create();
+///     var root = imgui::get_id(c, "##editor_dockspace");
 ///     imgui::dock_builder_add(c, root);
 fn dock_builder_add(c: Context&, node: i64) -> i32 {
     return eng_imgui_dock_builder_add(c.ctx, node);
@@ -748,6 +892,8 @@ fn dock_builder_add(c: Context&, node: i64) -> i32 {
 /// so set this before dock_builder_split on a fresh node.
 /// ERR_BAD_ARG on a bad context / non-positive ID or size.
 /// Example:
+///     var c = imgui::context_create();
+///     var root = imgui::get_id(c, "##editor_dockspace");
 ///     imgui::dock_builder_set_size(c, root, 1280.0, 720.0);
 fn dock_builder_set_size(c: Context&, node: i64, w: f32, h: f32) -> i32 {
     return eng_imgui_dock_builder_set_size(c.ctx, node, w, h);
@@ -758,6 +904,8 @@ fn dock_builder_set_size(c: Context&, node: i64, w: f32, h: f32) -> i32 {
 /// child IDs land in the outputs. ERR_BAD_ARG on a bad context / a
 /// missing node / a bad direction.
 /// Example:
+///     var c = imgui::context_create();
+///     var root = imgui::get_id(c, "##editor_dockspace");
 ///     var at: i64 = 0;
 ///     var other: i64 = 0;
 ///     imgui::dock_builder_split(c, root, imgui::DIR_DOWN, 0.24, at, other);
@@ -771,6 +919,8 @@ fn dock_builder_split(c: Context&, node: i64, dir: i32, ratio: f32,
 /// the layout is built before any begin).
 /// ERR_BAD_ARG on a bad context / a non-positive node ID / an empty name.
 /// Example:
+///     var c = imgui::context_create();
+///     var console_node = imgui::get_id(c, "##console_node");
 ///     imgui::dock_builder_dock_window(c, console_node, "Console");
 fn dock_builder_dock_window(c: Context&, node: i64, window: const u8[:]) -> i32 {
     return eng_imgui_dock_builder_dock_window(c.ctx, node, window);
@@ -779,6 +929,8 @@ fn dock_builder_dock_window(c: Context&, node: i64, window: const u8[:]) -> i32 
 /// DockBuilder: finish the pass (rebinds live windows to their nodes).
 /// ERR_BAD_ARG on a bad context / a non-positive node ID.
 /// Example:
+///     var c = imgui::context_create();
+///     var root = imgui::get_id(c, "##editor_dockspace");
 ///     imgui::dock_builder_finish(c, root);
 fn dock_builder_finish(c: Context&, node: i64) -> i32 {
     return eng_imgui_dock_builder_finish(c.ctx, node);
@@ -797,6 +949,7 @@ fn dock_builder_finish(c: Context&, node: i64) -> i32 {
 /// internal log, not the return code (SaveIniSettingsToDisk is void).
 /// ERR_BAD_ARG on a bad context / an empty path.
 /// Example:
+///     var c = imgui::context_create();
 ///     imgui::save_ini(c, "my_editor.ini");
 fn save_ini(c: Context&, path: const u8[:]) -> i32 {
     return eng_imgui_save_ini(c.ctx, path);
@@ -808,7 +961,9 @@ fn save_ini(c: Context&, path: const u8[:]) -> i32 {
 /// os::file_exists to tell "loaded" from "not". ERR_BAD_ARG on a bad
 /// context / an empty path.
 /// Example:
-///     if os::file_exists(path) { imgui::load_ini(c, path); }
+///     var c = imgui::context_create();
+///     const path: u8[:] = "my_editor.ini";
+///     if file_exists(path) { imgui::load_ini(c, path); }
 fn load_ini(c: Context&, path: const u8[:]) -> i32 {
     return eng_imgui_load_ini(c.ctx, path);
 }
@@ -818,6 +973,7 @@ fn load_ini(c: Context&, path: const u8[:]) -> i32 {
 /// A window's rect (pixels; a docked window's x/y/w/h are its
 /// on-screen rect inside its node).
 /// Example:
+///     var c = imgui::context_create();
 ///     var r = imgui::WindowRect { x: 0, y: 0, w: 0, h: 0 };
 ///     if imgui::window_info(c, "Hierarchy", r) == 1 { ... }
 struct WindowRect {
@@ -833,6 +989,7 @@ struct WindowRect {
 /// name. Valid after the window's first begin (windows are created
 /// lazily by begin).
 /// Example:
+///     var c = imgui::context_create();
 ///     var r = imgui::WindowRect { x: 0, y: 0, w: 0, h: 0 };
 ///     let found = imgui::window_info(c, "Console", r);
 fn window_info(c: Context&, name: const u8[:], out: WindowRect&) -> i32 {
@@ -890,6 +1047,7 @@ var g_cmd_tex_id:  i64     = 0;
 /// Number of drawable draw commands in the rendered frame (0 = nothing
 /// to draw; a context that hasn't rendered yet is also a clean 0).
 /// Example:
+///     var c = imgui::context_create();
 ///     let n = imgui::draw_cmd_count(c);
 fn draw_cmd_count(c: Context&) -> i32 {
     return eng_imgui_draw_cmd_count(c.ctx);
@@ -902,13 +1060,11 @@ fn draw_cmd_count(c: Context&) -> i32 {
 /// that hasn't rendered yet / out-of-range i (the needed sizes land in
 /// last_error when the copy side fails).
 /// Example:
-///     var info = DrawCmdInfo { vbytes: 0, ibytes: 0,
-///                              clip_x: 0, clip_y: 0, clip_w: 0, clip_h: 0 };
+///     var c = imgui::context_create();
+///     var info = imgui::DrawCmdInfo { vbytes: 0, ibytes: 0,
+///                                     clip_x: 0, clip_y: 0, clip_w: 0, clip_h: 0 };
 ///     if imgui::draw_cmd_fetch(c, 0, info) == imgui::ERR_OK {
-///         render::imgui_draw(sc, pipe, imgui::draw_cmd_verts(),
-///                            imgui::draw_cmd_indices(), atlas, samp,
-///                            info.clip_x, info.clip_y, info.clip_w,
-///                            info.clip_h, fb_w, fb_h);
+///         let vb = info.vbytes;   // draw_cmd_verts()/indices() hold the payloads
 ///     }
 fn draw_cmd_fetch(c: Context&, i: i32, out: DrawCmdInfo&) -> i32 {
     // Query first (the two-call pattern): sizes + clip rect.
@@ -941,7 +1097,7 @@ fn draw_cmd_fetch(c: Context&, i: i32, out: DrawCmdInfo&) -> i32 {
 /// draw_cmd_fetch): 20-byte ImGui draw vertices (pos2 f32 pixels,
 /// uv2 f32, col u32 RGBA), y down — render::imgui_draw's `verts`.
 /// Example:
-///     render::imgui_draw(sc, pipe, imgui::draw_cmd_verts(), ...);
+///     let v = imgui::draw_cmd_verts();   // valid until the next fetch
 fn draw_cmd_verts() -> u8[:] {
     return g_cmd_verts;
 }
@@ -949,6 +1105,8 @@ fn draw_cmd_verts() -> u8[:] {
 /// The fetched command's index payload (u16, list-relative — drawn
 /// verbatim against the copied vertex buffer; valid until the next
 /// draw_cmd_fetch): render::imgui_draw's `indices`.
+/// Example:
+///     let idx = imgui::draw_cmd_indices();   // valid until next fetch
 fn draw_cmd_indices() -> u8[:] {
     return g_cmd_indices;
 }
@@ -962,8 +1120,7 @@ fn draw_cmd_indices() -> u8[:] {
 ///         imgui::draw_cmd_tex_id() as u64
 ///     } else { atlas.handle };
 /// Example:
-///     render::imgui_draw(sc, pipe, imgui::draw_cmd_verts(),
-///                        imgui::draw_cmd_indices(), tex, samp, ...);
+///     let tex = imgui::draw_cmd_tex_id();   // 0 = bind the font atlas
 fn draw_cmd_tex_id() -> i64 {
     return g_cmd_tex_id;
 }
@@ -982,11 +1139,11 @@ var g_atlas_pixels: u8[>..] = [];
 /// (resized to the exact size), and report the dimensions (pixels;
 /// bytes = w*h*4). ERR_BAD_ARG on a bad context.
 /// Example:
+///     var c = imgui::context_create();
 ///     var aw: i32 = 0;
 ///     var ah: i32 = 0;
 ///     imgui::font_atlas_fetch(c, aw, ah);
-///     var tex = assets::texture_upload_rgba(d.handle, aw, ah,
-///                                           imgui::font_atlas_pixels(), false);
+///     let px = imgui::font_atlas_pixels();   // aw*ah*4 RGBA bytes
 fn font_atlas_fetch(c: Context&, out_w: i32&, out_h: i32&) -> i32 {
     var w: i32 = 0;
     var h: i32 = 0;
@@ -1002,6 +1159,8 @@ fn font_atlas_fetch(c: Context&, out_w: i32&, out_h: i32&) -> i32 {
 
 /// The fetched atlas's pixels (RGBA8, w*h*4 bytes; valid until the
 /// next font_atlas_fetch).
+/// Example:
+///     let px = imgui::font_atlas_pixels();   // valid until next fetch
 fn font_atlas_pixels() -> u8[:] {
     return g_atlas_pixels;
 }

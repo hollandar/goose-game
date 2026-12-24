@@ -58,6 +58,8 @@ import quat;     // quat_cast / slerp / compose (TRS math — ADR-01)
 import math;     // sqrt (bind-column lengths)
 
 /// Module name, for import verification and diagnostics.
+/// Example:
+///     let n = anim::name();   // "anim"
 fn name() -> u8[:] { "anim" }
 
 // === Data types (DESIGN §12) ==================================================
@@ -279,12 +281,16 @@ var g_machine_events: MEvent[>..]         = []; // M3-T5: pending posted event i
 var g_last_error:     u8[>..]             = [];
 
 /// The last failure reason (empty when the last call succeeded).
+/// Example:
+///     let e = anim::last_error();
 fn last_error() -> u8[>..] {
     var out: u8[>..] = [];
     for i in 0..g_last_error.len { out.push(g_last_error[i]); }
     return out;
 }
 
+// private: the module's error-message setter — every
+// private: refusal path records through it (last_error reads it back).
 fn set_error(msg: const u8[:]) {
     g_last_error.resize(0, 0);
     for i in 0..msg.len { g_last_error.push(msg[i]); }
@@ -292,6 +298,7 @@ fn set_error(msg: const u8[:]) {
 
 // === Validation (M3-T1: orphan joints, missing IBMs -> error) ==================
 
+// private: skeleton_new's parts validation.
 /// Structural validation shared by skeleton_build and skeleton_load.
 /// Returns false + sets last_error on the first problem found:
 ///   - joint_count <= 0, or a parts array whose length disagrees
@@ -365,6 +372,7 @@ fn skel_validate(joint_count: i32, parents: i32[:], ibms: f32[:],
 
 // === Skeleton construction ======================================================
 
+// private: skeleton_bind_trs's matrix->TRS helper.
 /// Decompose one column-major 16-float matrix into TRS: 10 floats
 /// {t:3, q:4 (x,y,z,w), s:3}. Scale = the basis columns' lengths,
 /// rotation = quat_cast of the normalized columns, translation =
@@ -414,6 +422,9 @@ fn mat_trs_decompose(m: f32[:]) -> f32[10] {
 /// Returns the skeleton handle (0 = failure; last_error() has the
 /// reason).
 /// Example:
+///     var ibms: f32[>..] = []; ibms.resize(32, 0.0);  // 2 joints x 16
+///     var nodes: i32[>..] = []; nodes.push(10); nodes.push(11);
+///     var binds: f32[>..] = [];
 ///     var parents: i32[>..] = []; parents.push(-1); parents.push(0);
 ///     var h = anim::skeleton_build(2, parents, ibms, "Hip\0Spine\0",
 ///                                  nodes, binds);
@@ -471,6 +482,7 @@ fn skeleton_build(joint_count: i32, parents: i32[:], ibms: f32[:],
 /// carries the skin's glTF name (M6-T15: skeleton_name reads it —
 /// pushed after the joint-name run, so joint names are undisturbed).
 /// Example:
+///     var path = "rig.gltf";
 ///     var doc = assets::gltf_load(path);
 ///     var skel = anim::skeleton_load(doc, 0);   // skin 0
 ///     if skel == 0 { print("rig failed: ", anim::last_error()); }
@@ -582,6 +594,9 @@ fn skeleton_load(doc: assets::GltfDoc, skin: i32) -> u32 {
 // === Skeleton accessors =========================================================
 
 /// True when `s` names a live skeleton (handle = arena slot + 1).
+/// Example:
+///     var s: u32 = 0;   // a skeleton handle
+///     let ok = anim::skeleton_valid(s);
 fn skeleton_valid(s: u32) -> bool {
     return s >= 1 && (s - 1) < g_skeletons.len;
 }
@@ -594,12 +609,16 @@ fn skeleton_valid(s: u32) -> bool {
 /// show one entry. The arena is append-only (no skeleton_delete in
 /// v1; resources live for the process), so the count only grows.
 /// Example:
+///     var doc = assets::gltf_load("rig.gltf");
 ///     let before = anim::skeleton_live_count();
 ///     let skel = anim::skeleton_load(doc, 0);
 ///     assert(anim::skeleton_live_count() == before + 1);
 fn skeleton_live_count() -> i32 { return g_skeletons.len as i32; }
 
 /// Joint count (-1 for an invalid handle).
+/// Example:
+///     var s: u32 = 0;   // a skeleton handle
+///     let n = anim::skeleton_joint_count(s);
 fn skeleton_joint_count(s: u32) -> i32 {
     if !skeleton_valid(s) { return -1; }
     return g_skeletons[(s - 1) as i64].joint_count;
@@ -607,6 +626,10 @@ fn skeleton_joint_count(s: u32) -> i32 {
 
 /// The glTF node index a joint came from (-1 invalid/out of range or a
 /// procedural rig; provenance for bind-pose work, M3-T2).
+/// Example:
+///     var s: u32 = 0;   // a skeleton handle
+///     var j: i32 = 0;
+///     let node = anim::skeleton_joint_node(s, j);
 fn skeleton_joint_node(s: u32, j: i32) -> i32 {
     if !skeleton_valid(s) || j < 0 { return -1; }
     let skel = g_skeletons[(s - 1) as i64];
@@ -616,6 +639,10 @@ fn skeleton_joint_node(s: u32, j: i32) -> i32 {
 
 /// Parent joint index (-1 = root, or an invalid handle/index — check
 /// skeleton_valid + skeleton_joint_count first to tell them apart).
+/// Example:
+///     var s: u32 = 0;   // a skeleton handle
+///     var j: i32 = 0;
+///     let p = anim::skeleton_parent(s, j);
 fn skeleton_parent(s: u32, j: i32) -> i32 {
     if !skeleton_valid(s) || j < 0 { return -1; }
     let skel = g_skeletons[(s - 1) as i64];
@@ -624,6 +651,10 @@ fn skeleton_parent(s: u32, j: i32) -> i32 {
 }
 
 /// Joint name (empty for an invalid handle/index).
+/// Example:
+///     var s: u32 = 0;   // a skeleton handle
+///     var j: i32 = 0;
+///     let n = anim::skeleton_joint_name(s, j);
 fn skeleton_joint_name(s: u32, j: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if !skeleton_valid(s) || j < 0 { return out; }
@@ -647,6 +678,7 @@ fn skeleton_joint_name(s: u32, j: i32) -> u8[>..] {
 /// with skeleton_build (sname_off stays 0 — only skeleton_load fills
 /// it).
 /// Example:
+///     var skel: u32 = 0;   // a skeleton handle
 ///     var nm = anim::skeleton_name(skel);  // "Rig" for the fixtures
 fn skeleton_name(s: u32) -> u8[>..] {
     var out: u8[>..] = [];
@@ -663,6 +695,10 @@ fn skeleton_name(s: u32) -> u8[>..] {
 
 /// Inverse bind matrix, 16 floats column-major (empty for an invalid
 /// handle/index).
+/// Example:
+///     var s: u32 = 0;   // a skeleton handle
+///     var j: i32 = 0;
+///     let m = anim::skeleton_ibm(s, j);
 fn skeleton_ibm(s: u32, j: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if !skeleton_valid(s) || j < 0 { return out; }
@@ -677,6 +713,10 @@ fn skeleton_ibm(s: u32, j: i32) -> f32[>..] {
 /// invalid handle/index) — the decomposed joint-node local transform
 /// (M3-T2). pose_at starts from it; the all-identity bind is
 /// t(0,0,0) q(0,0,0,1) s(1,1,1).
+/// Example:
+///     var s: u32 = 0;   // a skeleton handle
+///     var j: i32 = 0;
+///     let t = anim::skeleton_bind_trs(s, j);
 fn skeleton_bind_trs(s: u32, j: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if !skeleton_valid(s) || j < 0 { return out; }
@@ -697,6 +737,8 @@ fn skeleton_bind_trs(s: u32, j: i32) -> f32[>..] {
 /// time over all tracks. Returns the clip handle (0 = failure;
 /// last_error() has the reason).
 /// Example:
+///     var doc = assets::gltf_load("rig.gltf");
+///     var skel: u32 = 0;   // a skeleton handle
 ///     var clip = anim::clip_load(doc, 0, skel);
 ///     print("tracks ", anim::clip_track_count(clip),
 ///           " in ", anim::clip_duration(clip), "s");
@@ -793,11 +835,17 @@ fn clip_load(doc: assets::GltfDoc, anim: i32, skel: u32) -> u32 {
 // === Clip accessors =============================================================
 
 /// True when `c` names a live clip (handle = arena slot + 1).
+/// Example:
+///     var c: u32 = 0;   // a clip handle
+///     let ok = anim::clip_valid(c);
 fn clip_valid(c: u32) -> bool {
     return c >= 1 && (c - 1) < g_clips.len;
 }
 
 /// Track count (-1 for an invalid handle).
+/// Example:
+///     var c: u32 = 0;   // a clip handle
+///     let n = anim::clip_track_count(c);
 fn clip_track_count(c: u32) -> i32 {
     if !clip_valid(c) { return -1; }
     return g_clips[(c - 1) as i64].track_count;
@@ -805,6 +853,9 @@ fn clip_track_count(c: u32) -> i32 {
 
 /// Clip duration in seconds: the max key time over all tracks (0.0 for
 /// an invalid handle or an empty clip).
+/// Example:
+///     var c: u32 = 0;   // a clip handle
+///     let d = anim::clip_duration(c);
 fn clip_duration(c: u32) -> f32 {
     if !clip_valid(c) { return 0.0; }
     return g_clips[(c - 1) as i64].duration;
@@ -820,6 +871,7 @@ fn clip_count() -> i32 { return g_clips.len as i32; }
 /// The clip's name — the glTF anim name clip_load stored (empty for
 /// an invalid handle or an unnamed anim).
 /// Example:
+///     var walk: u32 = 0;   // a clip handle
 ///     var nm = anim::clip_name(walk);  // "Walk" for the fixtures
 fn clip_name(c: u32) -> u8[>..] {
     var out: u8[>..] = [];
@@ -838,7 +890,9 @@ fn clip_name(c: u32) -> u8[>..] {
 /// clip to exactly one skeleton; 0 for an invalid handle). The
 /// animation panel filters its clip list through this.
 /// Example:
-///     if anim::clip_skeleton(c) == skel { ... }
+///     var c: u32 = 0;   // a clip handle
+///     var skel: u32 = 0;   // a skeleton handle
+///     if anim::clip_skeleton(c) == skel { }
 fn clip_skeleton(c: u32) -> u32 {
     if !clip_valid(c) { return 0; }
     return g_clips[(c - 1) as i64].skel;
@@ -846,6 +900,9 @@ fn clip_skeleton(c: u32) -> u32 {
 
 /// Track metadata (an invalid handle/index yields the default Track —
 /// joint = -1; check clip_track_count first).
+/// Example:
+///     var c: u32 = 0;   // a clip handle
+///     let t = anim::clip_track(c, 0);
 fn clip_track(c: u32, t: i32) -> Track {
     if !clip_valid(c) || t < 0 { return Track { .. }; }
     let clip = g_clips[(c - 1) as i64];
@@ -855,6 +912,9 @@ fn clip_track(c: u32, t: i32) -> Track {
 
 /// Keyframe times of one track, key_count floats (empty for an invalid
 /// handle/index).
+/// Example:
+///     var c: u32 = 0;   // a clip handle
+///     let times = anim::clip_track_times(c, 0);
 fn clip_track_times(c: u32, t: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if !clip_valid(c) || t < 0 { return out; }
@@ -868,6 +928,9 @@ fn clip_track_times(c: u32, t: i32) -> f32[>..] {
 
 /// Keyframe values of one track, key_count * comp floats (empty for an
 /// invalid handle/index).
+/// Example:
+///     var c: u32 = 0;   // a clip handle
+///     let vals = anim::clip_track_values(c, 0);
 fn clip_track_values(c: u32, t: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if !clip_valid(c) || t < 0 { return out; }
@@ -893,6 +956,7 @@ fn clip_track_values(c: u32, t: i32) -> f32[>..] {
 /// author-time, so the copy is negligible — the abandoned run's space
 /// is harmless in a bump arena).
 /// Example:
+///     var clip: u32 = 0;   // a clip handle
 ///     anim::clip_add_marker(clip, "step_l", 0.25);
 fn clip_add_marker(c: u32, name: const u8[:], time: f32) -> bool {
     if !clip_valid(c) {
@@ -925,12 +989,18 @@ fn clip_add_marker(c: u32, name: const u8[:], time: f32) -> bool {
 }
 
 /// Marker count (-1 for an invalid handle).
+/// Example:
+///     var c: u32 = 0;   // a clip handle
+///     let n = anim::clip_marker_count(c);
 fn clip_marker_count(c: u32) -> i32 {
     if !clip_valid(c) { return -1; }
     return g_clips[(c - 1) as i64].marker_count;
 }
 
 /// Authored time of marker `i` (-1.0 for an invalid handle/index).
+/// Example:
+///     var c: u32 = 0;   // a clip handle
+///     let t = anim::clip_marker_time(c, 0);
 fn clip_marker_time(c: u32, i: i32) -> f32 {
     if !clip_valid(c) || i < 0 { return -1.0; }
     let clip = g_clips[(c - 1) as i64];
@@ -939,6 +1009,9 @@ fn clip_marker_time(c: u32, i: i32) -> f32 {
 }
 
 /// Name of marker `i` (empty for an invalid handle/index).
+/// Example:
+///     var c: u32 = 0;   // a clip handle
+///     let n = anim::clip_marker_name(c, 0);
 fn clip_marker_name(c: u32, i: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if !clip_valid(c) || i < 0 { return out; }
@@ -955,6 +1028,8 @@ fn clip_marker_name(c: u32, i: i32) -> u8[>..] {
 
 // === Pose evaluation (M3-T2 — the core M3-T3's playback wraps) ==================
 
+// private: the track sampler's key-segment search — the
+// private: interpolation paths share it.
 /// The keyframe segment around time `tt` in a track's times run (the
 /// pool + the run's start/count): the pair of key indices to blend
 /// plus the blend factor u. Before the first key: (0, 0, 0); at/after
@@ -999,6 +1074,8 @@ fn key_seg(times: f32[:], off: i64, k: i64, tt: f32) -> i64, i64, f32 {
 /// keyframe time is bit-exact (the hold path takes the key's value
 /// verbatim — no interpolate-then-round-trip).
 /// Example:
+///     var skel: u32 = 0;   // a skeleton handle
+///     var clip: u32 = 0;   // a clip handle
 ///     var pose = anim::pose_at(skel, clip, 0.5);
 ///     var pal: f32[>..] = []; pal.resize(1024, 0.0);
 ///     anim::skeleton_palette(skel, pose, pal);
@@ -1161,6 +1238,9 @@ const PALETTE_BONES: i64 = 64;
 /// its x/y/z to each 16-float slot's floats 12/13/14 — exact for an
 /// affine P). test/unit/170_instancing pins the pattern.
 /// Example:
+///     var skel: u32 = 0;   // a skeleton handle
+///     var clip: u32 = 0;   // a clip handle
+///     var t: f32 = 0.5;
 ///     var pose = anim::pose_at(skel, clip, t);
 ///     var pal: f32[>..] = []; pal.resize(1024, 0.0);
 ///     if anim::skeleton_palette(skel, pose, pal) { /* draw */ }
@@ -1248,6 +1328,9 @@ fn skeleton_palette(s: u32, pose: f32[:], out: f32[:]) -> bool {
 /// True when `pb` names a live playback slot (handle = arena slot +
 /// 1). Slots freed by playback_delete are reused, so a stale handle
 /// may name a NEW instance — delete playbacks you're done with.
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     let ok = anim::playback_valid(pb);
 fn playback_valid(pb: u32) -> bool {
     if pb < 1 || pb > g_playbacks.len { return false; }
     let p = g_playbacks[(pb - 1) as i64];
@@ -1258,6 +1341,8 @@ fn playback_valid(pb: u32) -> bool {
 /// the range start (0), speed 1, LOOP_ONCE. 0 + last_error() on an
 /// invalid handle. Freed slots are reused.
 /// Example:
+///     var skel: u32 = 0;   // a skeleton handle
+///     var clip: u32 = 0;   // a clip handle
 ///     var pb = anim::playback_new(skel, clip);
 ///     anim::playback_play(pb);
 fn playback_new(s: u32, c: u32) -> u32 {
@@ -1288,6 +1373,8 @@ fn playback_new(s: u32, c: u32) -> u32 {
     return (slot + 1) as u32;
 }
 
+// private: the playback event pool's compaction —
+// private: drain and delete share it.
 /// Copy slot `idx`'s pending events out (fire order) and compact them
 /// from the pool. Shared by drain and delete.
 fn pb_events_take(idx: i32, out: PlaybackEvent[>..]&) {
@@ -1303,6 +1390,7 @@ fn pb_events_take(idx: i32, out: PlaybackEvent[>..]&) {
     g_pb_events = copy(kept);
 }
 
+// private: the playback update's marker-firing path.
 /// Fire the clip markers a traversal crossed into the pending pool.
 /// Forward segments own (a, b] — b inclusive, the playhead reaches it;
 /// backward segments own [b, a). Events go out in marker-time order
@@ -1344,6 +1432,9 @@ fn pb_fire(clip: Clip, idx: i32, a: f32, b: f32, forward: bool) -> i32 {
 
 /// Free a playback slot (its pending events go with it). False +
 /// last_error() on an invalid handle; the slot is reusable.
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     anim::playback_delete(pb);
 fn playback_delete(pb: u32) -> bool {
     if !playback_valid(pb) {
         set_error(str("invalid playback handle ", pb));
@@ -1358,12 +1449,18 @@ fn playback_delete(pb: u32) -> bool {
 }
 
 /// Playback state: PLAYBACK_STOPPED/PLAYING/PAUSED (-1 invalid).
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     let st = anim::playback_state(pb);
 fn playback_state(pb: u32) -> i32 {
     if !playback_valid(pb) { return -1; }
     return g_playbacks[(pb - 1) as i64].state;
 }
 
 /// Playhead time within the range (0.0 for an invalid handle).
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     let t = anim::playback_time(pb);
 fn playback_time(pb: u32) -> f32 {
     if !playback_valid(pb) { return 0.0; }
     return g_playbacks[(pb - 1) as i64].time;
@@ -1371,6 +1468,9 @@ fn playback_time(pb: u32) -> f32 {
 
 /// Ping-pong's current heading: +1 forward, -1 backward (1.0 for an
 /// invalid handle).
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     let d = anim::playback_direction(pb);
 fn playback_direction(pb: u32) -> f32 {
     if !playback_valid(pb) { return 1.0; }
     return g_playbacks[(pb - 1) as i64].dir;
@@ -1379,6 +1479,7 @@ fn playback_direction(pb: u32) -> f32 {
 /// The speed multiplier (0.0 for an invalid handle; negative plays
 /// backward). M6-T15: the animation panel's speed slider reads it.
 /// Example:
+///     var pb: u32 = 0;   // a playback handle
 ///     var sp = anim::playback_speed(pb);
 fn playback_speed(pb: u32) -> f32 {
     if !playback_valid(pb) { return 0.0; }
@@ -1388,19 +1489,26 @@ fn playback_speed(pb: u32) -> f32 {
 /// The loop mode: LOOP_ONCE/LOOP_WRAP/LOOP_PINGPONG (LOOP_ONCE —
 /// playback_new's default — for an invalid handle).
 /// Example:
-///     if anim::playback_loop(pb) == anim::LOOP_WRAP { ... }
+///     var pb: u32 = 0;   // a playback handle
+///     if anim::playback_loop(pb) == anim::LOOP_WRAP { }
 fn playback_loop(pb: u32) -> i32 {
     if !playback_valid(pb) { return LOOP_ONCE; }
     return g_playbacks[(pb - 1) as i64].loop_mode;
 }
 
 /// The bound clip handle (0 for an invalid handle).
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     let c = anim::playback_clip(pb);
 fn playback_clip(pb: u32) -> u32 {
     if !playback_valid(pb) { return 0; }
     return g_playbacks[(pb - 1) as i64].clip;
 }
 
 /// The bound skeleton handle (0 for an invalid handle).
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     let s = anim::playback_skeleton(pb);
 fn playback_skeleton(pb: u32) -> u32 {
     if !playback_valid(pb) { return 0; }
     return g_playbacks[(pb - 1) as i64].skel;
@@ -1411,6 +1519,7 @@ fn playback_skeleton(pb: u32) -> u32 {
 /// seek) it resumes where the playhead is. False + last_error() on an
 /// invalid handle.
 /// Example:
+///     var pb: u32 = 0;   // a playback handle
 ///     anim::playback_play(pb);
 fn playback_play(pb: u32) -> bool {
     if !playback_valid(pb) {
@@ -1430,6 +1539,9 @@ fn playback_play(pb: u32) -> bool {
 /// Pause: the playhead holds (advance becomes a no-op). False +
 /// last_error() on an invalid handle; pausing a non-playing playback
 /// is a no-op success.
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     anim::playback_pause(pb);
 fn playback_pause(pb: u32) -> bool {
     if !playback_valid(pb) {
         set_error(str("invalid playback handle ", pb));
@@ -1445,6 +1557,9 @@ fn playback_pause(pb: u32) -> bool {
 /// Stop: paused, playhead back at the range start, heading reset.
 /// Pending events stay queued — drain them first if you need them.
 /// False + last_error() on an invalid handle.
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     anim::playback_stop(pb);
 fn playback_stop(pb: u32) -> bool {
     if !playback_valid(pb) {
         set_error(str("invalid playback handle ", pb));
@@ -1461,6 +1576,9 @@ fn playback_stop(pb: u32) -> bool {
 
 /// Set the speed multiplier (finite required; negative plays
 /// backward). False + last_error() on an invalid handle / NaN.
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     anim::playback_set_speed(pb, 1.0);
 fn playback_set_speed(pb: u32, s: f32) -> bool {
     if !playback_valid(pb) {
         set_error(str("invalid playback handle ", pb));
@@ -1477,6 +1595,9 @@ fn playback_set_speed(pb: u32, s: f32) -> bool {
 /// Set the loop mode: LOOP_ONCE (stop at the range end), LOOP_WRAP
 /// (restart at the range start), LOOP_PINGPONG (reflect at either
 /// end). False + last_error() on an invalid handle / unknown mode.
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     anim::playback_set_loop(pb, 1);
 fn playback_set_loop(pb: u32, mode: i32) -> bool {
     if !playback_valid(pb) {
         set_error(str("invalid playback handle ", pb));
@@ -1493,6 +1614,9 @@ fn playback_set_loop(pb: u32, mode: i32) -> bool {
 /// Set the playback range, clamped to [0, clip duration] (start <= end
 /// required after clamping); the playhead clamps into the new range.
 /// False + last_error() on an invalid handle / NaN / inverted range.
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     anim::playback_set_range(pb, 0.0, 2.0);
 fn playback_set_range(pb: u32, start: f32, end: f32) -> bool {
     if !playback_valid(pb) {
         set_error(str("invalid playback handle ", pb));
@@ -1526,6 +1650,9 @@ fn playback_set_range(pb: u32, start: f32, end: f32) -> bool {
 /// Seek: move the playhead to `t`, clamped into the range. Fires no
 /// markers (seeking is not a traversal) and leaves the state alone.
 /// False + last_error() on an invalid handle / NaN.
+/// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     anim::playback_seek(pb, 1.0);
 fn playback_seek(pb: u32, t: f32) -> bool {
     if !playback_valid(pb) {
         set_error(str("invalid playback handle ", pb));
@@ -1558,6 +1685,7 @@ fn playback_seek(pb: u32, t: f32) -> bool {
 /// range). An absurd dt (more than 4096 range lengths in one advance)
 /// clamps into range instead of wrapping forever.
 /// Example:
+///     var pb: u32 = 0;   // a playback handle
 ///     anim::playback_advance(pb, 1.0 / 60.0);
 fn playback_advance(pb: u32, dt: f32) -> i32 {
     if !playback_valid(pb) {
@@ -1642,6 +1770,8 @@ fn playback_advance(pb: u32, dt: f32) -> i32 {
 /// them — the per-frame poll DESIGN §5.3 describes; M3-T7 routes them
 /// into the scene event bus. Empty on an invalid handle.
 /// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     var clip: u32 = 0;   // a clip handle
 ///     for ev in anim::playback_drain_events(pb) {
 ///         print("marker ", anim::clip_marker_name(clip, ev.marker));
 ///     }
@@ -1658,6 +1788,9 @@ fn playback_drain_events(pb: u32) -> PlaybackEvent[>..] {
 /// Evaluate the pose at the current playhead (pose_at at time());
 /// empty on failure (pose_at's errors).
 /// Example:
+///     var pb: u32 = 0;   // a playback handle
+///     var skel: u32 = 0;   // a skeleton handle
+///     var pal: f32[>..] = [];
 ///     var pose = anim::playback_pose(pb);
 ///     anim::skeleton_palette(skel, pose, pal);
 fn playback_pose(pb: u32) -> f32[>..] {
@@ -1680,6 +1813,8 @@ fn playback_pose(pb: u32) -> f32[>..] {
 /// then-round-trip). Empty + last_error() on mismatched lengths, a
 /// length that is not a multiple of 10, or a non-finite weight.
 /// Example:
+///     var pose_a: f32[>..] = [];
+///     var pose_b: f32[>..] = [];
 ///     var pose = anim::pose_mix(pose_a, pose_b, 0.5);
 fn pose_mix(a: f32[:], b: f32[:], w: f32) -> f32[>..] {
     if a.len != b.len {
@@ -1729,6 +1864,9 @@ fn pose_mix(a: f32[:], b: f32[:], w: f32) -> f32[>..] {
 /// True when `xf` names a live crossfade slot (handle = slot + 1).
 /// Slots freed by crossfade_delete are reused, so a stale handle may
 /// name a NEW instance — delete crossfades you're done with.
+/// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     let ok = anim::crossfade_valid(xf);
 fn crossfade_valid(xf: u32) -> bool {
     if xf < 1 || xf > g_crossfades.len { return false; }
     let x = g_crossfades[(xf - 1) as i64];
@@ -1743,6 +1881,10 @@ fn crossfade_valid(xf: u32) -> bool {
 /// frame. 0 + last_error() on invalid handles or a negative/NaN
 /// duration. Freed slots are reused.
 /// Example:
+///     var skel: u32 = 0;   // a skeleton handle
+///     var idle: u32 = 0;   // clip handles
+///     var walk: u32 = 0;
+///     var dt: f32 = 0.016;
 ///     var xf = anim::crossfade_new(skel, idle, walk, 0.25);
 ///     // per frame:
 ///     anim::crossfade_update(xf, dt);
@@ -1783,6 +1925,9 @@ fn crossfade_new(s: u32, ca: u32, cb: u32, duration: f32) -> u32 {
 
 /// Free a crossfade slot. False + last_error() on an invalid handle;
 /// the slot is reusable.
+/// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     anim::crossfade_delete(xf);
 fn crossfade_delete(xf: u32) -> bool {
     if !crossfade_valid(xf) {
         set_error(str("invalid crossfade handle ", xf));
@@ -1802,6 +1947,9 @@ fn crossfade_delete(xf: u32) -> bool {
 /// advancing after the fade completes — clip B becomes the current
 /// animation. False + last_error() on an invalid handle or non-finite
 /// dt.
+/// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     anim::crossfade_update(xf, 0.016);
 fn crossfade_update(xf: u32, dt: f32) -> bool {
     if !crossfade_valid(xf) {
         set_error(str("invalid crossfade handle ", xf));
@@ -1839,6 +1987,9 @@ fn crossfade_update(xf: u32, dt: f32) -> bool {
 /// Set the blend weight directly (clamped to [0, 1]) — the handle the
 /// state machine's blend-in/out transitions ride (M3-T5). False +
 /// last_error() on an invalid handle or a non-finite weight.
+/// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     anim::crossfade_set_weight(xf, 0.5);
 fn crossfade_set_weight(xf: u32, w: f32) -> bool {
     if !crossfade_valid(xf) {
         set_error(str("invalid crossfade handle ", xf));
@@ -1857,6 +2008,9 @@ fn crossfade_set_weight(xf: u32, w: f32) -> bool {
 
 /// The blend weight toward clip B: 0 = fully A, 1 = fully B (-1.0 for
 /// an invalid handle).
+/// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     let w = anim::crossfade_weight(xf);
 fn crossfade_weight(xf: u32) -> f32 {
     if !crossfade_valid(xf) { return -1.0; }
     return g_crossfades[(xf - 1) as i64].weight;
@@ -1864,6 +2018,9 @@ fn crossfade_weight(xf: u32) -> f32 {
 
 /// True when the fade has reached clip B (weight >= 1); false for an
 /// invalid handle.
+/// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     let done = anim::crossfade_done(xf);
 fn crossfade_done(xf: u32) -> bool {
     if !crossfade_valid(xf) { return false; }
     return g_crossfades[(xf - 1) as i64].weight >= 1.0;
@@ -1871,6 +2028,10 @@ fn crossfade_done(xf: u32) -> bool {
 
 /// A playhead's time: `which` 0 = clip A, 1 = clip B (-1.0 for an
 /// invalid handle / bad `which`).
+/// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     var which: i32 = 0;
+///     let t = anim::crossfade_time(xf, which);
 fn crossfade_time(xf: u32, which: i32) -> f32 {
     if !crossfade_valid(xf) || which < 0 || which > 1 { return -1.0; }
     let x = g_crossfades[(xf - 1) as i64];
@@ -1879,6 +2040,10 @@ fn crossfade_time(xf: u32, which: i32) -> f32 {
 
 /// A bound clip: `which` 0 = A, 1 = B (0 for an invalid handle / bad
 /// `which`).
+/// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     var which: i32 = 0;
+///     let c = anim::crossfade_clip(xf, which);
 fn crossfade_clip(xf: u32, which: i32) -> u32 {
     if !crossfade_valid(xf) || which < 0 || which > 1 { return 0; }
     let x = g_crossfades[(xf - 1) as i64];
@@ -1886,12 +2051,18 @@ fn crossfade_clip(xf: u32, which: i32) -> u32 {
 }
 
 /// The bound skeleton (0 for an invalid handle).
+/// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     let s = anim::crossfade_skeleton(xf);
 fn crossfade_skeleton(xf: u32) -> u32 {
     if !crossfade_valid(xf) { return 0; }
     return g_crossfades[(xf - 1) as i64].skel;
 }
 
 /// The ramp duration in seconds (0.0 for an invalid handle).
+/// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     let d = anim::crossfade_duration(xf);
 fn crossfade_duration(xf: u32) -> f32 {
     if !crossfade_valid(xf) { return 0.0; }
     return g_crossfades[(xf - 1) as i64].duration;
@@ -1901,6 +2072,10 @@ fn crossfade_duration(xf: u32) -> f32 {
 /// pose_at(A, time_a) and pose_at(B, time_b). Empty on failure (the
 /// pose_mix/pose_at errors).
 /// Example:
+///     var xf: u32 = 0;   // a crossfade handle
+///     var skel: u32 = 0;   // a skeleton handle
+///     var dt: f32 = 0.016;
+///     var pal: f32[>..] = [];
 ///     anim::crossfade_update(xf, dt);
 ///     var pose = anim::crossfade_pose(xf);
 ///     anim::skeleton_palette(skel, pose, pal);
@@ -1936,6 +2111,9 @@ fn crossfade_pose(xf: u32) -> f32[>..] {
 /// True when `m` names a live machine slot (handle = slot + 1). Slots
 /// freed by machine_delete are reused, so a stale handle may name a
 /// NEW instance — delete machines you're done with.
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     let ok = anim::machine_valid(m);
 fn machine_valid(m: u32) -> bool {
     if m < 1 || m > g_machines.len { return false; }
     return g_machines[(m - 1) as i64].skel != 0;
@@ -1946,6 +2124,8 @@ fn machine_valid(m: u32) -> bool {
 /// entry), then machine_start. 0 + last_error() on an invalid
 /// skeleton. Freed slots are reused.
 /// Example:
+///     var skel: u32 = 0;   // a skeleton handle
+///     var idle_clip: u32 = 0;   // a clip handle
 ///     var m = anim::machine_new(skel);
 ///     var idle = anim::machine_add_state(m, "idle", idle_clip, anim::LOOP_WRAP, 1.0);
 ///     anim::machine_set_entry(m, idle);
@@ -1976,6 +2156,9 @@ fn machine_new(s: u32) -> u32 {
 /// it (the state/transition definitions stay in the append-only arena
 /// — harmless, the process-lifetime bump pattern). False +
 /// last_error() on an invalid handle; the slot is reusable.
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     anim::machine_delete(m);
 fn machine_delete(m: u32) -> bool {
     if !machine_valid(m) {
         set_error(str("invalid machine handle ", m));
@@ -2010,6 +2193,8 @@ fn machine_delete(m: u32) -> bool {
 /// last_error() on an invalid handle, an empty name, an unknown loop
 /// mode, a non-finite speed, or an invalid clip.
 /// Example:
+///     var m: u32 = 0;   // a machine handle
+///     var run_clip: u32 = 0;   // a clip handle
 ///     var run = anim::machine_add_state(m, "run", run_clip, anim::LOOP_WRAP, 1.5);
 fn machine_add_state(m: u32, name: const u8[:], clip: u32,
                      loop_mode: i32, speed: f32) -> i32 {
@@ -2071,6 +2256,9 @@ fn machine_add_state(m: u32, name: const u8[:], clip: u32,
 
 /// Set the entry state (the state machine_start enters). True on
 /// success; false + last_error() on an invalid handle or state index.
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     anim::machine_set_entry(m, 0);
 fn machine_set_entry(m: u32, state: i32) -> bool {
     if !machine_valid(m) {
         set_error(str("invalid machine handle ", m));
@@ -2093,6 +2281,9 @@ fn machine_set_entry(m: u32, state: i32) -> bool {
 /// on an invalid handle, state, condition, or non-finite/negative
 /// parameter.
 /// Example:
+///     var m: u32 = 0;   // a machine handle
+///     var idle: i32 = 0;   // state indices
+///     var run: i32 = 0;
 ///     anim::machine_add_transition(m, idle, run, anim::COND_SPEED,
 ///                                  0.5, 0, 0.25);
 fn machine_add_transition(m: u32, from: i32, to: i32, cond: i32,
@@ -2148,6 +2339,9 @@ fn machine_add_transition(m: u32, from: i32, to: i32, cond: i32,
 /// playback restarts from the top, any active blend is dropped,
 /// pending events cleared. False + last_error() on an invalid handle
 /// or no entry state set.
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     anim::machine_start(m);
 fn machine_start(m: u32) -> bool {
     if !machine_valid(m) {
         set_error(str("invalid machine handle ", m));
@@ -2187,6 +2381,7 @@ fn machine_start(m: u32) -> bool {
 /// until then, fired or not). False + last_error() on an invalid
 /// handle.
 /// Example:
+///     var m: u32 = 0;   // a machine handle
 ///     anim::machine_post_event(m, 7); // "attack" fired
 fn machine_post_event(m: u32, id: i32) -> bool {
     if !machine_valid(m) {
@@ -2208,6 +2403,8 @@ fn machine_post_event(m: u32, id: i32) -> bool {
 /// False + last_error() on an invalid handle, non-finite dt/speed, or
 /// a machine that has not started.
 /// Example:
+///     var m: u32 = 0;   // a machine handle
+///     var move_speed: f32 = 1.0;
 ///     anim::machine_update(m, 1.0 / 60.0, move_speed);
 fn machine_update(m: u32, dt: f32, speed: f32) -> bool {
     if !machine_valid(m) {
@@ -2301,6 +2498,9 @@ fn machine_update(m: u32, dt: f32, speed: f32) -> bool {
 
 /// The current state index (-1 for an invalid handle or a machine
 /// that has not started).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     let st = anim::machine_state(m);
 fn machine_state(m: u32) -> i32 {
     if !machine_valid(m) { return -1; }
     return g_machines[(m - 1) as i64].current;
@@ -2308,24 +2508,37 @@ fn machine_state(m: u32) -> i32 {
 
 /// Seconds the current state has been current (-1.0 for an invalid
 /// handle; the clock resets on every transition and machine_start).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     let t = anim::machine_state_time(m);
 fn machine_state_time(m: u32) -> f32 {
     if !machine_valid(m) { return -1.0; }
     return g_machines[(m - 1) as i64].state_time;
 }
 
 /// The entry state index (-1 when unset / invalid handle).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     let e = anim::machine_entry(m);
 fn machine_entry(m: u32) -> i32 {
     if !machine_valid(m) { return -1; }
     return g_machines[(m - 1) as i64].entry;
 }
 
 /// The state count (-1 for an invalid handle).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     let n = anim::machine_state_count(m);
 fn machine_state_count(m: u32) -> i32 {
     if !machine_valid(m) { return -1; }
     return g_machines[(m - 1) as i64].state_count;
 }
 
 /// A state's name (empty for an invalid handle/index).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     var i: i32 = 0;
+///     let n = anim::machine_state_name(m, i);
 fn machine_state_name(m: u32, i: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if !machine_valid(m) || i < 0 { return out; }
@@ -2341,6 +2554,10 @@ fn machine_state_name(m: u32, i: i32) -> u8[>..] {
 }
 
 /// A state's clip handle (0 for an invalid handle/index).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     var i: i32 = 0;
+///     let c = anim::machine_state_clip(m, i);
 fn machine_state_clip(m: u32, i: i32) -> u32 {
     if !machine_valid(m) || i < 0 { return 0; }
     let mac = g_machines[(m - 1) as i64];
@@ -2349,6 +2566,10 @@ fn machine_state_clip(m: u32, i: i32) -> u32 {
 }
 
 /// A state's loop mode (-1 for an invalid handle/index).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     var i: i32 = 0;
+///     let l = anim::machine_state_loop(m, i);
 fn machine_state_loop(m: u32, i: i32) -> i32 {
     if !machine_valid(m) || i < 0 { return -1; }
     let mac = g_machines[(m - 1) as i64];
@@ -2357,6 +2578,10 @@ fn machine_state_loop(m: u32, i: i32) -> i32 {
 }
 
 /// A state's playback speed (-1.0 for an invalid handle/index).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     var i: i32 = 0;
+///     let s = anim::machine_state_speed(m, i);
 fn machine_state_speed(m: u32, i: i32) -> f32 {
     if !machine_valid(m) || i < 0 { return -1.0; }
     let mac = g_machines[(m - 1) as i64];
@@ -2367,6 +2592,10 @@ fn machine_state_speed(m: u32, i: i32) -> f32 {
 /// A state's internal playback handle (0 for an invalid handle/index)
 /// — the marker-event channel: playback_drain_events on it yields the
 /// clip's fired markers (the scene-bus routing is M3-T7).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     var i: i32 = 0;
+///     let pb = anim::machine_state_playback(m, i);
 fn machine_state_playback(m: u32, i: i32) -> u32 {
     if !machine_valid(m) || i < 0 { return 0; }
     let mac = g_machines[(m - 1) as i64];
@@ -2375,6 +2604,9 @@ fn machine_state_playback(m: u32, i: i32) -> u32 {
 }
 
 /// The transition count (-1 for an invalid handle).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     let n = anim::machine_transition_count(m);
 fn machine_transition_count(m: u32) -> i32 {
     if !machine_valid(m) { return -1; }
     return g_machines[(m - 1) as i64].trans_count;
@@ -2382,6 +2614,10 @@ fn machine_transition_count(m: u32) -> i32 {
 
 /// Transition `i` as plain data (zeroed for an invalid handle/index —
 /// the editor reads definitions back through this).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     var i: i32 = 0;
+///     let tr = anim::machine_transition(m, i);
 fn machine_transition(m: u32, i: i32) -> AnimTransition {
     var zero = AnimTransition { from: -1 };
     if !machine_valid(m) || i < 0 { return zero; }
@@ -2391,6 +2627,9 @@ fn machine_transition(m: u32, i: i32) -> AnimTransition {
 }
 
 /// The bound skeleton (0 for an invalid handle).
+/// Example:
+///     var m: u32 = 0;   // a machine handle
+///     let s = anim::machine_skeleton(m);
 fn machine_skeleton(m: u32) -> u32 {
     if !machine_valid(m) { return 0; }
     return g_machines[(m - 1) as i64].skel;
@@ -2401,6 +2640,11 @@ fn machine_skeleton(m: u32) -> u32 {
 /// playback pose. Empty + last_error() on an invalid handle or a
 /// machine that has not started.
 /// Example:
+///     var m: u32 = 0;   // a machine handle
+///     var skel: u32 = 0;   // a skeleton handle
+///     var dt: f32 = 0.016;
+///     var speed: f32 = 1.0;
+///     var pal: f32[>..] = [];
 ///     anim::machine_update(m, dt, speed);
 ///     var pose = anim::machine_pose(m);
 ///     anim::skeleton_palette(skel, pose, pal);

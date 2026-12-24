@@ -80,6 +80,8 @@ import render; // the debug overlay's draw path (M4-T9; render never
 import engine; // log facade + the frame-loop accumulator (M4-T5)
 
 /// Module name, for import verification and diagnostics.
+/// Example:
+///     let n = physics::name();   // "physics"
 fn name() -> u8[:] { "physics" }
 
 // Error codes — scene's convention (negative i32, 0 = success). body_add
@@ -232,7 +234,7 @@ extern fn eng_jolt_character_update(world: u64, character: u64, dt: f64,
                                     gravity: const f32[:]) -> i32
     = "eng_jolt_character_update";
 
-// === The registry ================================================================
+// === The registry (private) ======================================================
 //
 // Every live (world, entity, body, motion) tuple, in creation order.
 // The registry is physics' own bookkeeping — the scene components hold
@@ -407,6 +409,7 @@ fn world_create() -> u64 {
 /// entries and zeroes the affected components' body fields. No-op on an
 /// invalid handle.
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     physics::world_destroy(world);
 fn world_destroy(world: u64) {
     if world == 0 { return; }
@@ -436,6 +439,7 @@ fn shutdown() {
 
 /// Set the world's gravity (m/s^2). Jolt's default is (0, -9.81, 0).
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     physics::world_set_gravity(world, vec3<f64> { 0.0, -1.62, 0.0 }); // the Moon
 fn world_set_gravity(world: u64, g: vec3<f64>) {
     if world == 0 { return; }
@@ -452,6 +456,7 @@ fn world_set_gravity(world: u64, g: vec3<f64>) {
 /// M5-T1: the registry sweep runs first — entities deleted since the
 /// last access lose their Jolt bodies here (R-ENT-7's physics half).
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     physics::world_step(world, 1.0 / 60.0);
 fn world_step(world: u64, dt: f64) -> i32 {
     reg_sweep(world); // M5-T1: dead entities' proxies die here (R-ENT-7)
@@ -461,6 +466,7 @@ fn world_step(world: u64, dt: f64) -> i32 {
 /// Number of bodies alive in the world (the reset/leak gate: after
 /// world_reset this is 0). 0 on an invalid handle.
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     assert(physics::world_body_count(world) == 3);
 fn world_body_count(world: u64) -> u32 {
     return eng_jolt_world_body_count(world);
@@ -474,6 +480,7 @@ fn world_body_count(world: u64) -> u32 {
 /// The world itself survives (gravity, filters, pools). No-op on an
 /// invalid handle.
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     physics::world_reset(world);
 fn world_reset(world: u64) {
     if world == 0 { return; }
@@ -500,6 +507,8 @@ fn world_reset(world: u64) {
 /// body_add again. Returns the body handle, or 0 on failure (logged:
 /// missing component/Transform, bad geometry, pool full).
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var e: u32 = scene::entity_new();
 ///     scene::rigid_body_set(e, scene::RigidBody {
 ///         shape: scene::SHAPE_SPHERE, dims: vec3<f64> { 0.5, 0.0, 0.0 } });
 ///     let body = physics::body_add(world, e);
@@ -592,6 +601,8 @@ fn body_add(world: u64, e: u32) -> u64 {
 /// stale handle. An entity without the component is fine (0) — nothing
 /// to destroy, nothing to remove.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var e: u32 = 0;   // an entity handle
 ///     physics::body_remove(world, e);
 fn body_remove(world: u64, e: u32) -> i32 {
     if !scene::entity_valid(e) { return ERR_NO_ENTITY; }
@@ -614,6 +625,8 @@ fn body_remove(world: u64, e: u32) -> i32 {
 /// R-PHY-7 invalidation gate: false after body_remove / world_reset /
 /// world_destroy, or for any handle that never existed.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var body: u64 = 0;   // a body_add() handle
 ///     if !physics::body_valid(world, body) { /* re-create */ }
 fn body_valid(world: u64, body: u64) -> bool {
     return eng_jolt_body_is_valid(world, body) == 1;
@@ -626,6 +639,9 @@ fn body_valid(world: u64, body: u64) -> bool {
 /// (unregistered/stale entity) / ERR_BAD_ARG (the shim refused the
 /// rotation).
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var e: u32 = scene::entity_new();
+///     var t = scene::Transform { .. };
 ///     scene::transform_set(e, t);          // an edit
 ///     physics::body_apply_transform(world, e);
 fn body_apply_transform(world: u64, e: u32) -> i32 {
@@ -654,6 +670,9 @@ fn body_apply_transform(world: u64, e: u32) -> i32 {
 /// sleeping bodies. Returns 0, or ERR_NO_ENTITY / ERR_BAD_ARG like
 /// body_apply_transform.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var e: u32 = scene::entity_new();
+///     var t = scene::Transform { .. };
 ///     scene::transform_set(e, t);          // t 10 m up, from rest
 ///     physics::body_teleport(world, e);
 fn body_teleport(world: u64, e: u32) -> i32 {
@@ -675,6 +694,7 @@ fn body_teleport(world: u64, e: u32) -> i32 {
 /// notify physics directly — the layering). Call once per step, after
 /// world_step. Returns 0.
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     physics::world_step(world, 1.0 / 60.0);
 ///     physics::sync(world);
 fn sync(world: u64) -> i32 {
@@ -711,6 +731,8 @@ fn sync(world: u64) -> i32 {
 /// Read back the friction the body actually got (the params round-trip
 /// gate: the component's value through the marshaled struct into Jolt).
 /// False on an invalid handle. Example:
+///     var world: u64 = physics::world_create();
+///     var body: u64 = 0;   // a body_add() handle
 ///     let f, ok = physics::body_get_friction(world, body);
 fn body_get_friction(world: u64, body: u64) -> f32, bool {
     var f: f32 = 0.0;
@@ -720,6 +742,8 @@ fn body_get_friction(world: u64, body: u64) -> f32, bool {
 
 /// Read back the restitution the body actually got. False on an invalid
 /// handle. Example:
+///     var world: u64 = physics::world_create();
+///     var body: u64 = 0;   // a body_add() handle
 ///     let r, ok = physics::body_get_restitution(world, body);
 fn body_get_restitution(world: u64, body: u64) -> f32, bool {
     var r: f32 = 0.0;
@@ -730,6 +754,8 @@ fn body_get_restitution(world: u64, body: u64) -> f32, bool {
 /// Set a body's linear velocity (m/s) — the momentum input (kicks,
 /// launches, the constraint-driven orbit). No-op on an invalid handle.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var body: u64 = 0;   // a body_add() handle
 ///     physics::body_set_linear_velocity(world, body, vec3<f64> { 0.0, 8.0, 0.0 });
 fn body_set_linear_velocity(world: u64, body: u64, v: vec3<f64>) {
     var vv: f32[3] = [v.x as f32, v.y as f32, v.z as f32];
@@ -738,6 +764,8 @@ fn body_set_linear_velocity(world: u64, body: u64, v: vec3<f64>) {
 
 /// Set a body's angular velocity (rad/s) — the spin input. No-op on an
 /// invalid handle. Example:
+///     var world: u64 = physics::world_create();
+///     var body: u64 = 0;   // a body_add() handle
 ///     physics::body_set_angular_velocity(world, body, vec3<f64> { 0.0, 3.0, 0.0 });
 fn body_set_angular_velocity(world: u64, body: u64, w: vec3<f64>) {
     var ww: f32[3] = [w.x as f32, w.y as f32, w.z as f32];
@@ -748,6 +776,8 @@ fn body_set_angular_velocity(world: u64, body: u64, w: vec3<f64>) {
 /// asleep (Jolt applies it at the next step: dv = J/m for a dynamic
 /// body). Dynamic bodies only — the push, the kick, the jump. No-op on
 /// an invalid handle. Example:
+///     var world: u64 = physics::world_create();
+///     var box: u64 = 0;   // the box body's handle
 ///     physics::body_apply_impulse(world, box, vec3<f64> { 2000.0, 0.0, 0.0 });
 fn body_apply_impulse(world: u64, body: u64, impulse: vec3<f64>) {
     var j: f32[3] = [impulse.x as f32, impulse.y as f32, impulse.z as f32];
@@ -781,10 +811,11 @@ fn body_apply_impulse(world: u64, body: u64, impulse: vec3<f64>) {
 /// M5-T1: the registry sweep runs first — entities deleted since the
 /// last access lose their bodies here (R-ENT-7's physics half).
 /// Example (the canonical frame block):
+///     var world: u64 = physics::world_create();
 ///     engine::run() { dt => {
 ///         physics::tick(world, engine::last_fixed_steps(),
 ///                       engine::fixed_alpha());
-///         ... game logic ...
+///         // ... game logic ...
 ///     } };
 fn tick(world: u64, steps: i32, alpha: f64) {
     if world == 0 { return; }
@@ -863,6 +894,7 @@ const GROUND_IN_AIR:        i32 = 3; // touching nothing
 /// the mass the ground-reaction impulse uses. character_create refuses
 /// out-of-range values (the shim's rules: radius/mass > 0, the rest
 /// >= 0, slope 0..89) and returns 0. Example:
+///     var world: u64 = physics::world_create();
 ///     let ch = physics::character_create(world, feet,
 ///                 quat<f64> { 0, 0, 0, 1 },
 ///                 physics::CharacterParams { .. });
@@ -880,6 +912,7 @@ struct CharacterParams {
 /// (the FEET), rotated by `rot` (usually identity or yaw-only). Returns
 /// the character handle, or 0 on refusal (bad world/params — logged).
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     let ch = physics::character_create(world,
 ///                 vec3<f64> { 0.0, 0.0, 0.0 }, quat<f64> { 0, 0, 0, 1 },
 ///                 physics::CharacterParams { .. });
@@ -910,6 +943,8 @@ fn character_create(world: u64, pos: vec3<f64>, rot: quat<f64>,
 
 /// Destroy a character; its handle goes stale (safe no-ops everywhere).
 /// No-op on an invalid handle. Example:
+///     var world: u64 = physics::world_create();
+///     var ch: u64 = 0;   // a character_create() handle
 ///     physics::character_destroy(world, ch);
 fn character_destroy(world: u64, character: u64) {
     eng_jolt_character_destroy(world, character);
@@ -917,13 +952,17 @@ fn character_destroy(world: u64, character: u64) {
 
 /// True when `character` is a live handle of `world`. False after
 /// destroy or world_reset. Example:
-///     if physics::character_valid(world, ch) { ... }
+///     var world: u64 = physics::world_create();
+///     var ch = physics::character_create(world, vec3<f64> { 0.0, 0.0, 0.0 },
+///                  quat<f64> { 0, 0, 0, 1 }, physics::CharacterParams { .. });
+///     if physics::character_valid(world, ch) { print("alive"); }
 fn character_valid(world: u64, character: u64) -> bool {
     return eng_jolt_character_is_valid(world, character) == 1;
 }
 
 /// Live character count of `world` (world_reset drops them all).
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     assert(physics::character_count(world) == 1);
 fn character_count(world: u64) -> u32 {
     return eng_jolt_character_count(world);
@@ -931,6 +970,8 @@ fn character_count(world: u64) -> u32 {
 
 /// The character's position (the FEET). Zeros on an invalid handle.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var ch: u64 = 0;   // a character_create() handle
 ///     let feet = physics::character_get_position(world, ch);
 fn character_get_position(world: u64, character: u64) -> vec3<f64> {
     var p: f32[3] = [0.0, 0.0, 0.0];
@@ -950,6 +991,8 @@ fn character_get_position(world: u64, character: u64) -> vec3<f64> {
 /// stale contacts survive; velocity is zero, so it moves nothing, and
 /// the standard gravity only feeds the (static-body no-op) ground
 /// impulse over the window. No-op on an invalid handle. Example:
+///     var world: u64 = physics::world_create();
+///     var ch: u64 = 0;   // a character_create() handle
 ///     physics::character_teleport(world, ch, vec3<f64> { 0.0, 5.0, 0.0 });
 fn character_teleport(world: u64, character: u64, pos: vec3<f64>) {
     if !character_valid(world, character) { return; }
@@ -963,6 +1006,8 @@ fn character_teleport(world: u64, character: u64, pos: vec3<f64>) {
 
 /// The character's linear velocity (m/s). Zeros on an invalid handle.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var ch: u64 = 0;   // a character_create() handle
 ///     let v = physics::character_get_velocity(world, ch);
 fn character_get_velocity(world: u64, character: u64) -> vec3<f64> {
     var v: f32[3] = [0.0, 0.0, 0.0];
@@ -972,6 +1017,8 @@ fn character_get_velocity(world: u64, character: u64) -> vec3<f64> {
 
 /// Set the character's linear velocity (m/s) — the policy input
 /// character_update consumes. No-op on an invalid handle. Example:
+///     var world: u64 = physics::world_create();
+///     var ch: u64 = 0;   // a character_create() handle
 ///     physics::character_set_velocity(world, ch, vec3<f64> { 3.0, 0.0, 0.0 });
 fn character_set_velocity(world: u64, character: u64, v: vec3<f64>) {
     var vv: f32[3] = [v.x as f32, v.y as f32, v.z as f32];
@@ -980,13 +1027,20 @@ fn character_set_velocity(world: u64, character: u64, v: vec3<f64>) {
 
 /// The ground state (a GROUND_* constant) of the character's last
 /// update. GROUND_IN_AIR on an invalid handle. Example:
-///     if physics::character_get_ground_state(world, ch) == physics::GROUND_ON_GROUND { ... }
+///     var world: u64 = physics::world_create();
+///     var ch = physics::character_create(world, vec3<f64> { 0.0, 0.0, 0.0 },
+///                  quat<f64> { 0, 0, 0, 1 }, physics::CharacterParams { .. });
+///     if physics::character_get_ground_state(world, ch) == physics::GROUND_ON_GROUND {
+///         print("grounded");
+///     }
 fn character_get_ground_state(world: u64, character: u64) -> i32 {
     return eng_jolt_character_get_ground_state(world, character);
 }
 
 /// The ground normal under the character (zeroes without contact).
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var ch: u64 = 0;   // a character_create() handle
 ///     let n = physics::character_get_ground_normal(world, ch);
 fn character_get_ground_normal(world: u64, character: u64) -> vec3<f64> {
     var n: f32[3] = [0.0, 0.0, 0.0];
@@ -1000,6 +1054,8 @@ fn character_get_ground_normal(world: u64, character: u64) -> vec3<f64> {
 /// and steep-slope sliding only — the caller owns the velocity
 /// integration (character_move implements the standard policy). dt <= 0
 /// is a no-op. Returns 0, or -1 on an invalid handle. Example:
+///     var world: u64 = physics::world_create();
+///     var ch: u64 = 0;   // a character_create() handle
 ///     physics::character_update(world, ch, 1.0 / 60.0,
 ///                              vec3<f64> { 0.0, -9.81, 0.0 });
 fn character_update(world: u64, character: u64, dt: f64,
@@ -1037,6 +1093,10 @@ struct MoveParams {
 /// This is the function the FP camera calls per frame (camera::update
 /// with a bound character) and the one the character tests drive.
 /// Returns character_update's code (0 / -1 invalid). Example:
+///     var world: u64 = physics::world_create();
+///     var ch: u64 = 0;   // a character_create() handle
+///     var dt: f64 = 0.016;
+///     var wish = vec3<f64> { 1.0, 0.0, 0.0 };
 ///     physics::character_move(world, ch, dt, wish, physics::MoveParams { .. });
 fn character_move(world: u64, character: u64, dt: f64, wish: vec3<f64>,
                   mp: MoveParams) -> i32 {
@@ -1125,6 +1185,7 @@ extern fn eng_jolt_point_overlaps(world: u64, point: const f32[:],
 /// stop. `normal` is the hit surface's world-space normal (mesh hits:
 /// the triangle normal). `distance` = fraction * cast length.
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     let h = physics::ray_cast(world, eye, look, 100.0);
 ///     if h.hit { spawn_decals(h.position, h.normal, h.entity); }
 struct CastHit {
@@ -1137,6 +1198,8 @@ struct CastHit {
     position: vec3<f64> = vec3<f64> { 0.0, 0.0, 0.0 },
 }
 
+// private: the cast_* family's result converter — ray_cast/cast_box/
+// cast_sphere/cast_capsule build their hits through it.
 // Build the public hit from the shim result. Only r == 1 fills one;
 // 0 (miss) and -1 (refused: bad world/args) both give the zeroed miss —
 // a refused cast never blocks, which is what camera collision wants.
@@ -1157,6 +1220,7 @@ fn cast_hit_of(raw: JoltCastResultRaw, r: i32) -> CastHit {
 /// inside), up to `max_dist` meters. The closest hit wins. Convex shapes
 /// are solid: a ray starting inside one hits at distance 0. Mesh hits
 /// report the triangle normal. Example:
+///     var world: u64 = physics::world_create();
 ///     let h = physics::ray_cast(world,
 ///                 vec3<f64> { 0.0, 1.0, 0.0 },
 ///                 vec3<f64> { 1.0, 0.0, 0.0 }, 10.0);
@@ -1173,6 +1237,9 @@ fn ray_cast(world: u64, origin: vec3<f64>, dir: vec3<f64>, max_dist: f64) -> Cas
 /// along `dir` up to `max_dist` meters — the camera-collision shape.
 /// `hit.position` is the sphere's CENTER at contact (stop the camera
 /// there). Example:
+///     var world: u64 = physics::world_create();
+///     var eye = vec3<f64> { 0.0, 1.0, 0.0 };
+///     var look = vec3<f64> { 1.0, 0.0, 0.0 };
 ///     let h = physics::cast_sphere(world, eye, 0.3, look, 2.0);
 fn cast_sphere(world: u64, center: vec3<f64>, radius: f64, dir: vec3<f64>,
                max_dist: f64) -> CastHit {
@@ -1186,6 +1253,9 @@ fn cast_sphere(world: u64, center: vec3<f64>, radius: f64, dir: vec3<f64>,
 
 /// Box cast: an oriented box (`half_extents` all > 0, `rot` normalized
 /// like bodies) centered at `center`, swept along `dir`. Example:
+///     var world: u64 = physics::world_create();
+///     var center = vec3<f64> { 0.0, 1.0, 0.0 };
+///     var dir = vec3<f64> { 1.0, 0.0, 0.0 };
 ///     let h = physics::cast_box(world, center, quat<f64> { 0, 0, 0, 1 },
 ///                 vec3<f64> { 0.5, 0.5, 0.5 }, dir, 5.0);
 fn cast_box(world: u64, center: vec3<f64>, rot: quat<f64>,
@@ -1204,6 +1274,9 @@ fn cast_box(world: u64, center: vec3<f64>, rot: quat<f64>,
 /// Capsule cast: a capsule (`radius` > 0, `half_height` > 0) centered at
 /// `center` (the cylinder's middle — the capsule's center of mass), axis
 /// along world +Y, swept along `dir`. Example:
+///     var world: u64 = physics::world_create();
+///     var center = vec3<f64> { 0.0, 1.0, 0.0 };
+///     var dir = vec3<f64> { 1.0, 0.0, 0.0 };
 ///     let h = physics::cast_capsule(world, center, 0.4, 0.6, dir, 5.0);
 fn cast_capsule(world: u64, center: vec3<f64>, radius: f64, half_height: f64,
                 dir: vec3<f64>, max_dist: f64) -> CastHit {
@@ -1222,6 +1295,8 @@ fn cast_capsule(world: u64, center: vec3<f64>, radius: f64, half_height: f64,
 /// nothing there, or a refused query (bad world/args never overlaps).
 /// The editor's "what is under the cursor" and trigger-volume checks.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var cursor = vec3<f64> { 0.0, 0.0, 0.0 };
 ///     let e, inside = physics::point_overlaps(world, cursor);
 fn point_overlaps(world: u64, point: vec3<f64>) -> u32, bool {
     if world == 0 { return 0, false; }
@@ -1272,6 +1347,8 @@ extern fn eng_jolt_constraint_set_break_force(world: u64, constraint: u64,
 extern fn eng_jolt_hinge_get_angle(world: u64, constraint: u64) -> f32
     = "eng_jolt_hinge_get_angle";
 
+// private: the constraint creators' entity->body resolution — the
+// joint factories call it (a refused pair never reaches Jolt).
 // Resolve (e1, e2) to this world's body handles; (0, 0) when either
 // entity has no body here (logged — the creation is refused).
 fn constraint_resolve(world: u64, e1: u32, e2: u32) -> u64, u64 {
@@ -1293,6 +1370,9 @@ fn constraint_resolve(world: u64, e1: u32, e2: u32) -> u64, u64 {
 /// Returns the constraint handle, or 0 on refusal (logged: unregistered
 /// entity, same entity twice, dead body).
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var anchor_e: u32 = 0;   // entity handles
+///     var ball_e: u32 = 0;
 ///     let c = physics::constraint_add_point(world, anchor_e, ball_e,
 ///                                           vec3<f64> { 3.0, 4.0, 0.0 });
 fn constraint_add_point(world: u64, e1: u32, e2: u32, anchor: vec3<f64>) -> u64 {
@@ -1313,6 +1393,10 @@ fn constraint_add_point(world: u64, e1: u32, e2: u32, anchor: vec3<f64>) -> u64 
 /// the swing from the spawn pose. v1 hinges are free-spinning and
 /// unlimited (limits/motors: future work).
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var plank_e: u32 = 0;   // entity handles
+///     var wall_e: u32 = 0;
+///     var hinge_pos = vec3<f64> { 0.0, 1.0, 0.0 };
 ///     let c = physics::constraint_add_hinge(world, plank_e, wall_e,
 ///                                           hinge_pos, vec3<f64> { 0.0, 1.0, 0.0 });
 fn constraint_add_hinge(world: u64, e1: u32, e2: u32, anchor: vec3<f64>,
@@ -1334,6 +1418,8 @@ fn constraint_add_hinge(world: u64, e1: u32, e2: u32, anchor: vec3<f64>,
 /// their bodies (body_remove) and on world_reset — this is the
 /// explicit, early removal.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var c: u64 = 0;   // a constraint handle
 ///     physics::constraint_remove(world, c);
 fn constraint_remove(world: u64, c: u64) {
     eng_jolt_constraint_destroy(world, c);
@@ -1343,6 +1429,8 @@ fn constraint_remove(world: u64, c: u64) {
 /// constraint_remove / world_reset, or when either body died (the
 /// cascade), or for any handle that never existed.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var c: u64 = 0;   // a constraint handle
 ///     if !physics::constraint_valid(world, c) { /* it broke */ }
 fn constraint_valid(world: u64, c: u64) -> bool {
     return eng_jolt_constraint_is_valid(world, c) == 1;
@@ -1351,6 +1439,7 @@ fn constraint_valid(world: u64, c: u64) -> bool {
 /// Live constraint count of `world` (the reset/leak gate: 0 after
 /// world_reset). 0 on an invalid handle.
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     assert(physics::constraint_count(world) == 2);
 fn constraint_count(world: u64) -> u32 {
     return eng_jolt_constraint_count(world);
@@ -1364,6 +1453,8 @@ fn constraint_count(world: u64) -> u32 {
 /// constraint's handle goes stale (safe no-ops); the bodies fly free
 /// from the step it broke.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var c: u64 = 0;   // a constraint handle
 ///     physics::constraint_set_break_force(world, c, 5000.0); // 5 kN
 fn constraint_set_break_force(world: u64, c: u64, force: f64) {
     eng_jolt_constraint_set_break_force(world, c, force as f32);
@@ -1373,6 +1464,8 @@ fn constraint_set_break_force(world: u64, c: u64, force: f64) {
 /// angle zero is the creation orientation). 0 for point constraints
 /// and invalid handles.
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var c: u64 = 0;   // a constraint handle
 ///     if physics::hinge_angle(world, c) > 1.0 { /* swung past ~57 deg */ }
 fn hinge_angle(world: u64, c: u64) -> f64 {
     return eng_jolt_hinge_get_angle(world, c);
@@ -1431,6 +1524,7 @@ struct Contact {
 /// body pairs are not reported — Jolt stops callbacking inactive
 /// pairs.)
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     var n = physics::contact_count(world);
 fn contact_count(world: u64) -> i32 {
     if world == 0 { return 0; }
@@ -1441,6 +1535,7 @@ fn contact_count(world: u64) -> i32 {
 /// invalid world/index or a refused read (the shim zeroes the readout
 /// on refusal).
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     var c = physics::Contact { .. };
 ///     if physics::contact_get(world, 0, c) { /* c.points, c.normal */ }
 fn contact_get(world: u64, index: i32, out: Contact&) -> bool {
@@ -1507,8 +1602,9 @@ struct ConstraintAnchor {
 /// skipped), or 0 when the index is beyond the live count
 /// (constraint_count) or the world is invalid.
 /// Example:
+///     var world: u64 = physics::world_create();
 ///     var i: i32 = 0;
-///     while i < physics::constraint_count(world) {
+///     while i < physics::constraint_count(world) as i32 {
 ///         let h = physics::constraint_handle_at(world, i);
 ///         i += 1;
 ///     }
@@ -1522,6 +1618,8 @@ fn constraint_handle_at(world: u64, index: i32) -> u64 {
 /// Copy `c`'s anchor readout into `out`. False on an invalid world/
 /// handle (the shim zeroes the readout on refusal).
 /// Example:
+///     var world: u64 = physics::world_create();
+///     var c: u64 = 0;   // a constraint handle
 ///     var a = physics::ConstraintAnchor { .. };
 ///     if physics::constraint_anchor(world, c, a) { /* a.anchor */ }
 fn constraint_anchor(world: u64, c: u64, out: ConstraintAnchor&) -> bool {
@@ -1599,6 +1697,8 @@ extern fn eng_render_mesh_create(device: u64, verts: f32[:],
 extern fn eng_render_mesh_wait(mesh: u64) -> i32 = "eng_render_mesh_wait";
 extern fn eng_render_mesh_destroy(mesh: u64) = "eng_render_mesh_destroy";
 
+// private: the debug mesh builders' vertex writer — the dbg_mesh_*
+// functions fill their buffers through it.
 // One debug-mesh vertex: pos + a +Y normal (the shader normalizes
 // i.nrm — a zero normal would NaN) + zero tangent (the degenerate-
 // tangent fallback keeps the normal) + zero uv. 12 floats =
@@ -1613,6 +1713,8 @@ fn dbg_vert(out: f32[>..]&, i: i64, x: f64, y: f64, z: f64) {
     out[o + 4] = 1.0; // the normal's y
 }
 
+// private: the debug mesh builders' upload path — the dbg_mesh_*
+// functions create through it.
 // Upload one debug mesh (create + wait — the async staging ring must
 // fence before the first draw; the assets::mesh_wait precedent). 0 on
 // refusal (the cache logs once). The arrays bind as slices (views —
@@ -1626,6 +1728,8 @@ fn dbg_upload(device: u64, verts: f32[:], vert_count: i64,
     return h;
 }
 
+// private: the debug overlay's unit box mesh — dbg_meshes_ready
+// creates it, debug_draw scales and draws it.
 // The unit box: 8 corners at +/-1, the 12 edges as index pairs (the
 // corner pairs differing in exactly one bit). Scaled by the half-
 // extents it traces any box.
@@ -1646,6 +1750,8 @@ fn dbg_mesh_box(device: u64) -> u64 {
     return dbg_upload(device, verts, 8, idx, 24);
 }
 
+// private: the debug overlay's unit sphere mesh — dbg_meshes_ready
+// creates it, debug_draw scales and draws it.
 // The unit sphere: three orthogonal great circles (XY, XZ, YZ), 16
 // segments each — the classic debug-sphere read at any size. Every
 // segment carries its own vertex pair (LINE_LIST pairs; no sharing to
@@ -1689,6 +1795,8 @@ fn dbg_mesh_sphere(device: u64) -> u64 {
     return dbg_upload(device, verts, 96, idx, 96);
 }
 
+// private: the debug overlay's unit capsule mesh — dbg_meshes_ready
+// creates it, debug_draw scales and draws it.
 // The unit capsule (radius 1, cylinder half-height 1): the two rim
 // circles (16 segments each) + 4 cylinder lines at the cardinal
 // points. Scaled (r, hh, r) it traces any capsule's rims and silhouette
@@ -1728,6 +1836,8 @@ fn dbg_mesh_capsule(device: u64) -> u64 {
     return dbg_upload(device, verts, 72, idx, 72);
 }
 
+// private: the debug overlay's contact-cross mesh — dbg_meshes_ready
+// creates it, debug_draw scales and draws it.
 // The 3-axis marker (Jolt's DrawMarker): unit segments along each axis
 // through the origin; scaled by the marker size. Contact crosses +
 // constraint anchors.
@@ -1744,6 +1854,8 @@ fn dbg_mesh_cross(device: u64) -> u64 {
     return dbg_upload(device, verts, 6, idx, 6);
 }
 
+// private: the debug overlay's hinge-axis mesh — dbg_meshes_ready
+// creates it, debug_draw scales/rotates it.
 // The unit +X segment (the hinge-axis line): origin to (1, 0, 0);
 // drawn scaled (len, 1, 1) and rotated X -> the world axis.
 fn dbg_mesh_axis(device: u64) -> u64 {
@@ -1766,6 +1878,8 @@ var g_dbg_cross:   u64 = 0;
 var g_dbg_axis:    u64 = 0;
 var g_dbg_logged:  bool = false;
 
+// private: debug_draw's mesh-cache gate — the overlay checks it before
+// drawing (it creates the five unit meshes on first use).
 /// True when all five unit wireframe meshes are live for `device`
 /// (creating them on first use — the upload fences before the return).
 fn dbg_meshes_ready(device: u64) -> bool {
@@ -1805,6 +1919,8 @@ fn dbg_meshes_ready(device: u64) -> bool {
     return true;
 }
 
+// private: debug_draw's matrix conversion — the overlay's draw_mesh_ex
+// pushes go through it.
 // Column-major f32 world matrix (the draw_mesh_ex push constant): the
 // 02_lit pattern — compose returns the columns, the push is
 // column-major.
@@ -1831,6 +1947,15 @@ fn mat4_f32(m: vec4<f64>[4]) -> f32[16] {
 /// wireframe/bounds pattern); per-category colors = several calls with
 /// different materials.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var pipe = render::Pipeline { .. };
+///     var device: u64 = 0;
+///     var world: u64 = physics::world_create();
+///     var mat: f32[>..] = [];
+///     var frame48: f32[>..] = [];
+///     var tex: u64[>..] = [];
+///     var samp: u64[>..] = [];
+///     var lights: f32[>..] = [];
 ///     physics::debug_draw_set(true);
 ///     // ...in the scene pass, after tick():
 ///     physics::debug_draw(sc, pipe, device, world, mat, frame48,

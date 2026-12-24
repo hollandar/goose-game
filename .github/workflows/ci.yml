@@ -63,6 +63,19 @@ jobs:
         # stale committed table and mask the drift.
         run: python3 tools/build_shaders.py --check
 
+      - name: Doc-lint gate (R-EXT-6/R-NF-7 doc contract)
+        # M7-T1: every public fn in every module has a doc comment + a
+        # compiling example (goose check over the extracted snippets), and
+        # the private/internal functions carry the // private: markers.
+        # Source-only — runs before the build like the shader gate.
+        run: python3 tools/doc_lint.py --compile
+
+      - name: API docs drift gate (docs/api vs module doc comments)
+        # M7-T1: docs/api/ is generated from the modules' /// comments by
+        # tools/gen_api.py (the shader-drift-gate pattern); --check diffs
+        # the committed pages and fails on drift.
+        run: python3 tools/gen_api.py --check
+
       - name: Build shaders (slangc fetch + SPIR-V + reflection tables)
         # test_render reads shaders/spv/ at runtime and render.goose embeds
         # it at Goose compile time, so this must precede ctest and every

@@ -12,6 +12,8 @@ import json; // the "render" config section (M2-T6; engine.goose's config layer'
 import render_bindings; // generated reflection tables (M0-T9; tools/gen_reflection.py)
 
 /// Module name, for import verification and diagnostics.
+/// Example:
+///     let n = render::name();   // "render"
 fn name() -> u8[:] { "render" }
 
 // === Vulkan device layer (M0-T6) ================================================
@@ -51,8 +53,10 @@ extern fn eng_vk_device_name(device: u64, out: u8[:]) -> i64 = "eng_vk_device_na
 extern fn eng_vk_validation_errors(instance: u64) -> i32 = "eng_vk_validation_errors";
 extern fn eng_last_error_into(out: u8[:]) -> i64 = "eng_last_error_into";
 
-// The shim's last error message (physics error_into pattern: C copies up
-// to the buffer's length, returns the full length).
+/// The shim's last error message (physics error_into pattern: C copies up
+/// to the buffer's length, returns the full length).
+/// Example:
+///     let e = render::last_error();
 fn last_error() -> u8[>..] {
     var text: u8[>..] = [];
     text.resize(256, 0);
@@ -139,6 +143,7 @@ fn init(validation: bool, device_pref: const u8[:]) -> VkDevice {
 /// (validation sees live children at vkDestroyDevice otherwise, and a
 /// later device recreate would reuse stale handles).
 /// Example:
+///     var d = render::init(false, "");
 ///     render::shutdown(d);
 fn shutdown(d: VkDevice&) {
     if d.handle != 0 {
@@ -152,20 +157,28 @@ fn shutdown(d: VkDevice&) {
     }
 }
 
-// Physical devices visible to the instance (-1 = no instance). For the
-// (M6) device picker UI; selection itself happens inside init().
+/// Physical devices visible to the instance (-1 = no instance). For the
+/// (M6) device picker UI; selection itself happens inside init().
+/// Example:
+///     var d = render::init(false, "");
+///     let n = render::physical_count(d);
 fn physical_count(d: VkDevice&) -> i32 {
     if d.instance == 0 { return -1; }
     return eng_vk_physical_count(d.instance);
 }
 
-// Debug-messenger errors seen so far (0 when validation is off or the
-// layer was unavailable). Tests gate on zero (M0-T7's swapchain test).
+/// Debug-messenger errors seen so far (0 when validation is off or the
+/// layer was unavailable). Tests gate on zero (M0-T7's swapchain test).
+/// Example:
+///     var d = render::init(true, "");
+///     let n = render::validation_errors(d);   // 0 = clean
 fn validation_errors(d: VkDevice&) -> i32 {
     if d.instance == 0 { return -1; }
     return eng_vk_validation_errors(d.instance);
 }
 
+// private: the module's stderr failure logger — every internal failure
+// path routes through it (the engine log facade will replace it).
 // Log a render failure reason to stderr (the engine log facade, M1, will
 // replace this; stderr keeps test stdout comparisons clean).
 fn log(prefix: const u8[:], reason: const u8[:]) {
@@ -239,7 +252,9 @@ struct Swapchain {
 /// loader both present); the headless stub window build and loader-less
 /// machines get false. Gate surface_from_window on this.
 /// Example:
-///     if render::window_surface_supported() { ... }
+///     if render::window_surface_supported() {
+///         // gate: create the window surface here
+///     }
 fn window_surface_supported() -> bool {
     return eng_vk_window_surface_supported() == 1;
 }
@@ -249,6 +264,8 @@ fn window_surface_supported() -> bool {
 /// instance extensions are enabled at instance creation). 0 = failure
 /// (reason logged); last_error() carries the message.
 /// Example:
+///     var d = render::init(false, "");
+///     var w = engine::Window { .. };
 ///     var s = render::surface_from_window(d, w.handle);
 fn surface_from_window(d: VkDevice&, window: u64) -> u64 {
     if d.instance == 0 { return 0; }
@@ -261,6 +278,7 @@ fn surface_from_window(d: VkDevice&, window: u64) -> u64 {
 /// needed (CI's headless variant). 0 = failure (extension/loader absent;
 /// reason logged).
 /// Example:
+///     var d = render::init(false, "");
 ///     var s = render::headless_surface(d);
 fn headless_surface(d: VkDevice&) -> u64 {
     if d.instance == 0 { return 0; }
@@ -272,6 +290,10 @@ fn headless_surface(d: VkDevice&) -> u64 {
 /// Destroy a surface (window or headless). Invalid handle: safe no-op.
 /// Teardown order: swapchains first, then surfaces, then devices, then
 /// instances (the shim cascades on instance destroy regardless).
+/// Example:
+///     var d = render::init(true, "");
+///     var s = render::headless_surface(d);
+///     render::surface_destroy(s);   // after its swapchains
 fn surface_destroy(surface: u64) {
     eng_vk_surface_destroy(surface);
 }
@@ -281,6 +303,8 @@ fn surface_destroy(surface: u64) {
 /// space preferred). handle == 0 on failure: error set + logged, same
 /// graceful convention as init().
 /// Example:
+///     var d = render::init(false, "");
+///     var s = render::headless_surface(d);
 ///     var sc = render::swapchain_create(d, s, 1280, 720);
 ///     if sc.handle == 0 { print("no swapchain: ", sc.error); }
 fn swapchain_create(d: VkDevice&, surface: u64, width: i32, height: i32) -> Swapchain {
@@ -313,6 +337,9 @@ fn swapchain_create(d: VkDevice&, surface: u64, width: i32, height: i32) -> Swap
 /// out-of-date path. false + error set on failure (reason logged);
 /// updates the cached info on success.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var fw: i32 = 1280;
+///     var fh: i32 = 720;
 ///     render::recreate(sc, fw, fh);
 fn recreate(sc: Swapchain&, width: i32, height: i32) -> bool {
     if sc.handle == 0 { return false; }
@@ -344,6 +371,9 @@ fn recreate(sc: Swapchain&, width: i32, height: i32) -> bool {
 /// Not logged: OUT_OF_DATE is control flow, and callers already see the
 /// code.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var fw: i32 = 1280;
+///     var fh: i32 = 720;
 ///     let idx = render::acquire(sc, -1);
 ///     if idx == render::ERR_OUT_OF_DATE { render::recreate(sc, fw, fh); }
 fn acquire(sc: Swapchain&, timeout_ns: i64) -> i64 {
@@ -356,6 +386,8 @@ fn acquire(sc: Swapchain&, timeout_ns: i64) -> i64 {
 /// wiring the acquire -> present semaphores) happens inside the shim;
 /// M0-T8 inserts the real command buffers there.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var idx: i64 = 0;
 ///     render::present(sc, idx);
 fn present(sc: Swapchain&, image_index: i64) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
@@ -370,6 +402,7 @@ fn present(sc: Swapchain&, image_index: i64) -> i32 {
 /// frame, then end_frame() with the returned index — and do NOT mix with
 /// the standalone acquire/present pair on the same swapchain.
 /// Example:
+///     var sc = render::Swapchain { .. };
 ///     let idx = render::begin_frame(sc, -1);
 fn begin_frame(sc: Swapchain&, timeout_ns: i64) -> i64 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
@@ -381,6 +414,8 @@ fn begin_frame(sc: Swapchain&, timeout_ns: i64) -> i64 {
 /// and presents. ENG_OK / ERR_OUT_OF_DATE (recreate) / ERR_BAD_ARG /
 /// other negative codes.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var idx: i64 = 0;
 ///     render::end_frame(sc, idx);
 fn end_frame(sc: Swapchain&, image_index: i64) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
@@ -396,6 +431,7 @@ fn end_frame(sc: Swapchain&, image_index: i64) -> i32 {
 /// overlay shows "n/a"). Graceful by design: swapchain creation never
 /// fails over it.
 /// Example:
+///     var sc = render::Swapchain { .. };
 ///     let gpu_ns = render::gpu_frame_ns(sc);
 fn gpu_frame_ns(sc: Swapchain&) -> i64 {
     if sc.handle == 0 { return -1; }
@@ -407,6 +443,7 @@ fn gpu_frame_ns(sc: Swapchain&) -> i64 {
 /// detail in last_error). Call after the last end_frame() and before
 /// reading back anything the frames wrote (M0-T11's golden screenshot).
 /// Example:
+///     var sc = render::Swapchain { .. };
 ///     render::wait_idle(sc, 1000000000);
 fn wait_idle(sc: Swapchain&, timeout_ns: i64) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
@@ -417,6 +454,7 @@ fn wait_idle(sc: Swapchain&, timeout_ns: i64) -> i32 {
 /// invalid). The frame loop compares width/height against the window's
 /// framebuffer size to decide recreation (M0-T8).
 /// Example:
+///     var sc = render::Swapchain { .. };
 ///     var info = render::info(sc);
 fn info(sc: Swapchain&) -> SwapchainInfo {
     var out = SwapchainInfo {
@@ -431,6 +469,7 @@ fn info(sc: Swapchain&) -> SwapchainInfo {
 /// Destroy the swapchain and invalidate the handle; destroying twice is
 /// safe. Destroy it BEFORE the surface/device it lives on.
 /// Example:
+///     var sc = render::Swapchain { .. };
 ///     render::swapchain_destroy(sc);
 fn swapchain_destroy(sc: Swapchain&) {
     if sc.handle != 0 {
@@ -645,7 +684,9 @@ struct Framebuffer {
 /// PRESENT_SRC_KHR); a readback copy needs its own barriers (the native
 /// test shows the pattern). handle == 0 on failure: error set + logged.
 /// Example:
-///     var rp = render::render_pass_create(d, sc.info(sc).format, 0);
+///     var d = render::init(false, "");
+///     var sc = render::Swapchain { .. };
+///     var rp = render::render_pass_create(d, sc.format, 0);
 fn render_pass_create(d: VkDevice&, color_format: i32, depth_format: i32) -> RenderPass {
     var rp = RenderPass { handle: 0, error: [] };
     rp.handle = eng_render_render_pass_create(d.handle, color_format, depth_format);
@@ -663,6 +704,7 @@ fn render_pass_create(d: VkDevice&, color_format: i32, depth_format: i32) -> Ren
 /// PBR SHADOWS variants sample the map in. Back it with a depth texture
 /// + framebuffer_create_depth. handle == 0 on failure: error set + logged.
 /// Example:
+///     var d = render::init(false, "");
 ///     var rp = render::render_pass_create_depth(d, 126);
 fn render_pass_create_depth(d: VkDevice&, depth_format: i32) -> RenderPass {
     var rp = RenderPass { handle: 0, error: [] };
@@ -683,6 +725,7 @@ fn render_pass_create_depth(d: VkDevice&, depth_format: i32) -> RenderPass {
 /// framebuffer_create_offscreen; the write -> read dependency is
 /// barrier_color_read. handle == 0 on failure: error set + logged.
 /// Example:
+///     var d = render::init(false, "");
 ///     var rp = render::render_pass_create_offscreen(d, 97, 126);
 fn render_pass_create_offscreen(d: VkDevice&, color_format: i32,
                                 depth_format: i32) -> RenderPass {
@@ -699,6 +742,7 @@ fn render_pass_create_offscreen(d: VkDevice&, color_format: i32,
 
 /// Destroy a render pass; destroying twice is safe.
 /// Example:
+///     var rp = render::RenderPass { .. };
 ///     render::render_pass_destroy(rp);
 fn render_pass_destroy(rp: RenderPass&) {
     if rp.handle != 0 {
@@ -714,6 +758,11 @@ fn render_pass_destroy(rp: RenderPass&) {
 /// pass has none, no vertex input (SV_VertexID-style passes). handle == 0
 /// on failure: error set + logged.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
+///     var my_vert_spv: u8[>..] = [];
+///     var my_frag_spv: u8[>..] = [];
+///     var uni_size: i64 = 0;
 ///     var p = render::pipeline_create(d, rp, my_vert_spv, my_frag_spv, uni_size);
 fn pipeline_create(d: VkDevice&, rp: RenderPass&, vert_spv: const u8[:], frag_spv: const u8[:], uniform_size: i64) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: uniform_size, error: [] };
@@ -730,6 +779,8 @@ fn pipeline_create(d: VkDevice&, rp: RenderPass&, vert_spv: const u8[:], frag_sp
 /// render_bindings. Draws with 3 vertices, no vertex input (the pass
 /// expands SV_VulkanVertexID).
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
 ///     var p = render::triangle_pipeline(d, rp);
 fn triangle_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     return pipeline_create(d, rp, TRIANGLE_VERTEX_SPV, TRIANGLE_FRAGMENT_SPV,
@@ -738,6 +789,7 @@ fn triangle_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 
 /// Destroy a pipeline; destroying twice is safe.
 /// Example:
+///     var p = render::Pipeline { .. };
 ///     render::pipeline_destroy(p);
 fn pipeline_destroy(p: Pipeline&) {
     if p.handle != 0 {
@@ -756,6 +808,7 @@ fn pipeline_destroy(p: Pipeline&) {
 // drawing more than ENG_RENDER_MAX_DRAW_SETS (32) meshes fails with a
 // clear error instead of wrapping onto in-flight sets.
 
+// private: internal binding spec — pipeline creation feeds it.
 /// The mesh_pbr binding spec, built from the reflected tables: material
 /// + frame uniform buffers, then the five texture/sampler pairs in
 /// binding order (draw_mesh pairs texture/sampler handle lists with
@@ -804,6 +857,7 @@ fn mesh_pbr_bindings() -> i64[>..] {
     return b;
 }
 
+// private: internal binding spec — pipeline creation feeds it.
 /// The 'pbr_ibl' variant's binding spec (M1-T10): mesh_pbr_bindings()'
 /// list plus the prefiltered environment cube + sampler pair (bindings
 /// 12/13, reflected from the pbr_ibl variant). The cube slot is
@@ -822,6 +876,7 @@ fn mesh_pbr_ibl_bindings() -> i64[>..] {
     return b;
 }
 
+// private: internal binding spec — pipeline creation feeds it.
 /// The 'pbr_lights' variant's binding spec (M2-T1, R-REN-5):
 /// mesh_pbr_bindings()' list plus the light-list storage buffer
 /// (binding 14, reflected from the pbr_lights variant). draw_mesh's
@@ -836,6 +891,7 @@ fn mesh_pbr_lights_bindings() -> i64[>..] {
     return b;
 }
 
+// private: internal binding spec — pipeline creation feeds it.
 /// The 'pbr_skin' variant's binding spec (M3-T2, R-ANIM-2):
 /// mesh_pbr_bindings()' list plus the bone palette storage buffer
 /// (binding 14, reflected from the pbr_skin variant — 64 mat4s =
@@ -854,6 +910,7 @@ fn mesh_pbr_skin_bindings() -> i64[>..] {
     return b;
 }
 
+// private: internal binding spec — pipeline creation feeds it.
 /// The 'pbr_lights_ibl' variant's binding spec (M2-T2): the IBL spec
 /// (mesh_pbr_bindings() + the env cube/sampler pair 12/13) plus the
 /// light-list storage buffer (14) — ascending binding order, one
@@ -879,6 +936,8 @@ fn mesh_pbr_lights_ibl_bindings() -> i64[>..] {
 /// logged. uniform_size is 0 — draw_mesh takes the material + frame
 /// blocks explicitly.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
 ///     var p = render::mesh_pipeline(d, rp, false, false);
 fn mesh_pipeline(d: VkDevice&, rp: RenderPass&, no_normal: bool,
                  ibl: bool) -> Pipeline {
@@ -929,6 +988,8 @@ fn mesh_pipeline(d: VkDevice&, rp: RenderPass&, no_normal: bool,
 /// is mesh_pipeline_lights_ibl (M2-T2) — this is the lights-only
 /// permutation, normals on.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
 ///     var p = render::mesh_pipeline_lights(d, rp);
 fn mesh_pipeline_lights(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
@@ -959,6 +1020,8 @@ fn mesh_pipeline_lights(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 /// the five 2D slots (100_ibl's shape). Handle 0 on failure: error set
 /// + logged.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
 ///     var p = render::mesh_pipeline_lights_ibl(d, rp);
 fn mesh_pipeline_lights_ibl(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
@@ -992,6 +1055,8 @@ fn mesh_pipeline_lights_ibl(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 /// (the AABB debug corners' padding) pass through unskinned. Handle 0
 /// on failure: error set + logged.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
 ///     var p = render::mesh_pipeline_skin(d, rp);
 fn mesh_pipeline_skin(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
@@ -1012,6 +1077,7 @@ fn mesh_pipeline_skin(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     return p;
 }
 
+// private: internal binding spec — pipeline creation feeds it.
 /// The 'pbr_lights_shadows' variant's binding spec (M2-T3a/b, R-REN-6):
 /// the same base as mesh_pbr_bindings() (material + frame uniform
 /// buffers, the five texture/sampler pairs), plus the light-list storage
@@ -1102,6 +1168,8 @@ fn mesh_pbr_lights_shadows_bindings() -> i64[>..] {
 /// results the shadow passes render with. Handle 0 on failure: error
 /// set + logged.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
 ///     var p = render::mesh_pipeline_lights_shadows(d, rp);
 fn mesh_pipeline_lights_shadows(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
@@ -1140,6 +1208,7 @@ fn mesh_pipeline_lights_shadows(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 // pins the tile between groups, each group draws with that cascade's
 // ShadowFrame bytes (scene::cascade_fit's per-cascade vp/params).
 
+// private: internal binding spec — pipeline creation feeds it.
 /// The shadow_depth pass's binding spec: the two uniform buffers
 /// (ADR-06's contract — the stub material block, unused, + the pass's
 /// ShadowFrame block: shadow_vp + shadow_params, 80 bytes reflected),
@@ -1168,6 +1237,8 @@ fn shadow_depth_bindings() -> i64[>..] {
 /// normal_binding is -1 (the spec has no texture bindings). Handle 0 on
 /// failure: error set + logged.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp_d = render::RenderPass { .. };
 ///     var p = render::shadow_depth_pipeline(d, rp_d);
 fn shadow_depth_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
@@ -1196,6 +1267,7 @@ fn shadow_depth_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 /// (logged). The texture must outlive the framebuffer built over it
 /// (framebuffer_create_depth).
 /// Example:
+///     var d = render::init(false, "");
 ///     let map = render::texture_create_depth(d, 2048, 2048);
 fn texture_create_depth(d: VkDevice&, width: i32, height: i32) -> u64 {
     let h = eng_render_texture_create_depth(d.handle, width, height);
@@ -1214,6 +1286,7 @@ fn texture_create_depth(d: VkDevice&, width: i32, height: i32) -> u64 {
 /// format fails create (logged, returns 0). The texture must outlive the
 /// framebuffer built over it (framebuffer_create_offscreen).
 /// Example:
+///     var d = render::init(false, "");
 ///     let hdr = render::texture_create_color(d, 256, 256, 97);
 fn texture_create_color(d: VkDevice&, width: i32, height: i32,
                         format: i32) -> u64 {
@@ -1228,6 +1301,7 @@ fn texture_create_color(d: VkDevice&, width: i32, height: i32,
 /// before that frame's draw_mesh calls (a frame exceeding the 32-set
 /// budget fails the draw with a clear error).
 /// Example:
+///     var p = render::Pipeline { .. };
 ///     render::pipeline_new_frame(p);
 fn pipeline_new_frame(p: Pipeline&) {
     if p.handle != 0 {
@@ -1268,6 +1342,14 @@ fn pipeline_new_frame(p: Pipeline&) {
 /// window, draw-set budget exceeded, upload not waited; reason in
 /// last_error).
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var p = render::Pipeline { .. };
+///     var mesh = assets::GpuMesh { .. };
+///     var mat_floats: f32[>..] = [];
+///     var frame_floats: f32[>..] = [];
+///     var tex_handles: u64[>..] = [];
+///     var samp_handles: u64[>..] = [];
+///     var world_floats: f32[>..] = [];
 ///     render::draw_mesh(sc, p, mesh.handle, mat_floats, frame_floats,
 ///                       tex_handles, samp_handles, world_floats, []);
 fn draw_mesh(sc: Swapchain&, p: Pipeline&, mesh: u64,
@@ -1313,6 +1395,16 @@ const DRAW_LINES:     i32 = 3;
 /// only the rasterized geometry differs. Counted by stats_get like
 /// every draw.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var pipe = render::Pipeline { .. };
+///     var s = render::default_settings();
+///     var mesh: u64 = 0;
+///     var mat: f32[>..] = [];
+///     var frame: f32[>..] = [];
+///     var tex: u64[>..] = [];
+///     var samp: u64[>..] = [];
+///     var world: f32[>..] = [];
+///     var lights: f32[>..] = [];
 ///     let mode = if s.wireframe { render::DRAW_WIREFRAME } else { render::DRAW_SOLID };
 ///     render::draw_mesh_ex(sc, pipe, mesh, mode, mat, frame, tex, samp, world, lights);
 fn draw_mesh_ex(sc: Swapchain&, p: Pipeline&, mesh: u64, mode: i32,
@@ -1328,6 +1420,8 @@ fn draw_mesh_ex(sc: Swapchain&, p: Pipeline&, mesh: u64, mode: i32,
 /// Zero the frame stats counters — M6's profiler resets once per frame,
 /// before the frame's draws (a test resets between its measurement
 /// windows).
+/// Example:
+///     render::stats_reset();
 fn stats_reset() {
     eng_render_stats_reset();
 }
@@ -1352,6 +1446,7 @@ fn stats_get(out: RenderStats&) {
 // Environment itself (texture, rotation, intensity) lives in sky.goose;
 // this module only knows the GPU side.
 
+// private: internal binding spec — pipeline creation feeds it.
 /// The skybox binding spec, built from the reflected tables: the sky
 /// uniform buffer, then the texture/sampler pairs in binding order
 /// (draw_sky pairs the handle lists with these in order — equirect
@@ -1387,6 +1482,8 @@ fn skybox_bindings() -> i64[>..] {
 /// ADR-06): draw_sky's handle 0 in a texture/sampler slot binds them.
 /// handle == 0 on failure: error set + logged.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
 ///     var p = render::sky_pipeline(d, rp);
 fn sky_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
@@ -1419,6 +1516,11 @@ fn sky_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 /// ENG_OK / ERR_BAD_ARG (bad handles, wrong sizes, outside the frame
 /// window, upload not waited; reason in last_error).
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var sky_p = render::Pipeline { .. };
+///     var sky_frame_floats: f32[>..] = [];
+///     var tex_handles: u64[>..] = [];
+///     var samp_handles: u64[>..] = [];
 ///     render::draw_sky(sc, sky_p, sky_frame_floats, tex_handles,
 ///                      samp_handles);
 fn draw_sky(sc: Swapchain&, p: Pipeline&, frame: const f32[:],
@@ -1440,6 +1542,7 @@ fn draw_sky(sc: Swapchain&, p: Pipeline&, frame: const f32[:],
 // texture_create_color / framebuffer_create_offscreen /
 // barrier_color_read family above.
 
+// private: internal binding spec — pipeline creation feeds it.
 /// The tonemap pass's binding spec, built from the reflected tables: the
 /// post uniform block (exposure + curve, 16 bytes), then the HDR
 /// texture/sampler pair in binding order (the scene's RGBA16F target).
@@ -1459,6 +1562,7 @@ fn post_tonemap_bindings() -> i64[>..] {
     return b;
 }
 
+// private: internal binding spec — pipeline creation feeds it.
 /// The FXAA pass's binding spec: the post uniform block (enabled /
 /// threshold / span_max / inv_res, 32 bytes), then the source
 /// texture/sampler pair (the tonemap pass's LDR target).
@@ -1483,6 +1587,8 @@ fn post_fxaa_bindings() -> i64[>..] {
 /// one UBO + one texture/sampler pair. handle == 0 on failure: error set
 /// + logged.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp_ldr = render::RenderPass { .. };
 ///     var p = render::post_tonemap_pipeline(d, rp_ldr);
 fn post_tonemap_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
@@ -1504,6 +1610,8 @@ fn post_tonemap_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 /// 'default'): created against the PRESENT pass (render_pass_create —
 /// the swapchain's format). Same shape as post_tonemap_pipeline.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp_present = render::RenderPass { .. };
 ///     var p = render::post_fxaa_pipeline(d, rp_present);
 fn post_fxaa_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
@@ -1536,6 +1644,11 @@ fn post_fxaa_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 /// ENG_OK / ERR_BAD_ARG (bad handles, wrong sizes, outside the frame
 /// window; reason in last_error).
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var p = render::Pipeline { .. };
+///     var post_frame_floats: f32[>..] = [];
+///     var tex_handles: u64[>..] = [];
+///     var samp_handles: u64[>..] = [];
 ///     render::draw_post(sc, p, post_frame_floats, tex_handles,
 ///                       samp_handles);
 fn draw_post(sc: Swapchain&, p: Pipeline&, frame: const f32[:],
@@ -1585,6 +1698,8 @@ struct Settings {
 /// The defaults — the values the M2 tests pin (140's cascade tile +
 /// biases, 144's FXAA threshold, the shader permutation's light
 /// budget). A config file or CLI override replaces them key by key.
+/// Example:
+///     let s = render::default_settings();
 fn default_settings() -> Settings {
     return Settings {
         shadow_map_size:   1024, shadow_cascades: 4,
@@ -1602,7 +1717,8 @@ fn default_settings() -> Settings {
 /// floats >= 0, the bools 0.0 or 1.0; the integer cvars reject
 /// non-integer values. Unknown name: ERR_BAD_ARG.
 /// Example:
-///     check(render::settings_set(s, "fxaa_threshold", 0.1) == 0);
+///     var s = render::default_settings();
+///     let ok = render::settings_set(s, "fxaa_threshold", 0.1) == 0;
 fn settings_set(s: Settings&, name: const u8[:], value: f64) -> i32 {
     if name == "shadow_map_size" {
         let iv = value as i64;
@@ -1664,8 +1780,9 @@ fn settings_set(s: Settings&, name: const u8[:], value: f64) -> i32 {
 /// Read one cvar by name into `out` (every cvar reads back as f64 —
 /// the bools 0.0/1.0). ENG_OK / ERR_BAD_ARG (unknown name).
 /// Example:
+///     var s = render::default_settings();
 ///     var v = 0.0;
-///     check(render::settings_get(s, "shadow_map_size", v) == 0);
+///     let ok = render::settings_get(s, "shadow_map_size", v) == 0;
 fn settings_get(s: Settings&, name: const u8[:], out: f64&) -> i32 {
     if name == "shadow_map_size" { out = s.shadow_map_size; return 0; }
     if name == "shadow_cascades" { out = s.shadow_cascades; return 0; }
@@ -1680,6 +1797,8 @@ fn settings_get(s: Settings&, name: const u8[:], out: f64&) -> i32 {
     return ERR_BAD_ARG; // unknown cvar
 }
 
+// private: the "render" section's per-key applier — settings_load's
+// JSON walk routes every key through it.
 // One "render" section key: a JSON true/false applies to the bool
 // cvars, a number to every cvar; a missing key or a value settings_set
 // rejects leaves the setting alone (a partially-applied section beats a
@@ -1703,7 +1822,8 @@ fn settings_load_key(s: Settings&, sec: json::Node?, key: const u8[:]) {
 /// without a "render" section: true (nothing to apply). Per-key
 /// failures are skipped, not fatal (settings_load_key).
 /// Example:
-///     guard render::settings_load_file(s, "config.json") else { ... }
+///     var s = render::default_settings();
+///     guard render::settings_load_file(s, "config.json") else { return; }
 fn settings_load_file(s: Settings&, path: const u8[:]) -> bool {
     var text: u8[>..] = [];
     if !read_file(path, text) { return false; }
@@ -1732,7 +1852,8 @@ fn settings_load_file(s: Settings&, path: const u8[:]) -> bool {
 /// config_apply_arg is silent about unknown keys too — the game may
 /// hand the full argv to both). Returns the count applied.
 /// Example:
-///     let n = render::settings_apply_args(s, args);
+///     var s = render::default_settings();
+///     let n = render::settings_apply_args(s, ["--fxaa_threshold=0.1"]);
 fn settings_apply_args(s: Settings&, args: const (const u8[:])[:]) -> i64 {
     var n: i64 = 0;
     var i = 1; // args[0] is the program name (config_apply_args' convention)
@@ -1743,6 +1864,8 @@ fn settings_apply_args(s: Settings&, args: const (const u8[:])[:]) -> i64 {
     return n;
 }
 
+// private: settings_apply_args' per-argument parser (--key=value onto
+// the canonical cvar name).
 fn settings_apply_arg(s: Settings&, arg: const u8[:]) -> i64 {
     if !starts_with(arg, "--") { return 0; } // positional: ignored here
     let body = arg[2..];
@@ -1763,6 +1886,7 @@ fn settings_apply_arg(s: Settings&, arg: const u8[:]) -> i64 {
     return 0;
 }
 
+// private: settings_apply_arg's kebab->snake key canonicalizer.
 // The CLI's kebab-case onto the canonical snake_case cvar name
 // (--shadow-map-size -> shadow_map_size; names carry no '-', so the
 // mapping is the identity for already-snake keys). Caller-owned buffer
@@ -1784,6 +1908,9 @@ fn cvar_normalize(key: const u8[:], out: u8[>..]&) {
 /// enabled rides the fxaa cvar, threshold the fxaa_threshold one (the
 /// shader defers its default to this layer — no hidden floor).
 /// Example:
+///     var s = render::default_settings();
+///     var W: u32 = 1280;
+///     var H: u32 = 720;
 ///     var fframe = render::fxaa_frame(s, W as i32, H as i32);
 fn fxaa_frame(s: const Settings&, w: i32, h: i32) -> f32[8] {
     let en = if s.fxaa { 1.0 } else { 0.0 };
@@ -1794,6 +1921,10 @@ fn fxaa_frame(s: const Settings&, w: i32, h: i32) -> f32[8] {
 /// Framebuffer over swapchain image `image_index` at the swapchain's current
 /// extent. handle == 0 on failure: error set + logged.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
+///     var sc = render::Swapchain { .. };
+///     var idx: i32 = 0;
 ///     var fb = render::framebuffer_create(d, rp, sc, idx);
 fn framebuffer_create(d: VkDevice&, rp: RenderPass&, sc: Swapchain&, image_index: i32) -> Framebuffer {
     var fb = Framebuffer { handle: 0, error: [] };
@@ -1813,6 +1944,9 @@ fn framebuffer_create(d: VkDevice&, rp: RenderPass&, sc: Swapchain&, image_index
 /// attachment view belongs to the texture, so destroy the texture AFTER
 /// the framebuffer. handle == 0 on failure: error set + logged.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp_d = render::RenderPass { .. };
+///     var depth_tex: u64 = 0;
 ///     var fb = render::framebuffer_create_depth(d, rp_d, depth_tex, 2048, 2048);
 fn framebuffer_create_depth(d: VkDevice&, rp: RenderPass&, texture: u64,
                             width: i32, height: i32) -> Framebuffer {
@@ -1836,6 +1970,10 @@ fn framebuffer_create_depth(d: VkDevice&, rp: RenderPass&, texture: u64,
 /// destroy the textures AFTER the framebuffer. handle == 0 on failure:
 /// error set + logged.
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
+///     var hdr: u64 = 0;
+///     var depth: u64 = 0;
 ///     var fb = render::framebuffer_create_offscreen(d, rp, hdr, depth, 256, 256);
 fn framebuffer_create_offscreen(d: VkDevice&, rp: RenderPass&,
                                 color_texture: u64, depth_texture: u64,
@@ -1854,6 +1992,7 @@ fn framebuffer_create_offscreen(d: VkDevice&, rp: RenderPass&,
 
 /// Destroy a framebuffer; destroying twice is safe.
 /// Example:
+///     var fb = render::Framebuffer { .. };
 ///     render::framebuffer_destroy(fb);
 fn framebuffer_destroy(fb: Framebuffer&) {
     if fb.handle != 0 {
@@ -1882,6 +2021,8 @@ fn framebuffer_destroy(fb: Framebuffer&) {
 /// error set + logged. Destroy with imgui_pipeline_destroy after
 /// wait_idle (the engine's pipeline-destroy contract).
 /// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
 ///     var p = render::imgui_pipeline(d, rp);
 fn imgui_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
@@ -1898,6 +2039,7 @@ fn imgui_pipeline(d: VkDevice&, rp: RenderPass&) -> Pipeline {
 /// generic pipeline_destroy targets the mesh/triangle table — this one
 /// targets the imgui table, eng_render.h's separate handle space.)
 /// Example:
+///     var p = render::Pipeline { .. };
 ///     render::imgui_pipeline_destroy(p);
 fn imgui_pipeline_destroy(p: Pipeline&) {
     if p.handle != 0 {
@@ -1916,6 +2058,18 @@ fn imgui_pipeline_destroy(p: Pipeline&) {
 /// (the pixel->NDC push constant). Records into the frame command
 /// buffer (invalid outside the begin_frame/end_frame window).
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var pipe = render::Pipeline { .. };
+///     var cmd_verts: u8[>..] = [];
+///     var cmd_idxs: u8[>..] = [];
+///     var atlas_tex: u64 = 0;
+///     var atlas_samp: u64 = 0;
+///     var cx: i32 = 0;
+///     var cy: i32 = 0;
+///     var cw: i32 = 0;
+///     var ch: i32 = 0;
+///     var fb_w: i32 = 0;
+///     var fb_h: i32 = 0;
 ///     render::imgui_draw(sc, pipe, cmd_verts, cmd_idxs, atlas_tex, atlas_samp,
 ///                        cx, cy, cw, ch, fb_w, fb_h);
 fn imgui_draw(sc: Swapchain&, p: Pipeline&, verts: const u8[:],
@@ -1939,6 +2093,11 @@ fn imgui_draw(sc: Swapchain&, p: Pipeline&, verts: const u8[:],
 /// (clear_r, clear_g, clear_b, clear_a) and set the dynamic viewport +
 /// scissor to (x, y, width, height).
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var rp = render::RenderPass { .. };
+///     var fb = render::Framebuffer { .. };
+///     var w: u32 = 1280;
+///     var h: u32 = 720;
 ///     render::begin_pass(sc, rp, fb, 0, 0, w, h, 0.05, 0.05, 0.15, 1.0);
 fn begin_pass(sc: Swapchain&, rp: RenderPass&, fb: Framebuffer&,
               x: i32, y: i32, width: u32, height: u32,
@@ -1955,6 +2114,7 @@ fn begin_pass(sc: Swapchain&, rp: RenderPass&, fb: Framebuffer&,
 /// pins the full extent; this overrides per tile). 0 = ok, ERR_BAD_ARG
 /// otherwise (error set; not logged — callers check the code).
 /// Example:
+///     var sc = render::Swapchain { .. };
 ///     render::set_viewport_scissor(sc, 1024, 0, 1024, 1024);
 fn set_viewport_scissor(sc: Swapchain&, x: i32, y: i32, width: u32,
                         height: u32) -> i32 {
@@ -1964,6 +2124,8 @@ fn set_viewport_scissor(sc: Swapchain&, x: i32, y: i32, width: u32,
 
 /// Bind a pipeline (and its descriptor set, when it has one).
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var p = render::Pipeline { .. };
 ///     render::bind_pipeline(sc, p);
 fn bind_pipeline(sc: Swapchain&, p: Pipeline&) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
@@ -1975,6 +2137,8 @@ fn bind_pipeline(sc: Swapchain&, p: Pipeline&) -> i32 {
 /// offset 0; see triangle_uniforms + the render_bindings tables). Returns
 /// the number of floats copied; a short copy sets last_error.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var p = render::Pipeline { .. };
 ///     render::bind_uniform(sc, p, render::triangle_uniforms(1, 0, 0, 1));
 fn bind_uniform(sc: Swapchain&, p: Pipeline&, data: const f32[:]) -> i64 {
     if sc.handle == 0 { return ERR_BAD_ARG; } // i32 widens to i64 implicitly
@@ -1984,6 +2148,7 @@ fn bind_uniform(sc: Swapchain&, p: Pipeline&, data: const f32[:]) -> i64 {
 /// Draw `vertex_count` vertices (no vertex input: SV_VertexID-style passes;
 /// one instance). The triangle pass draws 3.
 /// Example:
+///     var sc = render::Swapchain { .. };
 ///     render::draw(sc, 3);
 fn draw(sc: Swapchain&, vertex_count: i32) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
@@ -1993,6 +2158,7 @@ fn draw(sc: Swapchain&, vertex_count: i32) -> i32 {
 /// End the render pass begun by begin_pass() (the frame command buffer is
 /// ended + submitted by eng_vk's end_frame, not here).
 /// Example:
+///     var sc = render::Swapchain { .. };
 ///     render::end_pass(sc);
 fn end_pass(sc: Swapchain&) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
@@ -2009,6 +2175,8 @@ fn end_pass(sc: Swapchain&) -> i32 {
 /// and before the sampling pass begins. 0 = ok, ERR_BAD_ARG otherwise
 /// (error set; not logged — callers check the code).
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var map: u64 = 0;
 ///     render::barrier_depth_read(sc, map);
 fn barrier_depth_read(sc: Swapchain&, texture: u64) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
@@ -2025,6 +2193,8 @@ fn barrier_depth_read(sc: Swapchain&, texture: u64) -> i32 {
 /// before the sampling pass begins. 0 = ok, ERR_BAD_ARG otherwise
 /// (error set; not logged — callers check the code).
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var hdr: u64 = 0;
 ///     render::barrier_color_read(sc, hdr);
 fn barrier_color_read(sc: Swapchain&, texture: u64) -> i32 {
     if sc.handle == 0 { return ERR_BAD_ARG; }
@@ -2036,6 +2206,8 @@ fn barrier_color_read(sc: Swapchain&, texture: u64) -> i32 {
 /// 16 bytes = 4 floats). Linear color; the swapchain format decides whether
 /// sRGB encoding happens on present.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var p = render::Pipeline { .. };
 ///     render::bind_uniform(sc, p, render::triangle_uniforms(1.0, 0.0, 0.0, 1.0));
 fn triangle_uniforms(r: f32, g: f32, b: f32, a: f32) -> f32[4] {
     return [r, g, b, a];
@@ -2070,6 +2242,8 @@ struct Readback {
 /// (RGBA8 / BGRA8 / A2B10G10R10 — save_ppm/readback_read decode those to
 /// RGBA8 regardless of the swapchain format).
 /// Example:
+///     var d = render::init(false, "");
+///     var sc = render::Swapchain { .. };
 ///     var rb = render::readback_create(d, sc, sc.width, sc.height);
 fn readback_create(d: VkDevice&, sc: Swapchain&, width: i32, height: i32) -> Readback {
     var rb = Readback { handle: 0, error: [] };
@@ -2090,6 +2264,9 @@ fn readback_create(d: VkDevice&, sc: Swapchain&, width: i32, height: i32) -> Rea
 /// Call after the render pass, before end_frame. ENG_OK / ERR_BAD_ARG
 /// (outside the frame window, bad handle, or index out of range).
 /// Example:
+///     var rb = render::Readback { .. };
+///     var sc = render::Swapchain { .. };
+///     var idx: i32 = 0;
 ///     render::readback_record(rb, sc, idx);
 fn readback_record(rb: Readback&, sc: Swapchain&, image_index: i32) -> i32 {
     if rb.handle == 0 || sc.handle == 0 { return ERR_BAD_ARG; }
@@ -2100,6 +2277,7 @@ fn readback_record(rb: Readback&, sc: Swapchain&, image_index: i32) -> i32 {
 /// pixel, alpha dropped) to `path`. ENG_OK / ERR_BAD_ARG / ENG_ERR_CREATE
 /// (file open/write failed; reason in last_error).
 /// Example:
+///     var rb = render::Readback { .. };
 ///     render::readback_save_ppm(rb, "golden.ppm");
 fn readback_save_ppm(rb: Readback&, path: const u8[:]) -> i32 {
     if rb.handle == 0 { return ERR_BAD_ARG; }
@@ -2112,6 +2290,8 @@ fn readback_save_ppm(rb: Readback&, path: const u8[:]) -> i32 {
 /// in-Goose golden comparisons.
 /// Negative return = error code (reason in last_error).
 /// Example:
+///     var rb = render::Readback { .. };
+///     var pixels: u8[>..] = [];
 ///     render::readback_read(rb, pixels);
 fn readback_read(rb: Readback&, out: u8[:]) -> i32 {
     if rb.handle == 0 { return ERR_BAD_ARG; }
@@ -2120,6 +2300,7 @@ fn readback_read(rb: Readback&, out: u8[:]) -> i32 {
 
 /// Destroy a readback target (unmap + free); destroying twice is safe.
 /// Example:
+///     var rb = render::Readback { .. };
 ///     render::readback_destroy(rb);
 fn readback_destroy(rb: Readback&) {
     if rb.handle != 0 {

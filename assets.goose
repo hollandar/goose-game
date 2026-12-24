@@ -27,6 +27,8 @@ import json;       // .mat sidecar parse (R-ASSET-7, M1-T6)
 import render_bindings; // generated reflection tables: material block layout (M1-T6)
 
 /// Module name, for import verification and diagnostics.
+/// Example:
+///     let n = assets::name();   // "assets"
 fn name() -> u8[:] { "assets" }
 
 // === CPU decode (eng_assets shim, M1-T2) ========================================
@@ -61,6 +63,9 @@ extern fn eng_last_error_into(out: u8[:]) -> i64 = "eng_last_error_into";
 
 // The shim's last error message (physics error_into pattern: C copies up
 // to the buffer's length, returns the full length).
+/// The module's last error message (empty if none).
+/// Example:
+///     let e = assets::last_error();
 fn last_error() -> u8[>..] {
     var text: u8[>..] = [];
     text.resize(256, 0);
@@ -86,6 +91,8 @@ struct Mips {
 }
 
 /// Load an image file as RGBA8 (PNG/JPEG/... — whatever stb decodes).
+/// Example:
+///     var img = assets::image_load("textures/sky.png");
 fn image_load(path: const u8[:]) -> Image {
     let h = eng_image_load(path);
     if h == 0 { return Image { 0, 0, 0 }; }
@@ -94,6 +101,9 @@ fn image_load(path: const u8[:]) -> Image {
 
 /// Same from memory (embed_file data) — identical decode, so pixels and
 /// hash match the path-loaded image for the same bytes.
+/// Example:
+///     var data: u8[>..] = [];
+///     var img = assets::image_load_mem(data);
 fn image_load_mem(data: const u8[:]) -> Image {
     let h = eng_image_load_mem(data);
     if h == 0 { return Image { 0, 0, 0 }; }
@@ -101,6 +111,9 @@ fn image_load_mem(data: const u8[:]) -> Image {
 }
 
 /// The RGBA8 pixels (width*height*4 bytes; empty on a failed image).
+/// Example:
+///     var img = assets::image_load("textures/sky.png");
+///     var px = assets::image_pixels(img);
 fn image_pixels(img: Image) -> u8[>..] {
     var out: u8[>..] = [];
     if img.handle == 0 { return out; }
@@ -111,18 +124,27 @@ fn image_pixels(img: Image) -> u8[>..] {
 }
 
 /// FNV-1a 64 hash over the RGBA8 bytes (deterministic: stb is vendored).
+/// Example:
+///     var img = assets::image_load("textures/sky.png");
+///     let h = assets::image_hash(img);
 fn image_hash(img: Image) -> u64 {
     if img.handle == 0 { return 0; }
     return eng_image_hash(img.handle);
 }
 
 /// Destroy an image — or a mip chain (they share the handle table).
+/// Example:
+///     var img = assets::image_load("textures/sky.png");
+///     assets::image_destroy(img);
 fn image_destroy(img: Image) {
     if img.handle != 0 { eng_image_destroy(img.handle); }
 }
 
 /// Build the full mip chain for `img` (box filter, edges clamp, division
 /// truncates — see eng_assets.h). count == 1 for a 1x1 image.
+/// Example:
+///     var img = assets::image_load("textures/sky.png");
+///     var mips = assets::image_mips(img);
 fn image_mips(img: Image) -> Mips {
     if img.handle == 0 { return Mips { 0, 0, 0 }; }
     let h = eng_image_gen_mips(img.handle);
@@ -130,11 +152,18 @@ fn image_mips(img: Image) -> Mips {
     return Mips { h, eng_image_mip_count(h), eng_image_mip_total(h) };
 }
 
+/// Destroy a Mips chain (image_mips) — frees the native texture.
+/// Example:
+///     var mips = assets::Mips { .. };
+///     assets::mips_destroy(mips);
 fn mips_destroy(m: Mips) {
     if m.handle != 0 { eng_image_destroy(m.handle); }
 }
 
 /// One level's RGBA8 bytes (empty on a failed chain/level).
+/// Example:
+///     var mips = assets::Mips { .. };
+///     var lvl = assets::mip_copy(mips, 0);
 fn mip_copy(m: Mips, level: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if m.handle == 0 || level < 0 || level >= m.count { return out; }
@@ -190,6 +219,10 @@ struct Texture {
 /// maps (R-ASSET-2); `want_mips` generates the full chain first. The
 /// upload is submitted on the staging ring and returns without waiting —
 /// call texture_wait() before sampling/reading back/destroying.
+/// Example:
+///     var d = render::init(false, "");
+///     var img = assets::image_load("textures/sky.png");
+///     var tex = assets::texture_upload(d.handle, img, false, false);
 fn texture_upload(device: u64, img: Image, srgb: bool, want_mips: bool) -> Texture {
     if img.handle == 0 || img.width <= 0 || img.height <= 0 {
         return Texture { 0, 0, 0, 0, 0 };
@@ -235,6 +268,10 @@ fn texture_upload(device: u64, img: Image, srgb: bool, want_mips: bool) -> Textu
 /// waiting — texture_wait() before sampling/reading back/destroying.
 /// Handle 0 on failure (bad extents / short buffer / Vulkan error).
 /// Example:
+///     var d = render::init(false, "");
+///     var w: i32 = 64;
+///     var h: i32 = 64;
+///     var pixels: u8[>..] = [];
 ///     var tex = assets::texture_upload_rgba(d.handle, w, h, pixels, false);
 ///     assets::texture_wait(tex);
 fn texture_upload_rgba(device: u64, width: i32, height: i32,
@@ -258,6 +295,8 @@ fn texture_upload_rgba(device: u64, width: i32, height: i32,
 /// (face >> level)^2 texels x 4 (RGBA8). 0 on invalid extents (face
 /// <= 0, mip_levels < 1 or > 32) — cube_from_equirect's output size and
 /// cube_upload's chain-length contract both derive from it.
+/// Example:
+///     let bytes = assets::cube_chain_bytes(256, 5);
 fn cube_chain_bytes(face_size: i32, mip_levels: i32) -> i64 {
     return eng_image_cube_chain_bytes(face_size, mip_levels);
 }
@@ -270,6 +309,9 @@ fn cube_chain_bytes(face_size: i32, mip_levels: i32) -> i64 {
 /// (level 0 first), the 6 faces of each level in Vulkan order
 /// (+X, -X, +Y, -Y, +Z, -Z). Empty on failure (bad image/extent; the
 /// reason lands in last_error()).
+/// Example:
+///     var img = assets::image_load("textures/sky.png");
+///     var chain = assets::cube_from_equirect(img, 256, 5);
 fn cube_from_equirect(img: Image, face_size: i32, mip_levels: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if img.handle == 0 { return out; }
@@ -288,6 +330,10 @@ fn cube_from_equirect(img: Image, face_size: i32, mip_levels: i32) -> u8[>..] {
 /// the sky's cubemap path passes whatever its equirect fixture uses so
 /// both paths encode identically. The upload is async: texture_wait()
 /// before sampling. Handle 0 = failure (last_error() has the reason).
+/// Example:
+///     var d = render::init(false, "");
+///     var chain: u8[>..] = [];
+///     var tex = assets::cube_upload(d.handle, chain, 256, 5, false);
 fn cube_upload(device: u64, chain: u8[:], face_size: i32, mip_levels: i32,
                srgb: bool) -> Texture {
     if face_size <= 0 || mip_levels < 1 {
@@ -306,6 +352,9 @@ fn cube_upload(device: u64, chain: u8[:], face_size: i32, mip_levels: i32,
 }
 
 /// Block until the upload fence signals (idempotent). true = done.
+/// Example:
+///     var tex = assets::Texture { .. };
+///     let ready = assets::texture_wait(tex);
 fn texture_wait(tex: Texture) -> bool {
     if tex.handle == 0 { return false; }
     return eng_render_texture_wait(tex.handle) == 0;
@@ -313,6 +362,9 @@ fn texture_wait(tex: Texture) -> bool {
 
 /// Non-blocking: true once the upload has been waited (false while the
 /// fence may still be pending; invalid handles report false).
+/// Example:
+///     var tex = assets::Texture { .. };
+///     let done = assets::texture_fence_done(tex);
 fn texture_fence_done(tex: Texture) -> bool {
     if tex.handle == 0 { return false; }
     return eng_render_texture_fence_done(tex.handle) == 1;
@@ -322,6 +374,9 @@ fn texture_fence_done(tex: Texture) -> bool {
 /// w*h*4 bytes (6 faces' worth, Vulkan order, for a cubemap), empty on
 /// failure (bad handle/level or a Vulkan error). Blocking one-shot path
 /// — test/debug, not per-frame.
+/// Example:
+///     var tex = assets::Texture { .. };
+///     var px = assets::texture_readback(tex, 0);
 fn texture_readback(tex: Texture, level: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if tex.handle == 0 || level < 0 || level >= tex.mip_levels {
@@ -342,6 +397,9 @@ fn texture_readback(tex: Texture, level: i32) -> u8[>..] {
 }
 
 /// Destroy the texture (waits a pending upload first); safe on 0.
+/// Example:
+///     var tex = assets::Texture { .. };
+///     assets::texture_destroy(tex);
 fn texture_destroy(tex: Texture) {
     if tex.handle != 0 { eng_render_texture_destroy(tex.handle); }
 }
@@ -349,15 +407,28 @@ fn texture_destroy(tex: Texture) {
 /// Create a sampler: filter/wrap from the constants above; aniso 1 =
 /// off, > 1 = anisotropic up to that factor (sampler_aniso_max() gives
 /// the device cap, 0 = unsupported). Handle 0 = failure.
+/// Example:
+///     var d = render::init(false, "");
+///     var s = assets::sampler_create(d.handle, assets::FILTER_LINEAR,
+///           assets::FILTER_LINEAR, assets::WRAP_REPEAT,
+///           assets::WRAP_REPEAT, 1);
 fn sampler_create(device: u64, min: i32, mag: i32, wrap_u: i32, wrap_v: i32, aniso: i32) -> u64 {
     return eng_render_sampler_create(device, min, mag, wrap_u, wrap_v, aniso);
 }
 
 /// The device's max anisotropy factor (0 = samplerAnisotropy off).
+/// Example:
+///     var d = render::init(false, "");
+///     let cap = assets::sampler_aniso_max(d.handle);
 fn sampler_aniso_max(device: u64) -> i32 {
     return eng_render_sampler_aniso_max(device);
 }
 
+/// Destroy a sampler (sampler_create); handle 0 is a no-op.
+/// Example:
+///     var d = render::init(false, "");
+///     var s = assets::sampler_create(d.handle, 0, 0, 0, 0, 1);
+///     assets::sampler_destroy(s);
 fn sampler_destroy(sampler: u64) {
     if sampler != 0 { eng_render_sampler_destroy(sampler); }
 }
@@ -470,6 +541,10 @@ struct GltfDoc {
     handle: u64,
 }
 
+/// Load and parse a .glb/.gltf file from disk. GltfDoc.handle 0
+/// = failure (reason via last_error); gltf_destroy releases it.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
 fn gltf_load(path: const u8[:]) -> GltfDoc {
     return GltfDoc { eng_gltf_load(path) };
 }
@@ -477,25 +552,68 @@ fn gltf_load(path: const u8[:]) -> GltfDoc {
 /// Self-contained files only (.glb, or .gltf whose buffers are data:
 /// URIs) — a .gltf referencing sibling files has no directory to
 /// resolve against, so it fails cleanly here (use gltf_load).
+/// Example:
+///     var data: u8[>..] = [];
+///     var doc = assets::gltf_load_mem(data);
 fn gltf_load_mem(data: const u8[:]) -> GltfDoc {
     return GltfDoc { eng_gltf_load_mem(data) };
 }
 
+/// Release a document's native buffers — the GltfDoc is unusable after.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     assets::gltf_destroy(doc);
 fn gltf_destroy(doc: GltfDoc) {
     if doc.handle != 0 { eng_gltf_destroy(doc.handle); }
 }
 
+/// Meshes in the document.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_mesh_count(doc);
 fn gltf_mesh_count(doc: GltfDoc) -> i32 { return eng_gltf_mesh_count(doc.handle); }
+/// Primitives in mesh `mesh`.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_prim_count(doc, 0);
 fn gltf_prim_count(doc: GltfDoc, mesh: i32) -> i32 { return eng_gltf_prim_count(doc.handle, mesh); }
+/// Materials in the document.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_material_count(doc);
 fn gltf_material_count(doc: GltfDoc) -> i32 { return eng_gltf_material_count(doc.handle); }
+/// Nodes in the document (the flattened hierarchy).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_node_count(doc);
 fn gltf_node_count(doc: GltfDoc) -> i32 { return eng_gltf_node_count(doc.handle); }
+/// Scenes in the document.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_scene_count(doc);
 fn gltf_scene_count(doc: GltfDoc) -> i32 { return eng_gltf_scene_count(doc.handle); }
+/// Skins in the document.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_skin_count(doc);
 fn gltf_skin_count(doc: GltfDoc) -> i32 { return eng_gltf_skin_count(doc.handle); }
+/// Animations in the document.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_anim_count(doc);
 fn gltf_anim_count(doc: GltfDoc) -> i32 { return eng_gltf_anim_count(doc.handle); }
+/// Images in the document.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_image_count(doc);
 fn gltf_image_count(doc: GltfDoc) -> i32 { return eng_gltf_image_count(doc.handle); }
 
 // Names/URIs: up to 255 bytes (longer names truncate); empty when the
 // element is unnamed or the image is embedded (bufferView, no URI).
+/// Mesh `mesh`'s name (empty if unnamed).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let nm = assets::gltf_mesh_name(doc, 0);
 fn gltf_mesh_name(doc: GltfDoc, mesh: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if doc.handle == 0 { return out; }
@@ -506,6 +624,10 @@ fn gltf_mesh_name(doc: GltfDoc, mesh: i32) -> u8[>..] {
     return out;
 }
 
+/// Material `mat`'s name (empty if unnamed).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let nm = assets::gltf_material_name(doc, 0);
 fn gltf_material_name(doc: GltfDoc, mat: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if doc.handle == 0 { return out; }
@@ -516,6 +638,10 @@ fn gltf_material_name(doc: GltfDoc, mat: i32) -> u8[>..] {
     return out;
 }
 
+/// Node `node`'s name (empty if unnamed).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let nm = assets::gltf_node_name(doc, 0);
 fn gltf_node_name(doc: GltfDoc, node: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if doc.handle == 0 { return out; }
@@ -526,6 +652,10 @@ fn gltf_node_name(doc: GltfDoc, node: i32) -> u8[>..] {
     return out;
 }
 
+/// Skin `skin`'s name (empty if unnamed).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let nm = assets::gltf_skin_name(doc, 0);
 fn gltf_skin_name(doc: GltfDoc, skin: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if doc.handle == 0 { return out; }
@@ -536,6 +666,10 @@ fn gltf_skin_name(doc: GltfDoc, skin: i32) -> u8[>..] {
     return out;
 }
 
+/// Animation `anim`'s name (empty if unnamed).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let nm = assets::gltf_anim_name(doc, 0);
 fn gltf_anim_name(doc: GltfDoc, anim: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if doc.handle == 0 { return out; }
@@ -546,6 +680,10 @@ fn gltf_anim_name(doc: GltfDoc, anim: i32) -> u8[>..] {
     return out;
 }
 
+/// Image `image`'s URI — embedded (bufferView) images copy 0 bytes.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let uri = assets::gltf_image_uri(doc, 0);
 fn gltf_image_uri(doc: GltfDoc, image: i32) -> u8[>..] {
     var out: u8[>..] = [];
     if doc.handle == 0 { return out; }
@@ -558,19 +696,32 @@ fn gltf_image_uri(doc: GltfDoc, image: i32) -> u8[>..] {
 
 /// Primitive geometry: POSITION accessor count (0 = no POSITION) and
 /// index count (0 = non-indexed).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_prim_vert_count(doc, 0, 0);
 fn gltf_prim_vert_count(doc: GltfDoc, mesh: i32, prim: i32) -> i64 {
     return eng_gltf_prim_vert_count(doc.handle, mesh, prim);
 }
+/// Primitive `prim`'s index count (0 = non-indexed).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_prim_index_count(doc, 0, 0);
 fn gltf_prim_index_count(doc: GltfDoc, mesh: i32, prim: i32) -> i64 {
     return eng_gltf_prim_index_count(doc.handle, mesh, prim);
 }
 /// Material index of a primitive (-1 = none).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let m = assets::gltf_prim_material(doc, 0, 0);
 fn gltf_prim_material(doc: GltfDoc, mesh: i32, prim: i32) -> i32 {
     return eng_gltf_prim_material(doc.handle, mesh, prim);
 }
 
 /// The primitive's indices as u32 (empty on a non-indexed primitive or
 /// a failed copy).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var idx = assets::gltf_prim_indices(doc, 0, 0);
 fn gltf_prim_indices(doc: GltfDoc, mesh: i32, prim: i32) -> u32[>..] {
     var out: u32[>..] = [];
     if doc.handle == 0 { return out; }
@@ -582,18 +733,33 @@ fn gltf_prim_indices(doc: GltfDoc, mesh: i32, prim: i32) -> u32[>..] {
     return out;
 }
 
+/// Attributes on primitive `prim`.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_prim_attr_count(doc, 0, 0);
 fn gltf_prim_attr_count(doc: GltfDoc, mesh: i32, prim: i32) -> i32 {
     return eng_gltf_prim_attr_count(doc.handle, mesh, prim);
 }
+/// Attribute `attr`'s semantic (an ATTR_* code).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let s = assets::gltf_prim_attr_semantic(doc, 0, 0, 0);
 fn gltf_prim_attr_semantic(doc: GltfDoc, mesh: i32, prim: i32, attr: i32) -> i32 {
     return eng_gltf_prim_attr_semantic(doc.handle, mesh, prim, attr);
 }
+/// Components per vertex of attribute `attr` (1..4).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let c = assets::gltf_prim_attr_components(doc, 0, 0, 0);
 fn gltf_prim_attr_components(doc: GltfDoc, mesh: i32, prim: i32, attr: i32) -> i32 {
     return eng_gltf_prim_attr_components(doc.handle, mesh, prim, attr);
 }
 
 /// One attribute's dense float data (components * count floats; empty
 /// on a failed copy).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var data = assets::gltf_prim_attr_data(doc, 0, 0, 0);
 fn gltf_prim_attr_data(doc: GltfDoc, mesh: i32, prim: i32, attr: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if doc.handle == 0 { return out; }
@@ -608,6 +774,9 @@ fn gltf_prim_attr_data(doc: GltfDoc, mesh: i32, prim: i32, attr: i32) -> f32[>..
 /// PBR metallic-roughness factors: 9 floats — baseColor[0..3],
 /// metallic[4], roughness[5], emissive[6..8] (glTF defaults when the
 /// file omits them). Empty on a failed copy.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var pbr = assets::gltf_material_pbr(doc, 0);
 fn gltf_material_pbr(doc: GltfDoc, mat: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if doc.handle == 0 { return out; }
@@ -617,31 +786,61 @@ fn gltf_material_pbr(doc: GltfDoc, mat: i32) -> f32[>..] {
     return out;
 }
 
+/// Texture slots on material `mat`.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_material_tex_count(doc, 0);
 fn gltf_material_tex_count(doc: GltfDoc, mat: i32) -> i32 {
     return eng_gltf_material_tex_count(doc.handle, mat);
 }
 /// One packed texture slot: (slot << 32) | image index (-1 = no image).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let t = assets::gltf_material_tex(doc, 0, 0);
 fn gltf_material_tex(doc: GltfDoc, mat: i32, i: i32) -> i64 {
     return eng_gltf_material_tex(doc.handle, mat, i);
 }
 
 // Node tree: parent/child indices, mesh/skin refs, local TRS transform.
+/// Node `node`'s parent (-1 = root or invalid).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let p = assets::gltf_node_parent(doc, 0);
 fn gltf_node_parent(doc: GltfDoc, node: i32) -> i32 {
     return eng_gltf_node_parent(doc.handle, node);
 }
+/// Children of node `node`.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_node_child_count(doc, 0);
 fn gltf_node_child_count(doc: GltfDoc, node: i32) -> i32 {
     return eng_gltf_node_child_count(doc.handle, node);
 }
+/// Node `node`'s i-th child.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let c = assets::gltf_node_child(doc, 0, 0);
 fn gltf_node_child(doc: GltfDoc, node: i32, i: i32) -> i32 {
     return eng_gltf_node_child(doc.handle, node, i);
 }
+/// The mesh bound to node `node` (-1 = none).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let m = assets::gltf_node_mesh(doc, 0);
 fn gltf_node_mesh(doc: GltfDoc, node: i32) -> i32 {
     return eng_gltf_node_mesh(doc.handle, node);
 }
+/// The skin bound to node `node` (-1 = none).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let s = assets::gltf_node_skin(doc, 0);
 fn gltf_node_skin(doc: GltfDoc, node: i32) -> i32 {
     return eng_gltf_node_skin(doc.handle, node);
 }
 /// Local transform: 16 floats, column-major (stdlib mat layout).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var xform = assets::gltf_node_transform(doc, 0);
 fn gltf_node_transform(doc: GltfDoc, node: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if doc.handle == 0 { return out; }
@@ -651,21 +850,42 @@ fn gltf_node_transform(doc: GltfDoc, node: i32) -> f32[>..] {
     return out;
 }
 
+/// Root nodes of scene `scene`.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_scene_root_count(doc, 0);
 fn gltf_scene_root_count(doc: GltfDoc, scene: i32) -> i32 {
     return eng_gltf_scene_root_count(doc.handle, scene);
 }
+/// Scene `scene`'s i-th root node.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let r = assets::gltf_scene_root(doc, 0, 0);
 fn gltf_scene_root(doc: GltfDoc, scene: i32, i: i32) -> i32 {
     return eng_gltf_scene_root(doc.handle, scene, i);
 }
 
 // Skins: joint node indices + inverse bind matrices (16 floats,
 // column-major; identities when the file omits inverseBindMatrices).
+/// Joints in skin `skin`.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_skin_joint_count(doc, 0);
 fn gltf_skin_joint_count(doc: GltfDoc, skin: i32) -> i32 {
     return eng_gltf_skin_joint_count(doc.handle, skin);
 }
+/// Skin `skin`'s i-th joint node.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let j = assets::gltf_skin_joint(doc, 0, 0);
 fn gltf_skin_joint(doc: GltfDoc, skin: i32, i: i32) -> i32 {
     return eng_gltf_skin_joint(doc.handle, skin, i);
 }
+/// Joint `joint`'s inverse bind matrix (16 floats, column-major;
+/// identity if the skin carries none).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var ibm = assets::gltf_skin_ibm(doc, 0, 0);
 fn gltf_skin_ibm(doc: GltfDoc, skin: i32, joint: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if doc.handle == 0 { return out; }
@@ -678,21 +898,45 @@ fn gltf_skin_ibm(doc: GltfDoc, skin: i32, joint: i32) -> f32[>..] {
 // Animations: channels target (node, path) with interpolation +
 // keyframe times/values. values is the raw output accessor's floats
 // (LINEAR translation/scale 3, rotation 4 per key; CUBICSPLINE 3x).
+/// Channels in animation `anim`.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let n = assets::gltf_anim_chan_count(doc, 0);
 fn gltf_anim_chan_count(doc: GltfDoc, anim: i32) -> i32 {
     return eng_gltf_anim_chan_count(doc.handle, anim);
 }
+/// Channel `chan`'s target node.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let nd = assets::gltf_anim_chan_node(doc, 0, 0);
 fn gltf_anim_chan_node(doc: GltfDoc, anim: i32, chan: i32) -> i32 {
     return eng_gltf_anim_chan_node(doc.handle, anim, chan);
 }
+/// Channel `chan`'s target path (a PATH_* code).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let p = assets::gltf_anim_chan_path(doc, 0, 0);
 fn gltf_anim_chan_path(doc: GltfDoc, anim: i32, chan: i32) -> i32 {
     return eng_gltf_anim_chan_path(doc.handle, anim, chan);
 }
+/// Channel `chan`'s interpolation (an INTERP_* code).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let i = assets::gltf_anim_chan_interp(doc, 0, 0);
 fn gltf_anim_chan_interp(doc: GltfDoc, anim: i32, chan: i32) -> i32 {
     return eng_gltf_anim_chan_interp(doc.handle, anim, chan);
 }
+/// Keyframe count of channel `chan`.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let k = assets::gltf_anim_keys(doc, 0, 0);
 fn gltf_anim_keys(doc: GltfDoc, anim: i32, chan: i32) -> i64 {
     return eng_gltf_anim_keys(doc.handle, anim, chan);
 }
+/// Channel `chan`'s key times (seconds).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var times = assets::gltf_anim_times(doc, 0, 0);
 fn gltf_anim_times(doc: GltfDoc, anim: i32, chan: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if doc.handle == 0 { return out; }
@@ -703,6 +947,10 @@ fn gltf_anim_times(doc: GltfDoc, anim: i32, chan: i32) -> f32[>..] {
     if got != n { out.resize(0, 0.0); }
     return out;
 }
+/// Channel `chan`'s key values (the raw accessor floats).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var vals = assets::gltf_anim_values(doc, 0, 0);
 fn gltf_anim_values(doc: GltfDoc, anim: i32, chan: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if doc.handle == 0 { return out; }
@@ -748,6 +996,7 @@ const MESH_VERTEX_FLOATS: i64 = 12;
 /// {joints:4, weights:4} = 32 bytes; M3-T2).
 const MESH_SKIN_FLOATS: i64 = 8;
 
+// private: the attribute reader's element accessor.
 /// One attribute's component-k float of vertex v, zero-filled when the
 /// attribute is missing, short, or narrower than k (comp = its component
 /// count, 0 = absent).
@@ -757,6 +1006,9 @@ fn attr_at(data: f32[:], v: i64, comp: i64, k: i64) -> f32 {
 }
 
 /// Attribute index by semantic within a primitive (-1 = not present).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let a = assets::gltf_prim_attr_find(doc, 0, 0, assets::ATTR_POSITION);
 fn gltf_prim_attr_find(doc: GltfDoc, mesh: i32, prim: i32, semantic: i32) -> i32 {
     let n = gltf_prim_attr_count(doc, mesh, prim);
     var i: i32 = 0;
@@ -776,6 +1028,9 @@ fn gltf_prim_attr_find(doc: GltfDoc, mesh: i32, prim: i32, semantic: i32) -> i32
 /// primitive has no POSITION or a copy failed. Indices need no
 /// conversion — gltf_prim_indices already widens u8/u16/u32 sources to
 /// u32.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var verts = assets::gltf_prim_verts(doc, 0, 0);
 fn gltf_prim_verts(doc: GltfDoc, mesh: i32, prim: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if doc.handle == 0 { return out; }
@@ -835,6 +1090,9 @@ fn gltf_prim_verts(doc: GltfDoc, mesh: i32, prim: i32) -> f32[>..] {
 /// mesh without skin data draws through the plain pipeline; the
 /// skinning stage's wsum == 0 pass-through covers any other zero
 /// weights).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var verts = assets::gltf_prim_skin_verts(doc, 0, 0);
 fn gltf_prim_skin_verts(doc: GltfDoc, mesh: i32, prim: i32) -> f32[>..] {
     var out: f32[>..] = [];
     if doc.handle == 0 { return out; }
@@ -868,6 +1126,9 @@ fn gltf_prim_skin_verts(doc: GltfDoc, mesh: i32, prim: i32) -> f32[>..] {
 
 /// Mesh-local AABB over interleaved vertex data (the pos slots only;
 /// f64 like geometry's AABB). Empty input -> degenerate box at origin.
+/// Example:
+///     var verts: f32[>..] = [];
+///     let b = assets::mesh_bounds_of(verts);
 fn mesh_bounds_of(verts: f32[:]) -> geometry::AABB {
     var lo = vec3<f64> { 0.0, 0.0, 0.0 };
     var hi = vec3<f64> { 0.0, 0.0, 0.0 };
@@ -904,6 +1165,8 @@ struct GpuMesh {
     error:       bool, // handle 0: conversion or upload failed
 }
 
+// private: the GpuMesh failure constructor — every
+// private: conversion/upload refusal path returns it.
 fn gpu_mesh_failed(vc: i64, ic: i64, bounds: geometry::AABB) -> GpuMesh {
     return GpuMesh { 0, vc, ic, bounds, true };
 }
@@ -912,6 +1175,10 @@ fn gpu_mesh_failed(vc: i64, ic: i64, bounds: geometry::AABB) -> GpuMesh {
 /// R-ASSET-3/5; always uploads — gltf_scene_draws does the dedup).
 /// Indexed primitives only: a non-indexed primitive fails cleanly
 /// (handle 0) rather than expanding here.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var d = render::init(false, "");
+///     var m = assets::gltf_prim_to_gpu(doc, 0, 0, d.handle);
 fn gltf_prim_to_gpu(doc: GltfDoc, mesh: i32, prim: i32, device: u64) -> GpuMesh {
     let verts = gltf_prim_verts(doc, mesh, prim);
     let idx = gltf_prim_indices(doc, mesh, prim);
@@ -932,6 +1199,11 @@ fn gltf_prim_to_gpu(doc: GltfDoc, mesh: i32, prim: i32, device: u64) -> GpuMesh 
 /// {pos:3, nrm:3, tan:4, uv:2}; indices u32. Async staging-ring upload
 /// (R-ASSET-3): wait with mesh_wait() before first use. handle 0 on
 /// failure (reason in last_error via the engine's error channel).
+/// Example:
+///     var d = render::init(false, "");
+///     var verts: f32[>..] = [];
+///     var idx: u32[>..] = [];
+///     var m = assets::mesh_upload(d.handle, verts, 0, idx, 0);
 fn mesh_upload(device: u64, verts: f32[:], vert_count: i64,
                idx: u32[:], index_count: i64) -> GpuMesh {
     let bounds = mesh_bounds_of(verts);
@@ -953,6 +1225,12 @@ fn mesh_upload(device: u64, verts: f32[:], vert_count: i64,
 /// {joints:4, weights:4} (gltf_prim_skin_verts' layout). An empty skin
 /// slice uploads the plain mesh (one call site serves both). Drawable
 /// only through render's mesh_pipeline_skin (vertex_input == 2).
+/// Example:
+///     var d = render::init(false, "");
+///     var verts: f32[>..] = [];
+///     var skin: f32[>..] = [];
+///     var idx: u32[>..] = [];
+///     var m = assets::mesh_upload_skin(d.handle, verts, 0, skin, idx, 0);
 fn mesh_upload_skin(device: u64, verts: f32[:], vert_count: i64,
                     skin: f32[:], idx: u32[:], index_count: i64) -> GpuMesh {
     let bounds = mesh_bounds_of(verts);
@@ -974,6 +1252,9 @@ fn mesh_upload_skin(device: u64, verts: f32[:], vert_count: i64,
 }
 
 /// Block until the upload fence signals (idempotent). true = done.
+/// Example:
+///     var m = assets::GpuMesh { .. };
+///     let ready = assets::mesh_wait(m);
 fn mesh_wait(m: GpuMesh) -> bool {
     if m.handle == 0 { return false; }
     return eng_render_mesh_wait(m.handle) == 0;
@@ -981,6 +1262,9 @@ fn mesh_wait(m: GpuMesh) -> bool {
 
 /// Non-blocking: true once the upload has been waited (invalid handles
 /// report false).
+/// Example:
+///     var m = assets::GpuMesh { .. };
+///     let done = assets::mesh_fence_done(m);
 fn mesh_fence_done(m: GpuMesh) -> bool {
     if m.handle == 0 { return false; }
     return eng_render_mesh_fence_done(m.handle) == 1;
@@ -990,6 +1274,9 @@ fn mesh_fence_done(m: GpuMesh) -> bool {
 /// test/debug path, not per-frame). Empty on failure. The C readback
 /// validates both output slices, so the index side rides along as a
 /// correctly-sized dummy.
+/// Example:
+///     var m = assets::GpuMesh { .. };
+///     var verts = assets::mesh_readback_verts(m);
 fn mesh_readback_verts(m: GpuMesh) -> f32[>..] {
     var out: f32[>..] = [];
     if m.handle == 0 || m.vert_count <= 0 { return out; }
@@ -1001,6 +1288,9 @@ fn mesh_readback_verts(m: GpuMesh) -> f32[>..] {
 }
 
 /// Copy the index buffer back (blocking; see mesh_readback_verts).
+/// Example:
+///     var m = assets::GpuMesh { .. };
+///     var idx = assets::mesh_readback_indices(m);
 fn mesh_readback_indices(m: GpuMesh) -> u32[>..] {
     var out: u32[>..] = [];
     if m.handle == 0 || m.index_count <= 0 { return out; }
@@ -1012,6 +1302,9 @@ fn mesh_readback_indices(m: GpuMesh) -> u32[>..] {
 }
 
 /// Destroy the mesh (waits a pending upload first); safe on handle 0.
+/// Example:
+///     var m = assets::GpuMesh { .. };
+///     assets::mesh_destroy(m);
 fn mesh_destroy(m: GpuMesh) {
     if m.handle != 0 { eng_render_mesh_destroy(m.handle); }
 }
@@ -1020,6 +1313,8 @@ fn mesh_destroy(m: GpuMesh) {
 
 /// Identity float4x4 (mat's own identity let isn't cross-module
 /// visible; same value — columns, ADR-01).
+/// Example:
+///     let m = assets::mat4_identity();
 fn mat4_identity() -> vec4<f32>[4] {
     return [vec4<f32> { 1.0, 0.0, 0.0, 0.0 }, vec4<f32> { 0.0, 1.0, 0.0, 0.0 },
             vec4<f32> { 0.0, 0.0, 1.0, 0.0 }, vec4<f32> { 0.0, 0.0, 0.0, 1.0 }];
@@ -1028,6 +1323,9 @@ fn mat4_identity() -> vec4<f32>[4] {
 /// Flat column-major 16 floats (gltf_node_transform / eng_gltf layout)
 /// -> stdlib mat's float4x4 (array of columns, ADR-01). Short input:
 /// identity (a failed transform copy must not poison the walk).
+/// Example:
+///     var f: f32[>..] = [];
+///     let m = assets::mat4_of(f);
 fn mat4_of(f: f32[:]) -> vec4<f32>[4] {
     if f.len < 16 { return mat4_identity(); }
     return [vec4<f32> { f[0], f[1], f[2], f[3] },
@@ -1037,6 +1335,9 @@ fn mat4_of(f: f32[:]) -> vec4<f32>[4] {
 }
 
 /// stdlib mat's float4x4 -> flat column-major 16 floats.
+/// Example:
+///     let m = assets::mat4_identity();
+///     var f = assets::mat4_flat(m);
 fn mat4_flat(m: vec4<f32>[4]) -> f32[16] {
     return [m[0].x, m[0].y, m[0].z, m[0].w,
             m[1].x, m[1].y, m[1].z, m[1].w,
@@ -1074,6 +1375,10 @@ const MAX_SCENE_DRAWS: i64 = 4096;
 /// (mesh, prim) uploads once per call; a failed upload logs and yields
 /// handle 0, but the draw still appears (count invariant). Empty for an
 /// invalid scene. Uploads are async — mesh_wait each handle before use.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     var d = render::init(false, "");
+///     var draws = assets::gltf_scene_draws(doc, 0, d.handle);
 fn gltf_scene_draws(doc: GltfDoc, scene: i32, device: u64) -> SceneDraw[>..] {
     var out: SceneDraw[>..] = [];
     if doc.handle == 0 { return out; }
@@ -1190,6 +1495,8 @@ const MAT_BLOCK_FLOATS:  i64 = render_bindings::MATERIAL_DEFAULT_MATERIAL_UNIFOR
 /// flat mirror and the .mat schema assume exactly this std140 layout.
 /// If material.slang changes and the tables are regenerated, these
 /// reject the build. Called from every entry point that touches params.
+/// Example:
+///     assets::mat_check_layout();
 fn mat_check_layout() {
     const assert render_bindings::MATERIAL_DEFAULT_MATERIAL_UNIFORMS_SIZE == 64,
         "material block is not 64 bytes — update Material.params + the .mat schema";
@@ -1209,6 +1516,8 @@ fn mat_check_layout() {
 /// material -1) = the glTF defaults for a missing pbrMetallicRoughness:
 /// base (1,1,1,1), metallic 1, roughness 1, emissive 0, identity
 /// tiling/offset, no textures, variant 0.
+/// Example:
+///     var m = assets::material_default();
 fn material_default() -> Material {
     mat_check_layout();
     var m = default<Material>();
@@ -1233,6 +1542,9 @@ fn material_default() -> Material {
 /// tiling/offset stay identity — the shim does not read
 /// KHR_texture_transform (v1.1). Invalid doc/index: the default
 /// material + false (reason logged).
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let m, ok = assets::gltf_material(doc, 0);
 fn gltf_material(doc: GltfDoc, i: i32) -> Material, bool {
     mat_check_layout();
     var m = material_default();
@@ -1283,6 +1595,7 @@ fn gltf_material(doc: GltfDoc, i: i32) -> Material, bool {
 // exactly their component counts, integers in range — a half-loaded
 // material is worse than a failed one (false + default + logged reason).
 
+// private: mat_save_text's float-array serializer.
 /// One params field: "key": [f32; n] written from the block at float
 /// index `at` (comma = trailing comma; the last field omits it).
 fn mat_put_arr(out: u8[>..]&, key: const u8[:], vals: f32[:], at: i64,
@@ -1299,6 +1612,7 @@ fn mat_put_arr(out: u8[>..]&, key: const u8[:], vals: f32[:], at: i64,
     out.append("\n");
 }
 
+// private: mat_save_text's int-slot serializer.
 /// One texture slot: "key": integer.
 fn mat_put_slot(out: u8[>..]&, key: const u8[:], v: i32, comma: bool) {
     format(out, "    \"", key, "\": ", v);
@@ -1307,6 +1621,9 @@ fn mat_put_slot(out: u8[>..]&, key: const u8[:], v: i32, comma: bool) {
 }
 
 /// Serialize a material to .mat JSON text.
+/// Example:
+///     var m = assets::material_default();
+///     var text = assets::mat_save_text(m);
 fn mat_save_text(m: Material) -> u8[>..] {
     mat_check_layout();
     var out: u8[>..] = [];
@@ -1326,6 +1643,7 @@ fn mat_save_text(m: Material) -> u8[>..] {
     return out;
 }
 
+// private: mat_load_text's float-array reader.
 /// One params field back: the node must be an array of exactly n
 /// numbers, written into the block at float index `at`.
 fn mat_read_arr(node: json::Node?, m: Material&, at: i64, n: i64) -> bool {
@@ -1341,6 +1659,7 @@ fn mat_read_arr(node: json::Node?, m: Material&, at: i64, n: i64) -> bool {
     return got == n && !bad;
 }
 
+// private: mat_load_text's int-slot reader.
 /// One integer slot: an integer that fits i32 (variant, texture slots).
 fn mat_read_i32(node: json::Node?) -> i32, bool {
     let v, ok = json::as_i64(node);
@@ -1348,6 +1667,7 @@ fn mat_read_i32(node: json::Node?) -> i32, bool {
     return v as i32, true;
 }
 
+// private: mat_load_text's unknown-key warner.
 /// M6-T8 (R-ASSET-7 robustness): warn about keys the schema does not
 /// know. The strict parser reads the fields it knows and ignores the
 /// rest — but a silent drop hides typos and files written by a newer
@@ -1370,6 +1690,8 @@ fn mat_warn_unknown(obj: json::Node&, section: const u8[:],
 }
 
 /// Parse .mat JSON text (strict — see the section header).
+/// Example:
+///     let m, ok = assets::mat_load_text("{}");
 fn mat_load_text(text: const u8[:]) -> Material, bool {
     mat_check_layout();
     var doc:     json::Node[>..] = [];
@@ -1429,6 +1751,8 @@ fn mat_load_text(text: const u8[:]) -> Material, bool {
 }
 
 /// Load a .mat file; false + default + logged reason on any failure.
+/// Example:
+///     let m, ok = assets::mat_load_file("materials/prop.mat");
 fn mat_load_file(path: const u8[:]) -> Material, bool {
     var text: u8[>..] = [];
     if !read_file(path, text) {
@@ -1439,6 +1763,9 @@ fn mat_load_file(path: const u8[:]) -> Material, bool {
 }
 
 /// Save a .mat file (atomic write — a sidecar must never be half-written).
+/// Example:
+///     var m = assets::material_default();
+///     let ok = assets::mat_save_file("out.mat", m);
 fn mat_save_file(path: const u8[:], m: Material) -> bool {
     let text = mat_save_text(m);
     if !write_file_atomic(path, text) {
@@ -1496,11 +1823,14 @@ var g_registry = dictionary<u8[..256], AssetRef> {};
 /// Path -> dictionary key. Empty arrays are invalid (the guard); the
 /// implicit u8[:] -> u8[..256] conversion zero-pads, so equal paths
 /// hash and compare equal (verified against the stdlib dictionary).
+/// Example:
+///     var k = assets::registry_key("models/prop.glb");
 fn registry_key(path: const u8[:]) -> u8[..256] {
     guard path.len > 0 && path.len <= 255 else { return []; }
     return path;
 }
 
+// private: the path helpers: extension test.
 fn has_ext(path: const u8[:], ext: const u8[:]) -> bool {
     if path.len < ext.len { return false; }
     let off = path.len - ext.len;
@@ -1514,10 +1844,12 @@ fn has_ext(path: const u8[:], ext: const u8[:]) -> bool {
     return true;
 }
 
+// private: the registry gltf-extension test.
 fn is_gltf_path(path: const u8[:]) -> bool {
     return has_ext(path, ".glb") || has_ext(path, ".gltf");
 }
 
+// private: the registry image-extension test.
 fn is_image_path(path: const u8[:]) -> bool {
     return has_ext(path, ".png") || has_ext(path, ".jpg")
         || has_ext(path, ".jpeg") || has_ext(path, ".bmp")
@@ -1525,6 +1857,8 @@ fn is_image_path(path: const u8[:]) -> bool {
 }
 
 /// FNV-1a 64 over the file bytes; (0, false) when unreadable.
+/// Example:
+///     let h, ok = assets::file_hash("models/prop.glb");
 fn file_hash(path: const u8[:]) -> u64, bool {
     var buf: u8[>..] = [];
     if !read_file(path, buf) { return 0, false; }
@@ -1547,6 +1881,7 @@ fn file_mtime(path: const u8[:]) -> i64 {
     return eng_fs_mtime(path);
 }
 
+// private: the registry log emitter.
 fn registry_log(level: i32, msg: const u8[:]) {
     engine::log(msg, level, "assets");
 }
@@ -1555,6 +1890,8 @@ fn registry_log(level: i32, msg: const u8[:]) {
 /// (refcount++ on an already-loaded path — same handle, one slot);
 /// false = nothing loaded and the reason is logged: unreadable file,
 /// unsupported extension, or a failed decode/parse.
+/// Example:
+///     let ok = assets::registry_load("models/prop.glb");
 fn registry_load(path: const u8[:]) -> bool {
     var key = registry_key(path);
     if key.len == 0 {
@@ -1607,6 +1944,8 @@ fn registry_load(path: const u8[:]) -> bool {
 /// still be loaded); false = the path was not loaded (logged). At
 /// refcount 0 the entry is destroyed — GPU texture slot, then CPU
 /// handle — and removed from the registry.
+/// Example:
+///     let ok = assets::registry_unload("models/prop.glb");
 fn registry_unload(path: const u8[:]) -> bool {
     var key = registry_key(path);
     if key.len == 0 || !g_registry.contains(key) {
@@ -1636,8 +1975,14 @@ fn registry_unload(path: const u8[:]) -> bool {
 }
 
 /// Distinct loaded assets (diagnostics: editor asset browser, tests).
+/// Example:
+///     let n = assets::registry_count();
 fn registry_count() -> i32 { return g_registry.count as i32; }
 
+/// The registered kind of `path` (KIND_GLTF / KIND_TEXTURE);
+/// KIND_NONE = not registered.
+/// Example:
+///     let k = assets::registry_kind("models/prop.glb");
 fn registry_kind(path: const u8[:]) -> i32 {
     var key = registry_key(path);
     if key.len == 0 { return KIND_NONE; }
@@ -1647,6 +1992,8 @@ fn registry_kind(path: const u8[:]) -> i32 {
 }
 
 /// Reference count (0 = not loaded).
+/// Example:
+///     let n = assets::registry_refcount("models/prop.glb");
 fn registry_refcount(path: const u8[:]) -> i32 {
     var key = registry_key(path);
     if key.len == 0 { return 0; }
@@ -1656,6 +2003,8 @@ fn registry_refcount(path: const u8[:]) -> i32 {
 }
 
 /// Content hash from load time (0 = not loaded).
+/// Example:
+///     let h = assets::registry_hash("models/prop.glb");
 fn registry_hash(path: const u8[:]) -> u64 {
     var key = registry_key(path);
     if key.len == 0 { return 0; }
@@ -1666,6 +2015,8 @@ fn registry_hash(path: const u8[:]) -> u64 {
 
 /// The glTF doc for a loaded .glb/.gltf path (handle 0 = not loaded or
 /// wrong kind). Mesh/material/animation queries hang off the doc.
+/// Example:
+///     var doc = assets::registry_gltf("models/prop.glb");
 fn registry_gltf(path: const u8[:]) -> GltfDoc {
     var key = registry_key(path);
     if key.len == 0 { return GltfDoc { 0 }; }
@@ -1676,6 +2027,8 @@ fn registry_gltf(path: const u8[:]) -> GltfDoc {
 
 /// The decoded image for a loaded texture path (handle 0 = not loaded
 /// or wrong kind).
+/// Example:
+///     var img = assets::registry_image("textures/sky.png");
 fn registry_image(path: const u8[:]) -> Image {
     var key = registry_key(path);
     if key.len == 0 { return Image { 0, 0, 0 }; }
@@ -1687,6 +2040,8 @@ fn registry_image(path: const u8[:]) -> Image {
 }
 
 /// The entry's GPU texture slot (handle 0 = not uploaded).
+/// Example:
+///     var tex = assets::registry_texture("textures/sky.png");
 fn registry_texture(path: const u8[:]) -> Texture {
     var key = registry_key(path);
     if key.len == 0 { return Texture { 0, 0, 0, 0, 0 }; }
@@ -1700,6 +2055,9 @@ fn registry_texture(path: const u8[:]) -> Texture {
 /// handle (load once, share — R-ASSET-4), and registry_unload at
 /// refcount 0 destroys it. Empty Texture when the path is not loaded,
 /// is not a texture, or the upload failed (logged).
+/// Example:
+///     var d = render::init(false, "");
+///     var tex = assets::registry_upload("textures/sky.png", d.handle, false, false);
 fn registry_upload(path: const u8[:], device: u64, srgb: bool, want_mips: bool) -> Texture {
     var key = registry_key(path);
     if key.len == 0 || !g_registry.contains(key) {
@@ -1731,10 +2089,18 @@ fn registry_upload(path: const u8[:], device: u64, srgb: bool, want_mips: bool) 
 
 /// Live glTF doc slots in use (shim diagnostic; the registry keeps the
 /// table at exactly the loaded gltf count).
+/// Example:
+///     let n = assets::gltf_live_count();
 fn gltf_live_count() -> i32 { return eng_gltf_live_count(); }
 /// Live image + mip-chain slots in use (one shared table — eng_assets).
+/// Example:
+///     let n = assets::image_live_count();
 fn image_live_count() -> i32 { return eng_assets_live_count(); }
 /// Live GPU texture slots in use (eng_render's table).
+/// Example:
+///     let n = assets::texture_live_count();
 fn texture_live_count() -> i32 { return eng_render_texture_live_count(); }
 /// Live GPU mesh slots in use (eng_render's table).
+/// Example:
+///     let n = assets::mesh_live_count();
 fn mesh_live_count() -> i32 { return eng_render_mesh_live_count(); }

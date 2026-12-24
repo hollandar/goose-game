@@ -73,6 +73,7 @@ var g_sys_ms:   f64[>..] = [];
 var g_draw_calls: i64 = 0;
 var g_triangles:  i64 = 0;
 
+// private: lazy-init plumbing — every entry point calls it; users never do.
 /// Fill the state arrays on first use (idempotent; every entry point
 /// calls it so no init ordering is ever required).
 fn ensure() {
@@ -92,6 +93,8 @@ fn ensure() {
 }
 
 /// The fixed table's index for `name` (-1 = unknown — a silent no-op).
+/// Example:
+///     let i = profiler::system_idx("physics");   // 2; -1 = unknown name
 fn system_idx(name: const u8[:]) -> i64 {
     if name == "scene" { return SYS_SCENE; }
     if name == "render" { return SYS_RENDER; }
@@ -142,7 +145,9 @@ fn end(name: const u8[:]) {
 /// work. The rings cap at HISTORY samples (the oldest drop when the
 /// ring would double past the cap — amortized O(1) per frame).
 /// Example:
-///     profiler::record(engine::last_frame_dt_ms(), gpu_ns as f64 / 1e6,
+///     var st = default<render::RenderStats>();
+///     render::stats_get(st);
+///     profiler::record(engine::unscaled_dt() * 1000.0, -1.0,
 ///                      st.draw_calls, st.triangles);
 fn record(frame_ms: f64, gpu_ms: f64, draws: i64, tris: i64) {
     ensure();
@@ -188,6 +193,8 @@ fn ms(name: const u8[:]) -> f64 {
 }
 
 /// The frame time of the last recorded frame, in ms (0.0 = none yet).
+/// Example:
+///     let ms = profiler::last_frame_ms();
 fn last_frame_ms() -> f64 {
     if g_frame_ms.len == 0 { return 0.0; }
     return g_frame_ms[g_frame_ms.len - 1];
@@ -195,22 +202,32 @@ fn last_frame_ms() -> f64 {
 
 /// The GPU frame time of the last recorded frame, in ms
 /// (-1.0 = unsupported / not resolved yet / none recorded).
+/// Example:
+///     let ms = profiler::last_gpu_ms();   // -1.0 = no timestamp support
 fn last_gpu_ms() -> f64 {
     if g_gpu_ms.len == 0 { return -1.0; }
     return g_gpu_ms[g_gpu_ms.len - 1];
 }
 
 /// The recorded draw-call count of the last frame (0 = none yet).
+/// Example:
+///     let d = profiler::draws();
 fn draws() -> i64 { return g_draw_calls; }
 
 /// The recorded triangle count of the last frame (0 = none yet).
+/// Example:
+///     let t = profiler::tris();
 fn tris() -> i64 { return g_triangles; }
 
 /// The number of recorded samples so far (<= HISTORY after the cap).
+/// Example:
+///     let n = profiler::history_len();
 fn history_len() -> i64 { return g_frame_ms.len; }
 
 /// The frame-time history, oldest first (a copy; len <= HISTORY). The
 /// overlay's PlotLines source — the editor converts f64 -> f32.
+/// Example:
+///     let hist = profiler::history_frame();
 fn history_frame() -> f64[>..] {
     let n = g_frame_ms.len;
     var out: f64[>..] = [];
@@ -225,6 +242,8 @@ fn history_frame() -> f64[>..] {
 }
 
 /// The GPU-time history, oldest first (a copy; len <= HISTORY).
+/// Example:
+///     let hist = profiler::history_gpu();
 fn history_gpu() -> f64[>..] {
     let n = g_gpu_ms.len;
     var out: f64[>..] = [];
@@ -240,6 +259,8 @@ fn history_gpu() -> f64[>..] {
 
 /// The `name` system's EMA history, oldest first (a copy; empty when
 /// the system is unknown). The overlay's per-system PlotLines source.
+/// Example:
+///     let hist = profiler::history_sys("physics");
 fn history_sys(name: const u8[:]) -> f64[>..] {
     ensure();
     let i = system_idx(name);
@@ -259,6 +280,8 @@ fn history_sys(name: const u8[:]) -> f64[>..] {
 
 /// Reset every system's stats and the history rings (the overlay's
 /// "clear" action; tests use it for isolation).
+/// Example:
+///     profiler::reset();
 fn reset() {
     g_active.clear();
     g_last_ns.clear();

@@ -104,6 +104,8 @@ import engine; // pump/Window/Event + log facade — sibling-module pattern
 // input, so there is no cycle.
 
 /// Module name, for import verification and diagnostics.
+/// Example:
+///     let n = input::name();   // "input"
 fn name() -> u8[:] { "input" }
 
 // --- Error codes (scene's values — modules stay independent, values
@@ -360,6 +362,7 @@ var g_scroll_y:      f64  = 0.0;
 
 // --- helpers --------------------------------------------------------------------
 
+// private: table-lookup plumbing — callers use the action/context APIs.
 /// Byte-compare a stored inline name against a query slice.
 fn name_eq(s: u8[..32], name: const u8[:]) -> bool {
     let n = name.len;
@@ -373,6 +376,7 @@ fn name_eq(s: u8[..32], name: const u8[:]) -> bool {
     return true;
 }
 
+// private: update()'s edge gate — callers pass the mods mask to bind.
 /// The binding's modifier mask is REQUIRED: the edge fires when every
 /// required modifier bit is present in the event's mods (mods = 0
 /// matches anything).
@@ -380,6 +384,7 @@ fn mods_ok(have: i32, need: i32) -> bool {
     return (have & need) == need;
 }
 
+// private: lazy init — feed/update/reset call it.
 /// The source tables are fixed-capacity (the codes are dense); size
 /// them once — idempotent, called by feed/update/reset.
 fn ensure_tables() {
@@ -398,6 +403,7 @@ fn ensure_tables() {
     ensure_stack(); // the base `game` is always there (M5-T6)
 }
 
+// private: bind()/bind_default() validation — callers pass src/code to bind.
 /// Is (src, code) a valid binding source?
 fn src_valid(src: i32, code: i32) -> bool {
     if src == SRC_KEY { return code >= 0 && code < KEY_CODE_MAX as i32; }
@@ -408,6 +414,7 @@ fn src_valid(src: i32, code: i32) -> bool {
     return false;
 }
 
+// private: storage plumbing — the table writers copy names through it.
 /// Copy `name` into a fresh resizable buffer (the storage pattern
 /// scene's name_set uses — fixed fields take the buffer).
 fn name_buf(name: const u8[:]) -> u8[>..] {
@@ -418,6 +425,7 @@ fn name_buf(name: const u8[:]) -> u8[>..] {
     return buf;
 }
 
+// private: bindings-file plumbing — load/save translate names through it.
 /// Byte-equal slices (the file/JSON comparisons have no shorter form).
 fn s_eq(a: const u8[:], b: const u8[:]) -> bool {
     if a.len != b.len { return false; }
@@ -429,6 +437,7 @@ fn s_eq(a: const u8[:], b: const u8[:]) -> bool {
     return true;
 }
 
+// private: bindings-file plumbing — load/save translate names through it.
 /// The source kind's file name (bindings.json writes/reads these).
 fn src_name(src: i32) -> u8[:] {
     if src == SRC_KEY { return "key"; }
@@ -438,6 +447,7 @@ fn src_name(src: i32) -> u8[:] {
     return "?";
 }
 
+// private: bindings-file plumbing — load/save translate names through it.
 /// The source kind from its file name; -1 when unknown.
 fn src_from_name(s: const u8[:]) -> i32 {
     if s_eq(s, "key") { return SRC_KEY; }
@@ -484,7 +494,8 @@ fn action_define(name: const u8[:], axis: bool) -> u32 {
 
 /// The handle of the action named `name`, or 0.
 /// Example:
-///     if input::action_by_name("fire") != 0 { ... }
+///     let fire = input::action_define("fire", false);
+///     let handle = input::action_by_name("fire");   // == fire
 fn action_by_name(name: const u8[:]) -> u32 {
     var i: i64 = 0;
     while i < g_defs.len {
@@ -497,6 +508,10 @@ fn action_by_name(name: const u8[:]) -> u32 {
 }
 
 /// How many actions are defined.
+/// Example:
+///     input::action_define("fire", false);
+///     input::action_define("jump", false);
+///     input::action_count();   // 2
 fn action_count() -> i64 {
     var n: i64 = 0;
     var i: i64 = 0;
@@ -510,6 +525,7 @@ fn action_count() -> i64 {
 /// The action's name (a copy — the table may grow under the caller);
 /// false for a bad handle.
 /// Example:
+///     let fire = input::action_define("fire", false);
 ///     let n, ok = input::action_name(fire);
 fn action_name(a: u32) -> u8[..32], bool {
     let idx = a as i64 - 1;
@@ -522,6 +538,7 @@ fn action_name(a: u32) -> u8[..32], bool {
 /// CTXS_PER_ACTION). STORED here; the gating rule ships with M5-T6
 /// (R-INP-4). 0 = ok, ERR_BAD_ARG / ERR_CAPACITY on failure.
 /// Example:
+///     let fire = input::action_define("fire", false);
 ///     input::action_add_context(fire, "game");
 fn action_add_context(a: u32, ctx: const u8[:]) -> i32 {
     let idx = a as i64 - 1;
@@ -557,6 +574,10 @@ fn action_add_context(a: u32, ctx: const u8[:]) -> i32 {
 }
 
 /// How many contexts an action carries.
+/// Example:
+///     let fire = input::action_define("fire", false);
+///     input::action_add_context(fire, "game");
+///     input::context_count(fire);   // 1
 fn context_count(a: u32) -> i64 {
     var n: i64 = 0;
     var i: i64 = 0;
@@ -569,6 +590,10 @@ fn context_count(a: u32) -> i64 {
 
 /// The i'th context name of an action (0-based, in attach order);
 /// false past the end or for a bad handle.
+/// Example:
+///     let fire = input::action_define("fire", false);
+///     input::action_add_context(fire, "game");
+///     let nm, ok = input::context_at(fire, 0);   // "game", true
 fn context_at(a: u32, i: i64) -> u8[..32], bool {
     if i < 0 { return "", false; }
     var seen: i64 = 0;
@@ -585,6 +610,7 @@ fn context_at(a: u32, i: i64) -> u8[..32], bool {
 
 // --- the context stack (M5-T6 — R-INP-4) ------------------------------------------
 
+// private: lazy init — the public context APIs call it.
 /// Seed the base `game` if the stack is empty (reset and the first
 /// query both go through here — the base is ALWAYS there, so games
 /// never push it themselves).
@@ -619,6 +645,9 @@ fn context_push(ctx: const u8[:]) -> i32 {
 
 /// Pop the top context. The base `game` is NEVER popped (ERR_BAD_ARG
 /// when it would be) — the stack always has a bottom. 0 = ok.
+/// Example:
+///     input::context_push("editor");
+///     input::context_pop();   // back to the base `game`
 fn context_pop() -> i32 {
     ensure_stack();
     if g_ctx_top <= 0 { return ERR_BAD_ARG; }
@@ -637,11 +666,15 @@ fn context_top() -> u8[..32], bool {
 }
 
 /// How many contexts are on the stack (base `game` counts as one).
+/// Example:
+///     input::context_depth();   // 1 at rest — the base `game`
 fn context_depth() -> i64 {
     ensure_stack();
     return g_ctx_top + 1;
 }
 
+// private: update()'s gate and add_active()'s conflict rule read it —
+// games ask via context_top/action APIs.
 /// Whether action `a` is active in the CURRENT (top) context: an
 /// action with no contexts is active everywhere (the "global" rule —
 /// pause menus etc.); otherwise the top must be one of its contexts.
@@ -661,6 +694,8 @@ fn ctx_active(a: u32) -> bool {
     return false;
 }
 
+// private: add_active()'s conflict rule — mapping-set semantics ship
+// through bind/bind_default.
 /// Whether two actions' context sets can NEVER both be active: both
 /// non-empty and sharing no name. Disjoint sets mean one raw input may
 /// serve both (mapping sets — R-INP-4's "the same physical key means
@@ -687,6 +722,7 @@ fn ctx_disjoint(x: u32, y: u32) -> bool {
 
 // --- bindings -------------------------------------------------------------------
 
+// private: add_active()/bind_default() call it on a rejected bind.
 /// Log the conflict that rejected a bind: which raw input, which
 /// action holds it and which wanted it — the message names all three
 /// (R-INP-3's "rejected with a message").
@@ -712,6 +748,7 @@ fn log_conflict(holder: Binding, a: u32, src: i32, code: i32, mods: i32) {
     engine::log(m, engine::LOG_WARN, "input");
 }
 
+// private: bind/bind_default store through it — games call those.
 /// Add a binding to the ACTIVE set: idempotent for the exact same row;
 /// ERR_CONFLICT (with a logged message) when the same (src, code, mods)
 /// is bound to a DIFFERENT action whose contexts OVERLAP (or when
@@ -762,6 +799,8 @@ fn add_active(a: u32, src: i32, code: i32, mods: i32) -> i32 {
 /// sets, R-INP-4). 0 = ok; ERR_BAD_ARG (unknown action / bad source) /
 /// ERR_CAPACITY (table full).
 /// Example:
+///     let fire = input::action_define("fire", false);
+///     let sprint = input::action_define("sprint", false);
 ///     input::bind(fire, input::SRC_MOUSE, input::MOUSE_LEFT, 0);
 ///     input::bind(sprint, input::SRC_KEY, input::KEY_LEFT_SHIFT, 0);
 fn bind(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
@@ -775,6 +814,10 @@ fn bind(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
 /// ERR_BAD_ARG only for a malformed source; the action handle is not
 /// validated (an action whose binding this removes may itself be gone
 /// on a future reset-to-defaults path).
+/// Example:
+///     let fire = input::action_define("fire", false);
+///     input::bind(fire, input::SRC_MOUSE, input::MOUSE_LEFT, 0);
+///     input::unbind(fire, input::SRC_MOUSE, input::MOUSE_LEFT, 0);
 fn unbind(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
     if src == SRC_KEY && !(code >= 0 && code < KEY_CODE_MAX as i32) {
         return ERR_BAD_ARG;
@@ -806,7 +849,9 @@ fn unbind(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
 /// panel's read surface, M6-T13/R-EDIT-12; handles are per-run like
 /// action_define's).
 /// Example:
-///     if input::binding_count(fire) == 0 { ... }
+///     let fire = input::action_define("fire", false);
+///     input::bind(fire, input::SRC_KEY, input::KEY_F, 0);
+///     input::binding_count(fire);   // 1
 fn binding_count(a: u32) -> i64 {
     let idx = a as i64 - 1;
     if idx < 0 || idx >= g_defs.len || !g_defs[idx].used { return 0; }
@@ -824,6 +869,7 @@ fn binding_count(a: u32) -> i64 {
 /// index. The editor's keybinding panel lists them per action
 /// (M6-T13, R-EDIT-12).
 /// Example:
+///     let fire = input::action_define("fire", false);
 ///     let b, ok = input::binding_at(fire, 0);
 fn binding_at(a: u32, i: i64) -> Binding, bool {
     let idx = a as i64 - 1;
@@ -851,6 +897,7 @@ fn binding_at(a: u32, i: i64) -> Binding, bool {
 /// message), idempotent for the exact same row. Games call this at
 /// startup, right after `action_define`.
 /// Example:
+///     let fire = input::action_define("fire", false);
 ///     input::bind_default(fire, input::SRC_MOUSE, input::MOUSE_LEFT, 0);
 fn bind_default(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
     let idx = a as i64 - 1;
@@ -893,6 +940,11 @@ fn bind_default(a: u32, src: i32, code: i32, mods: i32 = 0) -> i32 {
 /// ("reset to defaults", R-INP-3): user bindings die, defaults the
 /// user unbound come back. The defaults table itself is never touched
 /// by bind/unbind/save/load, so this is always available.
+/// Example:
+///     let fire = input::action_define("fire", false);
+///     input::bind_default(fire, input::SRC_KEY, input::KEY_F, 0);
+///     input::unbind(fire, input::SRC_KEY, input::KEY_F, 0);
+///     input::reset_to_defaults();   // F is fire again
 fn reset_to_defaults() {
     g_bindings = [];
     var i: i64 = 0;
@@ -939,6 +991,8 @@ fn save_bindings(path: const u8[:]) -> i32 {
     return 0;
 }
 
+// private: bindings_load resolves each row through it — games call
+// bindings_load.
 /// One row of a bindings file: resolve + validate. 0 = applied,
 /// 1 = skipped (unknown action or malformed row — the caller counts;
 /// a file from another build stays loadable for the rest).
@@ -1050,18 +1104,29 @@ fn bindings_path(game: const u8[:]) -> u8[>..] {
 /// fire its action) and recorded for `capture_take`. Arming discards
 /// any pending result. The editor panel drives: arm -> wait for the
 /// take -> unbind the old holder -> bind the new.
+/// Example:
+///     input::capture_arm();
+///     // ... the next press lands in capture_take ...
+///     input::capture_cancel();   // or never mind
 fn capture_arm() {
     g_cap_armed = true;
     g_cap_have = false;
 }
 
 /// Disarm without capturing (a pending result is discarded too).
+/// Example:
+///     input::capture_arm();
+///     input::capture_cancel();   // nothing captured, not armed
 fn capture_cancel() {
     g_cap_armed = false;
     g_cap_have = false;
 }
 
 /// Whether a capture is armed.
+/// Example:
+///     input::capture_arm();
+///     let armed = input::capture_armed();   // true
+///     input::capture_cancel();
 fn capture_armed() -> bool {
     return g_cap_armed;
 }
@@ -1071,6 +1136,7 @@ fn capture_armed() -> bool {
 /// path (a documented one-frame artifact: a stray `released` edge on
 /// whatever the key was bound to).
 /// Example:
+///     let a = input::action_define("fire", false);
 ///     let cap, ok = input::capture_take();
 ///     if ok { input::bind(a, cap.src, cap.code, cap.mods); }
 fn capture_take() -> Capture, bool {
@@ -1164,6 +1230,10 @@ fn feed(ev: engine::Event) {
 }
 
 /// Fold a whole event snapshot (what pump leaves on the window).
+/// Example:
+///     var w = engine::window();
+///     engine::pump(w);
+///     input::feed_all(w.events);
 fn feed_all(evs: engine::Event[:]) {
     var i: i64 = 0;
     while i < evs.len {
@@ -1176,6 +1246,7 @@ fn feed_all(evs: engine::Event[:]) {
 /// into w.events) and fold the snapshot in. `update` still computes
 /// the states — one pump, one update, then query (R-INP-7).
 /// Example:
+///     var w = engine::window();
 ///     engine::pump(w);              // (or this)
 ///     input::pump(w);
 ///     input::update();
@@ -1190,6 +1261,11 @@ fn pump(w: engine::Window&) {
 /// digital value persist because the down state does). Call once per
 /// frame, after pump/feed, before any query. The context gate (M5-T6)
 /// is read here: only the bindings active in the TOP context scatter.
+/// Example:
+///     var w = engine::window();
+///     input::pump(w);
+///     input::update();
+///     let st, ok = input::action_state("fire");
 fn update() {
     ensure_tables();
     // Zero the snapshot (all defined actions; the states are parallel
@@ -1273,6 +1349,8 @@ fn update() {
     consume_edges();
 }
 
+// private: update() drains the latches at frame end — games call
+// update.
 /// Clear the frame-scoped latches and accumulators (the down states,
 /// the mods memory and the cursor baseline persist — they are
 /// physical, not edges).
@@ -1298,6 +1376,8 @@ fn consume_edges() {
 /// Re-baseline the cursor delta tracking (call across capture-mode
 /// switches: the next cursor event reports delta 0 instead of a jump).
 /// Accumulated deltas of the current frame are kept.
+/// Example:
+///     input::cursor_reset();   // after grabbing/exiting mouse capture
 fn cursor_reset() {
     g_cursor_valid = false;
 }
@@ -1307,6 +1387,8 @@ fn cursor_reset() {
 /// stack is re-seeded with the base `game` — it is never empty). Tests
 /// start from this; the engine calls it on shutdown (M5-T9 wires the
 /// lifecycle).
+/// Example:
+///     input::reset();   // the test-suite start state
 fn reset() {
     g_defs = [];
     g_states = [];
@@ -1342,8 +1424,9 @@ fn reset() {
 /// for the whole frame after `update` — any number of systems may read
 /// it, and reading never changes it.
 /// Example:
+///     var fired = false;
 ///     let st, ok = input::action_state("move_forward");
-///     if ok && st.pressed { jump(); }
+///     if ok && st.pressed { fired = true; }
 fn action_state(name: const u8[:]) -> ActionState, bool {
     let a = action_by_name(name);
     if a == 0 { return ActionState { .. }, false; }
@@ -1354,7 +1437,8 @@ fn action_state(name: const u8[:]) -> ActionState, bool {
 /// is unknown -> the block never runs; no crash). The DESIGN §5.1
 /// sketch made real:
 /// Example:
-///     input::when_pressed("fire") { shoot(); };
+///     var shots = 0;
+///     input::when_pressed("fire") { shots += 1; };
 fn when_pressed<F>(name: const u8[:]) {
     let a = action_by_name(name);
     if a != 0 && g_states[a as i64 - 1].pressed { F(); }
@@ -1363,7 +1447,8 @@ fn when_pressed<F>(name: const u8[:]) {
 /// Run the block while `name`'s action is held (any bound digital
 /// source down).
 /// Example:
-///     input::when_held("move_forward") { step_forward(); };
+///     var steps = 0;
+///     input::when_held("move_forward") { steps += 1; };
 fn when_held<F>(name: const u8[:]) {
     let a = action_by_name(name);
     if a != 0 && g_states[a as i64 - 1].held { F(); }

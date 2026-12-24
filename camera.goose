@@ -45,6 +45,8 @@ import mat;   // look_at, perspective, ortho, mul
 import physics; // the character controller (M4-T6 physics mode; optional)
 
 /// Module name, for import verification and diagnostics.
+/// Example:
+///     let n = camera::name();
 fn name() -> u8[:] { "camera" }
 
 // === Camera component (R-CAM-1) =================================================
@@ -82,7 +84,8 @@ fn camera_new() -> Camera { Camera { .. } }
 
 /// The unit look direction (pitch applied). yaw 0 / pitch 0 is (0, 0, -1).
 /// Example:
-///     let f = camera::forward(cam);
+///     var cam = camera::camera_new();
+///     let f = camera::forward(cam);   // { 0.0, 0.0, -1.0 }
 fn forward(c: Camera) -> vec3<f64> {
     let cp = cos(c.pitch);
     return vec3<f64> { -sin(c.yaw) * cp, sin(c.pitch), -cos(c.yaw) * cp };
@@ -90,7 +93,8 @@ fn forward(c: Camera) -> vec3<f64> {
 
 /// The horizontal look direction (yaw only, no pitch) — the WASD "forward".
 /// Example:
-///     let f = camera::forward_flat(cam);
+///     var cam = camera::camera_new();
+///     let f = camera::forward_flat(cam);   // { 0.0, 0.0, -1.0 }
 fn forward_flat(c: Camera) -> vec3<f64> {
     return vec3<f64> { -sin(c.yaw), 0.0, -cos(c.yaw) };
 }
@@ -98,7 +102,8 @@ fn forward_flat(c: Camera) -> vec3<f64> {
 /// The horizontal right vector (yaw only) — the WASD "right". At yaw 0 this
 /// is +x; it is always perpendicular to forward_flat and to world up.
 /// Example:
-///     let r = camera::right(cam);
+///     var cam = camera::camera_new();
+///     let r = camera::right(cam);   // { 1.0, 0.0, 0.0 }
 fn right(c: Camera) -> vec3<f64> {
     return vec3<f64> { cos(c.yaw), 0.0, -sin(c.yaw) };
 }
@@ -107,6 +112,7 @@ fn right(c: Camera) -> vec3<f64> {
 /// look_at (same convention as mat::perspective's ZO depth). Pitch is
 /// guarded to ±VIEW_PITCH_LIMIT so the basis never degenerates.
 /// Example:
+///     var cam = camera::camera_new();
 ///     let v = camera::view(cam);
 fn view(c: Camera) -> vec4<f64>[4] {
     let p = clamp(c.pitch, -VIEW_PITCH_LIMIT, VIEW_PITCH_LIMIT);
@@ -124,7 +130,7 @@ fn view(c: Camera) -> vec4<f64>[4] {
 /// ndc.y -1 -> the top of the screen. Depth (z) and w are untouched;
 /// there is no winding hazard — the engine never back-face culls.
 /// Example:
-///     let p = camera::flip_y_vulkan(perspective(fov, aspect, n, f));
+///     let p = camera::flip_y_vulkan(perspective(60.0, 16.0 / 9.0, 0.1, 100.0));
 fn flip_y_vulkan(m: vec4<f64>[4]) -> vec4<f64>[4] {
     return [vec4<f64> { m[0].x, -m[0].y, m[0].z, m[0].w },
             vec4<f64> { m[1].x, -m[1].y, m[1].z, m[1].w },
@@ -142,6 +148,7 @@ fn flip_y_vulkan(m: vec4<f64>[4]) -> vec4<f64>[4] {
 /// matching the renderer's frustum extraction (the y flip leaves the
 /// frustum volume identical — the top/bottom planes trade places).
 /// Example:
+///     var cam = camera::camera_new();
 ///     let p = camera::projection(cam, 1280.0 / 720.0);
 fn projection(c: Camera, aspect: f64) -> vec4<f64>[4] {
     if c.ortho {
@@ -155,7 +162,8 @@ fn projection(c: Camera, aspect: f64) -> vec4<f64>[4] {
 
 /// view · projection — the matrix the shader's uniform block carries.
 /// Example:
-///     let vp = camera::view_projection(cam, aspect);
+///     var cam = camera::camera_new();
+///     let vp = camera::view_projection(cam, 1280.0 / 720.0);
 fn view_projection(c: Camera, aspect: f64) -> vec4<f64>[4] {
     return mul(projection(c, aspect), view(c));
 }
@@ -228,7 +236,11 @@ struct FpState {
 /// The binding is not validated here — update() checks character_valid
 /// per frame and falls back when the character died (e.g. world_reset).
 /// Example:
-///     camera::fp_bind_physics(st, world, physics::character_create(...));
+///     var st = camera::fp_new(0, false);
+///     var world = physics::world_create();
+///     var ch = physics::character_create(world, vec3<f64> { 0.0, 0.0, 0.0 },
+///                 quat<f64> { 0, 0, 0, 1 }, physics::CharacterParams { .. });
+///     camera::fp_bind_physics(st, world, ch);
 fn fp_bind_physics(st: FpState&, world: u64, character: u64) {
     st.world = world;
     st.character = character;
@@ -238,6 +250,7 @@ fn fp_bind_physics(st: FpState&, world: u64, character: u64) {
 /// the shim right away (window 0: state only). The game's normal entry:
 /// capture on first click, release on Escape, both via capture_pressed.
 /// Example:
+///     var w = engine::window();
 ///     var st = camera::fp_new(w.handle, false);
 fn fp_new(window: u64, captured: bool) -> FpState {
     var st = FpState { window: window, captured: captured };
@@ -251,6 +264,7 @@ fn fp_new(window: u64, captured: bool) -> FpState {
 /// window 0). update() calls this internally on capture_pressed; games
 /// that toggle capture outside the frame input call it directly.
 /// Example:
+///     var st = camera::fp_new(0, false);
 ///     camera::set_captured(st, true);   // hide+lock the cursor
 fn set_captured(st: FpState&, captured: bool) {
     st.captured = captured;
@@ -263,7 +277,8 @@ fn set_captured(st: FpState&, captured: bool) {
 /// negative on an invalid handle). The capture integration test reads this
 /// back to verify the toggle reached the window.
 /// Example:
-///     if camera::cursor_mode(w.handle) == camera::CURSOR_CAPTURED { ... }
+///     var w = engine::window();
+///     let captured = camera::cursor_mode(w.handle) == camera::CURSOR_CAPTURED;
 fn cursor_mode(handle: u64) -> i32 {
     return eng_window_get_cursor_mode(handle);
 }
@@ -290,7 +305,9 @@ fn cursor_mode(handle: u64) -> i32 {
 /// Movement is not gated on capture (the action layer's contexts decide
 /// what reaches FrameInput; R-INP-4).
 /// Example:
-///     camera::update(cam, st, frame_input, dt);
+///     var cam = camera::camera_new();
+///     var st = camera::fp_new(0, false);
+///     camera::update(cam, st, camera::FrameInput { capture_pressed: true }, 0.016);
 fn update(cam: Camera&, st: FpState&, inp: FrameInput, dt: f64) {
     // 1. Capture toggle (edge): flip + mirror to the window shim.
     if inp.capture_pressed {

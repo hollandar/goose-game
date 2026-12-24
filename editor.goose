@@ -58,6 +58,8 @@ import profiler; // the CPU timers + history rings (M6-T11's Stats panel)
 import anim;    // the skeleton/clip/playback API (M6-T15's Animation panel)
 
 /// Module name, for import verification and diagnostics.
+/// Example:
+///     let n = editor::name();   // "editor"
 fn name() -> u8[:] { "editor" }
 
 // === Panel identity (the shell's panels; content lands M6-T3+) ============
@@ -116,6 +118,7 @@ fn layout_path(app: const u8[:]) -> u8[>..] {
     return base;
 }
 
+// private: the browser's path-parent helper.
 /// The directory of `path` (everything before the last '/'); "" when
 /// the path has no directory component.
 fn parent_dir(path: const u8[:]) -> u8[>..] {
@@ -137,6 +140,7 @@ fn parent_dir(path: const u8[:]) -> u8[>..] {
 /// target surfaces through ImGui's internal log, not the return code —
 /// gate on file_exists after saving when the write must be confirmed.
 /// Example:
+///     var c = imgui::Context { .. };
 ///     editor::layout_save(c, editor::layout_path("mygame"));
 fn layout_save(c: imgui::Context&, path: const u8[:]) -> i32 {
     if path.len == 0 {
@@ -165,7 +169,9 @@ fn layout_save(c: imgui::Context&, path: const u8[:]) -> i32 {
 /// context/path — the reason is in imgui::last_error when the load
 /// itself failed).
 /// Example:
-///     if editor::layout_load(c, path) { ... }  // defaults skipped
+///     var c = imgui::Context { .. };
+///     var path = "layout.json";
+///     if editor::layout_load(c, path) { }  // defaults skipped
 fn layout_load(c: imgui::Context&, path: const u8[:]) -> bool {
     if path.len == 0 { return false; }
     if !file_exists(path) { return false; }
@@ -356,8 +362,9 @@ fn shell_new() -> Shell {
 /// the first shell_frame. 0 = ready; imgui::ERR_BAD_ARG on a bad
 /// context.
 /// Example:
+///     var c = imgui::Context { .. };
 ///     var s = editor::shell_new();
-///     check_rc(editor::shell_init(s, c, editor::layout_path("mygame")));
+///     editor::shell_init(s, c, editor::layout_path("mygame"));
 fn shell_init(s: Shell&, c: imgui::Context&, path: const u8[:]) -> i32 {
     s.layout = path;
     // The browser's root field: seed the default (an empty field falls
@@ -389,6 +396,7 @@ fn shell_init(s: Shell&, c: imgui::Context&, path: const u8[:]) -> i32 {
     return imgui::ERR_OK;
 }
 
+// private: the shell's default layout builder.
 /// The default dock layout (PLAN M6-T2): root -> console strip at the
 /// bottom -> right column -> hierarchy / inspector / browser /
 /// materials. The center is the viewport area: when `viewport` is set
@@ -480,6 +488,7 @@ fn build_default_layout(c: imgui::Context&, root: i64,
     return imgui::dock_builder_finish(c, root);
 }
 
+// private: the shell's menu bar — draw_panels draws it.
 /// The main menu bar (R-EDIT-1): File (save/reset the layout) + View
 /// (panel visibility). Save writes the ini to the shell's layout path —
 /// the root may also save on shutdown (nothing auto-saves: the context
@@ -529,6 +538,7 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
     return imgui::ERR_OK;
 }
 
+// private: the panel composite — the editor frame path draws it.
 /// The panels — the hierarchy (M6-T5), the inspector (M6-T6), the
 /// browser (M6-T7) and the material editor (M6-T8) are live; the
 /// console stays a placeholder until M6-T9 lands.
@@ -603,6 +613,9 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
 /// window is not submitted, so the central node stays empty and the
 /// dockspace's passthrough flag keeps the center transparent.
 /// Example:
+///     var d = render::init(false, "");
+///     var vg = editor::viewport_gpu_new(d, 1280, 720);
+///     var s = editor::shell_new();
 ///     s.viewport_tex = vg.ldr as i64; // the root, once
 fn draw_viewport(s: Shell&, c: imgui::Context&) -> i32 {
     if s.viewport_tex == 0 { return imgui::ERR_OK; }
@@ -629,6 +642,7 @@ fn draw_viewport(s: Shell&, c: imgui::Context&) -> i32 {
     return imgui::ERR_OK;
 }
 
+// private: the editor shell's frame driver.
 /// One ImGui frame cycle of the shell: frame_start, the frame's input
 /// events (engine::pump's snapshot — the event-ring feed, ADR-09), the
 /// default dock layout when pending, the dockspace submission (every
@@ -707,9 +721,15 @@ fn shell_frame_once(s: Shell&, sel: Selection&, c: imgui::Context&,
 /// ERR_BAD_ARG propagates from any stage (the frame is then incomplete
 /// — don't draw it).
 /// Example (the editor root's loop body):
+///     var win = engine::open(engine::default_config());
 ///     let n = engine::pump(win);
-///     check_rc(editor::shell_frame(s, sel, c, W, H, dt, win.events));
-///     ... draw commands ...
+///     var s = editor::shell_new();
+///     var sel = editor::Selection { .. };
+///     var c = imgui::Context { .. };
+///     var W: i32 = 1280;
+///     var H: i32 = 720;
+///     var dt: f32 = 0.016;
+///     editor::shell_frame(s, sel, c, W, H, dt, win.events);
 fn shell_frame(s: Shell&, sel: Selection&, c: imgui::Context&,
                width: i32, height: i32,
                dt: f32, evs: const engine::Event[:]) -> i32 {
@@ -777,18 +797,18 @@ var g_play_snap:   u8[>..] = [];    // the pre-play scene image (scene::save)
 /// gates its game block on it (anything but STOPPED runs the sim); the
 /// menu bar labels the Pause item from it.
 /// Example:
-///     if editor::play_state() == editor::PLAY_STOPPED { ... }
+///     if editor::play_state() == editor::PLAY_STOPPED { }
 fn play_state() -> i32 { return g_play_state; }
 
 /// Did the session see an edit? (The stop prompt's gate — an unmarked
 /// stop restores without asking.) Always false outside a session.
 /// Example:
-///     if editor::play_edited() { ... }
+///     if editor::play_edited() { }
 fn play_edited() -> bool { return g_play_edited; }
 
 /// Is the stop prompt open (waiting for the discard/commit choice)?
 /// Example:
-///     if editor::play_prompt_open() { ... }
+///     if editor::play_prompt_open() { }
 fn play_prompt_open() -> bool { return g_play_prompt; }
 
 /// Start a play session: snapshot the scene (the byte image Stop's
@@ -797,7 +817,7 @@ fn play_prompt_open() -> bool { return g_play_prompt; }
 /// the root's — it observes the STOPPED->PLAYING transition. PLAY_ERR_STATE
 /// while a session runs.
 /// Example:
-///     if editor::play_begin() == 0 { ... }
+///     if editor::play_begin() == 0 { }
 fn play_begin() -> i32 {
     if g_play_state != PLAY_STOPPED { return PLAY_ERR_STATE; }
     g_play_snap = scene::save();
@@ -847,12 +867,15 @@ fn play_toggle_pause() -> i32 {
 /// write paths and the root's gizmo drag call it after a successful
 /// scene write. A no-op outside a session (play_begin clears the flag).
 /// Example:
+///     var e: u32 = 0;
+///     var t = scene::Transform { .. };
 ///     scene::transform_set(e, t);
 ///     editor::play_mark_edit();
 fn play_mark_edit() {
     if g_play_state != PLAY_STOPPED { g_play_edited = true; }
 }
 
+// private: the play/stop prompt's apply path.
 /// Apply the stop: restore the scene when `discard` (the snapshot's
 /// byte-exact reload — a failed load logs and stops anyway; the world
 /// side is the root's reset path), clear the session, and clean the
@@ -911,6 +934,7 @@ fn play_cancel_prompt() -> i32 {
     return 0;
 }
 
+// private: the play prompt overlay.
 /// The stop prompt (drawn from the shell frame while it's open): the
 /// discard/commit choice R-EDIT-6 asks for. A plain floating window
 /// (the shim has no modal surface) — the session keeps running behind
@@ -990,6 +1014,10 @@ fn viewport_new() -> Viewport {
 /// look are skipped entirely otherwise (the editor camera is idle). The
 /// scene camera entity is not modified — the caller owns it.
 /// Example:
+///     var vp = editor::Viewport { .. };
+///     var scene_cam = camera::Camera { .. };
+///     var frame_input = camera::FrameInput { .. };
+///     var dt: f64 = 0.016;
 ///     editor::viewport_update(vp, scene_cam, frame_input, dt);
 fn viewport_update(vp: Viewport&, scene_cam: camera::Camera,
                    inp: camera::FrameInput, dt: f64) {
@@ -1008,6 +1036,8 @@ fn viewport_update(vp: Viewport&, scene_cam: camera::Camera,
 /// independent — toggling switches which one the viewport (and its scene
 /// render) uses, without disturbing either camera's state.
 /// Example:
+///     var vp = editor::Viewport { .. };
+///     var scene_cam = camera::Camera { .. };
 ///     let vp_mat = editor::viewport_view_proj(vp, scene_cam, 1280.0 / 720.0);
 fn viewport_view_proj(vp: Viewport&, scene_cam: camera::Camera,
                       aspect: f64) -> vec4<f64>[4] {
@@ -1081,8 +1111,11 @@ struct ViewportGpu {
 /// (logged) on any failure — partial resources are destroyed, so the
 /// caller checks ok and falls back (or fails) rather than leaking.
 /// Example:
+///     var d = render::init(false, "");
+///     var sw: i32 = 1280;
+///     var sh: i32 = 720;
 ///     var vg = editor::viewport_gpu_new(d, sw, sh);
-///     if !vg.ok { print("FATAL: viewport GPU setup failed"); ... }
+///     if !vg.ok { print("FATAL: viewport GPU setup failed"); }
 fn viewport_gpu_new(d: render::VkDevice&, width: i32, height: i32) -> ViewportGpu {
     var vg = ViewportGpu {
         rp_scene: 0, rp_ldr: 0, pipe_scene: 0, pipe_tonemap: 0,
@@ -1131,6 +1164,8 @@ fn viewport_gpu_new(d: render::VkDevice&, width: i32, height: i32) -> ViewportGp
 /// so a partial ViewportGpu — viewport_gpu_new's failure path — tears
 /// down cleanly). Call after wait_idle (the engine's resource contract).
 /// Example:
+///     var d = render::init(false, "");
+///     var vg = editor::viewport_gpu_new(d, 1280, 720);
 ///     editor::viewport_gpu_destroy(vg);
 fn viewport_gpu_destroy(vg: ViewportGpu&) {
     // The render.goose structs take & params (no temporaries): bind
@@ -1158,6 +1193,12 @@ fn viewport_gpu_destroy(vg: ViewportGpu&) {
 /// ViewportGpu's note on raw handles; bind to a local — the render
 /// calls take & params).
 /// Example:
+///     var d = render::init(false, "");
+///     var vg = editor::viewport_gpu_new(d, 1280, 720);
+///     var sc = render::Swapchain { .. };
+///     var fb = render::Framebuffer { .. };
+///     var w: u32 = 1280;
+///     var h: u32 = 720;
 ///     var rp = editor::viewport_rp_scene(vg);
 ///     render::begin_pass(sc, rp, fb, 0, 0, w, h, 0, 0, 0, 1);
 fn viewport_rp_scene(vg: ViewportGpu&) -> render::RenderPass {
@@ -1166,6 +1207,12 @@ fn viewport_rp_scene(vg: ViewportGpu&) -> render::RenderPass {
 
 /// The LDR render pass (reconstructed for the render calls).
 /// Example:
+///     var d = render::init(false, "");
+///     var vg = editor::viewport_gpu_new(d, 1280, 720);
+///     var sc = render::Swapchain { .. };
+///     var fb = render::Framebuffer { .. };
+///     var w: u32 = 1280;
+///     var h: u32 = 720;
 ///     var rp = editor::viewport_rp_ldr(vg);
 ///     render::begin_pass(sc, rp, fb, 0, 0, w, h, 0, 0, 0, 1);
 fn viewport_rp_ldr(vg: ViewportGpu&) -> render::RenderPass {
@@ -1174,6 +1221,12 @@ fn viewport_rp_ldr(vg: ViewportGpu&) -> render::RenderPass {
 
 /// The scene framebuffer (over hdr + depth — reconstructed).
 /// Example:
+///     var d = render::init(false, "");
+///     var vg = editor::viewport_gpu_new(d, 1280, 720);
+///     var sc = render::Swapchain { .. };
+///     var rp = render::RenderPass { .. };
+///     var w: u32 = 1280;
+///     var h: u32 = 720;
 ///     var fb = editor::viewport_fb_scene(vg);
 ///     render::begin_pass(sc, rp, fb, 0, 0, w, h, 0, 0, 0, 1);
 fn viewport_fb_scene(vg: ViewportGpu&) -> render::Framebuffer {
@@ -1182,6 +1235,12 @@ fn viewport_fb_scene(vg: ViewportGpu&) -> render::Framebuffer {
 
 /// The LDR framebuffer (over ldr — reconstructed).
 /// Example:
+///     var d = render::init(false, "");
+///     var vg = editor::viewport_gpu_new(d, 1280, 720);
+///     var sc = render::Swapchain { .. };
+///     var rp = render::RenderPass { .. };
+///     var w: u32 = 1280;
+///     var h: u32 = 720;
 ///     var fb = editor::viewport_fb_ldr(vg);
 ///     render::begin_pass(sc, rp, fb, 0, 0, w, h, 0, 0, 0, 1);
 fn viewport_fb_ldr(vg: ViewportGpu&) -> render::Framebuffer {
@@ -1192,6 +1251,8 @@ fn viewport_fb_ldr(vg: ViewportGpu&) -> render::Framebuffer {
 /// reconstructed; the root draws the scene with it exactly as it would
 /// with its own pipeline against the swapchain pass).
 /// Example:
+///     var d = render::init(false, "");
+///     var vg = editor::viewport_gpu_new(d, 1280, 720);
 ///     var p = editor::viewport_pipe_scene(vg);
 ///     render::pipeline_new_frame(p);
 fn viewport_pipe_scene(vg: ViewportGpu&) -> render::Pipeline {
@@ -1200,12 +1261,19 @@ fn viewport_pipe_scene(vg: ViewportGpu&) -> render::Pipeline {
 
 /// The tonemap pipeline (against rp_ldr — reconstructed).
 /// Example:
+///     var d = render::init(false, "");
+///     var vg = editor::viewport_gpu_new(d, 1280, 720);
+///     var sc = render::Swapchain { .. };
+///     var tframe: f32[>..] = [];
+///     var tex: u64[>..] = [];
+///     var samp: u64[>..] = [];
 ///     var p = editor::viewport_pipe_tonemap(vg);
 ///     render::draw_post(sc, p, tframe, tex, samp);
 fn viewport_pipe_tonemap(vg: ViewportGpu&) -> render::Pipeline {
     return render::Pipeline { handle: vg.pipe_tonemap, uniform_size: 0, error: [] };
 }
 
+// private: the grid's vertex writer (the dbg_vert layout).
 // One grid vertex: pos + a +Y normal (the shader normalizes i.nrm — a
 // zero normal would NaN) + zero tangent + zero uv (physics.goose's
 // dbg_vert layout — 12 floats = MESH_VERTEX_FLOATS; the resize fill
@@ -1229,6 +1297,8 @@ fn grid_vert(out: f32[>..]&, i: i64, x: f64, y: f64, z: f64) {
 /// config or upload failure. The mesh lives for the process (the
 /// physics debug-mesh precedent) — destroy it only at teardown.
 /// Example:
+///     var d = render::init(false, "");
+///     var vp = editor::Viewport { .. };
 ///     let grid = editor::grid_mesh_new(d.handle, vp.grid_size, vp.grid_spacing);
 fn grid_mesh_new(device: u64, size: f64, spacing: f64) -> assets::GpuMesh {
     if device == 0 || size <= 0.0 || spacing <= 0.0 {
@@ -1302,6 +1372,12 @@ struct PickEntry {
 /// an entry hits it at t = 0), or scene::ENTITY_NONE on a miss / empty
 /// list. Ties (equal t) keep the earlier entry.
 /// Example:
+///     var entries: editor::PickEntry[>..] = [];
+///     var cam = camera::Camera { .. };
+///     var px: f64 = 1.0;
+///     var py: f64 = 2.0;
+///     var w: f64 = 1280.0;
+///     var h: f64 = 720.0;
 ///     let e = editor::pick_at(entries, editor::screen_ray(cam, px, py, w, h));
 fn pick_at(entries: PickEntry[:], ray: geometry::Ray) -> u32 {
     var best:   u32 = scene::ENTITY_NONE;
@@ -1329,6 +1405,10 @@ fn pick_at(entries: PickEntry[:], ray: geometry::Ray) -> u32 {
 /// half-extent). Degenerate size (w or h <= 0): the forward ray (a clean
 /// miss rather than a NaN).
 /// Example:
+///     var vp = editor::Viewport { .. };
+///     var shell = editor::shell_new();
+///     var mx: f64 = 10.0;
+///     var my: f64 = 20.0;
 ///     let ray = editor::screen_ray(vp.cam, mx - shell.vp_x as f64,
 ///                                  my - shell.vp_y as f64,
 ///                                  shell.vp_w as f64, shell.vp_h as f64);
@@ -1360,6 +1440,11 @@ fn screen_ray(cam: camera::Camera, px: f64, py: f64,
 /// nothing is hit. The 1-frame-stale rect (events run before shell_frame)
 /// is stable unless the user moves/resizes the window.
 /// Example:
+///     var entries: editor::PickEntry[>..] = [];
+///     var cam = camera::Camera { .. };
+///     var shell = editor::shell_new();
+///     var mx: f64 = 10.0;
+///     var my: f64 = 20.0;
 ///     let h = editor::pick_mouse(entries, cam, shell.vp_x as f64,
 ///                                shell.vp_y as f64, shell.vp_w as f64,
 ///                                shell.vp_h as f64, mx, my);
@@ -1382,6 +1467,11 @@ fn pick_mouse(entries: PickEntry[:], cam: camera::Camera,
 /// mirrors, so the caller treats false as off-screen). Used for the
 /// gizmo handles' screen-space hit test (M6-T4).
 /// Example:
+///     var cam = camera::Camera { .. };
+///     var vpm = camera::view_projection(cam, 16.0 / 9.0);
+///     var tip = vec3<f64> { 1.0, 2.0, 3.0 };
+///     var vp_w: f64 = 1280.0;
+///     var vp_h: f64 = 720.0;
 ///     let px, py, front = editor::world_to_px(vpm, tip, vp_w, vp_h);
 fn world_to_px(m: vec4<f64>[4], p: vec3<f64>,
                screen_w: f64, screen_h: f64) -> f64, f64, bool {
@@ -1424,6 +1514,7 @@ const GIZMO_SCALE_SENS:  f64 = 0.005;  // scale factor per pixel of horizontal d
 const GIZMO_SIZE:        f64 = 1.0;    // the arms' reach (world units)
 const GIZMO_PX_SCALE:    f64 = 0.01;   // translate: world units per pixel
 
+// private: the gizmo's axis-direction helper.
 /// The unit vector of an axis handle (0..2); anything else reads as +z
 /// (the callers only pass valid handles).
 fn gizmo_axis_vec(handle: i32) -> vec3<f64> {
@@ -1432,6 +1523,7 @@ fn gizmo_axis_vec(handle: i32) -> vec3<f64> {
     return vec3<f64> { 0.0, 0.0, 1.0 };
 }
 
+// private: the gizmo's plane-normal helper.
 /// The plane handle's normal (3..5): XY -> +z, XZ -> +y, YZ -> +x.
 fn gizmo_plane_normal(handle: i32) -> vec3<f64> {
     if handle == GIZMO_PLANE_XY { return vec3<f64> { 0.0, 0.0, 1.0 }; }
@@ -1458,6 +1550,9 @@ fn snap_value(v: f64, incr: f64) -> f64 {
 /// free coordinates for planes (the axis handles leave the other two
 /// coordinates exactly at start).
 /// Example:
+///     var t = scene::Transform { .. };
+///     var dpx = vec2<f64> { 1.0, 2.0 };
+///     var cam = camera::Camera { .. };
 ///     let p = editor::gizmo_translate(t.pos, dpx, cam,
 ///                                     editor::GIZMO_HANDLE_X, 0.25,
 ///                                     editor::GIZMO_PX_SCALE);
@@ -1500,6 +1595,8 @@ fn gizmo_translate(start: vec3<f64>, dpx: vec2<f64>, cam: camera::Camera,
 /// GIZMO_ROTATE_SENS radians, applied world-space (pre-multiplied: the
 /// rotation lands in the parent/world frame, not the entity's local one).
 /// Example:
+///     var t = scene::Transform { .. };
+///     var dpx = vec2<f64> { 1.0, 2.0 };
 ///     let q = editor::gizmo_rotate(t.rot, dpx, editor::GIZMO_HANDLE_Y,
 ///                                  15.0);
 fn gizmo_rotate(start: quat<f64>, dpx: vec2<f64>, axis: i32,
@@ -1518,6 +1615,8 @@ fn gizmo_rotate(start: quat<f64>, dpx: vec2<f64>, axis: i32,
 /// or inverts); the axis handle scales only that component, the center
 /// handle all three.
 /// Example:
+///     var t = scene::Transform { .. };
+///     var dpx = vec2<f64> { 1.0, 2.0 };
 ///     let s = editor::gizmo_scale(t.scale, dpx, editor::GIZMO_HANDLE_Y,
 ///                                 0.1);
 fn gizmo_scale(start: vec3<f64>, dpx: vec2<f64>, handle: i32,
@@ -1557,6 +1656,10 @@ struct GizmoDrag {
 /// `t` the entity's transform at that moment. Idempotent (a second
 /// begin re-snapshots).
 /// Example:
+///     var sel = editor::Selection { .. };
+///     var t = scene::Transform { .. };
+///     var mx: f64 = 10.0;
+///     var my: f64 = 20.0;
 ///     editor::gizmo_drag_begin(sel.drag, t, editor::GIZMO_HANDLE_X, mx, my);
 fn gizmo_drag_begin(d: GizmoDrag&, t: scene::Transform, handle: i32,
                     mx: f64, my: f64) {
@@ -1572,6 +1675,7 @@ fn gizmo_drag_begin(d: GizmoDrag&, t: scene::Transform, handle: i32,
 /// End the drag (the result stays applied — the app already wrote it
 /// through transform_set; this only clears the state).
 /// Example:
+///     var sel = editor::Selection { .. };
 ///     editor::gizmo_drag_end(sel.drag);
 fn gizmo_drag_end(d: GizmoDrag&) {
     d.active = false;
@@ -1587,6 +1691,10 @@ fn gizmo_drag_end(d: GizmoDrag&) {
 /// pos/rot/scale onto the live transform and transform_sets it (the
 /// parent/dirty bookkeeping stays the component's).
 /// Example:
+///     var sel = editor::Selection { .. };
+///     var cam = camera::Camera { .. };
+///     var mx: f64 = 10.0;
+///     var my: f64 = 20.0;
 ///     let nt = editor::gizmo_drag_apply(sel.drag, sel.mode, cam, mx, my,
 ///                                       sel.snap, editor::GIZMO_PX_SCALE);
 fn gizmo_drag_apply(d: GizmoDrag&, mode: i32, cam: camera::Camera,
@@ -1618,6 +1726,7 @@ fn gizmo_drag_apply(d: GizmoDrag&, mode: i32, cam: camera::Camera,
 /// the center handle = the center. Project each with world_to_px and
 /// take the nearest within a pixel threshold.
 /// Example:
+///     var center = vec3<f64> { 0.0, 0.0, 0.0 };
 ///     let tip = editor::gizmo_handle_pos(editor::GIZMO_HANDLE_X, center,
 ///                                        editor::GIZMO_SIZE);
 fn gizmo_handle_pos(handle: i32, center: vec3<f64>, size: f64) -> vec3<f64> {
@@ -1673,6 +1782,7 @@ struct GizmoMeshes {
     box:   assets::GpuMesh,
 }
 
+// private: the gizmo mesh builder's vertex writer.
 /// One gizmo-mesh vertex (the grid_vert pattern: pos + the normal's y —
 /// the line draws' emissive path ignores normals, the format demands
 /// the slot).
@@ -1684,6 +1794,7 @@ fn gizmo_vert(out: f32[>..]&, i: i64, x: f64, y: f64, z: f64) {
     out[o + 4] = 1.0; // the normal's y
 }
 
+// private: the gizmo meshes' upload path.
 /// Upload + fence one gizmo mesh (the grid's create+wait shape: the
 /// async staging ring must fence before the first draw). A failed wait
 /// destroys the mesh and returns the clean failed mesh.
@@ -1699,6 +1810,7 @@ fn gizmo_upload(device: u64, verts: f32[>..]&, nverts: i64,
     return m;
 }
 
+// private: the gizmo mesh builder — the axis mesh.
 /// The unit arm along axis `a` (0 = x, 1 = y, 2 = z): one segment,
 /// origin -> unit length (the world scale stretches it to GIZMO_SIZE).
 fn gizmo_build_axis(device: u64, a: i32) -> assets::GpuMesh {
@@ -1719,6 +1831,7 @@ fn gizmo_build_axis(device: u64, a: i32) -> assets::GpuMesh {
 
 const GIZMO_RING_SEGS: i64 = 48;
 
+// private: the gizmo mesh builder — the ring mesh.
 /// The unit circle in the plane normal to axis `a` (0 = YZ, 1 = XZ,
 /// 2 = XY): GIZMO_RING_SEGS line segments (the rotate handles).
 fn gizmo_build_ring(device: u64, a: i32) -> assets::GpuMesh {
@@ -1744,6 +1857,7 @@ fn gizmo_build_ring(device: u64, a: i32) -> assets::GpuMesh {
                         GIZMO_RING_SEGS * 2);
 }
 
+// private: the gizmo mesh builder — the plane mesh.
 /// The plane handle's square outline (`a`: 0 = XY, 1 = XZ, 2 = YZ):
 /// [0.25, 1.0] along the first free axis, [-0.35, 0.35] along the
 /// second — four segments.
@@ -1768,6 +1882,7 @@ fn gizmo_build_plane(device: u64, a: i32) -> assets::GpuMesh {
     return gizmo_upload(device, verts, 4, idx, 8);
 }
 
+// private: the gizmo mesh builder — the box mesh.
 /// The unit cube ±0.5 as 12 segments (24 vertices — no sharing; the
 /// line mesh's simplicity over vertex economy): the selection/hover
 /// outline + the scale center handle.
@@ -1811,6 +1926,7 @@ fn gizmo_build_box(device: u64) -> assets::GpuMesh {
 /// pattern). A bad device or a failed upload leaves that handle at 0
 /// (error true); the caller checks before drawing.
 /// Example:
+///     var d = render::init(false, "");
 ///     var gm = editor::gizmo_meshes_new(d.handle);
 fn gizmo_meshes_new(device: u64) -> GizmoMeshes {
     return GizmoMeshes {
@@ -1827,6 +1943,8 @@ fn gizmo_meshes_new(device: u64) -> GizmoMeshes {
 /// Destroy the gizmo's meshes (teardown only — the process-lifetime
 /// meshes' precedent). A 0 handle is a clean no-op.
 /// Example:
+///     var d = render::init(false, "");
+///     var gm = editor::gizmo_meshes_new(d.handle);
 ///     editor::gizmo_meshes_destroy(gm);
 fn gizmo_meshes_destroy(g: GizmoMeshes&) {
     var i: i64 = 0;
@@ -1839,6 +1957,7 @@ fn gizmo_meshes_destroy(g: GizmoMeshes&) {
     if g.box.handle != 0 { assets::mesh_destroy(g.box); }
 }
 
+// private: the gizmo color -> material helper.
 /// A flat emissive material (the 05_game mat_color layout — the line
 /// draws read it as a flat color; the grid's path).
 fn gizmo_mat(r: f64, g: f64, b: f64) -> f32[16] {
@@ -1849,17 +1968,25 @@ fn gizmo_mat(r: f64, g: f64, b: f64) -> f32[16] {
             1.0, 1.0, 0.0, 0.0];
 }
 
+// private: the gizmo's x-axis color (red).
 // The handle colors (the axis identification): x red, y green, z blue;
 // the planes neutral; the selection outline orange, the hover gray; the
 // scale center near-white.
 fn gizmo_col_x() -> f32[16] { return gizmo_mat(1.00, 0.25, 0.25); }
+// private: the gizmo's y-axis color (green).
 fn gizmo_col_y() -> f32[16] { return gizmo_mat(0.30, 1.00, 0.40); }
+// private: the gizmo's z-axis color (blue).
 fn gizmo_col_z() -> f32[16] { return gizmo_mat(0.35, 0.55, 1.00); }
+// private: the gizmo's plane-handle color.
 fn gizmo_col_plane() -> f32[16] { return gizmo_mat(0.65, 0.65, 0.60); }
+// private: the gizmo's selection-outline color.
 fn gizmo_col_sel() -> f32[16] { return gizmo_mat(1.00, 0.75, 0.10); }
+// private: the gizmo's hover color.
 fn gizmo_col_hover() -> f32[16] { return gizmo_mat(0.50, 0.50, 0.55); }
+// private: the gizmo's scale-center color.
 fn gizmo_col_center() -> f32[16] { return gizmo_mat(0.85, 0.85, 0.85); }
 
+// private: the gizmo draw's mat4 -> f32[16] converter.
 /// Column-major f32[16] from the mat layout (the draw_mesh_ex world
 /// matrix's shape — 05_game's mat4_f32).
 fn mat4_f32(m: vec4<f64>[4]) -> f32[16] {
@@ -1869,6 +1996,7 @@ fn mat4_f32(m: vec4<f64>[4]) -> f32[16] {
             m[3].x as f32, m[3].y as f32, m[3].z as f32, m[3].w as f32];
 }
 
+// private: the gizmo's world-matrix path.
 /// The world matrix placing a unit-sized gizmo mesh at `center` scaled
 /// to `size` (translate·scale — the meshes are built unit-sized in
 /// their final orientation).
@@ -1886,6 +2014,15 @@ fn gizmo_world(center: vec3<f64>, size: f64) -> f32[16] {
 /// failure propagates (the caller FATALs, the grid's pattern); 0 = all
 /// draws recorded.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var p_s = render::Pipeline { .. };
+///     var gm = editor::gizmo_meshes_new(0);
+///     var t = scene::Transform { .. };
+///     var sel = editor::Selection { .. };
+///     var frame48: f32[>..] = [];
+///     var tex5: u64[>..] = [];
+///     var samp5: u64[>..] = [];
+///     var vlights: f32[>..] = [];
 ///     editor::gizmo_draw(sc, p_s, gm, t.pos, sel.mode, editor::GIZMO_SIZE,
 ///                        frame48, tex5, samp5, vlights);
 fn gizmo_draw(sc: render::Swapchain&, p: render::Pipeline&, g: GizmoMeshes&,
@@ -1953,6 +2090,14 @@ fn gizmo_draw(sc: render::Swapchain&, p: render::Pipeline&, g: GizmoMeshes&,
 /// the color (true: the selection orange; false: the hover gray). The
 /// first draw failure propagates; 0 = recorded.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var p_s = render::Pipeline { .. };
+///     var gm = editor::gizmo_meshes_new(0);
+///     var entry = editor::PickEntry { .. };
+///     var frame48: f32[>..] = [];
+///     var tex5: u64[>..] = [];
+///     var samp5: u64[>..] = [];
+///     var vlights: f32[>..] = [];
 ///     editor::outline_draw(sc, p_s, gm.box.handle, entry.aabb, true,
 ///                           frame48, tex5, samp5, vlights);
 fn outline_draw(sc: render::Swapchain&, p: render::Pipeline&,
@@ -2021,6 +2166,7 @@ fn selection_new() -> Selection {
 
 /// The number of selected entities (the primary when set + the extras).
 /// Example:
+///     var sel = editor::Selection { .. };
 ///     editor::sel_count(sel);
 fn sel_count(sel: Selection&) -> i64 {
     var n: i64 = 0;
@@ -2030,6 +2176,8 @@ fn sel_count(sel: Selection&) -> i64 {
 
 /// Plain click-select: `e` becomes the sole selection (the extras go).
 /// Example:
+///     var sel = editor::Selection { .. };
+///     var e: u32 = 0;
 ///     editor::sel_select(sel, e);
 fn sel_select(sel: Selection&, e: u32) {
     sel.entity = e;
@@ -2040,6 +2188,8 @@ fn sel_select(sel: Selection&, e: u32) {
 /// primary off promotes the first extra (the gizmo keeps an owner while
 /// anything is selected); toggling off a non-primary removes it.
 /// Example:
+///     var sel = editor::Selection { .. };
+///     var e: u32 = 0;
 ///     editor::sel_toggle(sel, e);
 fn sel_toggle(sel: Selection&, e: u32) {
     if e == sel.entity {
@@ -2061,6 +2211,7 @@ fn sel_toggle(sel: Selection&, e: u32) {
     sel.extra.push(e);
 }
 
+// private: the selection list's removal primitive.
 /// Removes the extra at `i` (the shift-down; the caller bounds-checks).
 fn sel_remove_at(sel: Selection&, i: i64) {
     var j = i;
@@ -2073,6 +2224,8 @@ fn sel_remove_at(sel: Selection&, i: i64) {
 
 /// Is `e` selected (the primary or an extra)?
 /// Example:
+///     var sel = editor::Selection { .. };
+///     var e: u32 = 0;
 ///     editor::sel_contains(sel, e);
 fn sel_contains(sel: Selection&, e: u32) -> bool {
     if e == sel.entity { return true; }
@@ -2087,6 +2240,7 @@ fn sel_contains(sel: Selection&, e: u32) -> bool {
 /// Clears the selection (the primary + the extras; the hover is the
 /// caller's — the delete paths clear it too).
 /// Example:
+///     var sel = editor::Selection { .. };
 ///     editor::sel_clear(sel);
 fn sel_clear(sel: Selection&) {
     sel.entity = scene::ENTITY_NONE;
@@ -2097,6 +2251,7 @@ fn sel_clear(sel: Selection&) {
 /// first valid extra (a stale primary — deleted behind the panel's
 /// back — falls through instead of blanking the panel), else NONE.
 /// Example:
+///     var sel = editor::Selection { .. };
 ///     let e = editor::insp_primary(sel);
 fn insp_primary(sel: Selection&) -> u32 {
     if scene::entity_valid(sel.entity) { return sel.entity; }
@@ -2124,6 +2279,7 @@ fn insp_primary(sel: Selection&) -> u32 {
 
 const HIER_PAYLOAD: u8[:] = "HIER"; // the reparent drag's payload type
 
+// private: the hierarchy search's case-fold helper.
 /// Lowercase one ASCII byte (the filter's case folding — anything
 /// outside A-Z passes through, so UTF-8 tails never break).
 fn hier_tolower(b: u8) -> u8 {
@@ -2156,6 +2312,9 @@ fn hier_match(name: const u8[:], filter: const u8[:]) -> bool {
 
 /// Copy `src` into the fixed buffer `buf` (clipped at buf.len - 1,
 /// NUL-terminated — InputText's C-string contract).
+/// Example:
+///     var buf: u8[128] = [0; 128];
+///     editor::hier_buf_load(buf, "child");
 fn hier_buf_load(buf: u8[:], src: const u8[:]) {
     var n = src.len;
     if n > buf.len - 1 { n = buf.len - 1; }
@@ -2166,6 +2325,9 @@ fn hier_buf_load(buf: u8[:], src: const u8[:]) {
 
 /// The fixed buffer's string length (up to the first NUL — InputText
 /// NUL-terminates in place).
+/// Example:
+///     var buf: u8[128] = [0; 128];
+///     let n = editor::hier_buf_len(buf);
 fn hier_buf_len(buf: u8[:]) -> i64 {
     var n: i64 = 0;
     while n < buf.len && buf[n] != 0 { n += 1; }
@@ -2177,6 +2339,7 @@ fn hier_buf_len(buf: u8[:]) -> i64 {
 /// label for the open/close state (two rows sharing a label would
 /// toggle together).
 /// Example:
+///     var e: u32 = 0;
 ///     let label = editor::hier_label(e);
 fn hier_label(e: u32) -> u8[>..] {
     let n, ok = scene::name_get(e);
@@ -2286,6 +2449,7 @@ fn hier_create() -> u32 {
 /// handle. The selection cleanup is the caller's — the shell clears
 /// sel.entity/hover around it (the panel owns no selection state).
 /// Example:
+///     var sel = editor::Selection { .. };
 ///     if editor::hier_delete(sel.entity) {
 ///         sel.entity = scene::ENTITY_NONE;
 ///     }
@@ -2298,6 +2462,7 @@ fn hier_delete(e: u32) -> bool {
 /// Rename an entity (the panel's name field; truncates at NAME_MAX
 /// like scene::name_set). ERR_NO_ENTITY on a stale handle.
 /// Example:
+///     var e: u32 = 0;
 ///     editor::hier_rename(e, "crate_stack");
 fn hier_rename(e: u32, name: const u8[:]) -> i32 {
     let rc = scene::name_set(e, name);
@@ -2312,6 +2477,8 @@ fn hier_rename(e: u32, name: const u8[:]) -> i32 {
 /// dropping an ancestor onto its own descendant fails through
 /// scene::set_parent's guard. 0 = reparented.
 /// Example:
+///     var dragged: u32 = 0;
+///     var target: u32 = 0;
 ///     editor::hier_drop(dragged, target);
 fn hier_drop(src: u32, target: u32) -> i32 {
     if src == scene::ENTITY_NONE || target == scene::ENTITY_NONE {
@@ -2323,6 +2490,7 @@ fn hier_drop(src: u32, target: u32) -> i32 {
     return rc;
 }
 
+// private: the hierarchy tree's row builder.
 /// Submit one row: the label (tinted — the selection gets an accent,
 /// hidden entities go gray), click-to-select, the drag source (the
 /// HIER payload), and the drop target (hier_drop on accept). `flat`
@@ -2372,6 +2540,7 @@ fn hier_row(c: imgui::Context&, e: u32, sel: Selection&, flat: bool) -> i32 {
     return open;
 }
 
+// private: the hierarchy's imgui tree draw.
 /// The full tree, open-aware: an iterative walk (DESIGN §11) whose
 /// stack mirrors ImGui's tree-id stack — every node submitted open
 /// pushes an entry, and the entry's tree_pop lands when the subtree
@@ -2419,6 +2588,7 @@ fn draw_tree(c: imgui::Context&, sel: Selection&) {
     }
 }
 
+// private: the hierarchy panel.
 /// The panel's content (the shell calls it between
 /// begin(PANEL_HIERARCHY)/end): the toolbar — the filter field,
 /// create/delete, the rename field, the visibility/lock toggles —
@@ -2619,6 +2789,7 @@ fn insp_asset_list(kind: i32, out: u32[>..]&) -> i64 {
 /// AND every valid extra — a stale extra is skipped, not intersected;
 /// the section renderer submits only these). 0 with no valid selection.
 /// Example:
+///     var sel = editor::Selection { .. };
 ///     let mask = editor::insp_shared_mask(sel);
 fn insp_shared_mask(sel: Selection&) -> u32 {
     let e = insp_primary(sel);
@@ -2636,6 +2807,7 @@ fn insp_shared_mask(sel: Selection&) -> u32 {
 /// Copies a fixed buffer's string (up to the first NUL) into a new
 /// dynamic slice — the InputText buffer -> scene name handoff.
 /// Example:
+///     var s = editor::shell_new();
 ///     let name = editor::insp_buf_slice(s.insp_name_buf);
 fn insp_buf_slice(buf: u8[:]) -> u8[>..] {
     var out: u8[>..] = [];
@@ -2647,6 +2819,8 @@ fn insp_buf_slice(buf: u8[:]) -> u8[>..] {
 }
 
 /// The light kind's label (the combo preview + options).
+/// Example:
+///     let n = editor::insp_light_kind_name(0);
 fn insp_light_kind_name(kind: i32) -> const u8[:] {
     if kind == scene::LIGHT_POINT { return "Point"; }
     if kind == scene::LIGHT_SPOT { return "Spot"; }
@@ -2654,6 +2828,8 @@ fn insp_light_kind_name(kind: i32) -> const u8[:] {
 }
 
 /// The RigidBody shape kind's label.
+/// Example:
+///     let n = editor::insp_shape_name(0);
 fn insp_shape_name(shape: i32) -> const u8[:] {
     if shape == scene::SHAPE_SPHERE { return "Sphere"; }
     if shape == scene::SHAPE_CAPSULE { return "Capsule"; }
@@ -2661,6 +2837,8 @@ fn insp_shape_name(shape: i32) -> const u8[:] {
 }
 
 /// The RigidBody motion type's label.
+/// Example:
+///     let n = editor::insp_motion_name(0);
 fn insp_motion_name(motion: i32) -> const u8[:] {
     if motion == scene::MOTION_KINEMATIC { return "Kinematic"; }
     if motion == scene::MOTION_DYNAMIC { return "Dynamic"; }
@@ -2673,6 +2851,8 @@ fn insp_motion_name(motion: i32) -> const u8[:] {
 /// floor (degenerate/negative scale inverts faces); the rest stores
 /// as-is through transform_set.
 /// Example:
+///     var e: u32 = 0;
+///     var t = scene::Transform { .. };
 ///     editor::insp_apply_transform(e, t);
 fn insp_apply_transform(e: u32, t: scene::Transform&) -> i32 {
     t.scale.x = insp_clamp(t.scale.x, INSP_SCALE_MIN, INSP_NO_MAX);
@@ -2690,6 +2870,8 @@ fn insp_apply_transform(e: u32, t: scene::Transform&) -> i32 {
 /// below the inner (light_set's ordering). The widget bounds mirror
 /// these — the write path is the tested one.
 /// Example:
+///     var e: u32 = 0;
+///     var lt = scene::Light { .. };
 ///     editor::insp_apply_light(e, lt);
 fn insp_apply_light(e: u32, lt: scene::Light&) -> i32 {
     lt.intensity = insp_clamp(lt.intensity, 0.0, INSP_NO_MAX);
@@ -2707,6 +2889,8 @@ fn insp_apply_light(e: u32, lt: scene::Light&) -> i32 {
 /// a sibling field's edit; an edit OF the sentinel field replaces it
 /// with the widget's value.
 /// Example:
+///     var e: u32 = 0;
+///     var rb = scene::RigidBody { .. };
 ///     editor::insp_apply_rigid_body(e, rb);
 fn insp_apply_rigid_body(e: u32, rb: scene::RigidBody&) -> i32 {
     let rc = scene::rigid_body_set(e, rb);
@@ -2719,6 +2903,8 @@ fn insp_apply_rigid_body(e: u32, rb: scene::RigidBody&) -> i32 {
 /// picker only offers live indices, so the guard is belt-and-
 /// suspenders here).
 /// Example:
+///     var e: u32 = 0;
+///     var mr = scene::MeshRenderer { .. };
 ///     editor::insp_apply_mesh_renderer(e, mr);
 fn insp_apply_mesh_renderer(e: u32, mr: scene::MeshRenderer&) -> i32 {
     let rc = scene::mesh_renderer_set(e, mr);
@@ -2732,7 +2918,10 @@ fn insp_apply_mesh_renderer(e: u32, mr: scene::MeshRenderer&) -> i32 {
 /// motion): `preview` shows the current option's label; the options'
 /// values are 0/1/2. Returns the (possibly new) value.
 /// Example:
-///     let k = insp_combo3(c, "Kind", lt.kind, "Directional", "Point", "Spot", prev);
+///     var c = imgui::Context { .. };
+///     var lt = scene::Light { .. };
+///     var prev = "Point";
+///     let k = editor::insp_combo3(c, "Kind", lt.kind, "Directional", "Point", "Spot", prev);
 fn insp_combo3(c: imgui::Context&, label: const u8[:], cur: i32,
                n0: const u8[:], n1: const u8[:], n2: const u8[:],
                preview: const u8[:]) -> i32 {
@@ -2755,7 +2944,9 @@ fn insp_combo3(c: imgui::Context&, label: const u8[:], cur: i32,
 /// (0 = none). The selection updates the caller's field — the section
 /// writes it back through the apply helpers.
 /// Example:
-///     mr.mesh = insp_asset_picker(c, "Mesh", editor::INSP_ASSET_MESH, mr.mesh);
+///     var c = imgui::Context { .. };
+///     var mr = scene::MeshRenderer { .. };
+///     mr.mesh = editor::insp_asset_picker(c, "Mesh", editor::INSP_ASSET_MESH, mr.mesh);
 fn insp_asset_picker(c: imgui::Context&, label: const u8[:], kind: i32,
                      cur: u32) -> u32 {
     var prev: u8[256] = [0; 256];
@@ -2784,6 +2975,7 @@ fn insp_asset_picker(c: imgui::Context&, label: const u8[:], kind: i32,
     return result;
 }
 
+// private: the inspector's Transform section.
 /// Transform: pos/rot/scale drags (pos/rot unbounded; scale floored
 /// at INSP_SCALE_MIN) + the read-only parent (the hierarchy owns the
 /// reparenting). Any widget change writes the whole component back
@@ -2829,6 +3021,7 @@ fn insp_section_transform(c: imgui::Context&, e: u32) {
     }
 }
 
+// private: the inspector's MeshRenderer section.
 /// MeshRenderer: the mesh/material asset pickers + the shadow flags'
 /// checkboxes (bit0 cast / bit1 receive).
 fn insp_section_mesh(c: imgui::Context&, e: u32) {
@@ -2889,6 +3082,7 @@ fn insp_section_mesh(c: imgui::Context&, e: u32) {
     if changed { insp_apply_mesh_renderer(e, mr); }
 }
 
+// private: the inspector's Light section.
 /// Light: the kind combo, the color editor, the intensity/range/
 /// cone drags (bounded), the shadows checkbox.
 fn insp_section_light(c: imgui::Context&, e: u32) {
@@ -2931,6 +3125,7 @@ fn insp_section_light(c: imgui::Context&, e: u32) {
     if changed { insp_apply_light(e, lt); }
 }
 
+// private: the inspector's RigidBody section.
 /// RigidBody: the shape/motion combos, the dims drags, the
 /// mass/friction/restitution drags (floored at 0 — the < 0 sentinels
 /// pass through, see insp_apply_rigid_body), the layer drag (any int;
@@ -2981,6 +3176,7 @@ fn insp_section_rbody(c: imgui::Context&, e: u32) {
     if changed { insp_apply_rigid_body(e, rb); }
 }
 
+// private: the inspector's Name section.
 /// Name (R-EDIT-4's inline Name): the InputText field — loaded from
 /// the selection's name on selection change (its own buffer: the
 /// hierarchy's rename field keeps its own), written through live
@@ -3000,6 +3196,7 @@ fn insp_section_name(s: Shell&, c: imgui::Context&, e: u32) {
     }
 }
 
+// private: the inspector's Editor section.
 /// Editor: the visibility/lock toggles (the same component the
 /// hierarchy's toolbar writes — both panels stay in sync through it).
 fn insp_section_editor(c: imgui::Context&, e: u32) {
@@ -3016,6 +3213,7 @@ fn insp_section_editor(c: imgui::Context&, e: u32) {
     }
 }
 
+// private: the inspector's Environment section.
 /// Environment (the scene-level record — the inspector's texture
 /// picker's home): the sky texture picker (TEX kind) + the intensity
 /// drag + the cubemap checkbox. (The Euler rotation stays out: the
@@ -3053,6 +3251,7 @@ fn insp_section_environment(c: imgui::Context&) {
     }
 }
 
+// private: the inspector panel.
 /// The panel's content (the shell calls it between
 /// begin(PANEL_INSPECTOR)/end): the shared-component sections over
 /// the selection (insp_shared_mask — multi-select narrows to what
@@ -3138,6 +3337,7 @@ var g_watch: BrowserWatch[>..] = [];
 /// The effective browser root: the shell's field (NUL-truncated) or
 /// the "assets" default when empty.
 /// Example:
+///     var s = editor::shell_new();
 ///     let root = editor::browser_root_of(s);
 fn browser_root_of(s: Shell&) -> u8[:] {
     let n = hier_buf_len(s.browser_root);
@@ -3147,6 +3347,11 @@ fn browser_root_of(s: Shell&) -> u8[:] {
 
 /// Splits a newline-joined buffer into line views (the os::list_dir
 /// format — no trailing empty line).
+/// Example:
+///     var src: u8[>..] = [];
+///     format(src, "a\nbb");
+///     var lines: u8[:][>..] = [];
+///     editor::browser_split(src, lines);
 fn browser_split(text: u8[:], out: u8[:][>..]&) {
     var start: i64 = 0;
     var i:     i64 = 0;
@@ -3161,6 +3366,8 @@ fn browser_split(text: u8[:], out: u8[:][>..]&) {
 
 /// The path's final segment (after the last '/'; the whole path when
 /// none — an absolute path's basename).
+/// Example:
+///     let b = editor::browser_basename("a/b/c.glb");
 fn browser_basename(path: const u8[:]) -> u8[:] {
     var i = path.len;
     while i > 0 {
@@ -3171,6 +3378,8 @@ fn browser_basename(path: const u8[:]) -> u8[:] {
 }
 
 /// The number of lines in a newline-joined buffer (0 when empty).
+/// Example:
+///     let n = editor::browser_line_count("a\nbb\nccc");
 fn browser_line_count(text: const u8[:]) -> i64 {
     if text.len == 0 { return 0; }
     var n: i64 = 1;
@@ -3204,6 +3413,7 @@ fn browser_line_at(text: const u8[:], n: i64) -> u8[:] {
 /// The line index of `path` in the joined buffer (-1 when absent) —
 /// the drag payload's row. Linear (editor-scale listings).
 /// Example:
+///     var path = "assets/models";
 ///     let row = editor::browser_row_of(editor::g_browser_files, path);
 fn browser_row_of(text: const u8[:], path: const u8[:]) -> i64 {
     var start: i64 = 0;
@@ -3231,6 +3441,8 @@ fn browser_row_of(text: const u8[:], path: const u8[:]) -> i64 {
 /// map 1:1 onto `files` (the drag payload's rows). A missing or
 /// unreadable root yields nothing. Returns the file count.
 /// Example:
+///     var listing: u8[>..] = [];
+///     var plan: u8[>..] = [];
 ///     editor::browser_collect("assets", listing, plan);
 fn browser_collect(root: const u8[:], files: u8[>..]&, plan: u8[>..]&) -> i64 {
     files.clear();
@@ -3306,6 +3518,8 @@ fn browser_collect(root: const u8[:], files: u8[>..]&, plan: u8[>..]&) -> i64 {
 }
 
 /// The plan line's node flag ('d' = dir, 'f' = file; 0 when empty).
+/// Example:
+///     let f = editor::browser_plan_flag("d0:a/b");
 fn browser_plan_flag(ln: u8[:]) -> u8 {
     if ln.len > 0 { return ln[0]; }
     return 0;
@@ -3313,6 +3527,8 @@ fn browser_plan_flag(ln: u8[:]) -> u8 {
 
 /// The plan line's depth (the digits between the flag and the first
 /// ':').
+/// Example:
+///     let d = editor::browser_plan_depth("f12:x");
 fn browser_plan_depth(ln: u8[:]) -> i64 {
     var d: i64 = 0;
     var j: i64 = 1;
@@ -3324,6 +3540,8 @@ fn browser_plan_depth(ln: u8[:]) -> i64 {
 }
 
 /// The plan line's path (everything after the first ':').
+/// Example:
+///     let p = editor::browser_plan_path("d0:a/b");
 fn browser_plan_path(ln: u8[:]) -> u8[:] {
     var j: i64 = 1;
     while j < ln.len && ln[j] != 58 { j += 1; }
@@ -3331,6 +3549,7 @@ fn browser_plan_path(ln: u8[:]) -> u8[:] {
     return "";
 }
 
+// private: the browser's watch-list add.
 /// Adds `path` to the watch cache (idempotent — an already-watched
 /// path is left alone; browser_import calls it).
 fn browser_watch_add(path: const u8[:], idx: u32) {
@@ -3404,6 +3623,8 @@ fn browser_poll() -> i64 {
 
 /// Drops every watch entry (the test's reset; the editor keeps its
 /// watches for the process lifetime).
+/// Example:
+///     editor::browser_watch_clear();
 fn browser_watch_clear() {
     g_watch.clear();
     g_browser_files.clear();
@@ -3461,6 +3682,9 @@ fn browser_deps(path: const u8[:], out: u8[>..]&) -> i64 {
 //  ride with the viewport's device plumbing (deferred — see the section
 //  header); this is the tested half.
 /// Example:
+///     var px: u8[>..] = [];
+///     var iw: i64 = 64;
+///     var ih: i64 = 64;
 ///     let thumb = editor::browser_thumb(px, iw, ih, 32);
 fn browser_thumb(pixels: u8[:], w: i64, h: i64, size: i64) -> u8[>..] {
     var out: u8[>..] = [];
@@ -3517,6 +3741,7 @@ fn browser_thumb(pixels: u8[:], w: i64, h: i64, size: i64) -> u8[>..] {
 /// (creating the component when absent). The table index; 0 = import
 /// failed (ERR_NO_ASSET) or the setter rejected.
 /// Example:
+///     var e: u32 = 0;
 ///     editor::browser_assign_mesh(e, "models/prop.glb");
 fn browser_assign_mesh(e: u32, path: const u8[:]) -> i32 {
     let idx = browser_import(path);
@@ -3532,6 +3757,7 @@ fn browser_assign_mesh(e: u32, path: const u8[:]) -> i32 {
 /// Imports `path` + assigns it to the entity's MeshRenderer material
 /// slot (same create-when-absent semantics).
 /// Example:
+///     var e: u32 = 0;
 ///     editor::browser_assign_mat(e, "mats/brick.mat");
 fn browser_assign_mat(e: u32, path: const u8[:]) -> i32 {
     let idx = browser_import(path);
@@ -3559,6 +3785,7 @@ fn browser_assign_env(path: const u8[:]) -> i32 {
 
 // --- The submission surface ---------------------------------------------------
 
+// private: the browser tree's row builder.
 /// One file row: the basename + the "ASSET" drag source (the payload
 /// is the row's line index in g_browser_files — the inspector's drop
 /// targets resolve it against the listing).
@@ -3570,6 +3797,7 @@ fn browser_row(c: imgui::Context&, path: const u8[:], row: i64) {
     }
 }
 
+// private: the browser panel.
 /// The panel's content (the shell calls it between
 /// begin(PANEL_BROWSER)/end): the toolbar (the root + filter fields)
 /// over the tree, or the flat filter rows (every file whose NAME
@@ -3624,6 +3852,7 @@ fn draw_browser(s: Shell&, c: imgui::Context&) {
     while open_to > 0 { imgui::tree_pop(c); open_to -= 1; }
 }
 
+// private: the browser's path-truncation helper.
 /// The fixed buffer's NUL-truncated slice (browser_root_of/browser_trunc
 /// share the hier_buf_len read).
 fn browser_trunc(buf: u8[:]) -> u8[:] {
@@ -3750,6 +3979,7 @@ fn mat_param_name(i: i64) -> u8[:] {
 /// The path field's effective value: the buffer's NUL-terminated text,
 /// or MAT_PATH_DEFAULT when empty (the browser root's fallback rule).
 /// Example:
+///     var s = editor::shell_new();
 ///     let p = editor::mat_editor_path(s);
 fn mat_editor_path(s: Shell&) -> u8[:] {
     let t = browser_trunc(s.mat_path_buf);
@@ -3762,7 +3992,8 @@ fn mat_editor_path(s: Shell&) -> u8[:] {
 /// + a logged reason otherwise; Shell.mat_status records the result
 /// for the panel's status line.
 /// Example:
-///     if editor::mat_editor_save(s) == editor::MAT_ST_FAIL { ... }
+///     var s = editor::shell_new();
+///     if editor::mat_editor_save(s) == editor::MAT_ST_FAIL { }
 fn mat_editor_save(s: Shell&) -> i32 {
     let path = mat_editor_path(s);
     let st = if assets::mat_save_file(path, s.mat) {
@@ -3779,7 +4010,8 @@ fn mat_editor_save(s: Shell&) -> i32 {
 /// MAT_ST_LOADED on success (Shell.mat replaced by the file's
 /// material), MAT_ST_FAIL + a logged reason otherwise.
 /// Example:
-///     if editor::mat_editor_load(s) == editor::MAT_ST_LOADED { ... }
+///     var s = editor::shell_new();
+///     if editor::mat_editor_load(s) == editor::MAT_ST_LOADED { }
 fn mat_editor_load(s: Shell&) -> i32 {
     let path = mat_editor_path(s);
     let m, ok = assets::mat_load_file(path);
@@ -3808,6 +4040,7 @@ const MAT_PREVIEW_SLOTS:  i64 = 32;
 /// draw) — the preview shows nothing either way; the panels still run.
 /// Destroy with assets::mesh_destroy.
 /// Example:
+///     var d = render::init(false, "");
 ///     var sphere = editor::mat_preview_mesh_new(d.handle);
 fn mat_preview_mesh_new(device: u64) -> assets::GpuMesh {
     let vcount = (MAT_PREVIEW_STACKS + 1) * (MAT_PREVIEW_SLOTS + 1);
@@ -3877,6 +4110,13 @@ fn mat_preview_mesh_new(device: u64) -> assets::GpuMesh {
 /// (white / flat normal; the .mat slots are glTF image indices, not
 /// GPU handles — see the section header). draw_mesh's ERR_* propagate.
 /// Example:
+///     var sc = render::Swapchain { .. };
+///     var pipe = render::Pipeline { .. };
+///     var sphere = assets::GpuMesh { .. };
+///     var s = editor::shell_new();
+///     var frame: f32[>..] = [];
+///     var world: f32[>..] = [];
+///     var lights: f32[>..] = [];
 ///     editor::mat_preview_draw(sc, pipe, sphere.handle, s.mat,
 ///                              frame, world, lights);
 fn mat_preview_draw(sc: render::Swapchain&, p: render::Pipeline&,
@@ -4034,6 +4274,8 @@ fn phys_body_list() -> u32[>..] {
 /// write-back below pushes it — idempotent, and the cvar survives the
 /// panel being hidden: the overlay stays as the user left it).
 /// Example:
+///     var c = imgui::Context { .. };
+///     var sel = editor::Selection { .. };
 ///     editor::draw_physics(c, sel); // draw_panels routes it
 fn draw_physics(c: imgui::Context&, sel: Selection&) {
     // --- the debug overlay's cvar (M4-T9's debug_draw) -------------------
@@ -4086,6 +4328,7 @@ fn draw_physics(c: imgui::Context&, sel: Selection&) {
 // brackets the systems and records once per frame); the panel just
 // reads them every frame.
 
+// private: the stats bar's system label.
 /// The system-table index's name (profiler's fixed set, in order).
 fn stats_sys_name(i: i64) -> const u8[:] {
     if i == 0 { return "scene"; }
@@ -4096,6 +4339,7 @@ fn stats_sys_name(i: i64) -> const u8[:] {
     return "imgui";
 }
 
+// private: the stats bar's ms formatter.
 /// A millisecond value as "12.34" (two decimals, truncating) — the
 /// Stats panel's readout (Goose has no float formatting; this is the
 /// overlay's own). Negative values carry a minus sign.
@@ -4114,6 +4358,7 @@ fn stats_fmt_ms(v: f64) -> u8[>..] {
     return out;
 }
 
+// private: the stats bar's f32 formatter.
 /// A history ring as f32 (PlotLines' input; the rings are f64).
 fn stats_f32(src: f64[:]) -> f32[>..] {
     var out: f32[>..] = [];
@@ -4130,6 +4375,7 @@ fn stats_f32(src: f64[:]) -> f32[>..] {
 /// history graph per engine system). Every graph autoscales (the
 /// shim's vmin >= vmax contract).
 /// Example:
+///     var c = imgui::Context { .. };
 ///     editor::draw_stats(c); // draw_panels routes it
 fn draw_stats(c: imgui::Context&) {
     // --- the readouts ------------------------------------------------------
@@ -4192,6 +4438,7 @@ fn draw_stats(c: imgui::Context&) {
 // console_set_search filters without typing (the box's stale text is
 // cosmetic).
 
+// private: the console's level label.
 /// The level filter's label ("Debug" shows everything captured — the
 /// console's min level defaults to LOG_DEBUG).
 fn console_level_label(level: i32) -> const u8[:] {
@@ -4201,6 +4448,7 @@ fn console_level_label(level: i32) -> const u8[:] {
     return "Error";
 }
 
+// private: the console's category index.
 /// The category filter's option index for a mask (0 = All; the three
 /// known single-bit categories; an unknown mask reads as All — the
 /// combo offers the engine's set, games' custom bits pass under All).
@@ -4211,6 +4459,7 @@ fn console_cat_index(mask: i64) -> i64 {
     return 0;
 }
 
+// private: the console's category label.
 /// The category filter's option label (the index's name).
 fn console_cat_label(i: i64) -> const u8[:] {
     if i == 1 { return "Engine"; }
@@ -4221,6 +4470,8 @@ fn console_cat_label(i: i64) -> const u8[:] {
 
 /// The visible rows as clipboard text (Copy's payload): one
 /// "LEVEL  category: message  [src]" line each, in ring order.
+/// Example:
+///     let t = editor::console_copy_text();
 fn console_copy_text() -> u8[>..] {
     var out: u8[>..] = [];
     var i:   i64     = 0;
@@ -4245,6 +4496,8 @@ fn console_copy_text() -> u8[>..] {
 /// (filters + actions) over the scrollable entry list. See the section
 /// header.
 /// Example:
+///     var s = editor::shell_new();
+///     var c = imgui::Context { .. };
 ///     editor::draw_console(s, c);
 fn draw_console(s: Shell&, c: imgui::Context&) {
     // --- the toolbar: level + category combos, the follow toggle --------
@@ -4401,6 +4654,7 @@ const KB_CTX_MAX: i64 = 32;
 /// are display-only). The fallback for an unnamed key code is
 /// "key N" — raw input can carry anything (the list never lies).
 /// Example:
+///     var b = input::Binding { .. };
 ///     let l = editor::kb_binding_label(b);
 fn kb_binding_label(b: input::Binding) -> u8[>..] {
     var out: u8[>..] = [];
@@ -4424,6 +4678,7 @@ fn kb_binding_label(b: input::Binding) -> u8[>..] {
     return out;
 }
 
+// private: the keybind editor's key-name helper.
 /// A key code's display name (letters/digits ASCII, the named GLFW
 /// specials, "key N" as the fallback).
 fn kb_key_name(code: i32) -> u8[>..] {
@@ -4480,6 +4735,7 @@ fn kb_key_name(code: i32) -> u8[>..] {
 
 // --- the context list (the filter's source) -----------------------------------
 
+// private: the keybind editor's packed-mask test.
 /// Is `name` among the NUL-separated names in `packed`?
 fn kb_packed_has(packed: const u8[:], name: const u8[:]) -> bool {
     var i: i64 = 0;
@@ -4498,6 +4754,7 @@ fn kb_packed_has(packed: const u8[:], name: const u8[:]) -> bool {
     return false;
 }
 
+// private: the keybind editor's context collector.
 /// The distinct context names across all actions (first-appearance
 /// order, capped at KB_CTX_MAX — the filter combo's source).
 fn kb_contexts_collect() -> u8[>..] {
@@ -4523,6 +4780,8 @@ fn kb_contexts_collect() -> u8[>..] {
 
 /// How many distinct contexts the actions carry (the filter combo's
 /// item count, minus the "All" entry).
+/// Example:
+///     let n = editor::kb_context_count();
 fn kb_context_count() -> i64 {
     let packed = kb_contexts_collect();
     var n: i64 = 0;
@@ -4537,6 +4796,9 @@ fn kb_context_count() -> i64 {
 /// The `i`-th distinct context's name, written into `out`
 /// (NUL-terminated, truncated to out.len - 1 — the hier_buf_load
 /// pattern; the caller's buffer owns the bytes); false out of range.
+/// Example:
+///     var cbuf: u8[256] = [0; 256];
+///     let ok = editor::kb_context_at(0, cbuf);
 fn kb_context_at(i: i64, out: u8[:]) -> bool {
     let packed = kb_contexts_collect();
     if i < 0 { return false; }
@@ -4557,6 +4819,7 @@ fn kb_context_at(i: i64, out: u8[:]) -> bool {
     return false;
 }
 
+// private: the keybind editor's byte-equality helper.
 /// Byte-equal slices (the context comparison has no shorter form —
 /// input::s_eq's shape; the names carry exact lens, no NULs).
 fn kb_bytes_eq(a: const u8[:], b: const u8[:]) -> bool {
@@ -4573,6 +4836,8 @@ fn kb_bytes_eq(a: const u8[:], b: const u8[:]) -> bool {
 /// (0 = All shows everything; otherwise the action's contexts must
 /// include the filter's context — an action with NO contexts is
 /// always active and shows in every view, matching ctx_active)?
+/// Example:
+///     let shows = editor::kb_action_shows(0, 0);
 fn kb_action_shows(a: u32, filter: i64) -> bool {
     if filter <= 0 { return true; }
     if input::context_count(a) == 0 { return true; }
@@ -4598,6 +4863,9 @@ fn kb_action_shows(a: u32, filter: i64) -> bool {
 /// flag (a fresh attempt) and discards any pending capture (input's
 /// capture_arm contract).
 /// Example:
+///     var s = editor::shell_new();
+///     var fire: u32 = 0;
+///     var b = input::Binding { .. };
 ///     editor::kb_arm(s, fire, b);
 fn kb_arm(s: Shell&, a: u32, b: input::Binding) {
     s.kb_cap_active = 1;
@@ -4611,6 +4879,9 @@ fn kb_arm(s: Shell&, a: u32, b: input::Binding) {
 
 /// Cancel the armed capture (the panel's Cancel button — Esc cannot:
 /// the armed press swallows it).
+/// Example:
+///     var s = editor::shell_new();
+///     editor::kb_cancel_capture(s);
 fn kb_cancel_capture(s: Shell&) {
     s.kb_cap_active = 0;
     input::capture_cancel();
@@ -4623,6 +4894,10 @@ fn kb_cancel_capture(s: Shell&) {
 /// conflict logger already named the holder). A successful rebind
 /// clears the flag. Returns input::bind's result (0 = ok).
 /// Example:
+///     var s = editor::shell_new();
+///     var fire: u32 = 0;
+///     var key: i32 = 0;
+///     var key_j: i32 = 0;
 ///     let rc = editor::kb_rebind(s, fire, 0, key, 0, 0, key_j, 0);
 fn kb_rebind(s: Shell&, a: u32, old_src: i32, old_code: i32, old_mods: i32,
              src: i32, code: i32, mods: i32) -> i32 {
@@ -4643,6 +4918,7 @@ fn kb_rebind(s: Shell&, a: u32, old_src: i32, old_code: i32, old_mods: i32,
 /// Shell's kb_cap_* fields). Panel visibility or not — a capture
 /// armed and then hidden still completes.
 /// Example:
+///     var s = editor::shell_new();
 ///     editor::kb_poll_capture(s); // every shell frame
 fn kb_poll_capture(s: Shell&) {
     if s.kb_cap_active == 0 { return; }
@@ -4661,6 +4937,7 @@ fn kb_poll_capture(s: Shell&) {
 /// Records the status (KB_ST_SAVED / KB_ST_FAIL + the path). Returns
 /// save_bindings' result.
 /// Example:
+///     var s = editor::shell_new();
 ///     let rc = editor::kb_save_to(s, "build/bindings-test.json");
 fn kb_save_to(s: Shell&, path: const u8[:]) -> i32 {
     let rc = input::save_bindings(path);
@@ -4682,7 +4959,8 @@ fn kb_save_to(s: Shell&, path: const u8[:]) -> i32 {
 /// KB_ST_NO_PROFILE (the root seeds the game's name). Returns
 /// kb_save_to's result (or KB_ST_NO_PROFILE's negative).
 /// Example:
-///     s.kb_profile = "05_game";
+///     var s = editor::shell_new();
+///     editor::hier_buf_load(s.kb_profile, "05_game");
 ///     editor::kb_save(s);
 fn kb_save(s: Shell&) -> i32 {
     let prof = s.kb_profile[..];
@@ -4705,6 +4983,7 @@ fn kb_save(s: Shell&) -> i32 {
 /// load never touch it). Cancels an armed capture (the binding being
 /// replaced may be gone) and clears the conflict flag.
 /// Example:
+///     var s = editor::shell_new();
 ///     editor::kb_reset(s);
 fn kb_reset(s: Shell&) {
     kb_cancel_capture(s);
@@ -4718,6 +4997,8 @@ fn kb_reset(s: Shell&) {
 /// the Save button resolves it through bindings_path). Truncated to
 /// the buffer (63 bytes + NUL).
 /// Example:
+///     var shell = editor::shell_new();
+///     var GAME_NAME = "05_game";
 ///     editor::kb_set_profile(shell, GAME_NAME);
 fn kb_set_profile(s: Shell&, name: const u8[:]) {
     hier_buf_load(s.kb_profile, name);
@@ -4731,6 +5012,8 @@ fn kb_set_profile(s: Shell&, name: const u8[:]) {
 /// the conflict tint) over one subrow per binding (the label + the
 /// Rebind button). See the section header.
 /// Example:
+///     var s = editor::shell_new();
+///     var c = imgui::Context { .. };
 ///     editor::draw_keybinds(s, c);
 fn draw_keybinds(s: Shell&, c: imgui::Context&) {
     // --- the toolbar: the context filter combo + the actions ----------
@@ -4858,7 +5141,7 @@ fn draw_keybinds(s: Shell&, c: imgui::Context&) {
 /// fraction is split by hand).
 /// Example:
 ///     var t = editor::anim_fmt2(0.375);  // "0.38" (truncated, not
-///     rounded — the same convention as the stats line)
+///     // rounded — the same convention as the stats line)
 fn anim_fmt2(v: f32) -> u8[>..] {
     var x = v as f64;
     var neg = x < 0.0;
@@ -4874,6 +5157,7 @@ fn anim_fmt2(v: f32) -> u8[>..] {
     return out;
 }
 
+// private: the select helpers' playback rebuild.
 /// Rebuild the panel's playback for the selected clip: delete the old
 /// instance, then playback_new on (clip's skeleton, clip) — the
 /// defaults (stopped, speed 1.0, LOOP_ONCE, range [0, duration]) come
@@ -4901,6 +5185,8 @@ fn anim_rebuild(s: Shell&) {
 /// range start — anim_rebuild's defaults). The clip combo's selection
 /// calls this; a root may call it to seed the panel.
 /// Example:
+///     var shell = editor::shell_new();
+///     var clip: u32 = 0;
 ///     editor::anim_select_clip(shell, clip);
 fn anim_select_clip(s: Shell&, clip: u32) {
     if !anim::clip_valid(clip) { return; }
@@ -4912,6 +5198,8 @@ fn anim_select_clip(s: Shell&, clip: u32) {
 /// -> no clip, no playback). The skeleton combo's selection calls
 /// this; a root may call it to seed the panel.
 /// Example:
+///     var shell = editor::shell_new();
+///     var skel: u32 = 0;
 ///     editor::anim_select_skel(shell, skel);
 fn anim_select_skel(s: Shell&, skel: u32) {
     if !anim::skeleton_valid(skel) { return; }
@@ -4935,6 +5223,7 @@ fn anim_select_skel(s: Shell&, skel: u32) {
 /// stop at the range end restarts from the start — playback_play's
 /// contract). The panel's Play/Pause button calls this.
 /// Example:
+///     var shell = editor::shell_new();
 ///     editor::anim_toggle(shell);
 fn anim_toggle(s: Shell&) {
     if s.anim_pb == 0 || !anim::playback_valid(s.anim_pb) { return; }
@@ -4948,6 +5237,7 @@ fn anim_toggle(s: Shell&) {
 /// Stop: paused, playhead back at the range start. The panel's Stop
 /// button calls this.
 /// Example:
+///     var shell = editor::shell_new();
 ///     editor::anim_stop(shell);
 fn anim_stop(s: Shell&) {
     if s.anim_pb != 0 && anim::playback_valid(s.anim_pb) {
@@ -4958,6 +5248,7 @@ fn anim_stop(s: Shell&) {
 /// Scrub: seek the playhead to `t` (playback_seek clamps to the
 /// range). The timeline drag calls this.
 /// Example:
+///     var shell = editor::shell_new();
 ///     editor::anim_scrub(shell, 0.75);
 fn anim_scrub(s: Shell&, t: f32) {
     if s.anim_pb != 0 && anim::playback_valid(s.anim_pb) {
@@ -4968,6 +5259,7 @@ fn anim_scrub(s: Shell&, t: f32) {
 /// Set the speed multiplier (negative plays backward). The speed drag
 /// calls this.
 /// Example:
+///     var shell = editor::shell_new();
 ///     editor::anim_set_speed(shell, 2.0);
 fn anim_set_speed(s: Shell&, v: f32) {
     if s.anim_pb != 0 && anim::playback_valid(s.anim_pb) {
@@ -4978,6 +5270,7 @@ fn anim_set_speed(s: Shell&, v: f32) {
 /// Set the loop mode (LOOP_ONCE/LOOP_WRAP/LOOP_PINGPONG). The loop
 /// combo calls this.
 /// Example:
+///     var shell = editor::shell_new();
 ///     editor::anim_set_loop(shell, anim::LOOP_WRAP);
 fn anim_set_loop(s: Shell&, mode: i32) {
     if s.anim_pb != 0 && anim::playback_valid(s.anim_pb) {

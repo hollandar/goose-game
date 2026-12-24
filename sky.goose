@@ -32,6 +32,8 @@ import mat;              // rotate_x/y/z, mul
 import render_bindings;  // reflected block layouts (generated)
 
 /// Module name, for import verification and diagnostics.
+/// Example:
+///     let n = sky::name();
 fn name() -> u8[:] { "sky" }
 
 // === Environment / Sky singleton (R-SKY-1/2) =====================================
@@ -54,6 +56,8 @@ struct Environment {
 
 /// No environment (tex 0 = the fallback white stands in; the sky draws
 /// flat). intensity 1.0 = untouched radiance.
+/// Example:
+///     var e = sky::environment_new();
 fn environment_new() -> Environment {
     return Environment {
         tex:       0, samp: 0, yaw: 0.0, pitch: 0.0, roll: 0.0,
@@ -64,20 +68,30 @@ fn environment_new() -> Environment {
 var g_env = environment_new();
 
 /// The current environment (a copy — mutate via set_environment).
+/// Example:
+///     let e = sky::environment();
 fn environment() -> Environment { return g_env; }
 
 /// Replace the environment (the game sets this once at startup / when
 /// the level changes; the skybox pass reads it every frame).
+/// Example:
+///     sky::set_environment(sky::environment_new());
 fn set_environment(e: Environment) { g_env = e; }
 
 /// The sky rotation matrix Ry(yaw) * Rx(pitch) * Rz(roll) (R-SKY-2):
 /// stdlib mat columns, applied by the shader to the view ray with w = 0
 /// (directional — no translation).
+/// Example:
+///     var e = sky::environment_new();
+///     e.yaw = 1.5708;   // 90 degrees
+///     let r = sky::sky_rotation(e);
 fn sky_rotation(e: Environment) -> vec4<f32>[4] {
     return mul(rotate_y(e.yaw), mul(rotate_x(e.pitch), rotate_z(e.roll)));
 }
 
 /// float4x4 (columns) -> flat column-major 16 floats (std140 mat4).
+/// Example:
+///     let f = sky::flat16(sky::sky_rotation(sky::environment()));
 fn flat16(m: vec4<f32>[4]) -> f32[16] {
     return [m[0].x, m[0].y, m[0].z, m[0].w,
             m[1].x, m[1].y, m[1].z, m[1].w,
@@ -93,7 +107,12 @@ fn flat16(m: vec4<f32>[4]) -> f32[16] {
 /// what render::draw_sky's `frame` argument wants.
 ///
 /// Example:
-///     var blk = sky::sky_block(inv_vp_cols, cam_pos, sky::environment());
+///     var e = sky::environment_new();
+///     var iv: vec4<f32>[4] = [vec4<f32> { 1.0, 0.0, 0.0, 0.0 },
+///                             vec4<f32> { 0.0, 1.0, 0.0, 0.0 },
+///                             vec4<f32> { 0.0, 0.0, 1.0, 0.0 },
+///                             vec4<f32> { 0.0, 0.0, 0.0, 1.0 }];
+///     let blk = sky::sky_block(iv, vec3<f32> { 0.0, 0.0, 0.0 }, e);
 fn sky_block(inv_view_proj: vec4<f32>[4], cam_pos: vec3<f32>,
              e: Environment) -> f32[40] {
     var out: f32[40] = [0.0; 40];
@@ -121,6 +140,8 @@ fn sky_block(inv_view_proj: vec4<f32>[4], cam_pos: vec3<f32>,
 /// convention — three.js-style, row 0 = zenith; skybox.slang and the
 /// 99_skybox CPU reference mirror this exactly). u wraps, v is 0 at the
 /// zenith and 1 at the nadir.
+/// Example:
+///     let uv = sky::equirect_uv(vec3<f32> { 0.0, 1.0, 0.0 });   // zenith -> { 0.5, 0.0 }
 fn equirect_uv(dir: vec3<f32>) -> vec2<f32> {
     let inv_2pi = 0.15915494309189535; // 1 / (2*pi)
     let inv_pi = 0.3183098861837907;   // 1 / pi
@@ -142,25 +163,37 @@ struct Fog {
 }
 
 /// Fog off (the identity).
+/// Example:
+///     var f = sky::fog_new();
 fn fog_new() -> Fog { return Fog { color: vec3<f32> { 0.0, 0.0, 0.0 }, density: 0.0 }; }
 
 var g_fog = fog_new();
 
 /// The current fog (a copy — mutate via set_fog).
+/// Example:
+///     let f = sky::fog();
 fn fog() -> Fog { return g_fog; }
 
 /// Replace the fog parameters.
+/// Example:
+///     var f = sky::fog_new();
+///     f.color = vec3<f32> { 0.4, 0.5, 0.6 };   // the horizon color
+///     f.density = 0.02;                          // 1/meters
+///     sky::set_fog(f);
 fn set_fog(f: Fog) { g_fog = f; }
 
 /// Fog as the 4 floats mesh_pbr's frame block wants: rgb = linear fog
 /// color, a = density (the block's `float4 fog` field).
+/// Example:
+///     let fp = sky::pack_fog(sky::fog());
 fn pack_fog(f: Fog) -> f32[4] {
     return [f.color.x, f.color.y, f.color.z, f.density];
 }
 
 /// The float index where pack_fog's 4 floats land in the mesh_pbr frame
 /// block (render_bindings' reflected MESH_PBR_DEFAULT_FRAME_FOG_OFFSET).
-/// Example — fogging an otherwise-zeroed 48-float frame:
+/// Fogging an otherwise-zeroed 48-float frame:
+/// Example:
 ///     var frame: f32[48] = [0.0; 48];
 ///     var fp = sky::pack_fog(sky::fog());
 ///     var i = sky::fog_frame_index();
