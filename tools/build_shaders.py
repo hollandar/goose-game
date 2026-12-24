@@ -15,11 +15,13 @@ Pipeline (DESIGN.md §8.2, ADR-02):
      merged under our own pass/variant structure.
   4. Run tools/gen_reflection.py -> render_bindings.goose (committed).
 
---check: regenerate everything into a temp dir and diff the generated Goose
-module against the committed one (CI drift gate; spv/ + reflection.json are
-gitignored build artifacts, DESIGN §8.3, so the Goose module is the
-diffable baseline). Determinism: same slangc + same source => byte-identical
-Goose module (ADR-02).
+--check: regenerate everything into a temp dir and verify the committed
+artifacts against it (CI drift gate): render_bindings.goose by text
+diff, shaders/spv/ byte-for-byte (committed since M7-T4 — git-imported
+packages embed_file() it at consumer compile time, ADR-02 amendment).
+reflection.json stays a gitignored build artifact (DESIGN §8.3).
+Determinism: same slangc + same source => byte-identical outputs
+(ADR-02).
 
 Usage:
   python3 tools/build_shaders.py            # build (fetch slangc if needed)
@@ -577,6 +579,40 @@ def main():
                 print("build_shaders: DRIFT — render_bindings.goose is stale "
                       "(shader source or slangc changed):\n" + diff,
                       file=sys.stderr)
+                sys.exit(1)
+            # M7-T4 (ADR-02 amendment): shaders/spv/ is committed —
+            # git-imported packages embed_file() it at consumer compile
+            # time — so byte-verify it too: every committed module must
+            # match the regeneration, and no stale extra may linger (a
+            # leftover from a renamed pass would otherwise ship).
+            regen_spv = os.path.join(tmp, "spv")
+            regen_names = (set(os.listdir(regen_spv))
+                           if os.path.isdir(regen_spv) else set())
+            committed_names = (set(os.listdir(SPV_DIR))
+                               if os.path.isdir(SPV_DIR) else set())
+            stale = sorted(committed_names - regen_names)
+            missing = sorted(regen_names - committed_names)
+            changed = []
+            for name in sorted(committed_names & regen_names):
+                with open(os.path.join(SPV_DIR, name), "rb") as fa:
+                    a = fa.read()
+                with open(os.path.join(regen_spv, name), "rb") as fb:
+                    b = fb.read()
+                if a != b:
+                    changed.append(name)
+            if stale or missing or changed:
+                for label, names in (
+                        ("stale — in shaders/spv/ but not regenerated",
+                         stale),
+                        ("missing — regenerated but not committed "
+                         "(run build_shaders.py, commit the result)",
+                         missing),
+                        ("differs from the regeneration", changed)):
+                    if names:
+                        print("build_shaders: DRIFT — shaders/spv/ "
+                              + label + ":\n  "
+                              + "\n".join("  " + n for n in names),
+                              file=sys.stderr)
                 sys.exit(1)
             print("build_shaders: --check OK (no drift)")
         finally:

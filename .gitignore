@@ -29,8 +29,11 @@ examples/*/game
 # run from the glTF fixture; not a reviewed artifact yet).
 examples/01_scene/room.scene
 
-# Generated shader artifacts (regenerate: python3 tools/build_shaders.py)
-shaders/spv/
+# Generated shader reflection input — dev-only (regenerate:
+# python3 tools/build_shaders.py). shaders/spv/ is NOT ignored: the
+# engine package's git-import consumers embed_file() it at compile
+# time, so it is committed and byte-verified by the drift gate
+# (ADR-02 amendment, M7-T4).
 shaders/reflection.json
 
 # Fetched toolchain (regenerate: python3 tools/build_shaders.py)

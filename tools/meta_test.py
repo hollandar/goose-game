@@ -30,6 +30,8 @@ carries the injected regression.
 
 Gates covered (the CI jobs that own them are cited per case):
   shader-drift   build_shaders.py --check   (linux: shader drift gate)
+  shader-spv-drift build_shaders.py --check (linux: shader drift gate —
+                                             committed shaders/spv/ leg)
   doc-lint       doc_lint.py                (linux: doc-lint gate)
   api-drift      gen_api.py --check         (linux: API docs drift gate)
   goose-check    goose check <example>      (linux: goose check step)
@@ -132,6 +134,9 @@ class Case:
     paths: list          # files the injection touches (snapshot/restore)
     edits: list          # (path, old, new) — old must occur exactly once
     gate: object         # fn(ctx) -> exit code
+    extra_files: list = field(default_factory=list)
+    # (path, bytes) created during injection, removed on restore — for
+    # gates that verify a directory's contents (shader-spv-drift)
     restore: object = None  # optional fn(ctx) — rebuild poisoned artifacts
 
 # --- gate commands (mirror the CI steps exactly) ------------------------------
@@ -287,6 +292,19 @@ CASES = [
         edits=[("render_bindings.goose",
                 'const IMGUI_DEFAULT_FRAGMENT_ENTRY: u8[:] = "fragMain";',
                 'const IMGUI_DEFAULT_FRAGMENT_ENTRY: u8[:] = "fragMainX";')],
+        gate=gate_shader_drift,
+    ),
+    Case(
+        name="shader-spv-drift", tier="fast",
+        summary="leave a stale SPIR-V module in the committed shaders/spv/ "
+                "tree; the drift gate must reject it (the spv/ leg added "
+                "in M7-T4 — git-imported packages embed these bytes)",
+        inject_note="shaders/spv/: drop zz_meta_test.spv (a leftover from "
+                    "a renamed pass)",
+        paths=["shaders/spv/zz_meta_test.spv"],
+        edits=[],
+        extra_files=[("shaders/spv/zz_meta_test.spv",
+                      b"\x07\x23\x02\x03 stale meta-test artifact")],
         gate=gate_shader_drift,
     ),
     Case(
@@ -500,6 +518,8 @@ def run_case(case: Case, ctx: Ctx, baseline_only: bool) -> bool:
         print(f"   injected: ANCHOR STALE — {e}")
         return False
     try:
+        for p, data in case.extra_files:
+            (REPO / p).write_bytes(data)
         rc = case.gate(ctx)
         dt = time.monotonic() - t0
         if rc == 0:
@@ -510,6 +530,8 @@ def run_case(case: Case, ctx: Ctx, baseline_only: bool) -> bool:
         print(f"   injected: exit {rc} ({dt:.1f}s) — PROVEN")
         return True
     finally:
+        for p, _ in case.extra_files:
+            (REPO / p).unlink(missing_ok=True)
         restore(originals)
         if case.restore is not None:
             case.restore(ctx)

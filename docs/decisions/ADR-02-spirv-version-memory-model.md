@@ -68,3 +68,35 @@ triggers are untouched; 2026.24 adds a `determinant()` built-in but
 still has no `inverse()` (mesh_pbr's normal matrix computes the
 inverse-transpose via the cofactor identity — see
 `shaders/passes/mesh_pbr.slang`).
+
+## Amendment 2 (2026-12-25, M7-T4)
+
+**Decision change: `shaders/spv/` is now committed** (was gitignored;
+28 modules / 204 KB).
+
+Why: M7-T4 makes the engine importable by git (`import engine from
+"github.com/hollandar/goose-game@v0.1";`). Goose fetches the repo at
+the tag and compiles it as-is — `render.goose`'s `embed_file` calls
+read `shaders/spv/*.spv` at *consumer* compile time, so a gitignored
+`spv/` makes every git-imported package fail to compile. Consumers
+have no `build_shaders.py` step: that is this repo's dev flow, not
+part of Goose's package build (the sidecar only builds the C target).
+
+Safety of committing generated binaries here:
+
+- **Deterministic**: slangc is sha256-pinned; verified byte-identical
+  across full rebuilds (2026-12-25).
+- **Gate strengthened**: `build_shaders.py --check` now byte-verifies
+  every committed `.spv` against the regeneration — and fails on stale
+  extras — on top of the `render_bindings.goose` diff. This closes a
+  real gap: before, a `.slang` edit that left the binding tables
+  unchanged passed the gate while the committed tree (and any
+  git-imported build) silently carried the old SPIR-V.
+- **Reviewability preserved**: `render_bindings.goose` remains the
+  human-diffable surface; the `.spv` bytes are machine-verified. A
+  slangc bump is one reviewable commit (regenerated modules + gate
+  green), exactly as the original decision intended.
+
+`shaders/reflection.json` stays gitignored: it is a dev-only input to
+`tools/gen_reflection.py`, never consumed by a game build. The SPIR-V
+version / memory-model decision above is untouched.

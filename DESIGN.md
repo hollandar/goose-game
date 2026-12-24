@@ -577,9 +577,13 @@ automatically.
 
 `embed_file("spv/mesh_pbr__pbr_normal_shadows.spv")` in `render.goose`
 bundles SPIR-V into the program's static data (the mechanism gfx uses
-for its GLSL). Shipped games need no shader files on disk. `spv/` and
-`reflection.json` are build artifacts (gitignored); CI regenerates and
-diffs.
+for its GLSL). Shipped games need no shader files on disk — and no
+shader toolchain either: `shaders/spv/` is committed (generated;
+deterministic under the pinned slangc) and byte-verified by the
+`build_shaders.py --check` drift gate, so a git-imported engine
+package compiles exactly as fetched (M7-T4; ADR-02 amendment). Only
+`reflection.json` remains a gitignored build artifact (dev-only input
+to `gen_reflection.py`); CI regenerates and diffs both.
 
 ### 8.4 Editor hot-reload (optional, M6 spike)
 
