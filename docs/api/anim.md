@@ -55,7 +55,7 @@ are shared content (R-ANIM-6) that outlives a play cycle, and the
 arenas only grow; a failed load may leave pool space behind, which
 is harmless (the arena is the process-lifetime bump allocator).
 
-Public API: 84 functions (source order). Doc comments + examples come from `anim.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 85 functions (source order). Doc comments + examples come from `anim.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -545,17 +545,25 @@ var c: u32 = 0;   // a clip handle
 let n = anim::clip_marker_name(c, 0);
 ```
 
-## `pose_at`
+## `pose_at_into`
 
 ```goose
-fn pose_at(s: u32, c: u32, t: f32) -> f32[>..]
+fn pose_at_into(s: u32, c: u32, t: f32, out: f32[:]) -> bool
 ```
 
-Evaluate clip `c` on skeleton `s` at time `t`: the pose as
+Evaluate clip `c` on skeleton `s` at time `t` into the caller's
 
-joint_count * 10 TRS floats {t:3, q:4 (x,y,z,w), s:3} per joint
+`out` buffer: the pose as joint_count * 10 TRS floats
 
-(owned copy; empty = failure, last_error() has the reason). Starts
+{t:3, q:4 (x,y,z,w), s:3} per joint. The allocation-free twin of
+
+pose_at (M7-T2, R-NF-2): `out` must already hold exactly
+
+skeleton_joint_count(s) * 10 floats (a reused buffer costs nothing
+
+after the first sample — a per-frame crowd of skinned entities
+
+would otherwise churn one allocation per entity per frame). Starts
 
 from the bind pose and applies every bound track: LINEAR lerps
 
@@ -575,7 +583,44 @@ duplicate joint+path (glTF channels may overlap). Unbound tracks
 
 keyframe time is bit-exact (the hold path takes the key's value
 
-verbatim — no interpolate-then-round-trip).
+verbatim — no interpolate-then-round-trip). Returns false on a bad
+
+handle, a wrong-sized `out` or a malformed track (last_error() has
+
+the reason; `out` is unspecified then — pose_at's empty-array
+
+failure shape, buffered).
+
+```goose
+var skel: u32 = 0;   // a skeleton handle
+var clip: u32 = 0;   // a clip handle
+var pose: f32[>..] = [];
+pose.resize((anim::skeleton_joint_count(skel) as i64) * 10, 0.0);
+if anim::pose_at_into(skel, clip, 0.5, pose) {
+    var pal: f32[>..] = []; pal.resize(1024, 0.0);
+    anim::skeleton_palette(skel, pose, pal);
+}
+```
+
+## `pose_at`
+
+```goose
+fn pose_at(s: u32, c: u32, t: f32) -> f32[>..]
+```
+
+Evaluate clip `c` on skeleton `s` at time `t`: the pose as
+
+joint_count * 10 TRS floats {t:3, q:4 (x,y,z,w), s:3} per joint
+
+(owned copy; empty = failure, last_error() has the reason). The
+
+allocating convenience twin of pose_at_into (M7-T2) — per-frame
+
+crowds should reuse one buffer through pose_at_into instead (R-NF-2
+
+churn). Bit-exact with pose_at_into by construction: the same walk
+
+over the same tracks, into a fresh array.
 
 ```goose
 var skel: u32 = 0;   // a skeleton handle

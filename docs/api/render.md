@@ -10,7 +10,7 @@ REQUIREMENTS R-REN-*; DESIGN.md §3/§9. M0-T6: the Vulkan device layer
 below (instance, device selection, logical device). Substance grows:
 swapchain M0-T7, shaders M0-T9, passes M1/M2.
 
-Public API: 72 functions (source order). Doc comments + examples come from `render.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 74 functions (source order). Doc comments + examples come from `render.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -711,6 +711,44 @@ var rp = render::RenderPass { .. };
 var p = render::mesh_pipeline_lights_shadows(d, rp);
 ```
 
+## `mesh_pipeline_lights_ibl_shadows`
+
+```goose
+fn mesh_pipeline_lights_ibl_shadows(d: VkDevice&, rp: RenderPass&) -> Pipeline
+```
+
+Create the R-NF-1 reference scene's mesh pipeline (M7-T2,
+
+R-NF-1): the 'pbr_lights_ibl_shadows' variant — PBR_LIGHTS +
+
+PBR_IBL + SHADOWS, the full permutation in one pipeline. The light
+
+list (binding 14) drives the direct term, the prefiltered cube
+
+(bindings 12/13, scene::cube_from_equirect's upload) adds the
+
+split-sum ambient terms, and the sun's cascaded atlas (15/16) +
+
+the spot atlas (17) darken the shadow-flagged lights — the same
+
+cascade_fit / spot_shadow_pack results the shadow passes render
+
+with. draw_mesh's texture/sampler lists carry EIGHT pairs in
+
+ascending binding order (albedo, metal-rough, normal, occlusion,
+
+emissive, env cube, shadow map, spot atlas); the `frame` slice is
+
+the SHADOWS layout's reflected 912 bytes (228 floats). Handle 0 on
+
+failure: error set + logged.
+
+```goose
+var d = render::init(false, "");
+var rp = render::RenderPass { .. };
+var p = render::mesh_pipeline_lights_ibl_shadows(d, rp);
+```
+
 ## `shadow_depth_pipeline`
 
 ```goose
@@ -953,6 +991,36 @@ count solid draws — the wireframe/bounds modes rasterize lines).
 ```goose
 var st = render::RenderStats { draw_calls: 0, triangles: 0, vertices: 0 };
 render::stats_get(st);
+```
+
+## `memory_stats`
+
+```goose
+fn memory_stats(out: MemoryStats&)
+```
+
+M7-T2 (R-NF-2): copy the cumulative device-memory accounting into
+
+`out` — `bytes` is every vkAllocateMemory'd byte since process
+
+start (the two central helpers + the direct image/depth sites), a
+
+conservative peak bound: frees are not tracked, and steady-state
+
+frames allocate no device memory by design (R-REN-11), so a scene
+
+that fits a VRAM budget by this number fits it with room to spare.
+
+Device-managed swapchain memory is not counted (the benchmark
+
+records it separately). Never fails; the no-Vulkan build reports
+
+zeros.
+
+```goose
+var ms = render::MemoryStats { bytes: 0, allocations: 0 };
+render::memory_stats(ms);
+print("vram budget: ", ms.bytes, " bytes in ", ms.allocations, " allocations");
 ```
 
 ## `sky_pipeline`
