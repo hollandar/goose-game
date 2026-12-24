@@ -111,11 +111,12 @@ CI runs); the real-GPU sign-off procedure lives in
 [`docs/checklists/m0-t11-real-gpu.md`](docs/checklists/m0-t11-real-gpu.md).
 
 `goose run` compiles in-process (no separate C compiler needed); the
-shaders must exist first — `python3 tools/build_shaders.py` (fetches the
-pinned `slangc`, compiles `shaders/passes/triangle.slang` → `shaders/spv/`).
-`goose build` compiles the whole program to C, builds the package's
-native part with CMake, and links an executable beside the root file.
-Useful variants:
+SPIR-V is committed (`shaders/spv/`, byte-verified by the drift gate),
+so a fresh checkout runs as-is — after editing a `shaders/passes/*.slang`
+source, regenerate with `python3 tools/build_shaders.py` (fetches the
+pinned `slangc`). `goose build` compiles the whole program to C, builds
+the package's native part with CMake, and links an executable beside
+the root file. Useful variants:
 
 ```bash
 goose build examples/00_triangle/game.goose && ./examples/00_triangle/game
@@ -132,11 +133,12 @@ Select a different C compiler with `--cc clang`, `GOOSE_CC`, or
 ## Tests
 
 Two layers, both wired into CI (`.github/workflows/ci.yml`). Rendering
-tests need the Slang shader step first — `python3 tools/build_shaders.py`
-(fetches the pinned `slangc`, compiles `shaders/passes/triangle.slang` →
-`shaders/spv/`, regenerates `render_bindings.goose`); CI re-runs it with
-`--check` as a drift gate so the committed binding tables can never fall
-behind the shaders.
+tests consume the committed SPIR-V (`shaders/spv/`); after shader-source
+edits, `python3 tools/build_shaders.py` regenerates it (fetches the
+pinned `slangc`, compiles `shaders/passes/*.slang`, regenerates
+`render_bindings.goose`). CI re-runs it with `--check` as a drift gate
+so the committed binding tables AND the committed SPIR-V can never fall
+behind the shader sources.
 
 **Native shim units** run under ctest, from any preset:
 
@@ -183,12 +185,10 @@ xvfb-run -a python3 tools/run_tests.py
 
 ## Using the engine from your own game
 
-A game is a Goose program whose root file declares the engine package —
-by path while developing, by git tag/commit for release:
+A game is a Goose program whose root file declares the engine package:
 
 ```goose
-import engine from "../engine";                    // path (live edit)
-// import engine from "github.com/you/engine@v1";  // or a pinned git ref
+import engine from "github.com/hollandar/goose-game@v0.1";  // git, pinned tag
 import engine.scene;                               // sibling modules (ADR-01)
 
 fn main() {
@@ -202,9 +202,49 @@ fn main() {
 ```
 
 The first build fetches/builds the engine's native part automatically
-(needs git, CMake and a C compiler). Only root files declare package
-sources; dependencies stay flat and pinned (`docs/packages.md` in the
-Goose distribution covers this in full).
+(needs git, CMake and a C compiler — and a Vulkan runtime for
+rendering; without one the engine degrades gracefully). Only root
+files declare package sources; dependencies stay flat and pinned
+(`docs/packages.md` in the Goose distribution covers this in full).
+The fetched package compiles as-is: the SPIR-V it embeds is committed
+(ADR-02 amendment), so a game needs no shader toolchain of its own.
+
+**Path import** (live editing, or no git involved): extract
+`goose-engine-v0.1.tar.gz` from the [release](#releases) — or clone
+this repo — so the package directory sits beside your game, and
+declare it by path instead:
+
+```goose
+import engine from "../engine";   // a directory, used in place — nothing is copied
+```
+
+**Sample game**: `goose-sample-game-v0.1.tar.gz` is self-contained —
+the engine package beside `examples/05_game/`, import pre-wired.
+Extract it and, from inside the archive's directory (the game's asset
+paths are relative to it):
+
+```bash
+goose run examples/05_game/game.goose
+```
+
+### Releases
+
+The engine is versioned by git tag. `src/include/eng_core.h` carries
+`ENGINE_VERSION_MAJOR/MINOR/PATCH` — the source of truth;
+`engine::version()` reports the same bytes. The release tag is
+`v<major>.<minor>` (e.g. `v0.1`): an annotated tag tracking the minor
+line; patch releases move the tag, and reproducible builds pin a
+commit (Goose's package model: tags may move). Cutting a release:
+
+```bash
+python3 tools/release.py    # gates + dist/ archives + SHA256SUMS + the exact tag commands
+git tag -a v0.1 -m "engine v0.1.0" && git push origin main v0.1
+```
+
+`tools/release.py` never tags or pushes by itself — the printed
+commands are the release. Users who need byte-reproducible builds pin
+the commit the tag points at: `import engine from
+"github.com/hollandar/goose-game@<commit>";`.
 
 ---
 
@@ -214,7 +254,7 @@ Goose distribution covers this in full).
 engine.goose / engine.build   the package entry module + native sidecar
 CMakeLists.txt / CMakePresets.json   native build (shims → engine_native)
 src/                          native shim sources (eng_* C/C++, DESIGN.md §6)
-shaders/                      Slang shader sources (M0-T9 onward)
+shaders/                      Slang sources + committed SPIR-V (M0-T9 onward)
 tools/                        build/test scripts (M0-T3 onward)
 examples/                     demo programs, each a root file
 test/                         unit / native / integration tests (M0-T3 onward)

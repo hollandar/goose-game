@@ -428,3 +428,81 @@ jobs:
 
       - name: ctest core (pure-C shim test, no Vulkan runtime needed)
         run: ctest --test-dir build\win -C Release -R "^core$" --output-on-failure
+
+  fresh-clone:
+    # M7-T4 / R-NF-6 — the test criterion, scripted: a fresh clone
+    # builds following the README exactly, and `goose build
+    # examples/05_game` works from a CLEAN Goose cache. No build caches
+    # on this job on purpose — it IS the clean-machine proof (the linux
+    # job's caches would defeat it); the Goose toolchain itself is a
+    # prerequisite, so it is cached like the linux job's.
+    name: Fresh-clone build (R-NF-6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GOOSE_VERSION: v2026.6
+      # SHA256 of goose-v2026.6-linux-x64.tar.gz (release SHA256SUMS).
+      GOOSE_SHA256: 76a4b32b72f8af6e2dbe117a7bcb39318a95781c1f0292e27bc946a83702640b
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        # Same list as the linux job (lavapipe for the demo's headless
+        # render; X11 headers so the GLFW fetch is exercised too).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake python3 \
+            libx11-dev libxext-dev libxrender-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb
+
+      - name: Cache Goose toolchain
+        uses: actions/cache@v4
+        id: cache-goose
+        with:
+          path: ~/.local/goose
+          key: goose-toolchain-v1-linux-x64-${{ env.GOOSE_VERSION }}
+
+      - name: Add Goose to PATH
+        run: echo "$HOME/.local/goose" >> "$GITHUB_PATH"
+
+      - name: Install Goose ${{ env.GOOSE_VERSION }}
+        if: steps.cache-goose.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o /tmp/goose.tar.gz \
+            "https://github.com/aardappel/goose/releases/download/${GOOSE_VERSION}/goose-${GOOSE_VERSION}-linux-x64.tar.gz"
+          echo "${GOOSE_SHA256}  /tmp/goose.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/goose-extract
+          tar -xzf /tmp/goose.tar.gz -C /tmp/goose-extract
+          # The archive may or may not carry a single top-level directory.
+          if [ -x /tmp/goose-extract/goose ]; then
+            SRC=/tmp/goose-extract
+          else
+            SRC="$(echo /tmp/goose-extract/*)"
+          fi
+          mkdir -p "$HOME/.local/goose"
+          cp -a "$SRC"/. "$HOME/.local/goose/"
+
+      - name: Fresh-clone walkthrough (README steps)
+        # tools/verify_fresh_clone.py: clone (committed state only) →
+        # shaders → native preset build → demo run → `goose build
+        # examples/05_game` from a CLEAN GOOSE_HOME → path-import game.
+        # Prints per-step + total wall time; R-NF-6's 10-min budget is
+        # annotated, not gated (FetchContent network variance would make
+        # a strict cut flaky).
+        run: python3 tools/verify_fresh_clone.py
+
+      - name: Git-import gate (release tag)
+        # The install instructions' git form, end-to-end: a game
+        # declaring `import engine from "github.com/hollandar/
+        # goose-game@v0.1";` fetches + builds from a clean GOOSE_HOME.
+        # Deferred (with a notice) until the v0.1 tag is on origin —
+        # the M7-T4 push carries the commits and the tag together; from
+        # then on this is a hard gate.
+        run: |
+          if git ls-remote --exit-code --tags origin "v0.1" >/dev/null 2>&1; then
+            python3 tools/verify_fresh_clone.py --git-import "https://github.com/${{ github.repository }}@v0.1"
+          else
+            echo "::notice title=Git-import gate deferred::v0.1 not on origin yet — gates from the first release push (M7-T4)"
+          fi

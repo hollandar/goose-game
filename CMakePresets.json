@@ -34,11 +34,24 @@
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "ENGINE_BUILD_GLFW": "OFF"
       }
+    },
+    {
+      "name": "release",
+      "displayName": "Release (shipping native lib, no tests)",
+      "binaryDir": "${sourceDir}/build/release",
+      "generator": "Unix Makefiles",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ENGINE_BUILD_GLFW": "ON",
+        "ENGINE_BUILD_VULKAN": "ON",
+        "ENGINE_BUILD_TESTS": "OFF"
+      }
     }
   ],
   "buildPresets": [
     { "name": "dev", "configurePreset": "dev" },
     { "name": "ci", "configurePreset": "ci" },
-    { "name": "asan", "configurePreset": "asan" }
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "release", "configurePreset": "release" }
   ]
 }

@@ -4,3 +4,9 @@
 // belong on the main thread: window, Vulkan submission, physics stepping.
 cmake_target = "engine_native";
 main_thread_only = true;
+// The test tree (test/native/, ctest via the cmake presets) is repo-only:
+// the packaged engine (git import / release archive) ships without it, and
+// the package wrapper configures this CMakeLists as-is — ENGINE_BUILD_TESTS
+// must stay OFF here or the package fails to configure for consumers
+// (M7-T4). Repo test builds use the presets, which are unaffected.
+cmake_options = ["ENGINE_BUILD_TESTS=OFF"];

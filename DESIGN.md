@@ -374,8 +374,12 @@ serialized, dropped by `scene::clear()`.
 - **External games**: `import engine from "../engine";` (path, live edit)
   or `import engine from "github.com/you/engine@v1";` (git, pinned tag).
   Only the root file declares sources; dependencies stay flat and pinned.
-- **Engine releases** are git tags; the native part builds once per C
-  compiler under `~/.goose/build` automatically (cmake_target sidecar).
+- **Engine releases** are git tags (`v<major>.<minor>`, tracked in
+  `eng_core.h`; patch releases move the tag — Goose's package model
+  allows moving tags, reproducibility pins a commit); `tools/release.py`
+  gates + packages the engine and sample-game archives (M7-T4). The
+  native part builds once per C compiler under `~/.goose/build`
+  automatically (cmake_target sidecar).
 
 ### 5.5 API freeze checklist (M5-T9 — the freeze candidate)
 

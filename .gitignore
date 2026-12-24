@@ -1,6 +1,8 @@
 # Build directories
 build/
 cmake-build-*/
+# Release archives (tools/release.py)
+dist/
 __pycache__/
 
 # Goose-built executables land beside their root file
