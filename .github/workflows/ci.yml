@@ -36,7 +36,29 @@ jobs:
             libxcursor-dev libxi-dev \
             libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb
 
+      # --- M7-T3 caches --------------------------------------------------------
+      # Four caches keep the cold-start costs off every run: the Goose
+      # toolchain (12 MB download), Goose's own build cache (~/.goose —
+      # the engine_native sidecar + program caches every goose step
+      # reuses), the pinned slangc (tools/slang/, gitignored fetch), and
+      # CMake's FetchContent sources (vulkan-headers, GLFW, Jolt). The
+      # ~/.goose key covers everything those builds consume (module
+      # sources, shim sources + CMakeLists, shader sources, the slangc
+      # pin); Goose's own entries are content-hashed, so a stale
+      # restore can only miss, never misfire.
+
+      - name: Cache Goose toolchain
+        uses: actions/cache@v4
+        id: cache-goose
+        with:
+          path: ~/.local/goose
+          key: goose-toolchain-v1-linux-x64-${{ env.GOOSE_VERSION }}
+
+      - name: Add Goose to PATH
+        run: echo "$HOME/.local/goose" >> "$GITHUB_PATH"
+
       - name: Install Goose ${{ env.GOOSE_VERSION }}
+        if: steps.cache-goose.outputs.cache-hit != 'true'
         run: |
           curl -fsSL -o /tmp/goose.tar.gz \
             "https://github.com/aardappel/goose/releases/download/${GOOSE_VERSION}/goose-${GOOSE_VERSION}-linux-x64.tar.gz"
@@ -51,7 +73,32 @@ jobs:
           fi
           mkdir -p "$HOME/.local/goose"
           cp -a "$SRC"/. "$HOME/.local/goose/"
-          echo "$HOME/.local/goose" >> "$GITHUB_PATH"
+
+      - name: Cache Goose build cache (~/.goose)
+        uses: actions/cache@v4
+        with:
+          path: ~/.goose
+          key: goose-build-v1-${{ runner.os }}-${{ env.GOOSE_VERSION }}-${{ hashFiles('*.goose', 'engine.build', 'CMakeLists.txt', 'src/**', 'shaders/passes/*.slang', 'tools/build_shaders.py') }}
+
+      - name: Resolve pinned slangc version (cache key)
+        id: slangver
+        run: |
+          V=$(python3 -c "import re; print(re.search(r'SLANG_VERSION\s*=\s*\"([^\"]+)\"', open('tools/build_shaders.py').read()).group(1))")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Cache slangc (pinned fetch)
+        uses: actions/cache@v4
+        with:
+          path: tools/slang
+          key: slangc-v1-${{ steps.slangver.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Cache CMake FetchContent deps (vulkan-headers, GLFW, Jolt)
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/ci/_deps
+            build/asan-glfw/_deps
+          key: cmake-deps-v1-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
 
       - name: Goose version
         run: goose version
@@ -105,7 +152,11 @@ jobs:
           # 128-byte process-lifetime singleton at exit (reproduced with a
           # zero-engine-code program); engine leaks stay symbolized and
           # still fail the step.
-          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
+          # halt_on_error=1 (M7-T3): UBSan's default is print-and-continue,
+          # which made this step unable to fail on UB — R-NF-3 wants a UBSan
+          # job that gates. With halt, the first UB aborts the test. Verified
+          # against the full 21-test suite (clean tree: 21/21 with halt on).
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             LSAN_OPTIONS=suppressions=${GITHUB_WORKSPACE}/tools/lsan-suppressions.txt \
             xvfb-run -a ctest --test-dir build/asan-glfw --output-on-failure
 
@@ -294,3 +345,86 @@ jobs:
           name: test-results
           path: build/test-results/
           if-no-files-found: ignore
+
+  windows:
+    # M7-T3: best-effort Windows build job (R-NF-5: "Windows 10+ (best
+    # effort)"). Proves the MSVC paths CMakeLists.txt already carries
+    # (/W4 /WX, /Gy, the vulkan-1.lib loader candidate) and that every
+    # example compiles against the Windows Goose build. continue-on-error
+    # until M7-T6's dedicated Windows/macOS pass makes it green and drops
+    # the flag — a red here is a portability finding, not a merge blocker.
+    name: Windows (best-effort MSVC build + goose check)
+    runs-on: windows-2022
+    continue-on-error: true
+    env:
+      GOOSE_VERSION: v2026.6
+      # SHA256 of goose-v2026.6-windows-x64.zip (release SHA256SUMS).
+      GOOSE_SHA256: dd1d8aa6020809e148a6b9161fa16e0d7cfce309e3859108908253b742d46d0d
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Goose toolchain
+        uses: actions/cache@v4
+        id: cache-goose
+        with:
+          path: C:\goose
+          key: goose-toolchain-v1-windows-x64-${{ env.GOOSE_VERSION }}
+
+      - name: Install Goose ${{ env.GOOSE_VERSION }}
+        if: steps.cache-goose.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $zip = "$env:TEMP\goose.zip"
+          curl.exe -fsSL -o $zip "https://github.com/aardappel/goose/releases/download/$env:GOOSE_VERSION/goose-$env:GOOSE_VERSION-windows-x64.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:GOOSE_SHA256) { throw "Goose sha256 mismatch: $hash" }
+          Expand-Archive $zip -DestinationPath "$env:TEMP\goose-extract"
+          # The archive may or may not carry a single top-level directory.
+          if (Test-Path "$env:TEMP\goose-extract\goose.exe") {
+            $src = "$env:TEMP\goose-extract"
+          } else {
+            $src = (Get-ChildItem "$env:TEMP\goose-extract" -Directory | Select-Object -First 1).FullName
+          }
+          New-Item -ItemType Directory -Force -Path C:\goose | Out-Null
+          Copy-Item "$src\*" C:\goose -Recurse -Force
+
+      - name: Add Goose to PATH
+        shell: pwsh
+        run: Add-Content $env:GITHUB_PATH "C:\goose"
+
+      - name: Goose version
+        run: goose version
+
+      - name: Build shaders (slangc fetch + SPIR-V + reflection tables)
+        # Same prerequisite as the linux job: render.goose embeds
+        # shaders/spv/ at Goose compile time, so goose check needs them.
+        # `python`, not `python3`: Windows runners put the tool-cache
+        # Python on PATH as `python`; there is no python3 alias
+        # (actions/runner-images#13376).
+        run: python tools/build_shaders.py
+
+      - name: goose check (examples)
+        # Source-level portability proof: every example type-checks
+        # against the Windows Goose build (the engine.build sidecar
+        # compiles the shim with MSVC as part of this).
+        shell: pwsh
+        run: |
+          foreach ($d in (Get-ChildItem examples -Directory)) {
+            goose check "examples/$($d.Name)/game.goose"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Cache CMake FetchContent deps (vulkan-headers, GLFW, Jolt)
+        uses: actions/cache@v4
+        with:
+          path: build\win\_deps
+          key: cmake-deps-v1-windows-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure (MSVC x64)
+        run: cmake -S . -B build\win -A x64
+
+      - name: Build native (engine_native + tests, /W4 /WX)
+        run: cmake --build build\win --config Release --parallel 4
+
+      - name: ctest core (pure-C shim test, no Vulkan runtime needed)
+        run: ctest --test-dir build\win -C Release -R "^core$" --output-on-failure

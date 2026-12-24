@@ -1,0 +1,105 @@
+# Meta-test (M7-T3): proves the CI gates have teeth — injects known
+# regressions into the working tree and asserts each gate FAILS on them
+# (PLAN.md M7-T3 test criterion: "injected-regression branch proves each
+# gate fails when it should (meta-test)"). The injections run against
+# the working tree via tools/meta_test.py instead of a standing branch —
+# same proof, no branch to keep in sync; the script restores every file
+# byte-for-byte and fails if any dirt is left behind.
+#
+# Why not on every PR: the job mutates the working tree while gates run
+# (it always restores — but a PR shouldn't depend on that). The gates
+# themselves run on every PR via ci.yml; this is the periodic proof
+# that they reject the regression classes they claim to cover.
+#
+# Setup mirrors the ci.yml linux job (deps + Goose + caches) — keep the
+# GOOSE_VERSION/SHA256 and apt list in sync with it.
+name: Meta-test (gate injection)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly, Sunday 05:23 UTC — off-peak, away from the :00 pile-up.
+    - cron: "23 5 * * 0"
+
+jobs:
+  meta-test:
+    name: Gate injection (fast + sanitizers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GOOSE_VERSION: v2026.6
+      # SHA256 of goose-v2026.6-linux-x64.tar.gz (release SHA256SUMS).
+      GOOSE_SHA256: 76a4b32b72f8af6e2dbe117a7bcb39318a95781c1f0292e27bc946a83702640b
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        # Same list as ci.yml's linux job (the golden cases render on
+        # lavapipe; the ctest case builds the full shim tree).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake python3 \
+            libx11-dev libxext-dev libxrender-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb
+
+      - name: Cache Goose toolchain
+        uses: actions/cache@v4
+        id: cache-goose
+        with:
+          path: ~/.local/goose
+          key: goose-toolchain-v1-linux-x64-${{ env.GOOSE_VERSION }}
+
+      - name: Add Goose to PATH
+        run: echo "$HOME/.local/goose" >> "$GITHUB_PATH"
+
+      - name: Install Goose ${{ env.GOOSE_VERSION }}
+        if: steps.cache-goose.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o /tmp/goose.tar.gz \
+            "https://github.com/aardappel/goose/releases/download/${GOOSE_VERSION}/goose-${GOOSE_VERSION}-linux-x64.tar.gz"
+          echo "${GOOSE_SHA256}  /tmp/goose.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/goose-extract
+          tar -xzf /tmp/goose.tar.gz -C /tmp/goose-extract
+          # The archive may or may not carry a single top-level directory.
+          if [ -x /tmp/goose-extract/goose ]; then
+            SRC=/tmp/goose-extract
+          else
+            SRC="$(echo /tmp/goose-extract/*)"
+          fi
+          mkdir -p "$HOME/.local/goose"
+          cp -a "$SRC"/. "$HOME/.local/goose/"
+
+      - name: Resolve pinned slangc version (cache key)
+        id: slangver
+        run: |
+          V=$(python3 -c "import re; print(re.search(r'SLANG_VERSION\s*=\s*\"([^\"]+)\"', open('tools/build_shaders.py').read()).group(1))")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Cache slangc (pinned fetch)
+        uses: actions/cache@v4
+        with:
+          path: tools/slang
+          key: slangc-v1-${{ steps.slangver.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Run the meta-test (fast tier)
+        # Baselines every gate on the clean tree first (a red baseline
+        # proves nothing), then injects and re-runs. The script builds
+        # shaders/spv, build/ci and build/asan-meta on demand.
+        run: python3 tools/meta_test.py --tier fast
+
+      - name: Run the meta-test (sanitizer tier)
+        # always(): a fast-tier failure must not hide the sanitizer
+        # results — both tiers report independently in one run.
+        if: always()
+        run: python3 tools/meta_test.py --tier sanitizers
+
+      - name: Upload meta-test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-test-results
+          path: |
+            build/test-results/
+          if-no-files-found: ignore
