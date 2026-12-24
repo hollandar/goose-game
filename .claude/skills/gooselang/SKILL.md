@@ -39,6 +39,8 @@ Practical consequences you will hit constantly:
   `let x = if cond { 1 } else { 0 };`
 - Blocks are compile-time function values passed as generic params:
   `engine::run() { dt => { ... } };` — the engine's frame-loop sugar.
+  (Careful: a `return` inside a block exits the *enclosing function*, not
+  the block — see Common pitfalls.)
 - `guard expr else { ... }` for early exit; `return ... from` for
   long-distance returns (errors).
 - Scalars: `i8..i64`, `u8..u64`, `f32`, `f64`, `bool`. Explicit sizes only —
@@ -168,6 +170,15 @@ comments cite these (§6.2, M0-T8, R-LOOP-1) — follow that style: explain
   many it used).
 - **Handle convention**: `0` means invalid/absent; every function tolerates
   a zero handle and fails gracefully rather than crashing.
+- **A bare `return` inside a block does NOT return from the block** — it
+  returns from *the function the block is written in*, unwinding any calls
+  in between. A frame loop written in `main`
+  (`engine::run() { dt => { ... return; ... } }`) therefore ends the whole
+  program on an early `return` — exit 0, silently, even under `--debug`;
+  in a helper it ends just that helper. `guard ... else { return; }`
+  behaves the same. Never `return` from a block — fall through / use a
+  flag. See `docs/known-issues/bare-return-in-block.md` (and its
+  `demo.goose`).
 - **Arithmetic happens at the operands' own width — there is no promotion
   to `int`.** `u8 + u8` is an 8-bit add that wraps; mixing same-width
   signed/unsigned (or `u64` with anything signed) is a compile error asking
