@@ -45,8 +45,9 @@
 // * Blocks that `return <value>` behave differently (they trip type-
 //   inference errors rather than the silent unwind); this demo sticks to
 //   the bare-return case, which is the one that bites.
-// * examples/02_lit's frame block contains `if !rendered { return; }` —
-//   the same latent pattern (a follow-up issue candidate).
+// * examples/02_lit's frame block used to contain `if !rendered { return; }`
+//   (same latent pattern); fixed by guarding the render instead of
+//   early-returning — see the note's "Fixed in the tree" section.
 
 // `each` stands in for engine::run(): a function that takes a block and
 // calls it once per iteration. The block is a compile-time function

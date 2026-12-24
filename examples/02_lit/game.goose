@@ -69,31 +69,31 @@ const SUN_Z: f64 = -0.70;
 // The spot: high on the camera's side, shining down-and-away over the
 // boxes (the entity's world -Z is the shine direction — the rotation
 // turns +Z onto the negated aim, 142's convention). Warm-white.
-const SPOT_POS:  vec3<f64> = vec3<f64> { 3.5, 4.5, 2.5 };
-const SPOT_AIM:  vec3<f64> = vec3<f64> { 0.0, 0.5, -1.5 };
-const SPOT_INNER:  f64 = 14.0;
-const SPOT_OUTER:  f64 = 26.0;
-const SPOT_RANGE:  f64 = 16.0;
-const SPOT_INT:    f64 = 150.0;   // inverse-square: ~3 at the boxes' ~7 m
+const SPOT_POS:   vec3<f64> = vec3<f64> { 3.5, 4.5, 2.5 };
+const SPOT_AIM:   vec3<f64> = vec3<f64> { 0.0, 0.5, -1.5 };
+const SPOT_INNER: f64       = 14.0;
+const SPOT_OUTER: f64       = 26.0;
+const SPOT_RANGE: f64       = 16.0;
+const SPOT_INT:   f64       = 150.0; // inverse-square: ~3 at the boxes' ~7 m
 // The spot atlas: 2x2 tiles of 256^2 (142's geometry — the cvars'
 // shadow_map_size is the CASCADE atlas's tile edge; the spot atlas is
 // fixed, ADR-12 packs it at 512).
-const SPOT_ATLAS:  i64 = 512;
-const SPOT_TILES:  i64 = 2;
+const SPOT_ATLAS: i64 = 512;
+const SPOT_TILES: i64 = 2;
 
 // The point light: warm unshadowed fill near the boxes' left flank.
-const PT_POS:  vec3<f64> = vec3<f64> { -3.0, 1.2, 0.5 };
-const PT_INT:  f64 = 20.0;
-const PT_RANGE: f64 = 9.0;
+const PT_POS:   vec3<f64> = vec3<f64> { -3.0, 1.2, 0.5 };
+const PT_INT:   f64       = 20.0;
+const PT_RANGE: f64       = 9.0;
 
 const SUN_INT: f64 = 3.0;
 
 // The golden camera pose: eye height 1.7 m, centred, looking down -z
 // at the boxes + wall (the default yaw). The verifier's region gates
 // assume it.
-const CAM_X: f64 = 0.0;
-const CAM_Y: f64 = 1.7;
-const CAM_Z: f64 = 6.0;
+const CAM_X:   f64 = 0.0;
+const CAM_Y:   f64 = 1.7;
+const CAM_Z:   f64 = 6.0;
 const CAM_FAR: f64 = 60.0;
 
 // The CI/headless frame cap: windowless runs must not spin forever.
@@ -225,9 +225,9 @@ fn mat_block(r: f64, g: f64, b: f64) -> f32[16] {
 // and wall only receive.
 
 struct Draw {
-    mesh: u64,
-    world: f32[16],
-    mat: f32[16],
+    mesh:   u64,
+    world:  f32[16],
+    mat:    f32[16],
     caster: bool,
 }
 
@@ -344,17 +344,17 @@ fn main() {
     var sw: i32 = 0;
     var sh: i32 = 0;
     var rendered = false;
-    var draws: Draw[>..] = [];
-    var hdr: u64 = 0;
-    var ldr: u64 = 0;
-    var sun_map: u64 = 0;
-    var spot_map: u64 = 0;
-    var fb_scene_h: u64 = 0;
-    var fb_ldr_h: u64 = 0;
-    var fb_sun_h: u64 = 0;
-    var fb_spot_h: u64 = 0;
-    var samp_shadow: u64 = 0;
-    var post_samp: u64 = 0;
+    var draws:       Draw[>..] = [];
+    var hdr:         u64       = 0;
+    var ldr:         u64       = 0;
+    var sun_map:     u64       = 0;
+    var spot_map:    u64       = 0;
+    var fb_scene_h:  u64       = 0;
+    var fb_ldr_h:    u64       = 0;
+    var fb_sun_h:    u64       = 0;
+    var fb_spot_h:   u64       = 0;
+    var samp_shadow: u64       = 0;
+    var post_samp:   u64       = 0;
 
     if sc.handle != 0 && d.handle != 0 {
         let info = render::info(sc);
@@ -525,11 +525,11 @@ fn main() {
     // the five base pairs stay on fallbacks (no textures here); the
     // sun's cascade atlas + the spot's atlas ride slots 5/6; both
     // sampler slots (16/18) share the nearest sampler.
-    var tex7: u64[>..] = [0, 0, 0, 0, 0, sun_map, spot_map];
-    var samp7: u64[>..] = [0, 0, 0, 0, 0, samp_shadow, samp_shadow];
+    var tex7:   u64[>..] = [0, 0, 0, 0, 0, sun_map, spot_map];
+    var samp7:  u64[>..] = [0, 0, 0, 0, 0, samp_shadow, samp_shadow];
     var none64: u64[>..] = [];
-    var noneF: f32[>..] = [];
-    var stub4: f32[4] = [0.0, 0.0, 0.0, 0.0];
+    var noneF:  f32[>..] = [];
+    var stub4:  f32[4]   = [0.0, 0.0, 0.0, 0.0];
     // The tonemap block: fixed exposure 1.0 (settings.exposure 1 = the
     // v1.1 adaptive mode, a no-op until then) + the ACES curve (0).
     var tframe: f32[4] = [1.0, 0.0, 0.0, 0.0];
@@ -582,149 +582,118 @@ fn main() {
         camera::update(cam, st, inp, dt);
         if st.captured != was_captured { cur_valid = false; }
 
-        if !rendered { return; }
         let idx = engine::frame_image_index();
-        if idx < 0 || idx >= fbh.len { return; }
+        // The render is GUARDED, not early-returned: a block's bare
+        // `return` exits main (the function this block is written in),
+        // not the frame — see docs/known-issues/bare-return-in-block.md.
+        // `rendered` verified the pipelines/framebuffers/readback and
+        // `idx` is this frame's swapchain image; when either fails the
+        // block falls through to its end (input + camera above ran —
+        // the window-only degradation).
+        if rendered && idx >= 0 && idx < fbh.len {
+            // The stats counters (M6's profiler data source): reset per
+            // frame, printed every 60.
+            render::stats_reset();
+            scene::world_update();
 
-        // The stats counters (M6's profiler data source): reset per
-        // frame, printed every 60.
-        render::stats_reset();
-        scene::world_update();
+            let W = sc.width as i64;
+            let H = sc.height as i64;
+            let view = camera::view(cam);
+            let proj = camera::projection(cam, (sc.width as f64) / (sc.height as f64));
+            let vp = mul(proj, view);
+            let vf = mat4_f32(view);
+            let pf = mat4_f32(proj);
 
-        let W = sc.width as i64;
-        let H = sc.height as i64;
-        let view = camera::view(cam);
-        let proj = camera::projection(cam, (sc.width as f64) / (sc.height as f64));
-        let vp = mul(proj, view);
-        let vf = mat4_f32(view);
-        let pf = mat4_f32(proj);
-
-        // The fits — ONE result feeds each atlas's depth pass AND the
-        // frame block's shadow regions (the writer and the sampler can
-        // never disagree).
-        let toward = normalize(vec3<f64> { SUN_X, SUN_Y, SUN_Z });
-        let cv = scene::cascade_fit(view, proj, toward, cascades,
-                                    map_size, const_bias, slope_scale);
-        let slots, dropped = scene::spot_shadow_pack(vp, s.light_budget,
-                                                     scene::SPOT_SHADOW_SLOTS,
-                                                     SPOT_ATLAS, SPOT_TILES,
-                                                     const_bias, slope_scale);
-        if dropped > 0 {
-            print("WARN: ", dropped, " spot light(s) dropped (budget)");
-        }
-
-        // The light block: built at the settings' budget (the cull +
-        // the slot assignment), then zero-padded to the shader's full
-        // permutation size — draw_mesh's size check is exact, and the
-        // shader's loop bound is the header's count, so the pad is
-        // never read.
-        var lights = scene::light_list_build(vp, s.light_budget);
-        while lights.len < 136 { lights.push(0.0); }
-
-        // The SHADOWS variant's frame block (141/142's 228-float
-        // layout): view/proj + cam_pos, the cascade region from cv,
-        // the spot region from slots.
-        var frame228: f32[228] = [0.0; 228];
-        var k: i64 = 0;
-        while k < 16 { frame228[k] = vf[k]; frame228[k + 16] = pf[k]; k += 1; }
-        frame228[40] = cam.pos.x as f32;
-        frame228[41] = cam.pos.y as f32;
-        frame228[42] = cam.pos.z as f32;
-        var c: i64 = 0;
-        while c < cv.count {
-            var r: i64 = 0;
-            while r < 4 {
-                let col4 = cv.vps[c * 4 + r];
-                let o = 48 + c * 16 + r * 4;
-                frame228[o] = col4.x as f32;
-                frame228[o + 1] = col4.y as f32;
-                frame228[o + 2] = col4.z as f32;
-                frame228[o + 3] = col4.w as f32;
-                r += 1;
+            // The fits — ONE result feeds each atlas's depth pass AND the
+            // frame block's shadow regions (the writer and the sampler can
+            // never disagree).
+            let toward = normalize(vec3<f64> { SUN_X, SUN_Y, SUN_Z });
+            let cv = scene::cascade_fit(view, proj, toward, cascades,
+                                        map_size, const_bias, slope_scale);
+            let slots, dropped = scene::spot_shadow_pack(vp, s.light_budget,
+                                                         scene::SPOT_SHADOW_SLOTS,
+                                                         SPOT_ATLAS, SPOT_TILES,
+                                                         const_bias, slope_scale);
+            if dropped > 0 {
+                print("WARN: ", dropped, " spot light(s) dropped (budget)");
             }
-            frame228[112 + c * 4 + 0] = cv.params[c * 4 + 0];
-            frame228[112 + c * 4 + 1] = cv.params[c * 4 + 1];
-            frame228[112 + c * 4 + 2] = cv.params[c * 4 + 2];
-            frame228[112 + c * 4 + 3] = cv.params[c * 4 + 3];
-            c += 1;
-        }
-        frame228[128] = cv.splits[0];
-        frame228[129] = cv.splits[1];
-        frame228[130] = cv.splits[2];
-        frame228[131] = cv.splits[3];
-        k = 0;
-        while k < 96 { frame228[132 + k] = slots[k]; k += 1; }
 
-        // The engine's run loop owns the frame boundary (begin_frame
-        // before the block, end_frame + present after): the block
-        // records passes into the frame image engine::frame_image_index
-        // handed back (01_scene's contract).
-        var fb = render::Framebuffer { handle: fbh[idx as i32], error: [] };
+            // The light block: built at the settings' budget (the cull +
+            // the slot assignment), then zero-padded to the shader's full
+            // permutation size — draw_mesh's size check is exact, and the
+            // shader's loop bound is the header's count, so the pad is
+            // never read.
+            var lights = scene::light_list_build(vp, s.light_budget);
+            while lights.len < 136 { lights.push(0.0); }
 
-        // --- the sun's cascade atlas: one draw group per cascade tile --
-        var fb_sun = render::Framebuffer { handle: fb_sun_h, error: [] };
-        render::begin_pass(sc, rp_d, fb_sun, 0, 0,
-                           atlas as u32, atlas as u32, 0.0, 0.0, 0.0, 1.0);
-        render::pipeline_new_frame(pipe_d);
-        c = 0;
-        while c < cv.count {
-            var sframe: f32[20] = [0.0; 20];
-            var r: i64 = 0;
-            while r < 4 {
-                let col4 = cv.vps[c * 4 + r];
-                sframe[r * 4] = col4.x as f32;
-                sframe[r * 4 + 1] = col4.y as f32;
-                sframe[r * 4 + 2] = col4.z as f32;
-                sframe[r * 4 + 3] = col4.w as f32;
-                r += 1;
-            }
-            sframe[16] = cv.params[c * 4 + 0];
-            sframe[17] = cv.params[c * 4 + 1];
-            sframe[18] = cv.params[c * 4 + 2];
-            sframe[19] = cv.params[c * 4 + 3];
-            // Cascade k rides tile (k % 2, k / 2) — the offset the
-            // shader adds to the local uv (141's convention).
-            let col = c % 2;
-            let row = c / 2;
-            render::set_viewport_scissor(sc, (col * map_size) as i32,
-                                         (row * map_size) as i32,
-                                         map_size as u32, map_size as u32);
-            var dk: i64 = 0;
-            while dk < draws.len {
-                if draws[dk].caster {
-                    render::draw_mesh(sc, pipe_d, draws[dk].mesh, stub4,
-                                      sframe, none64, none64,
-                                      draws[dk].world, noneF);
-                }
-                dk += 1;
-            }
-            c += 1;
-        }
-        render::end_pass(sc);
-
-        // --- the spot atlas: one draw group per ACTIVE slot --------------
-        var fb_spot = render::Framebuffer { handle: fb_spot_h, error: [] };
-        render::begin_pass(sc, rp_d, fb_spot, 0, 0,
-                           SPOT_ATLAS as u32, SPOT_ATLAS as u32,
-                           0.0, 0.0, 0.0, 1.0);
-        render::pipeline_new_frame(pipe_d);
-        var sl: i64 = 0;
-        while sl < scene::SPOT_SHADOW_SLOTS {
-            let frac = slots[80 + sl * 4 + 2];
-            if frac > 0.0 {
-                let col = sl % SPOT_TILES;
-                let row = sl / SPOT_TILES;
-                let edge = (SPOT_ATLAS / SPOT_TILES) as i32;
-                render::set_viewport_scissor(sc, (col as i32) * edge,
-                                             (row as i32) * edge,
-                                             edge as u32, edge as u32);
-                var sframe: f32[20] = [0.0; 20];
+            // The SHADOWS variant's frame block (141/142's 228-float
+            // layout): view/proj + cam_pos, the cascade region from cv,
+            // the spot region from slots.
+            var frame228: f32[228] = [0.0; 228];
+            var k:        i64      = 0;
+            while k < 16 { frame228[k] = vf[k]; frame228[k + 16] = pf[k]; k += 1; }
+            frame228[40] = cam.pos.x as f32;
+            frame228[41] = cam.pos.y as f32;
+            frame228[42] = cam.pos.z as f32;
+            var c: i64 = 0;
+            while c < cv.count {
                 var r: i64 = 0;
-                while r < 16 { sframe[r] = slots[sl * 16 + r]; r += 1; }
-                sframe[16] = slots[64 + sl * 4 + 0];
-                sframe[17] = slots[64 + sl * 4 + 1];
-                sframe[18] = slots[64 + sl * 4 + 2];
-                sframe[19] = slots[64 + sl * 4 + 3];
+                while r < 4 {
+                    let col4 = cv.vps[c * 4 + r];
+                    let o = 48 + c * 16 + r * 4;
+                    frame228[o] = col4.x as f32;
+                    frame228[o + 1] = col4.y as f32;
+                    frame228[o + 2] = col4.z as f32;
+                    frame228[o + 3] = col4.w as f32;
+                    r += 1;
+                }
+                frame228[112 + c * 4 + 0] = cv.params[c * 4 + 0];
+                frame228[112 + c * 4 + 1] = cv.params[c * 4 + 1];
+                frame228[112 + c * 4 + 2] = cv.params[c * 4 + 2];
+                frame228[112 + c * 4 + 3] = cv.params[c * 4 + 3];
+                c += 1;
+            }
+            frame228[128] = cv.splits[0];
+            frame228[129] = cv.splits[1];
+            frame228[130] = cv.splits[2];
+            frame228[131] = cv.splits[3];
+            k = 0;
+            while k < 96 { frame228[132 + k] = slots[k]; k += 1; }
+
+            // The engine's run loop owns the frame boundary (begin_frame
+            // before the block, end_frame + present after): the block
+            // records passes into the frame image engine::frame_image_index
+            // handed back (01_scene's contract).
+            var fb = render::Framebuffer { handle: fbh[idx as i32], error: [] };
+
+            // --- the sun's cascade atlas: one draw group per cascade tile --
+            var fb_sun = render::Framebuffer { handle: fb_sun_h, error: [] };
+            render::begin_pass(sc, rp_d, fb_sun, 0, 0,
+                               atlas as u32, atlas as u32, 0.0, 0.0, 0.0, 1.0);
+            render::pipeline_new_frame(pipe_d);
+            c = 0;
+            while c < cv.count {
+                var sframe: f32[20] = [0.0; 20];
+                var r:      i64     = 0;
+                while r < 4 {
+                    let col4 = cv.vps[c * 4 + r];
+                    sframe[r * 4] = col4.x as f32;
+                    sframe[r * 4 + 1] = col4.y as f32;
+                    sframe[r * 4 + 2] = col4.z as f32;
+                    sframe[r * 4 + 3] = col4.w as f32;
+                    r += 1;
+                }
+                sframe[16] = cv.params[c * 4 + 0];
+                sframe[17] = cv.params[c * 4 + 1];
+                sframe[18] = cv.params[c * 4 + 2];
+                sframe[19] = cv.params[c * 4 + 3];
+                // Cascade k rides tile (k % 2, k / 2) — the offset the
+                // shader adds to the local uv (141's convention).
+                let col = c % 2;
+                let row = c / 2;
+                render::set_viewport_scissor(sc, (col * map_size) as i32,
+                                             (row * map_size) as i32,
+                                             map_size as u32, map_size as u32);
                 var dk: i64 = 0;
                 while dk < draws.len {
                     if draws[dk].caster {
@@ -734,60 +703,97 @@ fn main() {
                     }
                     dk += 1;
                 }
+                c += 1;
             }
-            sl += 1;
-        }
-        render::end_pass(sc);
+            render::end_pass(sc);
 
-        // The atlases' write -> read dependencies before sampling.
-        render::barrier_depth_read(sc, sun_map);
-        render::barrier_depth_read(sc, spot_map);
+            // --- the spot atlas: one draw group per ACTIVE slot --------------
+            var fb_spot = render::Framebuffer { handle: fb_spot_h, error: [] };
+            render::begin_pass(sc, rp_d, fb_spot, 0, 0,
+                               SPOT_ATLAS as u32, SPOT_ATLAS as u32,
+                               0.0, 0.0, 0.0, 1.0);
+            render::pipeline_new_frame(pipe_d);
+            var sl: i64 = 0;
+            while sl < scene::SPOT_SHADOW_SLOTS {
+                let frac = slots[80 + sl * 4 + 2];
+                if frac > 0.0 {
+                    let col = sl % SPOT_TILES;
+                    let row = sl / SPOT_TILES;
+                    let edge = (SPOT_ATLAS / SPOT_TILES) as i32;
+                    render::set_viewport_scissor(sc, (col as i32) * edge,
+                                                 (row as i32) * edge,
+                                                 edge as u32, edge as u32);
+                    var sframe: f32[20] = [0.0; 20];
+                    var r:      i64     = 0;
+                    while r < 16 { sframe[r] = slots[sl * 16 + r]; r += 1; }
+                    sframe[16] = slots[64 + sl * 4 + 0];
+                    sframe[17] = slots[64 + sl * 4 + 1];
+                    sframe[18] = slots[64 + sl * 4 + 2];
+                    sframe[19] = slots[64 + sl * 4 + 3];
+                    var dk: i64 = 0;
+                    while dk < draws.len {
+                        if draws[dk].caster {
+                            render::draw_mesh(sc, pipe_d, draws[dk].mesh, stub4,
+                                              sframe, none64, none64,
+                                              draws[dk].world, noneF);
+                        }
+                        dk += 1;
+                    }
+                }
+                sl += 1;
+            }
+            render::end_pass(sc);
 
-        // --- the scene pass: the testbed into the HDR target --------------
-        var fb_scene = render::Framebuffer { handle: fb_scene_h, error: [] };
-        render::begin_pass(sc, rp_scene, fb_scene, 0, 0,
-                           W as u32, H as u32, 0.0, 0.0, 0.0, 1.0);
-        render::pipeline_new_frame(pipe);
-        var dk: i64 = 0;
-        while dk < draws.len {
-            render::draw_mesh_ex(sc, pipe, draws[dk].mesh, mode,
-                                 draws[dk].mat, frame228, tex7, samp7,
-                                 draws[dk].world, lights);
-            dk += 1;
-        }
-        render::end_pass(sc);
+            // The atlases' write -> read dependencies before sampling.
+            render::barrier_depth_read(sc, sun_map);
+            render::barrier_depth_read(sc, spot_map);
 
-        // --- the post chain: tonemap -> FXAA -> present (145's shape) ----
-        render::barrier_color_read(sc, hdr);
-        var fb_ldr = render::Framebuffer { handle: fb_ldr_h, error: [] };
-        var tex1: u64[>..] = [hdr];
-        var samp1: u64[>..] = [post_samp];
-        render::begin_pass(sc, rp_ldr, fb_ldr, 0, 0,
-                           W as u32, H as u32, 0.0, 0.0, 0.0, 1.0);
-        render::pipeline_new_frame(pipe_tonemap);
-        render::draw_post(sc, pipe_tonemap, tframe, tex1, samp1);
-        render::end_pass(sc);
+            // --- the scene pass: the testbed into the HDR target --------------
+            var fb_scene = render::Framebuffer { handle: fb_scene_h, error: [] };
+            render::begin_pass(sc, rp_scene, fb_scene, 0, 0,
+                               W as u32, H as u32, 0.0, 0.0, 0.0, 1.0);
+            render::pipeline_new_frame(pipe);
+            var dk: i64 = 0;
+            while dk < draws.len {
+                render::draw_mesh_ex(sc, pipe, draws[dk].mesh, mode,
+                                     draws[dk].mat, frame228, tex7, samp7,
+                                     draws[dk].world, lights);
+                dk += 1;
+            }
+            render::end_pass(sc);
 
-        render::barrier_color_read(sc, ldr);
-        let fframe = render::fxaa_frame(s, W as i32, H as i32);
-        var tex2: u64[>..] = [ldr];
-        var samp2: u64[>..] = [post_samp];
-        render::begin_pass(sc, rp_present, fb, 0, 0,
-                           W as u32, H as u32, 0.0, 0.0, 0.0, 1.0);
-        render::pipeline_new_frame(pipe_fxaa);
-        render::draw_post(sc, pipe_fxaa, fframe, tex2, samp2);
-        render::end_pass(sc);
+            // --- the post chain: tonemap -> FXAA -> present (145's shape) ----
+            render::barrier_color_read(sc, hdr);
+            var fb_ldr = render::Framebuffer { handle: fb_ldr_h, error: [] };
+            var tex1:  u64[>..] = [hdr];
+            var samp1: u64[>..] = [post_samp];
+            render::begin_pass(sc, rp_ldr, fb_ldr, 0, 0,
+                               W as u32, H as u32, 0.0, 0.0, 0.0, 1.0);
+            render::pipeline_new_frame(pipe_tonemap);
+            render::draw_post(sc, pipe_tonemap, tframe, tex1, samp1);
+            render::end_pass(sc);
 
-        render::readback_record(rb, sc, idx as i32);
+            render::barrier_color_read(sc, ldr);
+            let fframe = render::fxaa_frame(s, W as i32, H as i32);
+            var tex2:  u64[>..] = [ldr];
+            var samp2: u64[>..] = [post_samp];
+            render::begin_pass(sc, rp_present, fb, 0, 0,
+                               W as u32, H as u32, 0.0, 0.0, 0.0, 1.0);
+            render::pipeline_new_frame(pipe_fxaa);
+            render::draw_post(sc, pipe_fxaa, fframe, tex2, samp2);
+            render::end_pass(sc);
 
-        // The stats overlay data (M6's profiler source): every 60 frames.
-        let fc = engine::frame_count();
-        if fc % 60 == 0 {
-            var stt = render::RenderStats { draw_calls: 0, triangles: 0,
-                                            vertices: 0 };
-            render::stats_get(stt);
-            print("stats: ", stt.draw_calls, " draws · ", stt.triangles,
-                  " tris · ", stt.vertices, " verts");
+            render::readback_record(rb, sc, idx as i32);
+
+            // The stats overlay data (M6's profiler source): every 60 frames.
+            let fc = engine::frame_count();
+            if fc % 60 == 0 {
+                var stt = render::RenderStats { draw_calls: 0, triangles: 0,
+                                                vertices: 0 };
+                render::stats_get(stt);
+                print("stats: ", stt.draw_calls, " draws · ", stt.triangles,
+                      " tris · ", stt.vertices, " verts");
+            }
         }
     } };
     print("frames: ", engine::frame_count(), " · sim time: ", total_dt);

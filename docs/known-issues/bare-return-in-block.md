@@ -31,13 +31,15 @@ what makes it easy to miss.
 the process exited 0, which first read as "the bench silently produced no
 output." Fixed by restructuring the block to never `return` (see below).
 
-## Latent in the tree
+## Fixed in the tree
 
-- `examples/02_lit/game.goose`'s frame block contains
-  `if !rendered { return; }` — the same shape. It is currently harmless
-  only because the paths that reach it always have `rendered` true; a
-  future change could turn it into a silent early-out. **Follow-up issue
-  candidate.**
+- `examples/02_lit/game.goose`'s frame block used to contain
+  `if !rendered { return; }` (and an `idx` bounds guard) — the same
+  shape, harmless only because the paths that reached it always had
+  `rendered` true. **Fixed** by guarding the render section
+  (`if rendered && idx >= 0 && idx < fbh.len { ... }`) so the block
+  falls through instead of unwinding `main`. The normal render path is
+  unchanged; 02_lit's CI golden + validation-clean gates pass.
 
 ## Workaround
 
