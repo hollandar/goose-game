@@ -160,6 +160,20 @@ PASSES = [
                 "stages": {"vertex": "vertMain", "fragment": "fragMain"},
                 "defines": ["PBR_LIGHTS", "SHADOWS"],
             },
+            "pbr_lights_ibl_shadows": {
+                # M7-T2 (R-NF-1): the R-NF-1 reference scene's full
+                # permutation — the light list drives the direct term
+                # (PBR_LIGHTS, binding 14), the split-sum IBL terms add
+                # on top (PBR_IBL, bindings 12/13) and the sun's cascade
+                # atlas + the spot atlas darken the shadow-flagged
+                # lights (SHADOWS, bindings 15..18; the 912-byte frame
+                # block). The source's #ifdefs compose (the IBL block
+                # reads NoV, light-independent; the shadow sampling sits
+                # inside the light loop) — this variant only pins the
+                # combination the scene needs; no shader logic changes.
+                "stages": {"vertex": "vertMain", "fragment": "fragMain"},
+                "defines": ["PBR_LIGHTS", "PBR_IBL", "SHADOWS"],
+            },
             "pbr_skin": {
                 # M3-T2 (R-ANIM-2): the GPU-skinning variant — SKINNING
                 # swaps the vertex entry to vertMainSkin (JOINTS/WEIGHTS

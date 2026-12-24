@@ -121,10 +121,19 @@ void eng_render_pipeline_destroy(uint64_t pipeline);
 // ENG_RENDER_MAX_DRAW_SETS per slot, and a slot's state is only reused
 // after eng_vk's begin_frame waited its fence. A frame exceeding the
 // budget fails the draw with a clear error rather than wrapping onto
-// in-flight sets. 64: the M4 demo's worst case is ~40 (8 solid draws +
-// the debug overlay's per-body wireframes, contact crosses and anchor
-// lines share the same per-pipeline budget); 32 left it no headroom.
-#define ENG_RENDER_MAX_DRAW_SETS 64
+// in-flight sets.
+//
+// Budget history: 32 left the M4 demo's ~40-draw worst case no
+// headroom; 64 covered it. M7-T2 (R-NF-1) raised it to 1024 for the
+// reference scene's worst case: the R-NF-1 crowd is 200 skinned
+// characters (one mesh-pipeline window) and the shadow passes redraw
+// every caster per atlas tile — 4 cascades x 200 casters = 800 draws
+// in one depth-pass window is the ceiling today (a skinned-caster
+// depth variant would push it past 1024; the constant is the single
+// knob). The pools scale linearly: 3 slots x 1024 x the pipeline's
+// (mat, frame, light) slices — a few MB per pipeline, well inside
+// R-NF-2's 2 GB.
+#define ENG_RENDER_MAX_DRAW_SETS 1024
 
 // Create a mesh pipeline. The binding spec is a flat (binding, kind,
 // size) i64 triple array — Goose marshals slices as { data, len }
@@ -744,5 +753,27 @@ void eng_render_stats_reset(void);
 
 // Copy the counters into `out` (never fails; `out` may be NULL).
 void eng_render_stats_get(EngRenderStats* out);
+
+// M7-T2 (R-NF-2): the device-memory accounting behind the 2 GB
+// reference-scene budget. Every successful vkAllocateMemory in this
+// shim (the two central helpers + the direct image/depth sites) adds
+// its allocationSize to a process-wide pair of counters; the counters
+// never decrease (vkFreeMemory is not hooked — 68 scattered free
+// sites are not worth the churn). The number is therefore a
+// conservative PEAK bound: steady-state frames allocate no device
+// memory by design (R-REN-11 — the uniform pools, staging ring and
+// readback targets are all created up front), so cumulative-allocated
+// >= live >= steady-state, and a scene whose cumulative total fits
+// R-NF-2's 2 GB fits with room to spare. Device-managed swapchain
+// memory (vkAllocateMemory never sees it) is NOT counted; the bench
+// records it separately. Same flat-packed-struct shape as
+// EngRenderStats (the Goose side mirrors it field-for-field).
+typedef struct EngRenderMemoryStats {
+    int64_t bytes;         // cumulative allocated device bytes
+    int64_t allocations;   // cumulative allocation count
+} EngRenderMemoryStats;
+
+// Copy the counters into `out` (never fails; `out` may be NULL).
+void eng_render_memory_stats(EngRenderMemoryStats* out);
 
 #endif // ENG_RENDER_H

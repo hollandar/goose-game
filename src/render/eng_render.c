@@ -736,6 +736,15 @@ void eng_render_stats_get(EngRenderStats* out) {
     }
 }
 
+// M7-T2: the memory counters never move without Vulkan (no device
+// memory is ever allocated on the no-loader path).
+void eng_render_memory_stats(EngRenderMemoryStats* out) {
+    if (out) {
+        out->bytes = 0;
+        out->allocations = 0;
+    }
+}
+
 // M6-T1: the ImGui overlay pass needs Vulkan (its buffers + descriptor
 // sets are GPU objects); the no-loader path refuses like every other
 // create/draw here.
@@ -1124,6 +1133,22 @@ static VkImageAspectFlags eng_render_depth_aspects(int32_t format) {
     }
 }
 
+// M7-T2 (R-NF-2): the device-memory accounting counters — every
+// successful vkAllocateMemory in the Vulkan section adds its
+// allocationSize here (the two central helpers + the direct
+// image/depth sites); the public reader is eng_render_memory_stats.
+// Monotonic by design (vkFreeMemory is not hooked — see eng_render.h's
+// note); recording is single-threaded, so flat globals are the honest
+// scope (the same argument as g_stats).
+static int64_t g_mem_bytes = 0;
+static int64_t g_mem_allocations = 0;
+
+// private: account one successful allocation (size in bytes).
+static void eng_render_mem_track(int64_t size) {
+    g_mem_bytes += size;
+    g_mem_allocations += 1;
+}
+
 uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
                                        uint64_t swapchain, int32_t image_index,
                                        int32_t width, int32_t height) {
@@ -1260,6 +1285,7 @@ uint64_t eng_render_framebuffer_create(uint64_t device, uint64_t render_pass,
             eng__set_last_error(msg);
             return 0;
         }
+        eng_render_mem_track((int64_t)ai.allocationSize);
         r = vkBindImageMemory(dev, depth_img, depth_mem, 0);
         if (r != VK_SUCCESS) {
             vkFreeMemory(dev, depth_mem, NULL);
@@ -1619,6 +1645,7 @@ static VkResult eng_render_alloc_uniform_mem(uint64_t device, VkDevice dev,
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkResult r = vkAllocateMemory(dev, &ai, NULL, &mem);
     if (r != VK_SUCCESS) return r;
+    eng_render_mem_track((int64_t)ai.allocationSize);
     r = vkBindBufferMemory(dev, buf, mem, 0);
     if (r != VK_SUCCESS) {
         vkFreeMemory(dev, mem, NULL);
@@ -1677,6 +1704,7 @@ static VkResult eng_render_alloc_dev_mem(uint64_t device, VkDevice dev,
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkResult r = vkAllocateMemory(dev, &ai, NULL, &mem);
     if (r != VK_SUCCESS) return r;
+    eng_render_mem_track((int64_t)ai.allocationSize);
     r = vkBindBufferMemory(dev, buf, mem, 0);
     if (r != VK_SUCCESS) {
         vkFreeMemory(dev, mem, NULL);
@@ -2108,6 +2136,7 @@ static VkResult eng_render_make_fallback(uint64_t device, VkDevice dev,
     ai.memoryTypeIndex = chosen;
     r = vkAllocateMemory(dev, &ai, NULL, &mem);
     if (r != VK_SUCCESS) goto fail;
+    eng_render_mem_track((int64_t)ai.allocationSize);
     r = vkBindImageMemory(dev, img, mem, 0);
     if (r != VK_SUCCESS) goto fail;
 
@@ -2918,6 +2947,15 @@ void eng_render_stats_reset(void) {
 
 void eng_render_stats_get(EngRenderStats* out) {
     if (out) *out = g_stats;
+}
+
+// M7-T2 (R-NF-2): the device-memory counters (eng_render.h's note —
+// monotonic cumulative-allocated, a conservative peak bound).
+void eng_render_memory_stats(EngRenderMemoryStats* out) {
+    if (out) {
+        out->bytes = g_mem_bytes;
+        out->allocations = g_mem_allocations;
+    }
 }
 
 // The mesh pipeline's LINE_LIST twin (eng_render_draw_mesh_ex modes
@@ -4804,6 +4842,7 @@ static uint64_t eng_render_texture_create_impl(uint64_t device,
             eng__set_last_error(msg);
             return 0;
         }
+        eng_render_mem_track((int64_t)ai.allocationSize);
         r = vkBindImageMemory(dev, img, mem, 0);
         if (r != VK_SUCCESS) {
             vkFreeMemory(dev, mem, NULL);
@@ -5152,6 +5191,7 @@ uint64_t eng_render_texture_create_depth(uint64_t device, int32_t width,
             vkDestroyImage(dev, img, NULL);
             return 0;
         }
+        eng_render_mem_track((int64_t)ai.allocationSize);
         r = vkBindImageMemory(dev, img, mem, 0);
         if (r != VK_SUCCESS) {
             char msg[160];
@@ -5317,6 +5357,7 @@ uint64_t eng_render_texture_create_color(uint64_t device, int32_t width,
             vkDestroyImage(dev, img, NULL);
             return 0;
         }
+        eng_render_mem_track((int64_t)ai.allocationSize);
         r = vkBindImageMemory(dev, img, mem, 0);
         if (r != VK_SUCCESS) {
             char msg[160];

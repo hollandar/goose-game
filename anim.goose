@@ -1060,9 +1060,13 @@ fn key_seg(times: f32[:], off: i64, k: i64, tt: f32) -> i64, i64, f32 {
     return lo, lo + 1, u;
 }
 
-/// Evaluate clip `c` on skeleton `s` at time `t`: the pose as
-/// joint_count * 10 TRS floats {t:3, q:4 (x,y,z,w), s:3} per joint
-/// (owned copy; empty = failure, last_error() has the reason). Starts
+/// Evaluate clip `c` on skeleton `s` at time `t` into the caller's
+/// `out` buffer: the pose as joint_count * 10 TRS floats
+/// {t:3, q:4 (x,y,z,w), s:3} per joint. The allocation-free twin of
+/// pose_at (M7-T2, R-NF-2): `out` must already hold exactly
+/// skeleton_joint_count(s) * 10 floats (a reused buffer costs nothing
+/// after the first sample — a per-frame crowd of skinned entities
+/// would otherwise churn one allocation per entity per frame). Starts
 /// from the bind pose and applies every bound track: LINEAR lerps
 /// translations/scales and slerps rotations, STEP holds the previous
 /// key's value, CUBICSPLINE hermites per component (glTF Appendix C.5,
@@ -1072,28 +1076,40 @@ fn key_seg(times: f32[:], off: i64, k: i64, tt: f32) -> i64, i64, f32 {
 /// (joint = -1: the channel targets a non-joint node) and PATH_WEIGHTS
 /// (morph targets — no morph API yet) are skipped. Sampling at a
 /// keyframe time is bit-exact (the hold path takes the key's value
-/// verbatim — no interpolate-then-round-trip).
+/// verbatim — no interpolate-then-round-trip). Returns false on a bad
+/// handle, a wrong-sized `out` or a malformed track (last_error() has
+/// the reason; `out` is unspecified then — pose_at's empty-array
+/// failure shape, buffered).
 /// Example:
 ///     var skel: u32 = 0;   // a skeleton handle
 ///     var clip: u32 = 0;   // a clip handle
-///     var pose = anim::pose_at(skel, clip, 0.5);
-///     var pal: f32[>..] = []; pal.resize(1024, 0.0);
-///     anim::skeleton_palette(skel, pose, pal);
-fn pose_at(s: u32, c: u32, t: f32) -> f32[>..] {
-    var out: f32[>..] = [];
+///     var pose: f32[>..] = [];
+///     pose.resize((anim::skeleton_joint_count(skel) as i64) * 10, 0.0);
+///     if anim::pose_at_into(skel, clip, 0.5, pose) {
+///         var pal: f32[>..] = []; pal.resize(1024, 0.0);
+///         anim::skeleton_palette(skel, pose, pal);
+///     }
+fn pose_at_into(s: u32, c: u32, t: f32, out: f32[:]) -> bool {
     if !skeleton_valid(s) {
         set_error(str("invalid skeleton handle ", s));
-        return out;
+        return false;
     }
     if !clip_valid(c) {
         set_error(str("invalid clip handle ", c));
-        return out;
+        return false;
     }
     let skel = g_skeletons[(s - 1) as i64];
     let clip = g_clips[(c - 1) as i64];
     let n = skel.joint_count as i64;
+    // The caller's buffer must hold exactly the pose (the strict
+    // skeleton_palette contract — no silent resize: a reused buffer
+    // that drifts from the rig is a bug worth failing on).
+    if out.len != n * 10 {
+        set_error(str("pose buffer must hold ", n * 10,
+                      " floats, got ", out.len));
+        return false;
+    }
     // Start from the bind pose.
-    out.resize(n * 10, 0.0);
     for i in 0..n * 10 { out[i] = g_binds[skel.bind_off + i]; }
     var tt = t;
     if tt < 0.0 { tt = 0.0; }
@@ -1111,14 +1127,12 @@ fn pose_at(s: u32, c: u32, t: f32) -> f32[>..] {
             || trk.path == assets::PATH_SCALE) && vc != 3 * mult {
             set_error(str("track ", k, ": translation/scale needs ", 3 * mult,
                           " components, got ", trk.comp));
-            out.resize(0, 0.0);
-            return out;
+            return false;
         }
         if trk.path == assets::PATH_ROTATION && vc != 4 * mult {
             set_error(str("track ", k, ": rotation needs ", 4 * mult,
                           " components, got ", trk.comp));
-            out.resize(0, 0.0);
-            return out;
+            return false;
         }
         let i0, i1, u = key_seg(g_times, trk.time_off,
                                 trk.key_count, tt);
@@ -1201,6 +1215,37 @@ fn pose_at(s: u32, c: u32, t: f32) -> f32[>..] {
                 }
             }
         }
+    }
+    return true;
+}
+
+/// Evaluate clip `c` on skeleton `s` at time `t`: the pose as
+/// joint_count * 10 TRS floats {t:3, q:4 (x,y,z,w), s:3} per joint
+/// (owned copy; empty = failure, last_error() has the reason). The
+/// allocating convenience twin of pose_at_into (M7-T2) — per-frame
+/// crowds should reuse one buffer through pose_at_into instead (R-NF-2
+/// churn). Bit-exact with pose_at_into by construction: the same walk
+/// over the same tracks, into a fresh array.
+/// Example:
+///     var skel: u32 = 0;   // a skeleton handle
+///     var clip: u32 = 0;   // a clip handle
+///     var pose = anim::pose_at(skel, clip, 0.5);
+///     var pal: f32[>..] = []; pal.resize(1024, 0.0);
+///     anim::skeleton_palette(skel, pose, pal);
+fn pose_at(s: u32, c: u32, t: f32) -> f32[>..] {
+    var out: f32[>..] = [];
+    if !skeleton_valid(s) {
+        set_error(str("invalid skeleton handle ", s));
+        return out;
+    }
+    if !clip_valid(c) {
+        set_error(str("invalid clip handle ", c));
+        return out;
+    }
+    out.resize((skeleton_joint_count(s) as i64) * 10, 0.0);
+    if !pose_at_into(s, c, t, out) {
+        var empty: f32[>..] = [];
+        return empty;
     }
     return out;
 }

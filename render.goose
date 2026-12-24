@@ -539,6 +539,16 @@ let MESH_PBR_LIGHTS_SHADOWS_VERTEX_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_lights_shadows.vertex.spv");
 let MESH_PBR_LIGHTS_SHADOWS_FRAGMENT_SPV: const u8[:] =
     embed_file("shaders/spv/mesh_pbr__pbr_lights_shadows.fragment.spv");
+// M7-T2 (R-NF-1): the R-NF-1 reference scene's full permutation —
+// PBR_LIGHTS + PBR_IBL + SHADOWS. The source's #ifdefs compose (the
+// IBL terms read the light-independent NoV; the shadow sampling sits
+// inside the light loop); this variant only pins the combination. The
+// frame block is the SHADOWS layout (912 bytes) and the bindings run
+// 0..18 (the IBL cube at 12/13).
+let MESH_PBR_LIGHTS_IBL_SHADOWS_VERTEX_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_lights_ibl_shadows.vertex.spv");
+let MESH_PBR_LIGHTS_IBL_SHADOWS_FRAGMENT_SPV: const u8[:] =
+    embed_file("shaders/spv/mesh_pbr__pbr_lights_ibl_shadows.fragment.spv");
 // M3-T2 (R-ANIM-2): the skinning variant — SKINNING. The vertex stage
 // blends the bone palette (binding-14 storage buffer, 64 mat4s) into
 // position/normal; the palette rides draw_mesh's `lights` slot (the C
@@ -644,6 +654,7 @@ extern fn eng_render_imgui_pipeline_destroy(pipeline: u64) = "eng_render_imgui_p
 extern fn eng_render_imgui_draw(swapchain: u64, pipeline: u64, verts: const u8[:], indices: const u8[:], texture: u64, sampler: u64, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32, vp_w: i32, vp_h: i32) -> i32 = "eng_render_imgui_draw";
 extern fn eng_render_stats_get(out: RenderStats&) = "eng_render_stats_get";
 extern fn eng_render_stats_reset() = "eng_render_stats_reset";
+extern fn eng_render_memory_stats(out: MemoryStats&) = "eng_render_memory_stats";
 extern fn eng_render_pipeline_sky(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:]) -> u64 = "eng_render_pipeline_sky";
 extern fn eng_render_draw_sky(swapchain: u64, pipeline: u64, frame: const f32[:], textures: const u64[:], samplers: const u64[:]) -> i32 = "eng_render_draw_sky";
 extern fn eng_render_framebuffer_create(device: u64, render_pass: u64, swapchain: u64, image_index: i32, width: i32, height: i32) -> u64 = "eng_render_framebuffer_create";
@@ -1153,6 +1164,84 @@ fn mesh_pbr_lights_shadows_bindings() -> i64[>..] {
     return b;
 }
 
+// private: internal binding spec — pipeline creation feeds it.
+/// The 'pbr_lights_ibl_shadows' variant's binding spec (M7-T2,
+/// R-NF-1): mesh_pbr_lights_shadows_bindings()'s full list + the IBL
+/// cube's tex/sampler pair (12/13) in ascending binding order — the
+/// reflection carries every slot (0..18), so an unbound cube slot
+/// samples the pipeline's 1x1 black-cube fallback (zero radiance, the
+/// pbr_ibl identity contract). Flat (binding, kind, size) i64 triples.
+fn mesh_pbr_lights_ibl_shadows_bindings() -> i64[>..] {
+    var b: i64[>..] = [];
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_MATERIAL_UNIFORMS_BINDING);
+    b.push(BIND_UNIFORM);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_MATERIAL_UNIFORMS_SIZE);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_FRAME_UNIFORMS_BINDING);
+    b.push(BIND_UNIFORM);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_FRAME_UNIFORMS_SIZE);
+    // Texture/sampler pairs, ascending binding order: albedo,
+    // metal-rough, normal, occlusion, emissive, the IBL cube (12/13,
+    // M1-T10's R-REN-4 slots) — then the light list + the shadow
+    // atlases.
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_ALBEDO_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_ALBEDO_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_METAL_ROUGH_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_METAL_ROUGH_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_NORMAL_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_NORMAL_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_OCCLUSION_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_OCCLUSION_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_EMISSIVE_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_EMISSIVE_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_ENV_CUBE_BINDING);
+    b.push(BIND_TEXTURE_CUBE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_ENV_CUBE_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    // The light list (binding 14) + the sun's shadow map/sampler
+    // (15/16) + the spot atlas tex/sampler (17/18) — the SHADOWS
+    // variant's tail verbatim (the unbound map slots sample the
+    // pipeline's white 1x1 fallback = fully lit, the no-shadow
+    // identity).
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_LIGHT_LIST_BINDING);
+    b.push(BIND_STORAGE_BUFFER);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_LIGHT_LIST_SIZE);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_SHADOW_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_SHADOW_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_SPOT_TEX_BINDING);
+    b.push(BIND_TEXTURE);
+    b.push(0);
+    b.push(render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_SPOT_SAMP_BINDING);
+    b.push(BIND_SAMPLER);
+    b.push(0);
+    return b;
+}
+
 /// Create the mesh PBR pipeline with directional shadows (M2-T3a/b,
 /// R-REN-6): the 'pbr_lights_shadows' variant — PBR_LIGHTS + SHADOWS.
 /// The light list drives the direct term and the sun's cascaded shadow
@@ -1184,6 +1273,43 @@ fn mesh_pipeline_lights_shadows(d: VkDevice&, rp: RenderPass&) -> Pipeline {
         render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_WORLD_PUSH_SIZE,
         1, // engine mesh vertex input
         render_bindings::MESH_PBR_PBR_LIGHTS_SHADOWS_NORMAL_TEX_BINDING);
+    if p.handle == 0 {
+        p.error = last_error();
+        log("mesh pipeline creation failed", p.error);
+    }
+    return p;
+}
+
+/// Create the R-NF-1 reference scene's mesh pipeline (M7-T2,
+/// R-NF-1): the 'pbr_lights_ibl_shadows' variant — PBR_LIGHTS +
+/// PBR_IBL + SHADOWS, the full permutation in one pipeline. The light
+/// list (binding 14) drives the direct term, the prefiltered cube
+/// (bindings 12/13, scene::cube_from_equirect's upload) adds the
+/// split-sum ambient terms, and the sun's cascaded atlas (15/16) +
+/// the spot atlas (17) darken the shadow-flagged lights — the same
+/// cascade_fit / spot_shadow_pack results the shadow passes render
+/// with. draw_mesh's texture/sampler lists carry EIGHT pairs in
+/// ascending binding order (albedo, metal-rough, normal, occlusion,
+/// emissive, env cube, shadow map, spot atlas); the `frame` slice is
+/// the SHADOWS layout's reflected 912 bytes (228 floats). Handle 0 on
+/// failure: error set + logged.
+/// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
+///     var p = render::mesh_pipeline_lights_ibl_shadows(d, rp);
+fn mesh_pipeline_lights_ibl_shadows(d: VkDevice&, rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var b = mesh_pbr_lights_ibl_shadows_bindings();
+    p.handle = eng_render_pipeline_mesh(
+        d.handle, rp.handle,
+        MESH_PBR_LIGHTS_IBL_SHADOWS_VERTEX_SPV,
+        MESH_PBR_LIGHTS_IBL_SHADOWS_FRAGMENT_SPV,
+        render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_VERTEX_ENTRY,
+        render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_FRAGMENT_ENTRY,
+        b, // (binding, kind, size) i64 triples; C reads len / 3
+        render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_WORLD_PUSH_SIZE,
+        1, // engine mesh vertex input
+        render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_NORMAL_TEX_BINDING);
     if p.handle == 0 {
         p.error = last_error();
         log("mesh pipeline creation failed", p.error);
@@ -1374,6 +1500,20 @@ struct RenderStats {
     vertices:   i64, // vertices processed (index counts; 24 per bounds box)
 }
 
+// M7-T2 (R-NF-2): the device-memory accounting's output (the C side's
+// EngRenderMemoryStats, mirrored field-for-field). `bytes` is the
+// cumulative device memory allocated since process start — a
+// conservative peak bound, not a live total: vkFreeMemory is not
+// hooked, and steady-state frames allocate no device memory by design
+// (R-REN-11 — the uniform pools, the staging ring and the readback
+// targets are all created up front), so a scene whose cumulative
+// total fits a budget fits it with room to spare. Device-managed
+// swapchain memory is not counted (vkAllocateMemory never sees it).
+struct MemoryStats {
+    bytes:       i64, // cumulative allocated device bytes
+    allocations: i64, // cumulative allocation count
+}
+
 // draw_mesh_ex's modes (C's ENG_DRAW_*): the mesh's triangles (==
 // draw_mesh), the mesh as wireframe (every triangle's edges as lines),
 // the mesh's AABB box (12 line segments over the 8 corners), or the
@@ -1434,6 +1574,23 @@ fn stats_reset() {
 ///     render::stats_get(st);
 fn stats_get(out: RenderStats&) {
     eng_render_stats_get(out);
+}
+
+/// M7-T2 (R-NF-2): copy the cumulative device-memory accounting into
+/// `out` — `bytes` is every vkAllocateMemory'd byte since process
+/// start (the two central helpers + the direct image/depth sites), a
+/// conservative peak bound: frees are not tracked, and steady-state
+/// frames allocate no device memory by design (R-REN-11), so a scene
+/// that fits a VRAM budget by this number fits it with room to spare.
+/// Device-managed swapchain memory is not counted (the benchmark
+/// records it separately). Never fails; the no-Vulkan build reports
+/// zeros.
+/// Example:
+///     var ms = render::MemoryStats { bytes: 0, allocations: 0 };
+///     render::memory_stats(ms);
+///     print("vram budget: ", ms.bytes, " bytes in ", ms.allocations, " allocations");
+fn memory_stats(out: MemoryStats&) {
+    eng_render_memory_stats(out);
 }
 
 // === Skybox background pass (M1-T9, R-SKY-1/2) ====================================
