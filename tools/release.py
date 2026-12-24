@@ -127,7 +127,8 @@ def engine_files():
     one example users need)."""
     files = []
     files += sorted(REPO.glob("*.goose"))          # entry + all modules
-    files += [REPO / n for n in ("engine.build", "CMakeLists.txt", "README.md")]
+    files += [REPO / n for n in ("engine.build", "CMakeLists.txt",
+                                 "README.md", "LICENSE")]
     for d in ("src", "third_party", "vendor"):     # shims + vendored deps
         root = REPO / d
         if not root.is_dir():

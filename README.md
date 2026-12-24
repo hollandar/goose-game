@@ -288,4 +288,14 @@ cmake --preset asan && cmake --build --preset asan
 
 ## License
 
-TBD before the first public release (M7-T4).
+**MITNC-1.1** ("MIT + No Capture") — see [LICENSE](LICENSE): MIT-style
+terms for everyone except *Excluded Parties* — entities that train
+general-purpose AI models on public third-party works while imposing
+asymmetric research restrictions or VIP capability gating (the
+Section 2(a) trigger Anthropic/Claude falls under) — with all rights
+reserved against them, including an EU Art. 4(3) text-and-data-mining
+opt-out. Source-available, **not** OSI open source. License text from
+[the-shop/mitnc](https://github.com/the-shop/mitnc). Vendored/fetched
+dependencies keep their own permissive licenses (ImGui and Jolt MIT,
+GLFW zlib, stb public domain); this license governs the project's own
+work.

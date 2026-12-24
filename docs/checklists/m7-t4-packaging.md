@@ -101,7 +101,18 @@ package model allows moving tags).
 
 ## Open items
 
-- **License**: README says "TBD before the first public release
-  (M7-T4)" — a licensing choice is the maintainer's; flagged, not made.
+- ~~**License**~~ — resolved 2026-12-25: **MITNC-1.1** ("MIT + No
+  Capture", maintainer's call), `LICENSE` at the repo root — the
+  verbatim text from [the-shop/mitnc](https://github.com/the-shop/mitnc)
+  with `Copyright (c) 2026 Adrian Holland`. MIT-style terms for
+  everyone except *Excluded Parties* (the Section 2(a) behavior trigger
+  Anthropic/Claude falls under); all rights reserved against them, incl.
+  an EU Art. 4(3) TDM opt-out. Source-available, not OSI open source.
+  `release.py` ships it inside the engine archive; README's License
+  section notes the vendored deps' own permissive licenses (ImGui/Jolt
+  MIT, GLFW zlib, stb public domain) and that the license governs the
+  project's own work. (History: plain MIT was drafted first the same
+  day; the maintainer chose MITNC instead — the license had already
+  evolved 1.0 "No Claude" → 1.1 "No Capture" by then.)
 - The CI git-import gate stays a `::notice::` (deferred) until `v0.1`
   is on origin; from the first release push it is a hard gate.
