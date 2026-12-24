@@ -349,11 +349,18 @@ if(NOT MSVC)
   target_link_libraries(engine_native PUBLIC m)
 endif()
 target_include_directories(engine_native PUBLIC src/include)
-# Propagate the dead-code-stripping link flag to whatever links this archive
-# (the Goose wrapper takes the target's full link line). -Wl,--gc-sections is
-# a GCC/ld flag; MSVC's equivalents are /OPT:REF (drop unreferenced
-# functions/data — pairs with the /Gy above) + /OPT:ICF (fold identical
-# COMDATs). On by default in MSVC Release, set explicitly for parity.
+# Propagate the dead-code-stripping link flag to whatever links this archive.
+# -Wl,--gc-sections is a GCC/ld flag; MSVC's equivalents are /OPT:REF (drop
+# unreferenced functions/data — pairs with the /Gy above) + /OPT:ICF (fold
+# identical COMDATs). On by default in MSVC Release, set explicitly for parity.
+# NOTE (M6-T16, ADR-11): the Goose wrapper takes the target's link LIBRARIES
+# into its response file, not its link options — verified: the flag reaches
+# the CMake-built tests below but not goose-built programs. The editor's
+# exclusion from goose-built shipping games therefore rests on archive-member
+# granularity (unreferenced eng_imgui_* objects are never pulled from the
+# archive); gc-sections only trims unreferenced functions INSIDE pulled
+# objects (the handful of eng_render's imgui bridge stubs — harmless, they
+# carry no ImGui dependency).
 if(MSVC)
   target_link_options(engine_native INTERFACE /OPT:REF /OPT:ICF)
 else()
@@ -376,6 +383,19 @@ endif()
 # consumers never have to know Jolt exists (DESIGN.md §6.4).
 if(TARGET Jolt)
   target_link_libraries(engine_native PUBLIC Jolt)
+endif()
+# Jolt's C++ objects need the C++ runtime: a physics game's goose-built
+# link pulls __cxa_guard_*, operator new/delete and the std::thread /
+# iostream / locale / chrono symbols out of libJolt.a (M6-T16's audit
+# enumerated all 39). CMake's own executables link through the C++ driver
+# (the project enables CXX), which adds the runtime automatically — but
+# the Goose sidecar links programs with the C driver from a response file
+# built out of this target's link LIBRARIES (the link options above do not
+# travel with it), so the runtime has to ride the library closure instead.
+# PUBLIC and declared after Jolt so the closure orders -lstdc++ after the
+# archive that references it (single-pass ld). MSVC's CRT has it built in.
+if(NOT MSVC)
+  target_link_libraries(engine_native PUBLIC stdc++)
 endif()
 # Same $<TARGET_OBJECTS> trap for includes: the shims' Vulkan-header
 # includes do not propagate through the archive, so anything that links

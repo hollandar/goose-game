@@ -924,11 +924,16 @@ choice (R-EDIT-6).
 
 Goose whole-program compilation means `editor.goose` code is only
 compiled into programs that import it. The native side: ImGui/shim
-objects live in separate CMake object libraries inside `engine_native`;
-with `--gc-sections` the linker drops them from games that never
-reference `eng_imgui_*`/`eng_slang_*` symbols. M6-T16 verifies binary
-size + `nm` output. (If verification fails: split the editor native into
-a second package/repo — noted as the fallback.)
+objects live in separate CMake object libraries inside `engine_native`
+— separate archive members, so a game that never references
+`eng_imgui_*` never pulls them (static-archive semantics; the
+load-bearing layer — `--gc-sections` only trims unreferenced functions
+inside pulled objects, and goose's link line does not carry the flag).
+M6-T16 verified binary size + `nm` output: zero editor-native symbols
+in every shipping build, a few KB of inert render-bridge stubs riding
+along — ADR-11. (If the mechanism ever fails: split the editor native
+into a second package/repo — the documented fallback, ADR-11's option
+2.)
 
 ---
 
