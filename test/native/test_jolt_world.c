@@ -61,7 +61,10 @@ static void test_set_transform(void)
     // q = { x: 0, y: 0, z: sin(45), w: cos(45) }.
     static const float at[3] = { 3.0f, 2.0f, -1.0f };
     const float s = 0.70710678f; // sin/cos(pi/4)
-    static const float rot[4] = { 0.0f, 0.0f, s, s };
+    // The initializer spells the constant out: C's static initializers
+    // take literal constants only (MSVC C2099 on a const-float; gcc
+    // accepts it as an extension — M7-T6's windows pass).
+    static const float rot[4] = { 0.0f, 0.0f, 0.70710678f, 0.70710678f };
     CHECK(eng_jolt_body_set_transform(world, box, F32(at), F32(rot)) == 1);
 
     float got[3], q[4];
@@ -123,8 +126,7 @@ static void test_set_transform_validation(void)
 
     // Short slices refuse (the body did not move to the refused targets).
     static const float short_pos[2] = { 1.0f, 2.0f };
-    static const float s = 0.70710678f;
-    static const float rot[4] = { 0.0f, 0.0f, s, s };
+    static const float rot[4] = { 0.0f, 0.0f, 0.70710678f, 0.70710678f };
     CHECK(eng_jolt_body_set_transform(world, box, F32(short_pos), F32(rot)) == 0);
     float got[3];
     eng_jolt_body_get_position(world, box, F32M(got));

@@ -118,7 +118,9 @@ static void test_lifecycle(void)
     CHECK(fabsf(got[0] - 1.5f) < 1e-4f && fabsf(got[1] + 2.5f) < 1e-4f &&
           fabsf(got[2] - 0.5f) < 1e-4f);
     static const float s = 0.70710678f;
-    static const float yaw90[4] = { 0.0f, s, 0.0f, s }; // 90 degrees about +Y
+    // Literal in the initializer (C's static-initializer rule — MSVC
+    // C2099 on a const-float; see the note in test_jolt_world.c).
+    static const float yaw90[4] = { 0.0f, 0.70710678f, 0.0f, 0.70710678f }; // 90 deg about +Y
     eng_jolt_character_set_rotation(world, ch, F32(yaw90));
     eng_jolt_character_get_rotation(world, ch, F32M(got));
     CHECK(fabsf(got[1] - s) < 1e-4f && fabsf(got[3] - s) < 1e-4f);

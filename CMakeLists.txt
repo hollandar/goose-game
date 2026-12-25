@@ -138,6 +138,15 @@ set(JPH_BUILD_SHARED_LIBS        OFF CACHE BOOL "" FORCE)
 set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
 set(ENABLE_INSTALL               OFF CACHE BOOL "" FORCE)
 set(ENABLE_ALL_WARNINGS          OFF CACHE BOOL "" FORCE)
+# M7-T6: Jolt defaults USE_STATIC_MSVC_RUNTIME_LIBRARY to ON, which forces
+# /MT (static CRT) into Jolt's objects while the rest of the project builds
+# /MD — every MSVC link of a Jolt-consuming target then dies with LNK2038
+# (RuntimeLibrary mismatch) plus a wall of LNK2005 (libcpmt vs msvcprt
+# duplicate CRT symbols): the whole windows CI job's test_jolt* targets.
+# OFF makes Jolt inherit the project's runtime library (CMake default /MD),
+# matching engine_native and the goose-built programs' link. MSVC-only
+# effect; no-op on the gcc/clang paths.
+set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
 set(JPH_USE_DX12                 OFF CACHE BOOL "" FORCE)
 set(JPH_USE_VK                   OFF CACHE BOOL "" FORCE)
 set(JPH_USE_MTL                  OFF CACHE BOOL "" FORCE)
@@ -445,18 +454,26 @@ if(ENGINE_BUILD_TESTS)
     endif()
   endif()
 
-  # Swapchain test (M0-T7): builds everywhere; the window path runs only
-  # with the GLFW+Vulkan build and a display (xvfb-run wrapper, same as the
-  # window test), the headless offscreen variant (VK_EXT_headless_surface)
-  # wherever the loader+ICD expose it. Everything else skips gracefully —
-  # the test never fails just for lacking a runtime.
-  add_executable(test_swapchain test/native/test_swapchain.c)
-  target_link_libraries(test_swapchain PRIVATE engine_native)
-  find_program(XVFB_RUN_SC xvfb-run)
-  if(XVFB_RUN_SC)
-    add_test(NAME swapchain COMMAND ${XVFB_RUN_SC} -a $<TARGET_FILE:test_swapchain>)
-  else()
-    add_test(NAME swapchain COMMAND test_swapchain)
+  # Swapchain test (M0-T7): the window path runs only with the GLFW+Vulkan
+  # build and a display (xvfb-run wrapper, same as the window test), the
+  # headless offscreen variant (VK_EXT_headless_surface) wherever the
+  # loader+ICD expose it. Everything else skips gracefully — the test
+  # never fails just for lacking a runtime. M7-T6: it links vk* and the
+  # eng_vk_raw_* accessors directly, so it needs the LOADER at link time
+  # (the no-loader eng_vk stubs don't cover the raw surface) — built only
+  # when the loader was found, the same conditional-build pattern as the
+  # GLFW/window test above. The windows CI runner has no Vulkan SDK, so
+  # this and test_render are simply absent there; the loader-present paths
+  # stay covered by the linux job + the real-GPU sign-offs.
+  if(ENGINE_VULKAN_LIB)
+    add_executable(test_swapchain test/native/test_swapchain.c)
+    target_link_libraries(test_swapchain PRIVATE engine_native)
+    find_program(XVFB_RUN_SC xvfb-run)
+    if(XVFB_RUN_SC)
+      add_test(NAME swapchain COMMAND ${XVFB_RUN_SC} -a $<TARGET_FILE:test_swapchain>)
+    else()
+      add_test(NAME swapchain COMMAND test_swapchain)
+    endif()
   endif()
 
   # Render test (M0-T9): headless offscreen render -> readback -> pixel
@@ -464,13 +481,17 @@ if(ENGINE_BUILD_TESTS)
   # VK_EXT_headless_surface; skips gracefully otherwise (never fails just
   # for lacking a runtime). SPIR-V comes from shaders/spv/ (build_shaders.
   # py must have run first — tools/run_tests.py and CI do), the golden
-  # image from test/native/golden/.
-  add_executable(test_render test/native/test_render.c)
-  target_link_libraries(test_render PRIVATE engine_native)
-  target_compile_definitions(test_render PRIVATE
-    ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv"
-    ENG_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/native/golden")
-  add_test(NAME render COMMAND test_render)
+  # image from test/native/golden/. M7-T6: like test_swapchain, it calls
+  # vk* + the eng_vk_raw_* accessors directly from main(), so it is built
+  # only when the loader was found (same conditional-build pattern).
+  if(ENGINE_VULKAN_LIB)
+    add_executable(test_render test/native/test_render.c)
+    target_link_libraries(test_render PRIVATE engine_native)
+    target_compile_definitions(test_render PRIVATE
+      ENG_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders/spv"
+      ENG_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/native/golden")
+    add_test(NAME render COMMAND test_render)
+  endif()
 
   # Assets test (M1-T2): fixture decode -> dimensions + pixel-hash
   # goldens + hand-computed mip texels + error paths. Pure CPU (stb),
