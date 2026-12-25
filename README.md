@@ -22,6 +22,7 @@ frame as `golden.ppm`.
 
 | Document | What's in it |
 |---|---|
+| [`TUTORIAL.md`](TUTORIAL.md) | "Build your first game" — step-by-step guide, companion branch per step (`tutorial/step-1`…`step-5`) |
 | [`REQUIREMENTS.md`](REQUIREMENTS.md) | What the engine must do (features, NFRs, milestones M0–M7) |
 | [`DESIGN.md`](DESIGN.md) | Code structure, module map, native shim design, API model |
 | [`PLAN.md`](PLAN.md) | Fine-grained task breakdown with test criteria |
@@ -184,6 +185,10 @@ xvfb-run -a python3 tools/run_tests.py
 ---
 
 ## Using the engine from your own game
+
+New here? Start with the [tutorial](TUTORIAL.md) — it builds a small
+game step by step (companion branch per step) and points at the examples
+for everything it leaves out.
 
 A game is a Goose program whose root file declares the engine package:
 
