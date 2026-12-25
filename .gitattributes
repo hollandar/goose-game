@@ -4,3 +4,7 @@
 # writes LF) leaves a phantom "modified" entry even though the content is
 # byte-identical after normalization.
 render_bindings.goose text eol=lf
+
+# Shell tooling must stay LF: a CRLF .sh breaks on macOS/bash (and the
+# macOS sign-off runner is only ever executed on a Mac).
+tools/macos_signoff.sh text eol=lf
