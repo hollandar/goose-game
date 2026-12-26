@@ -364,6 +364,14 @@ uint64_t eng_vk_instance_create(int32_t validation) {
     ci.pApplicationInfo = &app;
     ci.enabledLayerCount = layer_count;
     ci.ppEnabledLayerNames = layers;
+    // The loader hides portability drivers such as MoltenVK unless opted in.
+    if (ext_count < 8 && eng_vk_has_instance_extension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+        exts[ext_count++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+        ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+    if (ext_count < 8 && eng_vk_has_instance_extension(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
+        exts[ext_count++] = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+    }
     ci.enabledExtensionCount = ext_count;
     ci.ppEnabledExtensionNames = exts;
 
@@ -575,7 +583,7 @@ uint64_t eng_vk_device_create(uint64_t instance, EngStr device_pref) {
     // NOTE: enumerate with the full count — a capped second call returns
     // VK_INCOMPLETE, and software devices (llvmpipe) expose far more than
     // a small fixed buffer holds.
-    const char* dev_exts[1];
+    const char* dev_exts[2];
     uint32_t dev_ext_count = 0;
     {
         uint32_t n = 0;
@@ -590,9 +598,10 @@ uint64_t eng_vk_device_create(uint64_t instance, EngStr device_pref) {
                     for (uint32_t i = 0; i < n; i++) {
                         if (strcmp(eps[i].extensionName,
                                    VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
-                            dev_exts[0] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-                            dev_ext_count = 1;
-                            break;
+                            dev_exts[dev_ext_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+                        } else if (strcmp(eps[i].extensionName, "VK_KHR_portability_subset") == 0) {
+                            // Required when advertised. Header token is beta-gated.
+                            dev_exts[dev_ext_count++] = "VK_KHR_portability_subset";
                         }
                     }
                 }
@@ -852,18 +861,30 @@ void eng_vk_surface_destroy(uint64_t surface) {
 // the sRGB color space when the surface offers it (tonemapped output goes
 // straight to the display); otherwise the first offered space.
 static const VkFormat eng_vk_fmt_pref[] = {
-    VK_FORMAT_A2B10G10R10_UNORM_PACK32, // 10-bit/channel HDR-capable
-    VK_FORMAT_R8G8B8A8_UNORM,           // RGBA8 fallback
+#if defined(__APPLE__)
+    // Metal's 8-bit BGRA matches the renderer's SDR readback contract.
     VK_FORMAT_B8G8R8A8_UNORM,
+#else
+    VK_FORMAT_A2B10G10R10_UNORM_PACK32, // 10-bit/channel HDR-capable
+#endif
+    VK_FORMAT_R8G8B8A8_UNORM,           // RGBA8 fallback
+#ifndef __APPLE__
+    VK_FORMAT_B8G8R8A8_UNORM,
+#endif
 };
 
 static int eng_vk_pick_format(VkPhysicalDevice pd, VkSurfaceKHR surf,
                               VkFormat* out_fmt, VkColorSpaceKHR* out_cs) {
     uint32_t n = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surf, &n, NULL);
-    if (n == 0 || n > 32) return 0;
-    VkSurfaceFormatKHR formats[32]; // surface formats are few
-    if (vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surf, &n, formats) != VK_SUCCESS) return 0;
+    if (n == 0) return 0;
+    // MoltenVK can expose many format/color-space combinations.
+    VkSurfaceFormatKHR* formats = calloc(n, sizeof(*formats));
+    if (!formats) return 0;
+    if (vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surf, &n, formats) != VK_SUCCESS || !n) {
+        free(formats);
+        return 0;
+    }
     for (size_t p = 0; p < sizeof(eng_vk_fmt_pref) / sizeof(eng_vk_fmt_pref[0]); p++) {
         const VkSurfaceFormatKHR* first = NULL;
         for (uint32_t i = 0; i < n; i++) {
@@ -871,14 +892,14 @@ static int eng_vk_pick_format(VkPhysicalDevice pd, VkSurfaceKHR surf,
             if (formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
                 *out_fmt = formats[i].format;
                 *out_cs = formats[i].colorSpace;
-                return 1;
+                goto selected;
             }
             if (!first) first = &formats[i];
         }
         if (first) {
             *out_fmt = first->format;
             *out_cs = first->colorSpace;
-            return 1;
+            goto selected;
         }
     }
     // None preferred: take whatever the surface offers (sRGB first).
@@ -886,11 +907,13 @@ static int eng_vk_pick_format(VkPhysicalDevice pd, VkSurfaceKHR surf,
         if (formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
             *out_fmt = formats[i].format;
             *out_cs = formats[i].colorSpace;
-            return 1;
+            goto selected;
         }
     }
     *out_fmt = formats[0].format;
     *out_cs = formats[0].colorSpace;
+selected:
+    free(formats);
     return 1;
 }
 

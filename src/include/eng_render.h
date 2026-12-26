@@ -165,7 +165,7 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
                                   EngStr vert_spv, EngStr frag_spv,
                                   EngStr vert_entry, EngStr frag_entry,
                                   EngI64Slice bindings,
-                                  int64_t push_size, int32_t vertex_input,
+                                  int64_t push_size, int64_t vertex_input,
                                   int32_t normal_binding);
 
 // Reset the per-frame draw-set cursors — one per frames-in-flight slot,
@@ -302,6 +302,12 @@ int32_t eng_render_imgui_draw(uint64_t swapchain, uint64_t pipeline,
                               int32_t clip_x, int32_t clip_y,
                               int32_t clip_w, int32_t clip_h,
                               int32_t vp_w, int32_t vp_h);
+
+// Goose ABI adapter: clip x/y/w/h followed by framebuffer width/height.
+int32_t eng_render_imgui_draw_rects(uint64_t swapchain, uint64_t pipeline,
+                                    EngU8Slice verts, EngU8Slice indices,
+                                    uint64_t texture, uint64_t sampler,
+                                    EngI64Slice rects);
 
 // --- Skybox background pass (M1-T9, R-SKY-1/2) ----------------------------------
 //

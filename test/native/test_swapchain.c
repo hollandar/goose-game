@@ -237,17 +237,20 @@ int main(void) {
             CHECK(presented == 30);
 
             // Scripted resize -> out of date -> recreate at the new extent.
+            // GLFW sizes windows in points and swapchains in pixels.
+            int32_t before_w, before_h;
+            CHECK(eng_window_framebuffer_size(win, &before_w, &before_h) == ENG_OK);
             CHECK(eng_window_resize(win, 800, 600) == ENG_OK);
             int32_t fw = 0, fh = 0;
             for (int i = 0; i < 200; i++) { // settle: Xvfb has no WM, so the
                 eng_window_framebuffer_size(win, &fw, &fh); // resize lands
-                if (fw == 800 && fh == 600) break;          // promptly
+                if (fw == before_w * 5 / 4 && fh == before_h * 5 / 4) break;          // promptly
                 sleep_ms(10);
             }
-            CHECK(fw == 800 && fh == 600);
+            CHECK(fw == before_w * 5 / 4 && fh == before_h * 5 / 4);
             CHECK(eng_vk_swapchain_recreate(sc, fw, fh) == ENG_OK);
             CHECK(eng_vk_swapchain_info(sc, &si) == ENG_OK);
-            CHECK(si.width == 800 && si.height == 600);
+            CHECK(si.width == (uint32_t)fw && si.height == (uint32_t)fh);
             printf("resized swapchain: %ux%u\n", si.width, si.height);
 
             // The new swapchain must present too.

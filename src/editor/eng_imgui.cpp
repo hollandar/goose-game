@@ -217,6 +217,14 @@ static_assert(sizeof(ImDrawIdx) == 2, "ImDrawIdx must stay u16");
 // --- Context ------------------------------------------------------------------------
 
 uint64_t eng_imgui_create(void) {
+    return eng_imgui_create_scaled(1.0f);
+}
+
+uint64_t eng_imgui_create_scaled(float scale) {
+    if (!(scale >= 1.0f && scale <= 8.0f)) {
+        eng__set_last_error("imgui: invalid display scale");
+        return 0;
+    }
     for (int32_t i = 0; i < ENG_IMGUI_MAX_CONTEXTS; i++) {
         if (g_imgui_ctx[i].used) continue;
         ImGuiContext* ctx = ImGui::CreateContext();
@@ -229,6 +237,16 @@ uint64_t eng_imgui_create(void) {
         // (R-EDIT-13, M6-T2); tests and the stub window must not write
         // files. ImGui's default font (ProggyClean) bakes lazily.
         ImGui::GetIO().IniFilename = NULL;
+        // Choose before atlas upload so Retina scaling cannot change the heuristic.
+        if (scale > 1.0f) {
+            ImGui::GetStyle().ScaleAllSizes(scale);
+            ImFontConfig font;
+            font.SizePixels = 14.0f * scale;
+            ImGui::GetStyle().FontSizeBase = font.SizePixels;
+            ImGui::GetIO().Fonts->AddFontDefaultVector(&font);
+        } else {
+            ImGui::GetIO().Fonts->AddFontDefaultBitmap();
+        }
         g_imgui_ctx[i].used = 1;
         g_imgui_ctx[i].ctx = ctx;
         return (uint64_t)(i + 1);
@@ -401,6 +419,58 @@ int32_t eng_imgui_separator(uint64_t ctx) {
 }
 
 // --- Viewport image (M6-T3) -------------------------------------------------------
+
+int32_t eng_imgui_transform_overlay(uint64_t ctx, EngF32Slice points, int32_t mode, float scale) {
+    if (!eng_imgui_find(ctx) || !points.data || points.len != (mode == 1 ? 288 : 14) || scale <= 0)
+        return ENG_ERR_BAD_ARG;
+    const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+    ImVec2 p[7];
+    for (int i = 0; i < 7; ++i) {
+        p[i] = ImVec2(lo.x + points.data[2*i] * (hi.x - lo.x),
+                      lo.y + points.data[2*i+1] * (hi.y - lo.y));
+    }
+    // Draw over the image without adding an input item or changing its bounds.
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->PushClipRect(lo, hi, true);
+    const ImU32 edge = IM_COL32(16, 22, 30, 230);
+    const ImU32 axis[] = { IM_COL32(255, 79, 78, 255), IM_COL32(76, 240, 119, 255),
+                           IM_COL32(78, 161, 255, 255) };
+    if (mode == 1) {
+        for (int i = 0; i < 3; ++i) {
+            ImVec2 ring[48];
+            for (int j = 0; j < 48; ++j) {
+                const float* xy = points.data + 2 * (48*i + j);
+                ring[j] = ImVec2(lo.x + xy[0] * (hi.x-lo.x), lo.y + xy[1] * (hi.y-lo.y));
+            }
+            draw->AddPolyline(ring, 48, edge, 5 * scale, ImDrawFlags_Closed);
+            draw->AddPolyline(ring, 48, axis[i], 3 * scale, ImDrawFlags_Closed);
+        }
+        draw->PopClipRect();
+        return ENG_OK;
+    }
+    for (int i = 0; i < 3; ++i) {
+        draw->AddLine(p[6], p[i], edge, 5 * scale);
+        draw->AddLine(p[6], p[i], axis[i], 3 * scale);
+    }
+    for (int i = 0; i < 7; ++i) {
+        // Translate has plane handles, scale has a uniform center handle.
+        if (i >= 3 && i < 6 && mode != 0) continue;
+        if (i == 6 && mode != 2) continue;
+        const float radius = (i < 3 ? 7.0f : 5.0f) * scale;
+        const ImU32 fill = i < 3 ? axis[i] : IM_COL32(255, 236, 166, 255);
+        if (i >= 3 || mode == 2) {
+            const ImVec2 a(p[i].x - radius, p[i].y - radius);
+            const ImVec2 b(p[i].x + radius, p[i].y + radius);
+            draw->AddRectFilled(a, b, fill);
+            draw->AddRect(a, b, edge, 0, 1.5f * scale);
+            continue;
+        }
+        draw->AddCircleFilled(p[i], radius + 1.5f * scale, edge);
+        draw->AddCircleFilled(p[i], radius, fill);
+    }
+    draw->PopClipRect();
+    return ENG_OK;
+}
 
 int32_t eng_imgui_image(uint64_t ctx, int64_t tex_id, float w, float h) {
     if (!eng_imgui_find(ctx)) return ENG_ERR_BAD_ARG;

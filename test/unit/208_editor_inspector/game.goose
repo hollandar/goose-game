@@ -18,6 +18,7 @@ import engine.editor;
 import engine.scene;
 import engine.imgui;
 import vec;
+import quat;
 
 fn near(a: f64, b: f64) -> bool {
     let d = a - b;
@@ -223,6 +224,20 @@ fn main() {
     check("transform: scale clamped at the floor (the plan's criterion)",
           near3(gt2.scale, vec3<f64> { editor::INSP_SCALE_MIN,
                                        editor::INSP_SCALE_MIN, 1.0 }));
+
+    // A raw Z=-1, W=1 used to stretch the mesh despite unchanged scale.
+    t.scale = vec3<f64> { 2.0, 3.0, 4.0 };
+    t.rot = quat<f64> { 0.0, 0.0, -1.0, 1.0 };
+    editor::insp_apply_transform(te, t);
+    let fixed, fixed_ok = scene::transform_get(te);
+    check("rotation: recover unit rotation", fixed_ok &&
+          near3(editor::insp_rotation_degrees(fixed.rot), vec3<f64> { 0.0, 0.0, -90.0 }));
+    check("rotation: preserve basis length and scale",
+          near3(mat3_cast(fixed.rot)[0], vec3<f64> { 0.0, -1.0, 0.0 }) &&
+          near3(fixed.scale, t.scale));
+    let fine = editor::insp_rotation(0.0, 0.0, 0.1);
+    check("rotation: fractional degrees",
+          near3(editor::insp_rotation_degrees(fine), vec3<f64> { 0.0, 0.0, 0.1 }));
 
     // Light: the clamps + the valid fields pass through.
     let le = scene::entity_new();

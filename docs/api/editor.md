@@ -40,7 +40,7 @@ axis/plane handles), the gizmo + outline line geometry (the root draws
 them through the viewport's scene pass like the grid), and the
 selection state (selected/hover entity, gizmo mode + snap, drag).
 
-Public API: 132 functions (source order). Doc comments + examples come from `editor.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 139 functions (source order). Doc comments + examples come from `editor.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -864,6 +864,18 @@ let q = editor::gizmo_rotate(t.rot, dpx, editor::GIZMO_HANDLE_Y,
                              15.0);
 ```
 
+## `rotate_angle`
+
+```goose
+fn rotate_angle(start: quat<f64>, delta: f64, axis: i32, snap_deg: f64) -> quat<f64>
+```
+
+Rotate about a world axis by delta radians, optionally snapping in degrees.
+
+```goose
+let q = editor::rotate_angle(start, 0.25, editor::GIZMO_HANDLE_Y, 15.0);
+```
+
 ## `gizmo_scale`
 
 ```goose
@@ -977,6 +989,46 @@ take the nearest within a pixel threshold.
 var center = vec3<f64> { 0.0, 0.0, 0.0 };
 let tip = editor::gizmo_handle_pos(editor::GIZMO_HANDLE_X, center,
                                    editor::GIZMO_SIZE);
+```
+
+## `orbit_rotate`
+
+```goose
+fn orbit_rotate(start: quat<f64>, delta: f64, axis: i32, snap_deg: f64) -> quat<f64>
+```
+
+Rotate about a local axis by delta radians, optionally snapping in degrees.
+
+```goose
+let q = editor::orbit_rotate(start, 0.5, editor::GIZMO_HANDLE_X, 0.0);
+```
+
+## `orbit_project`
+
+```goose
+fn orbit_project(s: Shell&, vp: vec4<f64>[4], world: vec4<f64>[4], half: vec3<f64>, density: f64) -> bool
+```
+
+Project a local rotation guide at the pivot's depth. Using one depth
+
+keeps opposite points centered even when the camera is close to the ring.
+
+The radius follows the scaled box, with limits for tiny or huge objects.
+
+```goose
+let shown = editor::orbit_project(shell, vp, world.matrix, half, 2.0);
+```
+
+## `orbit_nearest`
+
+```goose
+fn orbit_nearest(s: Shell&, axis: i32, x: f64, y: f64) -> f64, f64
+```
+
+Return pixel distance and angle in radians for the nearest point on a projected ring.
+
+```goose
+let dist, angle = editor::orbit_nearest(shell, editor::GIZMO_HANDLE_Z, x, y);
 ```
 
 ## `gizmo_meshes_new`
@@ -1483,17 +1535,49 @@ The RigidBody motion type's label.
 let n = editor::insp_motion_name(0);
 ```
 
+## `unit_rotation`
+
+```goose
+fn unit_rotation(q: quat<f64>) -> quat<f64>
+```
+
+Normalize a rotation and substitute identity for a degenerate quaternion.
+
+```goose
+let q = editor::unit_rotation(t.rot);
+```
+
+## `insp_rotation_degrees`
+
+```goose
+fn insp_rotation_degrees(q: quat<f64>) -> vec3<f64>
+```
+
+Convert an orientation to the Inspector’s X, Y and Z angles in degrees.
+
+```goose
+let angles = editor::insp_rotation_degrees(editor::insp_rotation(0.0, 0.0, 45.0));
+```
+
+## `insp_rotation`
+
+```goose
+fn insp_rotation(x: f64, y: f64, z: f64) -> quat<f64>
+```
+
+Build a unit quaternion from Inspector X, Y and Z angles in degrees.
+
+```goose
+let q = editor::insp_rotation(0.0, 0.0, 45.0);
+```
+
 ## `insp_apply_transform`
 
 ```goose
 fn insp_apply_transform(e: u32, t: scene::Transform&) -> i32
 ```
 
-Transform write-back: the scale components clamp to the inspector's
-
-floor (degenerate/negative scale inverts faces); the rest stores
-
-as-is through transform_set.
+Transform write-back keeps rotation unit length and scale positive.
 
 ```goose
 var e: u32 = 0;

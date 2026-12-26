@@ -852,6 +852,7 @@ extern fn eng_window_set_vsync(handle: u64, on: i32) -> i32 = "eng_window_set_vs
 extern fn eng_window_set_cursor_mode(handle: u64, mode: i32) -> i32 = "eng_window_set_cursor_mode";
 extern fn eng_window_inject_resize(handle: u64, width: i32, height: i32) = "eng_window_inject_resize";
 extern fn eng_window_resize(handle: u64, width: i32, height: i32) -> i32 = "eng_window_resize";
+extern fn eng_window_size(handle: u64, w: i32&, h: i32&) -> i32 = "eng_window_size";
 extern fn eng_window_framebuffer_size(handle: u64, w: i32&, h: i32&) -> i32 = "eng_window_framebuffer_size";
 
 // --- Config & window -----------------------------------------------------------
@@ -1246,6 +1247,14 @@ fn framebuffer_size(w: Window&, out_w: i32&, out_h: i32&) -> bool {
     return eng_window_framebuffer_size(w.handle, out_w, out_h) == 0;
 }
 
+/// Window content size in the same logical coordinates as Cursor events.
+/// Example:
+///     var width: i32 = 0; var height: i32 = 0;
+///     let ok = engine::window_size(w, width, height);
+fn window_size(w: Window&, out_w: i32&, out_h: i32&) -> bool {
+    return w.handle != 0 && eng_window_size(w.handle, out_w, out_h) == 0;
+}
+
 /// Terminate the windowing backend once no windows remain (clean process
 /// exit; safe with zero windows). The frame loop's shutdown calls this.
 /// Example:
@@ -1497,6 +1506,14 @@ fn request_close() { g_window.closed = true; }
 ///     var sc = engine::swapchain();
 fn swapchain() -> render::Swapchain& { return g_swapchain; }
 
+var g_swapchain_generation: i64 = 0;
+
+/// Changes whenever run replaces the swapchain images, even at the same size.
+/// Rebuild image-dependent framebuffers before drawing the next frame.
+/// Example:
+///     let generation = engine::swapchain_generation();
+fn swapchain_generation() -> i64 { return g_swapchain_generation; }
+
 /// The live Vulkan device (reference). handle == 0: window-only mode.
 /// Example:
 ///     var d = engine::device();
@@ -1658,7 +1675,9 @@ fn recreate_swapchain() {
     if fw <= 0 || fh <= 0 { return; }
     g_fw = fw;
     g_fh = fh;
-    if !render::recreate(g_swapchain, fw, fh) {
+    if render::recreate(g_swapchain, fw, fh) {
+        g_swapchain_generation += 1;
+    } else {
         request_close();
     }
 }

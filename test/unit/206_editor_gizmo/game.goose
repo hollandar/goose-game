@@ -47,6 +47,34 @@ fn main() {
     cam.pitch = 0.0;
     let s = editor::GIZMO_PX_SCALE;
 
+    // Orbit guides follow object size and local axes, centered at the pivot.
+    var shell = editor::shell_new();
+    shell.vp_w = 1200.0;
+    shell.vp_h = 900.0;
+    let vp = camera::view_projection(cam, 4.0 / 3.0);
+    let half = vec3<f64> { 0.5, 0.5, 0.5 };
+    let unit = vec3<f64> { 1.0, 1.0, 1.0 };
+    let q = editor::insp_rotation(0.0, 0.0, 90.0);
+    let far = compose(vec3<f64> { 0.0, 0.0, -8.0 }, q, unit);
+    let close = compose(vec3<f64> { 0.0, 0.0, -4.0 }, q, unit);
+    check("far orbit", editor::orbit_project(shell, vp, far, half, 1.0));
+    let radius = 0.5 - shell.orbit_points[193];
+    check("local X rotated up", radius > 0.0 && shell.orbit_points[192] == 0.5);
+    check("near orbit", editor::orbit_project(shell, vp, close, half, 1.0));
+    check("half distance doubles radius", abs(0.5 - shell.orbit_points[193] - 2.0 * radius) < 0.00001);
+    let off = compose(vec3<f64> { 0.4, 0.2, -1.0 }, q, unit);
+    check("close orbit", editor::orbit_project(shell, vp, off, half, 1.0));
+    let cx, cy, front = editor::world_to_px(vp, vec3<f64> { 0.4, 0.2, -1.0 }, 1.0, 1.0);
+    for i in 0..3 {
+        let k = i * 96;
+        check("opposite points share projected pivot", front &&
+              abs(shell.orbit_points[k] + shell.orbit_points[k+48] - 2.0*cx) < 0.00001 &&
+              abs(shell.orbit_points[k+1] + shell.orbit_points[k+49] - 2.0*cy) < 0.00001);
+    }
+    let local_turn = editor::orbit_rotate(q, PI / 2.0, 0, 0.0);
+    check("local X stays fixed", near3(rotate(local_turn, vec3<f64> { 1.0, 0.0, 0.0 }),
+                                       vec3<f64> { 0.0, 1.0, 0.0 }));
+
     // --- snap_value: the quantizer ----------------------------------------
     check("snap 1.23/0.5", near(editor::snap_value(1.23, 0.5), 1.0));
     check("snap 1.3/0.5", near(editor::snap_value(1.3, 0.5), 1.5));

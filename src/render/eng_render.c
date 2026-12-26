@@ -54,6 +54,20 @@
 #include <vulkan/vulkan.h>
 #endif
 
+int32_t eng_render_imgui_draw_rects(uint64_t swapchain, uint64_t pipeline,
+                                    EngU8Slice verts, EngU8Slice indices,
+                                    uint64_t texture, uint64_t sampler,
+                                    EngI64Slice rects) {
+    if (!rects.data || rects.len != 6) {
+        eng__set_last_error("imgui draw: expected six clip and framebuffer values");
+        return ENG_ERR_BAD_ARG;
+    }
+    const int64_t* r = rects.data;
+    return eng_render_imgui_draw(swapchain, pipeline, verts, indices, texture, sampler,
+                                 (int32_t)r[0], (int32_t)r[1], (int32_t)r[2],
+                                 (int32_t)r[3], (int32_t)r[4], (int32_t)r[5]);
+}
+
 // --- tables (1-based handles; 0 = invalid) -----------------------------------
 
 #define ENG_RENDER_MAX_RPS    8
@@ -553,7 +567,7 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
                                   EngStr vert_spv, EngStr frag_spv,
                                   EngStr vert_entry, EngStr frag_entry,
                                   EngI64Slice bindings,
-                                  int64_t push_size, int32_t vertex_input,
+                                  int64_t push_size, int64_t vertex_input,
                                   int32_t normal_binding) {
     (void)device; (void)render_pass; (void)vert_spv; (void)frag_spv;
     (void)vert_entry; (void)frag_entry; (void)bindings;
@@ -2316,7 +2330,7 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
                                   EngStr vert_spv, EngStr frag_spv,
                                   EngStr vert_entry, EngStr frag_entry,
                                   EngI64Slice bindings,
-                                  int64_t push_size, int32_t vertex_input,
+                                  int64_t push_size, int64_t vertex_input,
                                   int32_t normal_binding) {
     VkDevice dev = eng_vk_raw_device(device);
     EngRenderPass* rp = eng_render_find_rp(render_pass);
