@@ -129,14 +129,21 @@ jobs:
           # Least privilege: read the repo, run read-only git, write
           # exactly one file. Everything else (shell writes, URLs,
           # commits, pushes) stays denied in this unattended run.
+          # No positional file argument: the CLI parses trailing words
+          # as a subcommand ("Invalid command format" — the cause of
+          # all 14 failed nights, 2026-12-13..26); the prompt contract
+          # tells the agent to read review-input/* itself. One rule per
+          # --allow-tool flag — the comma-joined form is not documented
+          # (`copilot help permissions`).
           copilot \
             -p "$(cat .github/agent-review-prompt.md)" \
             --no-auto-update \
             -s --no-ask-user \
             --allow-tool='read' \
-            --allow-tool='shell(git log:*),shell(git show:*),shell(git diff:*)' \
-            --allow-tool='write(review-findings.md)' \
-            review-input/diff.patch
+            --allow-tool='shell(git log:*)' \
+            --allow-tool='shell(git show:*)' \
+            --allow-tool='shell(git diff:*)' \
+            --allow-tool='write(review-findings.md)'
 
       - name: Raise the findings issue
         if: steps.range.outputs.has_new == 'true'
