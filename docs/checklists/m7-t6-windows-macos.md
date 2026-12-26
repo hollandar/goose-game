@@ -44,6 +44,7 @@ phase (`test/unit/211_profiler/game.goose`). Local: 3/3 stable, suite
 |---|---|---|---|---|
 | 51746193838 | `ccc16c3` | ✓ green | ✗ M4 hash `5204eb` | the `211_profiler` fix landed; M4 diverged — root-caused below |
 | 51943760756 | `37add8f` | ✓ green | ✗ API-docs drift | the R-ASSET-6 doc edits shipped without the `docs/api/` regen; fixed in `d4c71a2`. M4 not reached (job died at the drift gate, which runs first) |
+| 52021114201 | `ece0bee` | ✓ green | ✗ doc-lint (step 13) | the macOS commit's 7 new examples didn't compile under `doc_lint --compile`; fixed in `0ec160f`. M4 not reached (job died at the doc-lint gate, which runs before the build). Windows green on the render fixes — with the windows job's `continue-on-error` now dropped, that green carries over to the merge |
 
 _(no CI run is recorded for `25159d5` — the two portability/sign-off-kit
 commits pushed together, so only the tip `ccc16c3` ran.)_
