@@ -3323,12 +3323,13 @@ const BROWSER_POLL_FRAMES: i64   = 30;      // the watch poll's cadence (~0.5s)
 var g_browser_files: u8[>..] = [];
 
 // The re-import watch cache (the editor's, not the scene's: the scene
-// table stores the hash, the watch stores the mtime it was last
+// table stores the hash, the watch stores the mtime + size it was last
 // verified at). Entries are added by browser_import; browser_poll
 // verifies them. (The AssetEntry pattern: bounded-view path + scalars
 // — array elements may not be resizable.)
 struct BrowserWatch {
     mtime: i64,
+    size:  i64,
     idx:   u32,
     path:  u8[..256] = "",
 }
@@ -3559,6 +3560,7 @@ fn browser_watch_add(path: const u8[:], idx: u32) {
         i += 1;
     }
     g_watch.push(BrowserWatch { mtime: assets::file_mtime(path),
+                                size: assets::file_size(path),
                                 idx: idx, path: path });
 }
 
@@ -3576,12 +3578,22 @@ fn browser_import(path: const u8[:]) -> u32 {
     return idx;
 }
 
-/// The re-import poll (R-ASSET-6): every watched path's mtime is
-/// stat'ed; a changed mtime triggers the content-hash compare, and a
-/// changed hash reloads the registry (drop + re-read) + refreshes the
-/// table's hash (scene::asset_hash_set). A touch without a content
-/// change advances the watch only (the hash matched). Deleted files
-/// stay watched (they reload if they reappear changed).
+/// The re-import poll (R-ASSET-6): every watched path's mtime + size
+/// are stat'ed; a changed mtime or size triggers the content-hash
+/// compare, and a changed hash reloads the registry (drop + re-read) +
+/// refreshes the table's hash (scene::asset_hash_set). A touch without
+/// a content change advances the watch only (the hash matched).
+/// Deleted files stay watched (they reload if they reappear changed —
+/// both stats read -1 then, and the m >= 0 guard holds them).
+///
+/// Why the size rides along (M7-T6, Windows sign-off): ReFS — the dev
+/// drive — drops the mtime update on rapid successive overwrites (~50%
+/// of writes in the 80_browser pattern; reproducible with plain Win32
+/// writes, no engine code, and NTFS never does it). The size update is
+/// synchronous, so a size-changing rewrite is always caught; a
+/// same-size rewrite whose mtime update gets dropped is the one hole
+/// left, and it closes on the next write (the frozen mtime is
+/// per-write-event — the following write refreshes it).
 ///
 /// The reload caveat: registry_unload destroys the entry only at
 /// refcount 0 — when another owner (a running game) holds a reference,
@@ -3598,12 +3610,14 @@ fn browser_poll() -> i64 {
     while i < g_watch.len {
         let path = g_watch[i].path;
         let m = assets::file_mtime(path);
-        if m >= 0 && m != g_watch[i].mtime {
+        let sz = assets::file_size(path);
+        if m >= 0 && (m != g_watch[i].mtime || sz != g_watch[i].size) {
             let h, ok = assets::file_hash(path);
             if ok {
                 if h == assets::registry_hash(path) {
                     // Touched, unchanged: the watch moves on.
                     g_watch[i].mtime = m;
+                    g_watch[i].size = sz;
                 } else {
                     // The bytes changed: reload + refresh the table.
                     assets::registry_unload(path);
@@ -3611,6 +3625,7 @@ fn browser_poll() -> i64 {
                             && assets::registry_hash(path) == h {
                         scene::asset_hash_set(g_watch[i].idx, h);
                         g_watch[i].mtime = m;
+                        g_watch[i].size = sz;
                         reloaded += 1;
                     }
                 }

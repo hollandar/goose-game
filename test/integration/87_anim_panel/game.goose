@@ -322,8 +322,14 @@ fn main() {
     let skel, clip = rig(doc);
     part_a(skel, clip);
     part_b(skel, clip);
+    // M7-T6 Windows sign-off: part_c only returns false when its
+    // headless surface / swapchain could not be created (a check()
+    // failure prints FAIL and exits(1) first) — hosts without
+    // VK_EXT_headless_surface take the runner's SKIP contract instead
+    // of an empty-stdout expected.txt mismatch (the 83/145 pattern).
     if !part_c(d, skel, clip) {
         render::shutdown(d);
+        print("SKIP no headless surface");
         return;
     }
     // The 83/84/85/86 pattern: no render::shutdown on success (the

@@ -17,6 +17,13 @@
 #include <string.h>
 #include <sys/stat.h> // eng_fs_mtime (M6-T7's mtime-poll re-import)
 
+#if defined(_WIN32)
+// M7-T6 Windows sign-off: eng_fs_mtime needs sub-second mtime (the
+// browser's poll re-imports on any change; 80_browser rewrote a box
+// within the same second and the 1s-precision stat said "unchanged").
+#include <windows.h> // GetFileAttributesExW (FILETIME: 100ns ticks)
+#endif
+
 #define ENG_ASSETS_MAX_IMAGES 64
 #define ENG_ASSETS_MAX_MIPS   32 // floor(log2(2^31)) + 1 + slack
 
@@ -153,6 +160,54 @@ int64_t eng_fs_mtime(EngStr path) {
     memcpy(cpath, path.data, (size_t)path.len);
     cpath[path.len] = '\0';
 
+#if defined(_WIN32)
+    // M7-T6 Windows sign-off: MSVC's stat keeps second precision only,
+    // so a re-write within the same second looked unchanged to the
+    // browser's mtime poll (80_browser's "FAIL poll: reloaded 1" —
+    // deterministic on Windows, not a flake). GetFileAttributesExW's
+    // FILETIME is 100ns ticks, matching the st_mtim granularity of the
+    // POSIX path below (the epoch conversion is at the return).
+    wchar_t wbuf[512];
+    wchar_t* wpath = wbuf;
+    int wn = MultiByteToWideChar(CP_UTF8, 0, cpath, -1, NULL, 0);
+    if (wn > 0 && (size_t)wn <= sizeof(wbuf) / sizeof(wbuf[0])) {
+        wn = MultiByteToWideChar(CP_UTF8, 0, cpath, -1, wbuf, wn);
+    } else {
+        wpath = (wchar_t*)malloc((size_t)(wn > 0 ? wn : 1) * sizeof(wchar_t));
+        if (wpath) {
+            wn = MultiByteToWideChar(CP_UTF8, 0, cpath, -1, wpath, wn);
+        } else {
+            wn = 0;
+        }
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    memset(&fad, 0, sizeof(fad)); // C4701: unused when wn <= 0
+    int ok = (wn > 0) &&
+             GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad);
+    char msg[600];
+    if (!ok) {
+        snprintf(msg, sizeof(msg), "stat failed for '%s'", cpath);
+    }
+    // FILETIME is 100ns ticks since 1601. Scale to the same Unix-epoch
+    // ns the POSIX path returns: subtract the 1601->1970 offset first
+    // (116444736000000000 ticks) — raw ticks × 100 would overflow
+    // int64 (1.34e17 × 100 = 1.34e19 > 9.22e18) and wrap negative,
+    // which the poll's m >= 0 guard then rejects (M7-T6: the first
+    // attempt at this fix failed 80_browser exactly that way).
+    ULARGE_INTEGER uli;
+    uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+    uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    int64_t result = ok
+        ? ((int64_t)uli.QuadPart - 116444736000000000LL) * 100LL
+        : -1;
+    if (wpath != wbuf) free(wpath);
+    if (cpath != cbuf) free(cpath);
+    if (!ok) {
+        eng__set_last_error(msg);
+        return -1;
+    }
+    return result;
+#else
     struct stat st;
     int rc = stat(cpath, &st);
     if (cpath != cbuf) free(cpath);
@@ -166,13 +221,86 @@ int64_t eng_fs_mtime(EngStr path) {
     // macOS: st_mtimespec (APFS keeps nanoseconds).
     return (int64_t)st.st_mtimespec.tv_sec * 1000000000LL
            + (int64_t)st.st_mtimespec.tv_nsec;
-#elif defined(_WIN32)
-    // MSVC's stat keeps second precision only.
-    return (int64_t)st.st_mtime * 1000000000LL;
 #else
     // POSIX.1-2008 (Linux glibc/musl): st_mtim carries the nanoseconds.
     return (int64_t)st.st_mtim.tv_sec * 1000000000LL
            + (int64_t)st.st_mtim.tv_nsec;
+#endif
+#endif
+}
+
+// eng_fs_size (M7-T6, Windows sign-off): the file's size in bytes — the
+// browser watch's second change signal next to eng_fs_mtime. ReFS (the
+// Windows dev drive) drops the mtime update on rapid successive
+// overwrites ~50% of the time (reproducible with plain Win32 writes, no
+// engine code), while the size update is synchronous — so a
+// size-changing rewrite is always caught, and the touch-skip semantics
+// (same size + same mtime = unchanged) hold. Same path dance and the
+// same -1-on-failure convention as eng_fs_mtime.
+int64_t eng_fs_size(EngStr path) {
+    if (path.len <= 0 || path.data == NULL) {
+        eng__set_last_error("size path is empty");
+        return -1;
+    }
+    // Goose strings are not NUL-terminated: copy into a bounded buffer
+    // for stat (the same pattern eng_fs_mtime uses).
+    char cbuf[512];
+    char* cpath = cbuf;
+    if ((size_t)path.len >= sizeof(cbuf)) {
+        cpath = (char*)malloc((size_t)path.len + 1);
+        if (!cpath) {
+            eng__set_last_error("path too long (allocation failed)");
+            return -1;
+        }
+    }
+    memcpy(cpath, path.data, (size_t)path.len);
+    cpath[path.len] = '\0';
+
+#if defined(_WIN32)
+    // Same GetFileAttributesExW call eng_fs_mtime makes — it fills the
+    // size fields too, so one stat serves both watch signals.
+    wchar_t wbuf[512];
+    wchar_t* wpath = wbuf;
+    int wn = MultiByteToWideChar(CP_UTF8, 0, cpath, -1, NULL, 0);
+    if (wn > 0 && (size_t)wn <= sizeof(wbuf) / sizeof(wbuf[0])) {
+        wn = MultiByteToWideChar(CP_UTF8, 0, cpath, -1, wbuf, wn);
+    } else {
+        wpath = (wchar_t*)malloc((size_t)(wn > 0 ? wn : 1) * sizeof(wchar_t));
+        if (wpath) {
+            wn = MultiByteToWideChar(CP_UTF8, 0, cpath, -1, wpath, wn);
+        } else {
+            wn = 0;
+        }
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    memset(&fad, 0, sizeof(fad)); // C4701: unused when wn <= 0
+    int ok = (wn > 0) &&
+             GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad);
+    char msg[600];
+    if (!ok) {
+        snprintf(msg, sizeof(msg), "stat failed for '%s'", cpath);
+    }
+    int64_t result = ok
+        ? ((int64_t)fad.nFileSizeHigh << 32) | (int64_t)fad.nFileSizeLow
+        : -1;
+    if (wpath != wbuf) free(wpath);
+    if (cpath != cbuf) free(cpath);
+    if (!ok) {
+        eng__set_last_error(msg);
+        return -1;
+    }
+    return result;
+#else
+    struct stat st;
+    int rc = stat(cpath, &st);
+    if (cpath != cbuf) free(cpath);
+    if (rc != 0) {
+        char msg[600];
+        snprintf(msg, sizeof(msg), "stat failed for '%s'", cpath);
+        eng__set_last_error(msg);
+        return -1;
+    }
+    return (int64_t)st.st_size;
 #endif
 }
 

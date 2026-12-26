@@ -1623,6 +1623,16 @@ int64_t eng_vk_swapchain_begin_frame(uint64_t swapchain, int64_t timeout_ns) {
                     (int64_t)((double)(ts[1] - ts[0]) * vsc->ts_period_ns);
             }
         }
+        // VUID-vkCmdWriteTimestamp-None-00830: every query must be reset
+        // before its first use AND between uses. The slot's fence was
+        // waited on above (the previous submit is complete, its results
+        // just read), so resetting the pair here is legal and covers the
+        // first frame and the K-frame reuse alike. The SDK's validation
+        // layer (which the CI lavapipe image lacks) flagged the missing
+        // reset in the M7-T6 Windows sign-off — test_swapchain's
+        // zero-validation-error gate then failed on it.
+        vkCmdResetQueryPool(vsc->frame_cb[slot], vsc->ts_pool,
+                            (uint32_t)(slot * 2), 2);
         vkCmdWriteTimestamp(vsc->frame_cb[slot],
                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                             vsc->ts_pool, (uint32_t)(slot * 2));

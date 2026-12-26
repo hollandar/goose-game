@@ -31,6 +31,16 @@
 // or stat failed (eng_last_error set).
 int64_t eng_fs_mtime(EngStr path);
 
+// The file's size in bytes (st_size; nFileSizeHigh<<32|nFileSizeLow on
+// Windows). The watch's second change signal (M7-T6, Windows sign-off):
+// ReFS drops the mtime update on rapid successive overwrites (~50% of
+// writes in the 80_browser pattern — reproducible with plain Win32, no
+// engine involved), but the size update is synchronous, so a
+// size-changing rewrite is never missed while the touch-skip semantics
+// (same size + same mtime = unchanged) hold. -1 = no such file or stat
+// failed (eng_last_error set).
+int64_t eng_fs_size(EngStr path);
+
 // --- images -------------------------------------------------------------------
 
 // Load an image file (PNG/JPEG/... — whatever stb_image decodes) as

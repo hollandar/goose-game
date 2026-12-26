@@ -43,6 +43,7 @@ fn name() -> u8[:] { "assets" }
 extern fn eng_image_load(path: const u8[:]) -> u64 = "eng_image_load";
 extern fn eng_image_load_mem(data: const u8[:]) -> u64 = "eng_image_load_mem";
 extern fn eng_fs_mtime(path: const u8[:]) -> i64 = "eng_fs_mtime";
+extern fn eng_fs_size(path: const u8[:]) -> i64 = "eng_fs_size";
 extern fn eng_image_width(image: u64) -> i32 = "eng_image_width";
 extern fn eng_image_height(image: u64) -> i32 = "eng_image_height";
 extern fn eng_image_bytes(image: u64) -> i64 = "eng_image_bytes";
@@ -1879,6 +1880,16 @@ fn file_hash(path: const u8[:]) -> u64, bool {
 ///     let t = assets::file_mtime("models/prop.glb");
 fn file_mtime(path: const u8[:]) -> i64 {
     return eng_fs_mtime(path);
+}
+
+/// The file's size in bytes (-1 when stat fails — missing file
+/// included). The browser watch's second change signal (M7-T6, Windows
+/// sign-off): ReFS drops the mtime update on rapid successive
+/// overwrites, but the size update is synchronous, so a size-changing
+/// rewrite is never missed. Example:
+///     let n = assets::file_size("models/prop.glb");
+fn file_size(path: const u8[:]) -> i64 {
+    return eng_fs_size(path);
 }
 
 // private: the registry log emitter.

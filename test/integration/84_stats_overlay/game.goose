@@ -385,16 +385,24 @@ fn main() {
         print("SKIP no Vulkan device");
         return;
     }
+    // M7-T6 Windows sign-off: a part only returns false when its
+    // headless surface / swapchain could not be created (a check()
+    // failure prints FAIL and exits(1) first) — hosts without
+    // VK_EXT_headless_surface take the runner's SKIP contract instead
+    // of an empty-stdout expected.txt mismatch (the 83/145 pattern).
     if !part_a(d) {
         render::shutdown(d);
+        print("SKIP no headless surface");
         return;
     }
     if !part_b(d) {
         render::shutdown(d);
+        print("SKIP no headless surface");
         return;
     }
     if !part_c(d) {
         render::shutdown(d);
+        print("SKIP no headless surface");
         return;
     }
     print("OK stats overlay");
