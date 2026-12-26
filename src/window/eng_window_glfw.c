@@ -110,6 +110,10 @@ static int eng_glfw_cursor_for(int32_t mode) {
 
 uint64_t eng_window_create(int32_t width, int32_t height, EngStr title) {
     if (!g_glfw_ready) {
+#ifdef ENGINE_GLFW_LOADER
+        // Reuse the linked loader. GLFW's dylib search can miss Homebrew.
+        glfwInitVulkanLoader(vkGetInstanceProcAddr);
+#endif
         if (!glfwInit()) {
             eng__set_last_error("glfwInit failed (no display / no GLFW backends?)");
             return 0;

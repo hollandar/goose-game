@@ -205,6 +205,11 @@ struct Shell {
     // target's engine texture handle as an ImGui
     // texture ID; 0 = no viewport — the central
     // node stays passthrough-transparent, M6-T3)
+    orbit_points: f32[288], // three projected rings of 48 xy pairs
+    handle_points: f32[14], // normalized gizmo anchors, indexed by handle
+    handle_scale: f32, // zero hides the overlay
+    handle_mode: i32,
+    vp_clicked: bool, // ImGui gave the viewport image the left click
     vp_x: f32,       // the viewport image's screen rect (the content
     vp_y: f32,       // region draw_viewport lands it in — the app's
     vp_w: f32,       // mouse -> viewport-pixel mapping for picking/
@@ -319,6 +324,9 @@ fn shell_new() -> Shell {
         show_browser:    1, show_console: 1,
         default_pending: true, warmup: 1,
         viewport_tex:    0,
+        orbit_points: [0.0; 288],
+        handle_points: [0.0; 14], handle_scale: 0.0, handle_mode: 0,
+        vp_clicked: false,
         vp_x:            0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0,
         // M6-T8's material editor state (the fields' declaration
         // order — the literal must follow it).
@@ -618,6 +626,7 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
 ///     var s = editor::shell_new();
 ///     s.viewport_tex = vg.ldr as i64; // the root, once
 fn draw_viewport(s: Shell&, c: imgui::Context&) -> i32 {
+    s.vp_clicked = false;
     if s.viewport_tex == 0 { return imgui::ERR_OK; }
     if imgui::begin(c, PANEL_VIEWPORT) != 0 {
         // The image's screen rect (M6-T4's picking/gizmo input mapping):
@@ -634,6 +643,14 @@ fn draw_viewport(s: Shell&, c: imgui::Context&) -> i32 {
         if imgui::content_avail(c, sz) == imgui::ERR_OK
                 && sz.w > 0.0 && sz.h > 0.0 {
             imgui::image(c, s.viewport_tex, sz.w, sz.h);
+            s.vp_clicked = imgui::is_item_clicked(c) == 1;
+            if s.handle_scale > 0.0 {
+                if s.handle_mode == GIZMO_ROTATE {
+                    imgui::transform_overlay(c, s.orbit_points[..], s.handle_mode, s.handle_scale);
+                } else {
+                    imgui::transform_overlay(c, s.handle_points[..], s.handle_mode, s.handle_scale);
+                }
+            }
             s.vp_w = sz.w;
             s.vp_h = sz.h;
         }
@@ -1601,11 +1618,18 @@ fn gizmo_translate(start: vec3<f64>, dpx: vec2<f64>, cam: camera::Camera,
 ///                                  15.0);
 fn gizmo_rotate(start: quat<f64>, dpx: vec2<f64>, axis: i32,
                 snap_deg: f64) -> quat<f64> {
-    var angle = dpx.x * GIZMO_ROTATE_SENS;
+    return rotate_angle(start, dpx.x * GIZMO_ROTATE_SENS, axis, snap_deg);
+}
+
+/// Rotate about a world axis by delta radians, optionally snapping in degrees.
+/// Example:
+///     let q = editor::rotate_angle(start, 0.25, editor::GIZMO_HANDLE_Y, 15.0);
+fn rotate_angle(start: quat<f64>, delta: f64, axis: i32, snap_deg: f64) -> quat<f64> {
+    var angle = delta;
     if snap_deg > 0.0 {
         angle = radians(snap_value(degrees(angle), snap_deg));
     }
-    return mul(angle_axis(angle, gizmo_axis_vec(axis)), start);
+    return unit_rotation(mul(angle_axis(angle, gizmo_axis_vec(axis)), start));
 }
 
 /// The scale drag's new scale: `start`, the pixel delta (horizontal
@@ -1830,6 +1854,85 @@ fn gizmo_build_axis(device: u64, a: i32) -> assets::GpuMesh {
 }
 
 const GIZMO_RING_SEGS: i64 = 48;
+
+// An orbit turns about the object's own axis. Post-multiplication keeps
+// that axis fixed even when the object already has a rotation.
+/// Rotate about a local axis by delta radians, optionally snapping in degrees.
+/// Example:
+///     let q = editor::orbit_rotate(start, 0.5, editor::GIZMO_HANDLE_X, 0.0);
+fn orbit_rotate(start: quat<f64>, delta: f64, axis: i32, snap_deg: f64) -> quat<f64> {
+    var angle = delta;
+    if snap_deg > 0.0 { angle = radians(snap_value(degrees(angle), snap_deg)); }
+    return unit_rotation(mul(start, angle_axis(angle, gizmo_axis_vec(axis))));
+}
+
+/// Project a local rotation guide at the pivot's depth. Using one depth
+/// keeps opposite points centered even when the camera is close to the ring.
+/// The radius follows the scaled box, with limits for tiny or huge objects.
+/// Example:
+///     let shown = editor::orbit_project(shell, vp, world.matrix, half, 2.0);
+fn orbit_project(s: Shell&, vp: vec4<f64>[4], world: vec4<f64>[4],
+                 half: vec3<f64>, density: f64) -> bool {
+    if s.vp_w <= 0.0 || s.vp_h <= 0.0 { return false; }
+    let pivot = mul(vp, world[3]);
+    if pivot.w <= 0.0 { return false; }
+    let cx = (1.0 + pivot.x / pivot.w) * 0.5;
+    let cy = (1.0 + pivot.y / pivot.w) * 0.5;
+    let ext = vec3<f64> { half.x * length(world[0]), half.y * length(world[1]),
+                           half.z * length(world[2]) };
+    // The length of the projection's vertical row is the focal scale.
+    let focal = length(vec3<f64> { vp[0].y, vp[1].y, vp[2].y });
+    var radius = 1.1 * length(ext) * focal * s.vp_h / (2.0 * pivot.w);
+    if radius < 30.0 * density { radius = 30.0 * density; }
+    if radius > 0.42 * s.vp_h { radius = 0.42 * s.vp_h; }
+    if radius > 0.42 * s.vp_w { radius = 0.42 * s.vp_w; }
+    for axis in 0..3 {
+        let u = world[(axis + 1) % 3];
+        let v = world[(axis + 2) % 3];
+        if length_sq(u) < 1.0e-20 || length_sq(v) < 1.0e-20 { return false; }
+        let du = mul(vp, normalize(u));
+        let dv = mul(vp, normalize(v));
+        for i in 0..GIZMO_RING_SEGS {
+            let a = 2.0 * PI * i / GIZMO_RING_SEGS as f64;
+            let delta = (du * cos(a) + dv * sin(a)) * (radius / focal);
+            let k = 2 * (axis * GIZMO_RING_SEGS + i);
+            s.orbit_points[k] = (cx + delta.x / s.vp_h) as f32;
+            s.orbit_points[k+1] = (cy + delta.y / s.vp_h) as f32;
+        }
+    }
+    return true;
+}
+
+// Use the exact polyline shown in the viewport for both picking and dragging.
+/// Return pixel distance and angle in radians for the nearest point on a projected ring.
+/// Example:
+///     let dist, angle = editor::orbit_nearest(shell, editor::GIZMO_HANDLE_Z, x, y);
+fn orbit_nearest(s: Shell&, axis: i32, x: f64, y: f64) -> f64, f64 {
+    var best = 1.0e30;
+    var angle = 0.0;
+    let base = 2 * axis * GIZMO_RING_SEGS;
+    for i in 0..GIZMO_RING_SEGS {
+        let j = base + 2 * i;
+        let k = base + 2 * ((i + 1) % GIZMO_RING_SEGS);
+        let ax = s.orbit_points[j] * s.vp_w;
+        let ay = s.orbit_points[j+1] * s.vp_h;
+        let dx = s.orbit_points[k] * s.vp_w - ax;
+        let dy = s.orbit_points[k+1] * s.vp_h - ay;
+        let len2 = dx * dx + dy * dy;
+        if len2 <= 0.000001 { continue; }
+        var t = ((x - ax) * dx + (y - ay) * dy) / len2;
+        if t < 0.0 { t = 0.0; }
+        if t > 1.0 { t = 1.0; }
+        let rx = x - ax - t * dx;
+        let ry = y - ay - t * dy;
+        let d = rx * rx + ry * ry;
+        if d < best {
+            best = d;
+            angle = (i + t) * 2.0 * PI / GIZMO_RING_SEGS;
+        }
+    }
+    return sqrt(best), angle;
+}
 
 // private: the gizmo mesh builder — the ring mesh.
 /// The unit circle in the plane normal to axis `a` (0 = YZ, 1 = XZ,
@@ -2847,14 +2950,37 @@ fn insp_motion_name(motion: i32) -> const u8[:] {
 
 // --- The write-backs (the widget change path — the tested clamp lives here) -------------
 
-/// Transform write-back: the scale components clamp to the inspector's
-/// floor (degenerate/negative scale inverts faces); the rest stores
-/// as-is through transform_set.
+// A zero quaternion has no orientation. Recover identity for old edits.
+/// Normalize a rotation and substitute identity for a degenerate quaternion.
+/// Example:
+///     let q = editor::unit_rotation(t.rot);
+fn unit_rotation(q: quat<f64>) -> quat<f64> {
+    if length_sq(q) > 1.0e-20 { return normalize(q); }
+    return quat<f64> { 0.0, 0.0, 0.0, 1.0 };
+}
+
+/// Convert an orientation to the Inspector’s X, Y and Z angles in degrees.
+/// Example:
+///     let angles = editor::insp_rotation_degrees(editor::insp_rotation(0.0, 0.0, 45.0));
+fn insp_rotation_degrees(q: quat<f64>) -> vec3<f64> {
+    let a = euler_angles(unit_rotation(q));
+    return vec3<f64> { degrees(a.x), degrees(a.y), degrees(a.z) };
+}
+
+/// Build a unit quaternion from Inspector X, Y and Z angles in degrees.
+/// Example:
+///     let q = editor::insp_rotation(0.0, 0.0, 45.0);
+fn insp_rotation(x: f64, y: f64, z: f64) -> quat<f64> {
+    return unit_rotation(from_euler(vec3<f64> { radians(x), radians(y), radians(z) }));
+}
+
+/// Transform write-back keeps rotation unit length and scale positive.
 /// Example:
 ///     var e: u32 = 0;
 ///     var t = scene::Transform { .. };
 ///     editor::insp_apply_transform(e, t);
 fn insp_apply_transform(e: u32, t: scene::Transform&) -> i32 {
+    t.rot = unit_rotation(t.rot);
     t.scale.x = insp_clamp(t.scale.x, INSP_SCALE_MIN, INSP_NO_MAX);
     t.scale.y = insp_clamp(t.scale.y, INSP_SCALE_MIN, INSP_NO_MAX);
     t.scale.z = insp_clamp(t.scale.z, INSP_SCALE_MIN, INSP_NO_MAX);
@@ -2991,14 +3117,17 @@ fn insp_section_transform(c: imgui::Context&, e: u32) {
     if imgui::drag_float(c, "Pos X", px, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
     if imgui::drag_float(c, "Pos Y", py, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
     if imgui::drag_float(c, "Pos Z", pz, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
-    var rx = t.rot.x;
-    var ry = t.rot.y;
-    var rz = t.rot.z;
-    var rw = t.rot.w;
-    if imgui::drag_float(c, "Rot X", rx, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
-    if imgui::drag_float(c, "Rot Y", ry, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
-    if imgui::drag_float(c, "Rot Z", rz, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
-    if imgui::drag_float(c, "Rot W", rw, 1.0, 0.0, 0.0, INSP_FMT) != 0 { changed = true; }
+    // Only rebuild the quaternion on an angle edit. Position and scale
+    // changes should not round-trip through Euler angles.
+    var angles = insp_rotation_degrees(t.rot);
+    var rotated = false;
+    if imgui::drag_float(c, "Rot X", angles.x, 0.1, 0.0, 0.0, "%.2f deg") != 0 { rotated = true; }
+    if imgui::drag_float(c, "Rot Y", angles.y, 0.1, 0.0, 0.0, "%.2f deg") != 0 { rotated = true; }
+    if imgui::drag_float(c, "Rot Z", angles.z, 0.1, 0.0, 0.0, "%.2f deg") != 0 { rotated = true; }
+    if rotated {
+        t.rot = insp_rotation(angles.x, angles.y, angles.z);
+        changed = true;
+    }
     var sx = t.scale.x;
     var sy = t.scale.y;
     var sz = t.scale.z;
@@ -3015,7 +3144,6 @@ fn insp_section_transform(c: imgui::Context&, e: u32) {
     }
     if changed {
         t.pos = vec3<f64> { px, py, pz };
-        t.rot = quat<f64> { rx, ry, rz, rw };
         t.scale = vec3<f64> { sx, sy, sz };
         insp_apply_transform(e, t);
     }

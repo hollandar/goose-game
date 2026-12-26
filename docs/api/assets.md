@@ -21,7 +21,7 @@ equirectangular → cubemap conversion (eng_image_cube_from_equirect)
 + cubemap GPU upload (cube_upload) for the IBL/sky cubemap paths
 (R-REN-4).
 
-Public API: 108 functions (source order). Doc comments + examples come from `assets.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 109 functions (source order). Doc comments + examples come from `assets.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -1446,6 +1446,24 @@ a content change costs one stat, not one re-import.
 
 ```goose
 let t = assets::file_mtime("models/prop.glb");
+```
+
+## `file_size`
+
+```goose
+fn file_size(path: const u8[:]) -> i64
+```
+
+The file's size in bytes (-1 when stat fails — missing file
+
+included). The browser watch's second change signal (M7-T6, Windows
+
+sign-off): ReFS drops the mtime update on rapid successive
+
+overwrites, but the size update is synchronous, so a size-changing
+
+```goose
+let n = assets::file_size("models/prop.glb");
 ```
 
 ## `registry_load`

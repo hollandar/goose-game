@@ -20,7 +20,7 @@
 //
 // Skips the GPU half gracefully (exit 0) without a loader / device /
 // headless surface. Needs mesh_pbr + skybox SPIR-V (build_shaders.py).
-#define _POSIX_C_SOURCE 199309L
+#define _POSIX_C_SOURCE 200809L
 #include "check.h"
 #include "eng_vk.h"
 #include "eng_render.h"

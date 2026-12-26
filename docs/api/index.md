@@ -10,12 +10,12 @@ Architecture: the per-subsystem docs live in [docs/arch/](../arch/); DESIGN.md i
 | Module | What it is | Functions | Examples |
 |---|---|---:|---:|
 | [anim](anim.md) | anim — skeletons & clips (from glTF), CPU pose evaluation, blending & | 85 | 85 |
-| [assets](assets.md) | assets — asset registry (path → handle, refcount, content hash), | 108 | 108 |
+| [assets](assets.md) | assets — asset registry (path → handle, refcount, content hash), | 109 | 109 |
 | [camera](camera.md) | camera — the Camera component (perspective/ortho projection, view/projection | 14 | 16 |
-| [editor](editor.md) | editor — Dear ImGui editor mode: docking shell & layout persistence, | 132 | 134 |
-| [engine](engine.md) | The engine entry module: `namespace engine`. | 70 | 76 |
+| [editor](editor.md) | editor — Dear ImGui editor mode: docking shell & layout persistence, | 139 | 141 |
+| [engine](engine.md) | The engine entry module: `namespace engine`. | 72 | 78 |
 | [geometry](geometry.md) | geometry — engine geometry primitives: AABB, sphere, plane, frustum, | 39 | 39 |
-| [imgui](imgui.md) | imgui — Dear ImGui editor shim bindings (M6-T1, R-EDIT-14, ADR-09). | 75 | 76 |
+| [imgui](imgui.md) | imgui — Dear ImGui editor shim bindings (M6-T1, R-EDIT-14, ADR-09). | 77 | 78 |
 | [input](input.md) | input — the action system: raw events in, semantic action state out | 34 | 34 |
 | [physics](physics.md) | physics — the Jolt world wrapper: rigid bodies & shapes, ECS sync, | 51 | 51 |
 | [profiler](profiler.md) | profiler.goose — the profiler & stats overlay's CPU side (M6-T11; R-EDIT-10). | 14 | 14 |

@@ -22,6 +22,7 @@ examples/*/game
 
 # The M4 demo's + M5 sample game's captured stdout (the hash logs).
 /physics_run.log
+/phys_run.log
 /sample_run.log
 
 # The M5 sample game's golden frame (examples/05_game; CI uploads it).

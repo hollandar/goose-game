@@ -36,7 +36,7 @@ waited texture + sampler per call).
 Main-thread only (engine.build: main_thread_only = true) — the shim's
 context table and this module's scratch buffers are single-threaded.
 
-Public API: 75 functions (source order). Doc comments + examples come from `imgui.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 77 functions (source order). Doc comments + examples come from `imgui.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -72,6 +72,18 @@ editor shell owns layout persistence, R-EDIT-13/M6-T2).
 
 ```goose
 var c = imgui::context_create();
+```
+
+## `context_create_scaled`
+
+```goose
+fn context_create_scaled(scale: f32) -> Context
+```
+
+Bake a font at the display's pixel density before uploading the atlas.
+
+```goose
+var c = imgui::context_create_scaled(2.0);
 ```
 
 ## `context_destroy`
@@ -1388,4 +1400,16 @@ next font_atlas_fetch).
 
 ```goose
 let px = imgui::font_atlas_pixels();   // valid until next fetch
+```
+
+## `transform_overlay`
+
+```goose
+fn transform_overlay(c: Context&, points: const f32[:], mode: i32, scale: f32) -> i32
+```
+
+Overlay normalized handle positions on the last viewport image. Supply 48 XY pairs per rotation ring or seven XY pairs for the other modes.
+
+```goose
+imgui::transform_overlay(c, points, mode, 2.0);
 ```

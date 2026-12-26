@@ -99,8 +99,20 @@ in place; game feel changes are design decisions, not test fixes.
 - [ ] CI green: the `M5 sample game` step (headless run + win line + `SAMPLE_HASH` == golden + structural golden + validation-clean re-run)
 - [ ] `python3 tools/run_tests.py` still green
 
-Signed: ________________  Date: ____________  Machine/driver: ____________
+Manual session signed off by **Adrian Holland** on **2026-12-27**. Apple M5, macOS 27.2.1, MoltenVK 1.4.2.
 
 ## Sign-off record
 
-_(fill in per host — commit it back)_
+### Apple Silicon · 2026-12-27
+
+Manual gameplay and stability QA passed. Adrian confirmed movement, mouse
+capture and release, jumping, pickups, the seesaw, flashlight, pause,
+slow motion, reset, resizing, fullscreen, app switching, minimising,
+restoring and clean exit. The resize retest followed a fix for stale
+swapchain framebuffers. A scripted resize run also reached the three-pickup
+win and saved the frame-600 image at 1600×1200.
+
+This signature covers the exercised Mac checks. The full 12-item protocol
+was not individually recorded. The separate CI and suite gates remain
+unchecked. See the [macOS results](m7-t6-windows-macos.md#macos-manual-sign-off)
+for automated findings and editor coverage.

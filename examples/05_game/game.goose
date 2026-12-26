@@ -87,8 +87,6 @@ const BINDINGS_BUNDLED: u8[:] = "examples/05_game/bindings.json";
 // The raw-scan GLFW codes (04_physics' direct-wiring pattern — the
 // ACTION layer owns the real mapping; these are the capture/reset
 // keys only).
-const GLFW_PRESS:   i32 = 1;
-const GLFW_RELEASE: i32 = 2; // GLFW's release action (M6-T4's drag end)
 const MOUSE_LEFT:   i32 = 0;
 
 // The level's geometry (the floor's top face is y = 0; 16x16 slab):
@@ -754,10 +752,13 @@ fn draw_body(sc: render::Swapchain&, p: render::Pipeline&, mesh: u64,
              e:       u32, half: vec3<f64>, mat: const f32[:],
              frame48: const f32[:], tex: const u64[:], samp: const u64[:],
              lights: const f32[:]) {
-    let t, ok = scene::transform_get(e);
+    let wt, ok = scene::world_transform_get(e);
     if !ok { return; } // deleted (collected) entities simply do not draw
-    let w = compose(t.pos, t.rot,
-                    vec3<f64> { half.x * 2.0, half.y * 2.0, half.z * 2.0 });
+    // Use the same scaled, parented transform as picking and the orbit guide.
+    var w = wt.matrix;
+    w[0] = w[0] * (2.0 * half.x);
+    w[1] = w[1] * (2.0 * half.y);
+    w[2] = w[2] * (2.0 * half.z);
     let m = mat4_f32(w);
     if render::draw_mesh(sc, p, mesh, mat, frame48, tex, samp, m,
                          lights) != 0 {
@@ -777,12 +778,24 @@ struct EdHit {
     kind:   i32 = 0,
     ent:    u32 = 0,
     handle: i32 = -1,
+    angle: f64 = 0.0,
 }
 
-/// The handle hit threshold, in render-space pixels (the image is
-/// displayed scaled into the viewport panel — 16 render px is a
-/// comfortable grab at typical panel scales).
+// Measure handle reach and grab radius in logical display points.
 const ED_HIT_PX: f64 = 16.0;
+const ED_ARM_POINTS: f64 = 92.0;
+
+fn ed_arm_size(cam: camera::Camera, center: vec3<f64>, panel_h: f64,
+               density: f64) -> f64 {
+    if panel_h <= 0.0 { return editor::GIZMO_SIZE; }
+    var half_height = cam.ortho_size;
+    if !cam.ortho {
+        let depth = dot(center - cam.pos, camera::forward(cam));
+        if depth <= 0.0 { return editor::GIZMO_SIZE; }
+        half_height = depth * tan(radians(cam.fov_deg) * 0.5);
+    }
+    return 2.0 * half_height * ED_ARM_POINTS * density / panel_h;
+}
 
 /// M6-T5: the editor viewport's body draw — the hierarchy panel's
 /// visibility toggle's consumer (the Editor component's visible
@@ -815,6 +828,18 @@ fn pick_add(out: editor::PickEntry[>..]&, e: u32, half: vec3<f64>) {
     out.push(editor::PickEntry { entity: e, aabb: ab });
 }
 
+fn body_half(l: const Level&, e: u32) -> vec3<f64> {
+    if e == l.floor { return FLOOR_HALF; }
+    if e == l.wall_n { return WALLN_HALF; }
+    if e == l.wall_w { return WALLW_HALF; }
+    if e == l.ped { return PED_HALF; }
+    if e == l.post { return POST_HALF; }
+    if e == l.stopper { return STOPPER_HALF; }
+    if e == l.plank { return PLANK_HALF; }
+    if e == l.marble { return vec3<f64> { MARBLE_R, MARBLE_R, MARBLE_R }; }
+    return vec3<f64> { 0.13, 0.13, 0.13 };
+}
+
 /// The pick table: the level's entities + their known half-extents ->
 /// world AABBs. Rebuilt per frame in the draw branch (the dynamic
 /// entities move).
@@ -822,18 +847,10 @@ fn pick_add(out: editor::PickEntry[>..]&, e: u32, half: vec3<f64>) {
 ///     var entries = build_pick_table(lvl);
 fn build_pick_table(l: const Level&) -> editor::PickEntry[>..] {
     var out: editor::PickEntry[>..] = [];
-    pick_add(out, l.floor, FLOOR_HALF);
-    pick_add(out, l.wall_n, WALLN_HALF);
-    pick_add(out, l.wall_w, WALLW_HALF);
-    pick_add(out, l.ped, PED_HALF);
-    pick_add(out, l.post, POST_HALF);
-    pick_add(out, l.stopper, STOPPER_HALF);
-    pick_add(out, l.plank, PLANK_HALF);
-    pick_add(out, l.marble, vec3<f64> { MARBLE_R, MARBLE_R, MARBLE_R });
-    let oh = vec3<f64> { 0.13, 0.13, 0.13 };
-    pick_add(out, l.orb1, oh);
-    pick_add(out, l.orb2, oh);
-    pick_add(out, l.orb3, oh);
+    for e in [l.floor, l.wall_n, l.wall_w, l.ped, l.post, l.stopper,
+              l.plank, l.marble, l.orb1, l.orb2, l.orb3] {
+        pick_add(out, e, body_half(l, e));
+    }
     return out;
 }
 
@@ -861,11 +878,11 @@ fn pick_aabb(entries: editor::PickEntry[>..]&, e: u32)
 /// viewport panel's rect onto the swapchain-sized image.
 /// Example:
 ///     let hit = ed_hit_test(vpcam, cam, shell, pick_entries, sel,
-///                           sw as f64, sh as f64, cur_x, cur_y);
+///                           sw as f64, sh as f64, cur_x, cur_y, density);
 fn ed_hit_test(vpcam: editor::Viewport, cam: camera::Camera,
                shell: editor::Shell&, entries: editor::PickEntry[>..]&,
                sel:   editor::Selection&, sw: f64, sh: f64,
-               mx: f64, my: f64) -> EdHit {
+               mx: f64, my: f64, density: f64) -> EdHit {
     var hit = EdHit { .. };
     if shell.vp_w <= 0.0 || shell.vp_h <= 0.0 { return hit; }
     let px = mx - shell.vp_x;
@@ -886,29 +903,38 @@ fn ed_hit_test(vpcam: editor::Viewport, cam: camera::Camera,
         let ab, aok = pick_aabb(entries, sel.entity);
         if aok {
             let center = geometry::aabb_center(ab);
-            var best_d = ED_HIT_PX;
+            let arm = ed_arm_size(ecam, center, shell.vp_h, density);
+            var best_d = ED_HIT_PX * density;
             var h: i32 = 0;
             while h <= editor::GIZMO_HANDLE_CENTER {
-                // The mode's drawn handles: translate = the arms + the
-                // planes; rotate = the rings (the arm-tip anchors);
-                // scale = the arms + the center cube.
-                var drawn = false;
                 if sel.mode == editor::GIZMO_ROTATE {
-                    drawn = h <= editor::GIZMO_HANDLE_Z;
-                } else if sel.mode == editor::GIZMO_SCALE {
+                    if h > editor::GIZMO_HANDLE_Z || shell.handle_mode != sel.mode
+                            || shell.handle_scale <= 0.0 { break; }
+                    let dist, angle = editor::orbit_nearest(shell, h, px, py);
+                    if dist < best_d && dist < 9.0 * density {
+                        best_d = dist;
+                        hit.kind = 2;
+                        hit.ent = sel.entity;
+                        hit.handle = h;
+                        hit.angle = angle;
+                    }
+                    h += 1;
+                    continue;
+                }
+                var drawn = false;
+                if sel.mode == editor::GIZMO_SCALE {
                     drawn = h <= editor::GIZMO_HANDLE_Z
                          || h == editor::GIZMO_HANDLE_CENTER;
                 } else {
                     drawn = h <= editor::GIZMO_PLANE_YZ;
                 }
                 if drawn {
-                    let anchor = editor::gizmo_handle_pos(h, center,
-                                      editor::GIZMO_SIZE);
+                    let anchor = editor::gizmo_handle_pos(h, center, arm);
                     let ax, ay, afront =
-                        editor::world_to_px(vpm, anchor, sw, sh);
+                        editor::world_to_px(vpm, anchor, shell.vp_w, shell.vp_h);
                     if afront {
-                        let ddx = ax - vx;
-                        let ddy = ay - vy;
+                        let ddx = ax - px;
+                        let ddy = ay - py;
                         let dist = sqrt(ddx * ddx + ddy * ddy);
                         if dist < best_d {
                             best_d = dist;
@@ -931,6 +957,25 @@ fn ed_hit_test(vpcam: editor::Viewport, cam: camera::Camera,
         hit.ent = e;
     }
     return hit;
+}
+
+fn drop_frames(handles: u64[>..]&) {
+    for h in handles {
+        var fb = render::Framebuffer { handle: h, error: [] };
+        render::framebuffer_destroy(fb);
+    }
+    handles.clear();
+}
+
+fn make_frames(handles: u64[>..]&, d: render::VkDevice&, rp: render::RenderPass&,
+               sc: render::Swapchain&) {
+    var i: i32 = 0;
+    while i < sc.image_count {
+        var fb = render::framebuffer_create(d, rp, sc, i);
+        if fb.handle == 0 { break; }
+        handles.push(fb.handle);
+        i += 1;
+    }
 }
 
 fn main() {
@@ -1112,12 +1157,7 @@ fn main() {
         rp = render::render_pass_create(d, info.format, 126);
         pipe = render::mesh_pipeline_lights(d, rp);
         rb = render::readback_create(d, sc, sw, sh);
-        var i: i32 = 0;
-        while i < info.image_count {
-            var fb = render::framebuffer_create(d, rp, sc, i);
-            if fb.handle != 0 { fbh.push(fb.handle); }
-            i = i + 1;
-        }
+        make_frames(fbh, d, rp, sc);
         rendered = cube_mesh.handle != 0 && rp.handle != 0
                 && pipe.handle != 0 && rb.handle != 0
                 && fbh.len == info.image_count;
@@ -1198,19 +1238,32 @@ fn main() {
     // frame's camera).
     var gizmo_meshes = default<editor::GizmoMeshes>();
     var sel = editor::selection_new();
-    var drag_flag = false;
+    var drag_entity = scene::ENTITY_NONE;
+    var click_x: f64 = 0.0;
+    var click_y: f64 = 0.0;
+    var click_ctrl = false;
+    var left_down = false;
+    var ui_events: engine::Event[>..] = [];
     var pick_entries: editor::PickEntry[>..] = [];
     var ed_action = 0;        // 0 none, 1 select, 2 drag, 3 toggle (M6-T6)
     var ed_action_ent:    u32 = 0;
     var ed_action_handle: i32 = -1;
+    var orbit_start = 0.0;
     var prev_play = editor::PLAY_STOPPED; // M6-T9: the session's last state
     var rp_ui = render::RenderPass { handle: 0, error: [] };
     var pipe_ui = render::Pipeline { handle: 0, uniform_size: 0, error: [] };
     var fbh_ui: u64[>..] = [];
+    var density: f64 = 1.0;
     if editor_mode {
         let einfo = render::info(sc);
+        var logical_w: i32 = 0;
+        var logical_h: i32 = 0;
+        if engine::window_size(w, logical_w, logical_h) && logical_h > 0
+                && einfo.height > logical_h {
+            density = einfo.height as f64 / logical_h;
+        }
         // The imgui context (docking is enabled by shell_init).
-        ec = imgui::context_create();
+        ec = imgui::context_create_scaled(density as f32);
         if ec.ctx == 0 {
             print("FATAL: imgui context failed: ", imgui::last_error());
             engine::shutdown();
@@ -1410,12 +1463,7 @@ fn main() {
         // but unused; the teardown drops both).
         rp_ui = render::render_pass_create(d, einfo.format, 0);
         pipe_ui = render::imgui_pipeline(d, rp_ui);
-        var iup: i32 = 0;
-        while iup < einfo.image_count {
-            var fbu = render::framebuffer_create(d, rp_ui, sc, iup);
-            if fbu.handle != 0 { fbh_ui.push(fbu.handle); }
-            iup = iup + 1;
-        }
+        make_frames(fbh_ui, d, rp_ui, sc);
         if atlas_samp == 0 || rp_ui.handle == 0 || pipe_ui.handle == 0
                 || grid_mesh.error || fbh_ui.len != einfo.image_count {
             print("FATAL: editor present setup failed");
@@ -1430,6 +1478,8 @@ fn main() {
     // --- run: hash -> input -> director -> camera -> kick -> tick ->
     //          collect -> drain -> lights -> draw -------------------------------
     var f: i64 = 0;
+    var generation = engine::swapchain_generation();
+    let initial_format = sc.format;
     engine::run() { dt => {
         total_dt = total_dt + dt;
         if capped && engine::frame_count() >= FRAME_CAP {
@@ -1453,6 +1503,31 @@ fn main() {
             print("SAMPLE_HASH ", hex16(h), " score=", score,
                   " flash=", if flash_on { 1 } else { 0 },
                   " won=", if won { 1 } else { 0 });
+        }
+
+        // The hash above reads the previous frame. Recreate waits for idle,
+        // so its readback and image views can now be retired safely.
+        if rendered && generation != engine::swapchain_generation() {
+            generation = engine::swapchain_generation();
+            drop_frames(fbh);
+            drop_frames(fbh_ui);
+            render::readback_destroy(rb);
+            if sc.format == initial_format {
+                rb = render::readback_create(d, sc, sc.width, sc.height);
+                if editor_mode {
+                    // Keep the offscreen viewport at its original resolution.
+                    make_frames(fbh_ui, d, rp_ui, sc);
+                } else {
+                    sw = sc.width;
+                    sh = sc.height;
+                    make_frames(fbh, d, rp, sc);
+                }
+            }
+            rendered = rb.handle != 0 && (if editor_mode { fbh_ui.len } else { fbh.len }) == sc.image_count;
+            if !rendered {
+                print("FATAL: cannot rebuild swapchain targets: ", render::last_error());
+                engine::request_close();
+            }
         }
 
         // 0. Play-mode transitions (M6-T9, R-EDIT-6): the editor's play
@@ -1524,6 +1599,48 @@ fn main() {
         if sr_ok && sr.held { inp.right = inp.right + 1.0; }
         if sl_ok && sl.held { inp.right = inp.right - 1.0; }
 
+        // ImGui processes queued mouse events at NewFrame. Only its image
+        // item owns viewport clicks, even when a popup covers the scene.
+        if editor_mode && shell.vp_clicked && !st.captured {
+            shell.vp_clicked = false;
+            let hit = ed_hit_test(vpcam, cam, shell, pick_entries, sel,
+                                  sw as f64, sh as f64, click_x, click_y, density);
+            if hit.kind == 2 && left_down {
+                ed_action = 2;
+                ed_action_ent = hit.ent;
+                ed_action_handle = hit.handle;
+                orbit_start = hit.angle;
+            } else if hit.kind == 1 {
+                ed_action = if click_ctrl { 3 } else { 1 };
+                ed_action_ent = hit.ent;
+            } else if hit.kind == 0 && click_x >= shell.vp_x
+                    && click_x < shell.vp_x + shell.vp_w
+                    && click_y >= shell.vp_y && click_y < shell.vp_y + shell.vp_h {
+                inp.capture_pressed = true;
+            }
+        }
+
+        // GLFW reports points. ImGui and viewport picking both use pixels.
+        // Keep the original event stream for gameplay and relative look.
+        var sx: f32 = 1.0;
+        var sy: f32 = 1.0;
+        if editor_mode {
+            ui_events.clear();
+            var ww: i32 = 0;
+            var wh: i32 = 0;
+            if engine::window_size(w, ww, wh) && ww > 0 && wh > 0 {
+                sx = sc.width as f32 / ww as f32;
+                sy = sc.height as f32 / wh as f32;
+            }
+            for ev in w.events {
+                match ev {
+                    Cursor c => { ui_events.push(engine::Event.Cursor {
+                        x: c.x * sx, y: c.y * sy }); },
+                    _ => { ui_events.push(ev); },
+                }
+            }
+        }
+
         // The raw layer: the capture toggle (Esc), the R reset, the
         // mouse deltas (captured only), and the scripted-run interrupt
         // (any gameplay action held or pressed — the action layer
@@ -1531,12 +1648,28 @@ fn main() {
         for ev in w.events {
             match ev {
                 Key kk => {
-                    if kk.action == GLFW_PRESS {
+                    if kk.action == input::ACT_PRESS {
                         if kk.key == input::KEY_R { reset_flag = true; }
                         if kk.key == input::KEY_ESCAPE {
-                            inp.capture_pressed = true;
+                            inp.capture_pressed = !editor_mode || st.captured;
+                            if editor_mode {
+                                // Cancel both a queued grab and a live drag. Ignore
+                                // the held button until the next press.
+                                left_down = false;
+                                ed_action = 0;
+                                if sel.drag.active {
+                                    var original, _ = scene::transform_get(drag_entity);
+                                    original.pos = sel.drag.start_pos;
+                                    original.rot = sel.drag.start_rot;
+                                    original.scale = sel.drag.start_scale;
+                                    original.dirty = true;
+                                    scene::transform_set(drag_entity, original);
+                                    editor::gizmo_drag_end(sel.drag);
+                                    drag_entity = scene::ENTITY_NONE;
+                                }
+                            }
                         }
-                        if editor_mode {
+                        if editor_mode && !sel.drag.active && ed_action != 2 {
                             // M6-T4's gizmo keys: 1/2/3 pick the mode,
                             // G cycles the snap (0 -> 0.25 -> 0.5 -> 1).
                             if kk.key == input::KEY_1 {
@@ -1559,45 +1692,21 @@ fn main() {
                 },
                 MouseButton b => {
                     if b.button == MOUSE_LEFT {
-                        if b.action == GLFW_PRESS && !st.captured {
-                            if editor_mode && cur_valid
-                                    && shell.vp_w > 0.0 {
-                                // M6-T4's click: the hit-test runs HERE
-                                // (the previous frame's camera/rect/table
-                                // — events run before the frame's
-                                // viewport_update); the action itself is
-                                // deferred to the draw branch. A handle/
-                                // entity hit takes the click (no capture);
-                                // empty space captures (the existing nav).
-                                let hit = ed_hit_test(vpcam, cam, shell,
-                                              pick_entries, sel,
-                                              sw as f64, sh as f64,
-                                              cur_x, cur_y);
-                                if hit.kind == 2 {
-                                    ed_action = 2;
-                                    ed_action_ent = hit.ent;
-                                    ed_action_handle = hit.handle;
-                                } else if hit.kind == 1 {
-                                    // M6-T6: Ctrl+Click toggles the
-                                    // entity into/out of the selection
-                                    // (the event's mods snapshot); a
-                                    // plain click selects alone.
-                                    if (b.mods & input::MOD_CONTROL) != 0 {
-                                        ed_action = 3;
-                                    } else {
-                                        ed_action = 1;
-                                    }
-                                    ed_action_ent = hit.ent;
-                                } else {
-                                    inp.capture_pressed = true;
-                                }
+                        if b.action == input::ACT_PRESS && !st.captured {
+                            if editor_mode {
+                                left_down = true;
+                                click_x = cur_x;
+                                click_y = cur_y;
+                                click_ctrl = (b.mods & input::MOD_CONTROL) != 0;
                             } else {
                                 inp.capture_pressed = true;
                             }
                         }
-                        if b.action == GLFW_RELEASE && editor_mode {
+                        if b.action == input::ACT_RELEASE && editor_mode {
+                            left_down = false;
+                            if ed_action == 2 { ed_action = 0; }
                             editor::gizmo_drag_end(sel.drag);
-                            drag_flag = false;
+                            drag_entity = scene::ENTITY_NONE;
                         }
                     }
                 },
@@ -1610,8 +1719,8 @@ fn main() {
                             inp.mouse_dx = inp.mouse_dx + (c.x as f64 - cur_x);
                             inp.mouse_dy = inp.mouse_dy + (c.y as f64 - cur_y);
                         }
-                        cur_x = c.x as f64;
-                        cur_y = c.y as f64;
+                        cur_x = if st.captured { c.x as f64 } else { (c.x * sx) as f64 };
+                        cur_y = if st.captured { c.y as f64 } else { (c.y * sy) as f64 };
                         cur_valid = true;
                     }
                 },
@@ -1701,6 +1810,7 @@ fn main() {
         //    (the gravity/jump policy + the camera riding the feet).
         //    Stopped: dt 0 — the capture toggle still runs (the
         //    viewport's focus follows it) but the character stays put.
+        if editor_mode && inp.capture_pressed { cur_valid = false; }
         camera::update(cam, st, inp, if playing { cam_dt } else { 0.0 });
 
         // 6. The kick policy (before the step — the impulse lands in
@@ -2017,9 +2127,9 @@ fn main() {
                             // (the selection + gizmo still show).
                             if !scene::editor_locked(ed_action_ent) {
                                 editor::gizmo_drag_begin(sel.drag, lt,
-                                              ed_action_handle, cur_x,
-                                              cur_y);
-                                drag_flag = true;
+                                              ed_action_handle, click_x / density,
+                                              click_y / density);
+                                drag_entity = ed_action_ent;
                             }
                         }
                     } else if ed_action == 3 {
@@ -2051,19 +2161,28 @@ fn main() {
                 } else {
                     sel.hover = scene::ENTITY_NONE;
                 }
-                if drag_flag && sel.drag.active && !st.captured
+                if left_down && sel.drag.active && drag_entity == sel.entity && !st.captured
                         && !scene::editor_locked(sel.entity) {
                     // The drag's transform: the pure function of the
                     // grab + the current cursor — written through
                     // transform_set (the snapshot base keeps it
                     // drift-free; the release ends the drag).
-                    let nt = editor::gizmo_drag_apply(sel.drag, sel.mode,
-                                  src, cur_x, cur_y, sel.snap,
-                                  editor::GIZMO_PX_SCALE);
-                    var nt_t = scene::Transform { .. };
-                    nt_t.pos = nt.pos;
-                    nt_t.rot = nt.rot;
-                    nt_t.scale = nt.scale;
+                    var nt_t, _ = scene::transform_get(sel.entity);
+                    if sel.mode == editor::GIZMO_ROTATE {
+                        let _, angle = editor::orbit_nearest(shell, sel.drag.handle,
+                                          cur_x - shell.vp_x, cur_y - shell.vp_y);
+                        nt_t.pos = sel.drag.start_pos;
+                        nt_t.scale = sel.drag.start_scale;
+                        nt_t.rot = editor::orbit_rotate(sel.drag.start_rot,
+                                       angle - orbit_start, sel.drag.handle, sel.snap);
+                    } else {
+                        let nt = editor::gizmo_drag_apply(sel.drag, sel.mode,
+                                      src, cur_x / density, cur_y / density, sel.snap,
+                                      editor::GIZMO_PX_SCALE);
+                        nt_t.pos = nt.pos;
+                        nt_t.rot = nt.rot;
+                        nt_t.scale = nt.scale;
+                    }
                     scene::transform_set(sel.entity, nt_t);
                     // M6-T9: the drag is a play-session edit (the
                     // stop prompt's gate).
@@ -2118,6 +2237,7 @@ fn main() {
                 // entity's bounds' center (line draws through the scene
                 // pipeline — the grid's path; a failed mesh build leaves
                 // the handles at 0 and skips them). ---
+                shell.handle_scale = 0.0;
                 if gizmo_meshes.box.handle != 0 {
                     if sel.entity != scene::ENTITY_NONE {
                         let ab, aok = pick_aabb(pick_entries, sel.entity);
@@ -2126,10 +2246,34 @@ fn main() {
                                           gizmo_meshes.box.handle, ab,
                                           true, frame48, tex5, samp5,
                                           vlights);
-                            editor::gizmo_draw(sc, p_s, gizmo_meshes,
-                                          geometry::aabb_center(ab),
-                                          sel.mode, editor::GIZMO_SIZE,
-                                          frame48, tex5, samp5, vlights);
+                            let center = geometry::aabb_center(ab);
+                            let arm = ed_arm_size(src, center, shell.vp_h, density);
+                            shell.handle_mode = sel.mode;
+                            shell.handle_scale = density as f32;
+                            if sel.mode == editor::GIZMO_ROTATE {
+                                // Freeze the grab basis until release so the ring
+                                // cannot turn out from under the pointer.
+                                if !sel.drag.active {
+                                    let wt, valid = scene::world_transform_get(sel.entity);
+                                    if !valid || !editor::orbit_project(shell, vpm, wt.matrix,
+                                                body_half(lvl, sel.entity), density) {
+                                        shell.handle_scale = 0.0;
+                                    }
+                                }
+                            } else {
+                                var handle: i32 = 0;
+                                while handle <= editor::GIZMO_HANDLE_CENTER {
+                                    let anchor = editor::gizmo_handle_pos(handle, center, arm);
+                                    let hx, hy, front = editor::world_to_px(vpm, anchor, 1.0, 1.0);
+                                    if !front { shell.handle_scale = 0.0; break; }
+                                    shell.handle_points[2 * handle] = hx as f32;
+                                    shell.handle_points[2 * handle + 1] = hy as f32;
+                                    handle += 1;
+                                }
+                                editor::gizmo_draw(sc, p_s, gizmo_meshes,
+                                              center, sel.mode, arm,
+                                              frame48, tex5, samp5, vlights);
+                            }
                         }
                     }
                     if sel.hover != scene::ENTITY_NONE
@@ -2176,11 +2320,11 @@ fn main() {
                 var fbp = render::Framebuffer {
                     handle: fbh_ui[eidx as i32], error: [],
                 };
-                render::begin_pass(sc, rp_ui, fbp, 0, 0, sw as u32,
-                               sh as u32, 0.05, 0.05, 0.06, 1.0);
+                render::begin_pass(sc, rp_ui, fbp, 0, 0, sc.width as u32,
+                               sc.height as u32, 0.05, 0.05, 0.06, 1.0);
                 profiler::begin("imgui");
-                if editor::shell_frame(shell, sel, ec, sw, sh,
-                       dt as f32, w.events) == imgui::ERR_OK {
+                if editor::shell_frame(shell, sel, ec, sc.width, sc.height,
+                       dt as f32, ui_events) == imgui::ERR_OK {
                     render::pipeline_new_frame(pipe_ui);
                     let ncmds = imgui::draw_cmd_count(ec);
                     var kc: i64 = 0;
@@ -2206,7 +2350,7 @@ fn main() {
                               imgui::draw_cmd_verts(),
                               imgui::draw_cmd_indices(), btex, bsamp,
                               cmd.clip_x, cmd.clip_y, cmd.clip_w,
-                              cmd.clip_h, sw, sh) != 0 {
+                              cmd.clip_h, sc.width, sc.height) != 0 {
                             print("FATAL: imgui_draw cmd ", kc, ": ",
                                   render::last_error());
                             engine::shutdown();
@@ -2305,12 +2449,7 @@ fn main() {
         if amac != 0 { anim::machine_delete(amac); }
         if adoc.handle != 0 { assets::gltf_destroy(adoc); }
         editor::gizmo_meshes_destroy(gizmo_meshes);
-        var ivt: i64 = 0;
-        while ivt < fbh_ui.len {
-            var fbv = render::Framebuffer { handle: fbh_ui[ivt], error: [] };
-            render::framebuffer_destroy(fbv);
-            ivt += 1;
-        }
+        drop_frames(fbh_ui);
         render::pipeline_destroy(pipe_ui);
         render::render_pass_destroy(rp_ui);
         if atlas_samp != 0 { assets::sampler_destroy(atlas_samp); }
@@ -2321,12 +2460,7 @@ fn main() {
 
     physics::world_destroy(world);
     render::readback_destroy(rb);
-    var i: i64 = 0;
-    while i < fbh.len {
-        var fb = render::Framebuffer { handle: fbh[i], error: [] };
-        render::framebuffer_destroy(fb);
-        i += 1;
-    }
+    drop_frames(fbh);
     if cube_mesh.handle != 0 { assets::mesh_destroy(cube_mesh); }
     render::pipeline_destroy(pipe);
     render::render_pass_destroy(rp);

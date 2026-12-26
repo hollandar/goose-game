@@ -57,6 +57,7 @@ extern "C" {
 // handle (0 = failure + eng_last_error). Up to 4 contexts (the engine
 // is single-editor-context; headroom for tests).
 uint64_t eng_imgui_create(void);
+uint64_t eng_imgui_create_scaled(float scale);
 
 // Destroy a context. Invalid/double-destroy: safe no-op (handle
 // convention).
@@ -157,6 +158,9 @@ int32_t eng_imgui_separator(uint64_t ctx);
 // 0 = ImTextureID_Invalid — the command still emits, and the engine
 // binds the font atlas, so the quad reads white). Between begin/end.
 // ENG_ERR_BAD_ARG on a bad ctx (ImGui::Image itself is void).
+// After Image: normalized XY pairs for three 48-point rings in rotate mode,
+// or the seven axis, plane and center anchors for translation and scale.
+int32_t eng_imgui_transform_overlay(uint64_t ctx, EngF32Slice points, int32_t mode, float scale);
 int32_t eng_imgui_image(uint64_t ctx, int64_t tex_id, float w, float h);
 
 // Background-drawlist image: ImGui::GetBackgroundDrawList()->AddImage

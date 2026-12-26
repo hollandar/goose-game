@@ -18,7 +18,7 @@ init -> run -> shutdown lifecycle over window + swapchain (DESIGN.md
 Everything here is main-thread only (engine.build sets
 main_thread_only = true), matching the native shims behind it.
 
-Public API: 70 functions (source order). Doc comments + examples come from `engine.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 72 functions (source order). Doc comments + examples come from `engine.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `init`
 
@@ -851,6 +851,19 @@ var fw: i32 = 0; var fh: i32 = 0;
 if engine::framebuffer_size(w, fw, fh) { print(fw, "x", fh); }
 ```
 
+## `window_size`
+
+```goose
+fn window_size(w: Window&, out_w: i32&, out_h: i32&) -> bool
+```
+
+Window content size in the same logical coordinates as Cursor events.
+
+```goose
+var width: i32 = 0; var height: i32 = 0;
+let ok = engine::window_size(w, width, height);
+```
+
 ## `window_term`
 
 ```goose
@@ -1153,6 +1166,20 @@ them across a resize). handle == 0: window-only mode.
 
 ```goose
 var sc = engine::swapchain();
+```
+
+## `swapchain_generation`
+
+```goose
+fn swapchain_generation() -> i64
+```
+
+Changes whenever run replaces the swapchain images, even at the same size.
+
+Rebuild image-dependent framebuffers before drawing the next frame.
+
+```goose
+let generation = engine::swapchain_generation();
 ```
 
 ## `device`

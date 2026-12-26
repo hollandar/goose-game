@@ -250,31 +250,74 @@ in ADR-11's consequences).
 ./tools/macos_signoff.sh
 ```
 
-Same contract as the Windows script: enumerates findings, never stops at
-the first failure, tees to `build/m7t6-macos-signoff.log`. Expected
-differences from Linux CI: **no `VK_EXT_headless_surface` under
-MoltenVK** (the render/swapchain headless variants skip gracefully —
-record the skip list, m0-t11 precedent); the windowed tests open real
-windows during the Goose suite; clang (`-Wall -Wextra -Werror`) may
-surface warnings gcc never saw — a clang-only warning is a portability
-finding to record, not a script failure.
+The script records all stages in `build/m7t6-macos-signoff.log`.
+Check actual device discovery and the skip list on each host. MoltenVK
+1.4.2 exposed headless surfaces on this machine. The windowed tests
+require a logged-in desktop session.
 
-### Sign-off record (fill in, commit back)
+### Sign-off record · 2026-12-27
+
+**Manual QA closed with automated findings outstanding.** Adrian Holland
+confirmed the final gameplay, stability and editor retests. The run used
+the changes in this commit on top of `37add8f`. The script prints the
+base commit because it ran before the changes were committed.
 
 | Field | Value |
 |---|---|
-| Date | |
-| macOS version / arch | |
-| GPU / Metal | |
-| Goose version | |
-| clang / CMake version | |
-| MoltenVK / loader version | |
-| Script result | (attach `build/m7t6-macos-signoff.log`) |
-| ctest | (x/y pass, z skip — list the skips) |
-| Goose suite | (x pass / y skip / 0 fail — list the skips) |
-| Demo runs | (00_triangle / 04_physics / 05_game: hash lines + golden verifies) |
-| Notes / findings | |
-| Signed off by | |
+| Date | 2026-12-27 AEDT |
+| macOS version / arch | 27.2.1 (26B131), arm64 |
+| GPU / Metal | Apple M5 via MoltenVK |
+| Goose version | v2026.6 (runtime `7dae532b125a`) |
+| Clang / CMake version | Apple Clang 21.0.0 / CMake 4.5.2 |
+| MoltenVK / loader version | 1.4.2 / 1.4.370.0 |
+| Build | Shader regeneration and drift check, native build and all seven example type checks passed |
+| Signed off by | Adrian Holland, manual Mac QA |
+
+#### Manual coverage
+
+- [Sample game](m5-t11-sample-game.md#sign-off-record) gameplay and
+  window stability passed after the resize fix. The sample rebuilds
+  framebuffers and readback storage when swapchain images change.
+- Editor testing covered startup, Retina text and pointer alignment,
+  panel clicks, selection, drag release, Escape cancellation and rotation.
+  The final retest covered local rotation axes and ring sizing near and
+  far from the object. The scripted Z rotation preserved position and scale.
+- Display density is read at editor startup. Mixed-density monitor
+  switching was not verified.
+
+#### Automated findings
+
+The [sign-off log](macos-2026-12-27/signoff.txt) records exit code 1
+with four failing stages. The local repository path is abbreviated.
+
+| Stage | Result |
+|---|---|
+| CTest | 20 passed, 1 failed, 0 skipped. The cube test found different pixels for the default and unbound IBL pipelines. |
+| Goose | 64 passed, 12 failed, 0 skipped. Both the Inspector and gizmo math unit tests passed. |
+| Triangle | 120 frames, 2560×1440 screenshot verified |
+| [Physics frame](macos-2026-12-27/physics.ppm.gz) | Image and log checks passed. `PHYS_HASH e6985e79380bf136` differed from `c16efdaf94546ce6`. |
+| [Sample frame](macos-2026-12-27/sample.ppm.gz) | Image and log checks passed. All three pickups collected. `SAMPLE_HASH e9cc72f7360e8bd3` differed from `738661818bf5e46f`. |
+
+The two captures are gzip-compressed PPM files. The sample uses elapsed
+time for windowed simulation and a fixed step per frame in headless runs.
+The reference hashes remain unchanged.
+
+The failing Goose tests and their first failed assertions follow.
+
+| Test | Assertion |
+|---|---|
+| `test/integration/70_gizmo` | hover changes pixels |
+| `test/integration/81_mat_preview` | A: red dominates |
+| `test/unit/100_ibl` | F end_frame |
+| `test/unit/130_light_types` | spot: golden max channel diff <= 6 |
+| `test/unit/144_post_tonemap` | linear clamp: blowout exists (255 pixels) |
+| `test/unit/145_render_settings` | bounds: notch lights up (box crosses empty space) |
+| `test/unit/150_skinning` | clip advances pixels |
+| `test/unit/160_blend` | GPU blend == CPU mix (byte-exact) |
+| `test/unit/211_profiler` | C overhead under 1% |
+| `test/unit/215_lights_ibl_shadows` | bound IBL changes pixels |
+| `test/unit/97_pbr_sphere` | golden: max channel diff <= 6 |
+| `test/unit/99_skybox` | A: max channel diff <= 6 |
 
 ## Documented gaps / open items
 
@@ -288,7 +331,7 @@ finding to record, not a script failure.
   commit following the first green run.
 - **The sign-off runs themselves** — Windows done 2026-12-26 (record +
   findings 1–11 above; six defects found and fixed, the m0-t11 pattern);
-  macOS pending. Follow-ups the Windows run opened, none of them M7-T6
+  macOS manual run closed 2026-12-27 with the findings above. Follow-ups the Windows run opened, none of them M7-T6
   blockers: headless-vs-windowed golden hash/probe policy (findings
   7, 9 — owner call), `--validation` VUID cleanup (finding 10), ADR-11
   audit method (finding 11).

@@ -105,8 +105,15 @@ struct Context {
 /// Example:
 ///     var c = imgui::context_create();
 fn context_create() -> Context {
+    return context_create_scaled(1.0);
+}
+
+/// Bake a font at the display's pixel density before uploading the atlas.
+/// Example:
+///     var c = imgui::context_create_scaled(2.0);
+fn context_create_scaled(scale: f32) -> Context {
     var c = Context { ctx: 0, error: [] };
-    c.ctx = eng_imgui_create();
+    c.ctx = eng_imgui_create_scaled(scale);
     if c.ctx == 0 {
         c.error = last_error();
         log("context creation failed", c.error);
@@ -1169,7 +1176,7 @@ fn font_atlas_pixels() -> u8[:] {
 // the frame/input/export lifecycle live there; the wrappers above are
 // the thin Goose surface over them) ===========================================================
 
-extern fn eng_imgui_create() -> u64 = "eng_imgui_create";
+extern fn eng_imgui_create_scaled(scale: f32) -> u64 = "eng_imgui_create_scaled";
 extern fn eng_imgui_destroy(ctx: u64) = "eng_imgui_destroy";
 extern fn eng_imgui_frame_start(ctx: u64, width: i32, height: i32, dt: f32) -> i32 = "eng_imgui_frame_start";
 extern fn eng_imgui_frame_render(ctx: u64) -> i32 = "eng_imgui_frame_render";
@@ -1187,6 +1194,14 @@ extern fn eng_imgui_text(ctx: u64, text: const u8[:]) -> i32 = "eng_imgui_text";
 extern fn eng_imgui_button(ctx: u64, label: const u8[:]) -> i32 = "eng_imgui_button";
 extern fn eng_imgui_checkbox(ctx: u64, label: const u8[:], v: i32&) -> i32 = "eng_imgui_checkbox";
 extern fn eng_imgui_separator(ctx: u64) -> i32 = "eng_imgui_separator";
+/// Overlay normalized handle positions on the last viewport image. Supply 48 XY pairs per rotation ring or seven XY pairs for the other modes.
+/// Example:
+///     imgui::transform_overlay(c, points, mode, 2.0);
+fn transform_overlay(c: Context&, points: const f32[:], mode: i32, scale: f32) -> i32 {
+    return eng_imgui_transform_overlay(c.ctx, points, mode, scale);
+}
+
+extern fn eng_imgui_transform_overlay(ctx: u64, points: const f32[:], mode: i32, scale: f32) -> i32 = "eng_imgui_transform_overlay";
 extern fn eng_imgui_image(ctx: u64, tex_id: i64, w: f32, h: f32) -> i32 = "eng_imgui_image";
 extern fn eng_imgui_bg_image(ctx: u64, tex_id: i64, x0: f32, y0: f32, x1: f32, y1: f32) -> i32 = "eng_imgui_bg_image";
 extern fn eng_imgui_content_avail(ctx: u64, out_w: f32&, out_h: f32&) -> i32 = "eng_imgui_content_avail";

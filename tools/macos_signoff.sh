@@ -48,10 +48,14 @@ record() { # record <step> <status> <note>
 last_lines() { tail -n "${2:-5}" "$1" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g'; }
 
 wait_for_line() { # wait_for_line <file> <pattern> <timeout-sec>
-    local f="$1" pat="$2" t="${3:-1800}" i=0
+    local f="$1" pat="$2" pid="$3" t="${4:-1800}" i=0
     while [ "$i" -lt $((t * 2)) ]; do
         if [ -f "$f" ] && grep -q "$pat" "$f" 2>/dev/null; then
             return 0
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+            grep -q "$pat" "$f"
+            return $?
         fi
         sleep 0.5
         i=$((i + 1))
@@ -109,7 +113,7 @@ for d in "$brew_prefix/lib" /usr/local/lib /usr/lib; do
     fi
 done
 icd=""
-for d in "$brew_prefix/share/vulkan/icd.d" /usr/local/share/vulkan/icd.d \
+for d in "$brew_prefix/etc/vulkan/icd.d" "$brew_prefix/share/vulkan/icd.d" /usr/local/share/vulkan/icd.d \
          "$HOME/.config/vulkan/icd.d" "$brew_prefix/etc/Vulkan/ICD"; do
     if [ -n "$d" ] && ls "$d"/MoltenVK_icd.json >/dev/null 2>&1; then
         icd="$(ls "$d"/MoltenVK_icd.json | head -1)"
@@ -236,9 +240,10 @@ if [ "$have_goose" -eq 1 ]; then
                 "05_game:SAMPLE_HASH:sample_run.log:sample_golden.ppm:examples/05_game/golden_hash.txt:verify_sample_golden.py"; do
         IFS=: read -r name pat runlog ppm golden verify_tool <<< "$demo"
         echo "$name: watching for $pat (the first goose run may take minutes to build) ..."
+        : > "$runlog"
         goose run "examples/$name/game.goose" > "$runlog" 2>&1 &
         run_pid=$!
-        if wait_for_line "$runlog" "$pat" 1800; then
+        if wait_for_line "$runlog" "$pat" "$run_pid" 1800; then
             hash_line="$(grep "$pat" "$runlog" | head -1)"
             echo "  $hash_line"
             kill_run "$run_pid"
@@ -250,8 +255,15 @@ if [ "$have_goose" -eq 1 ]; then
                     echo "  $(grep 'win: all 3 pickups collected' "$runlog" | head -1)"
                 fi
             fi
+            # Retina framebuffers use twice the logical window dimensions.
+            width=1280
+            height=720
+            if grep -q '^swapchain: 2560x1440 ' "$runlog"; then
+                width=2560
+                height=1440
+            fi
             if python3 "tools/$verify_tool" "$ppm" "$runlog" "$golden" \
-                    --width 1280 --height 720 > "$build_dir/$name-verify.out" 2>&1 \
+                    --width "$width" --height "$height" > "$build_dir/$name-verify.out" 2>&1 \
                     && [ "$win_ok" -eq 1 ]; then
                 record "$name" "PASS" "$hash_line + golden verified (windowed run stopped after the hash — expected)"
             else
@@ -259,7 +271,7 @@ if [ "$have_goose" -eq 1 ]; then
             fi
         else
             kill_run "$run_pid"
-            record "$name" "FAIL" "$pat never appeared within 1800s — see $runlog"
+            record "$name" "FAIL" "process exited or timed out before $pat — see $runlog"
         fi
     done
 fi

@@ -1,0 +1,58 @@
+=== M7-T6 macOS sign-off — 2026-12-27 09:51:22 ===
+repo: <repo>
+commit: 37add8f M7-T6: Windows sign-off record + findings — the 2026-12-26 run
+
+--- 1. environment ---
+OS: macOS 27.2.1 (26B131)
+arch: arm64
+xcode: /Library/Developer/CommandLineTools — Apple clang version 21.0.0 (clang-2100.4.1.1)
+cmake: cmake version 4.5.2
+python3: Python 3.14.6
+goose: goose v2026.6 (runtime 7dae532b125a)
+brew prefix: /opt/homebrew
+
+--- 2. Vulkan loader + MoltenVK (R-NF-5: Metal via MoltenVK acceptable) ---
+loader: /opt/homebrew/lib/libvulkan.1.4.370.dylib
+MoltenVK ICD: /opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json
+
+--- 3. shaders (pinned slangc fetch + SPIR-V + drift gate) ---
+[PASS] shaders — built + --check clean (byte-identical regeneration)
+
+--- 4. native build (clang) + full ctest ---
+[PASS] cmake configure — build/m7t6
+[PASS] cmake build — clang, -Wall -Wextra -Werror — a clang-only warning here is a portability finding (record it)
+[FAIL] ctest — 95% tests passed, 1 tests failed out of 21  — 18/21 Test #18: jolt_character ...................   Passed    0.42 sec       Start 19: jolt_casts 19/21 Test #19: jolt_casts .......................   Passed    0.37 sec       Start 20: jolt_constraints 20/21 Test #20: jolt_constraints .................   Passed    0.38 sec       Start 21: jolt_debug 21/21 Test #21: jolt_debug .......................   Passed    0.34 sec  95% tests passed, 1 tests failed out of 21  Total Test time (real) =   8.10 sec  The following tests FAILED: 	 12 - cube (Subprocess aborted) Errors while running CTest
+
+--- 5. goose check (all examples, macOS Goose build) ---
+[PASS] goose check — all examples type-check against the macOS Goose build
+
+--- 6. Goose suite (windowed tests open REAL windows; skips expected) ---
+[FAIL] goose suite — 64 passed, 12 failed, 0 skipped, 76 total · artifacts in build/test-results/ — FAIL test/unit/215_lights_ibl_shadows — exit 1 (1.2s)   | building the package engine's C with CMake PASS test/unit/216_pose_mem — ok (1.2s) PASS test/unit/30_swapchain — ok (1.1s) PASS test/unit/40_accumulator — ok (0.0s) PASS test/unit/50_logging_config — ok (0.1s) PASS test/unit/60_geometry — ok (0.1s) PASS test/unit/70_texture — ok (1.1s) PASS test/unit/80_gltf — ok (1.1s) PASS test/unit/85_anim — ok (1.1s) PASS test/unit/90_registry — ok (1.1s) PASS test/unit/95_mesh — ok (1.1s) PASS test/unit/96_material — ok (1.2s) FAIL test/unit/97_pbr_sphere — exit 1 (1.8s)   | building the package engine's C with CMake PASS test/unit/98_fp_camera — ok (1.1s) FAIL test/unit/99_skybox — exit 1 (1.2s)   | building the package engine's C with CMake  64 passed, 12 failed, 0 skipped, 76 total · artifacts in build/test-results/
+
+--- 7. demos (windowed via MoltenVK on this host) ---
+[PASS] 00_triangle run — swapchain: 2560x1440 · 2 images · fmt 44 frames: 120 · sim time: 1.9520600000000001 golden screenshot: golden.ppm (2560x1440) bye
+[PASS] 00_triangle golden — verify_golden.py all ok (no --strict: real-GPU color pipelines may encode the clear differently)
+04_physics: watching for PHYS_HASH (the first goose run may take minutes to build) ...
+  PHYS_HASH e6985e79380bf136 dyn=5 contacts=0 pts=0
+[FAIL] 04_physics — PHYS_HASH e6985e79380bf136 dyn=5 contacts=0 pts=0 — verify: ok ppm: valid P6 2560x1440 ok scene visible: 1524740/3686400 non-black pixels ok colors present: floor 1331911, crates 132638, push box 27882, plank 12412, post/bracket 16708 ok log clean: no FATAL/FAIL lines FAIL hash mismatch: run e6985e79380bf136 != golden c16efdaf94546ce6 — the simulation is not deterministic (or the scene changed)
+05_game: watching for SAMPLE_HASH (the first goose run may take minutes to build) ...
+  SAMPLE_HASH e9cc72f7360e8bd3 score=3 flash=1 won=1
+  win: all 3 pickups collected at frame 268
+[FAIL] 05_game — SAMPLE_HASH e9cc72f7360e8bd3 score=3 flash=1 won=1 — verify: ok ppm: valid P6 2560x1440 ok scene visible: 1697159/3686400 non-black pixels ok colors present: plank green 128928, marble cyan 2814, pedestal/post red 15081, floor cool 1210501, warm lit 339835 ok log clean: no FATAL/FAIL lines FAIL hash mismatch: run e9cc72f7360e8bd3 != golden 738661818bf5e46f — the simulation is not deterministic (or the scene changed)
+
+================ SUMMARY ================
+[PASS] shaders — built + --check clean (byte-identical regeneration)
+[PASS] cmake configure — build/m7t6
+[PASS] cmake build — clang, -Wall -Wextra -Werror — a clang-only warning here is a portability finding (record it)
+[FAIL] ctest — 95% tests passed, 1 tests failed out of 21  — 18/21 Test #18: jolt_character ...................   Passed    0.42 sec       Start 19: jolt_casts 19/21 Test #19: jolt_casts .......................   Passed    0.37 sec       Start 20: jolt_constraints 20/21 Test #20: jolt_constraints .................   Passed    0.38 sec       Start 21: jolt_debug 21/21 Test #21: jolt_debug .......................   Passed    0.34 sec  95% tests passed, 1 tests failed out of 21  Total Test time (real) =   8.10 sec  The following tests FAILED: 	 12 - cube (Subprocess aborted) Errors while running CTest
+[PASS] goose check — all examples type-check against the macOS Goose build
+[FAIL] goose suite — 64 passed, 12 failed, 0 skipped, 76 total · artifacts in build/test-results/ — FAIL test/unit/215_lights_ibl_shadows — exit 1 (1.2s)   | building the package engine's C with CMake PASS test/unit/216_pose_mem — ok (1.2s) PASS test/unit/30_swapchain — ok (1.1s) PASS test/unit/40_accumulator — ok (0.0s) PASS test/unit/50_logging_config — ok (0.1s) PASS test/unit/60_geometry — ok (0.1s) PASS test/unit/70_texture — ok (1.1s) PASS test/unit/80_gltf — ok (1.1s) PASS test/unit/85_anim — ok (1.1s) PASS test/unit/90_registry — ok (1.1s) PASS test/unit/95_mesh — ok (1.1s) PASS test/unit/96_material — ok (1.2s) FAIL test/unit/97_pbr_sphere — exit 1 (1.8s)   | building the package engine's C with CMake PASS test/unit/98_fp_camera — ok (1.1s) FAIL test/unit/99_skybox — exit 1 (1.2s)   | building the package engine's C with CMake  64 passed, 12 failed, 0 skipped, 76 total · artifacts in build/test-results/
+[PASS] 00_triangle run — swapchain: 2560x1440 · 2 images · fmt 44 frames: 120 · sim time: 1.9520600000000001 golden screenshot: golden.ppm (2560x1440) bye
+[PASS] 00_triangle golden — verify_golden.py all ok (no --strict: real-GPU color pipelines may encode the clear differently)
+[FAIL] 04_physics — PHYS_HASH e6985e79380bf136 dyn=5 contacts=0 pts=0 — verify: ok ppm: valid P6 2560x1440 ok scene visible: 1524740/3686400 non-black pixels ok colors present: floor 1331911, crates 132638, push box 27882, plank 12412, post/bracket 16708 ok log clean: no FATAL/FAIL lines FAIL hash mismatch: run e6985e79380bf136 != golden c16efdaf94546ce6 — the simulation is not deterministic (or the scene changed)
+[FAIL] 05_game — SAMPLE_HASH e9cc72f7360e8bd3 score=3 flash=1 won=1 — verify: ok ppm: valid P6 2560x1440 ok scene visible: 1697159/3686400 non-black pixels ok colors present: plank green 128928, marble cyan 2814, pedestal/post red 15081, floor cool 1210501, warm lit 339835 ok log clean: no FATAL/FAIL lines FAIL hash mismatch: run e9cc72f7360e8bd3 != golden 738661818bf5e46f — the simulation is not deterministic (or the scene changed)
+
+log: <repo>/build/m7t6-macos-signoff.log
+Next: attach the log + golden .ppm files to the M7-T6 record commit and
+fill in the macOS sign-off table in docs/checklists/m7-t6-windows-macos.md.
+4 FAILING STEP(S) — record them in the checklist

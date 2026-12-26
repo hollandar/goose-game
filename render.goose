@@ -643,7 +643,7 @@ extern fn eng_render_staging_destroy(device: u64) = "eng_render_staging_destroy"
 extern fn eng_render_render_pass_destroy(render_pass: u64) = "eng_render_render_pass_destroy";
 extern fn eng_render_pipeline_create(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], uniform_size: i64) -> u64 = "eng_render_pipeline_create";
 extern fn eng_render_pipeline_destroy(pipeline: u64) = "eng_render_pipeline_destroy";
-extern fn eng_render_pipeline_mesh(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:], push_size: i64, vertex_input: i32, normal_binding: i32) -> u64 = "eng_render_pipeline_mesh";
+extern fn eng_render_pipeline_mesh(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:], push_size: i64, vertex_input: i64, normal_binding: i32) -> u64 = "eng_render_pipeline_mesh";
 extern fn eng_render_pipeline_new_frame(pipeline: u64) = "eng_render_pipeline_new_frame";
 extern fn eng_render_draw_mesh(swapchain: u64, pipeline: u64, mesh: u64, material: const f32[:], frame: const f32[:], textures: const u64[:], samplers: const u64[:], world: const f32[:], lights: const f32[:]) -> i32 = "eng_render_draw_mesh";
 // M2-T6: the debug-draw variant (mode 0/1/2 — see draw_mesh_ex) + the
@@ -651,7 +651,7 @@ extern fn eng_render_draw_mesh(swapchain: u64, pipeline: u64, mesh: u64, materia
 extern fn eng_render_draw_mesh_ex(swapchain: u64, pipeline: u64, mesh: u64, mode: i32, material: const f32[:], frame: const f32[:], textures: const u64[:], samplers: const u64[:], world: const f32[:], lights: const f32[:]) -> i32 = "eng_render_draw_mesh_ex";
 extern fn eng_render_imgui_pipeline_create(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:]) -> u64 = "eng_render_imgui_pipeline_create";
 extern fn eng_render_imgui_pipeline_destroy(pipeline: u64) = "eng_render_imgui_pipeline_destroy";
-extern fn eng_render_imgui_draw(swapchain: u64, pipeline: u64, verts: const u8[:], indices: const u8[:], texture: u64, sampler: u64, clip_x: i32, clip_y: i32, clip_w: i32, clip_h: i32, vp_w: i32, vp_h: i32) -> i32 = "eng_render_imgui_draw";
+extern fn eng_render_imgui_draw_rects(swapchain: u64, pipeline: u64, verts: const u8[:], indices: const u8[:], texture: u64, sampler: u64, rects: const i64[:]) -> i32 = "eng_render_imgui_draw_rects";
 extern fn eng_render_stats_get(out: RenderStats&) = "eng_render_stats_get";
 extern fn eng_render_stats_reset() = "eng_render_stats_reset";
 extern fn eng_render_memory_stats(out: MemoryStats&) = "eng_render_memory_stats";
@@ -2234,9 +2234,11 @@ fn imgui_draw(sc: Swapchain&, p: Pipeline&, verts: const u8[:],
               clip_x:  i32, clip_y: i32, clip_w: i32, clip_h: i32,
               vp_w: i32, vp_h: i32) -> i32 {
     if sc.handle == 0 || p.handle == 0 { return ERR_BAD_ARG; }
-    return eng_render_imgui_draw(sc.handle, p.handle, verts, indices,
-                                 texture, sampler, clip_x, clip_y,
-                                 clip_w, clip_h, vp_w, vp_h);
+    // Avoid six adjacent i32 stack arguments: Darwin arm64 packs them
+    // differently from the Goose runtime's machine-word slots.
+    var rects: i64[6] = [clip_x, clip_y, clip_w, clip_h, vp_w, vp_h];
+    return eng_render_imgui_draw_rects(sc.handle, p.handle, verts, indices,
+                                       texture, sampler, rects[..]);
 }
 
 // --- Frame recording -------------------------------------------------------
