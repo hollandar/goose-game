@@ -873,7 +873,8 @@ fn rotate_angle(start: quat<f64>, delta: f64, axis: i32, snap_deg: f64) -> quat<
 Rotate about a world axis by delta radians, optionally snapping in degrees.
 
 ```goose
-let q = editor::rotate_angle(start, 0.25, editor::GIZMO_HANDLE_Y, 15.0);
+var t = scene::Transform { .. };
+let q = editor::rotate_angle(t.rot, 0.25, editor::GIZMO_HANDLE_Y, 15.0);
 ```
 
 ## `gizmo_scale`
@@ -1000,7 +1001,8 @@ fn orbit_rotate(start: quat<f64>, delta: f64, axis: i32, snap_deg: f64) -> quat<
 Rotate about a local axis by delta radians, optionally snapping in degrees.
 
 ```goose
-let q = editor::orbit_rotate(start, 0.5, editor::GIZMO_HANDLE_X, 0.0);
+var t = scene::Transform { .. };
+let q = editor::orbit_rotate(t.rot, 0.5, editor::GIZMO_HANDLE_X, 0.0);
 ```
 
 ## `orbit_project`
@@ -1016,7 +1018,15 @@ keeps opposite points centered even when the camera is close to the ring.
 The radius follows the scaled box, with limits for tiny or huge objects.
 
 ```goose
-let shown = editor::orbit_project(shell, vp, world.matrix, half, 2.0);
+var shell = editor::shell_new();
+shell.vp_w = 1200.0; shell.vp_h = 900.0;
+var cam = camera::camera_new();
+let vp = camera::view_projection(cam, 4.0 / 3.0);
+let world = compose(vec3<f64> { 0.0, 0.0, -8.0 },
+                    quat<f64> { 0.0, 0.0, 0.0, 1.0 },
+                    vec3<f64> { 1.0, 1.0, 1.0 });
+let half = vec3<f64> { 0.5, 0.5, 0.5 };
+let shown = editor::orbit_project(shell, vp, world, half, 2.0);
 ```
 
 ## `orbit_nearest`
@@ -1028,7 +1038,9 @@ fn orbit_nearest(s: Shell&, axis: i32, x: f64, y: f64) -> f64, f64
 Return pixel distance and angle in radians for the nearest point on a projected ring.
 
 ```goose
-let dist, angle = editor::orbit_nearest(shell, editor::GIZMO_HANDLE_Z, x, y);
+var shell = editor::shell_new();
+let dist, angle = editor::orbit_nearest(shell, editor::GIZMO_HANDLE_Z,
+                                       100.0, 50.0);
 ```
 
 ## `gizmo_meshes_new`
@@ -1544,7 +1556,7 @@ fn unit_rotation(q: quat<f64>) -> quat<f64>
 Normalize a rotation and substitute identity for a degenerate quaternion.
 
 ```goose
-let q = editor::unit_rotation(t.rot);
+let q = editor::unit_rotation(quat<f64> { 0.0, 0.0, 0.0, 0.0 });
 ```
 
 ## `insp_rotation_degrees`

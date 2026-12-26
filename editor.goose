@@ -1623,7 +1623,8 @@ fn gizmo_rotate(start: quat<f64>, dpx: vec2<f64>, axis: i32,
 
 /// Rotate about a world axis by delta radians, optionally snapping in degrees.
 /// Example:
-///     let q = editor::rotate_angle(start, 0.25, editor::GIZMO_HANDLE_Y, 15.0);
+///     var t = scene::Transform { .. };
+///     let q = editor::rotate_angle(t.rot, 0.25, editor::GIZMO_HANDLE_Y, 15.0);
 fn rotate_angle(start: quat<f64>, delta: f64, axis: i32, snap_deg: f64) -> quat<f64> {
     var angle = delta;
     if snap_deg > 0.0 {
@@ -1859,7 +1860,8 @@ const GIZMO_RING_SEGS: i64 = 48;
 // that axis fixed even when the object already has a rotation.
 /// Rotate about a local axis by delta radians, optionally snapping in degrees.
 /// Example:
-///     let q = editor::orbit_rotate(start, 0.5, editor::GIZMO_HANDLE_X, 0.0);
+///     var t = scene::Transform { .. };
+///     let q = editor::orbit_rotate(t.rot, 0.5, editor::GIZMO_HANDLE_X, 0.0);
 fn orbit_rotate(start: quat<f64>, delta: f64, axis: i32, snap_deg: f64) -> quat<f64> {
     var angle = delta;
     if snap_deg > 0.0 { angle = radians(snap_value(degrees(angle), snap_deg)); }
@@ -1870,7 +1872,15 @@ fn orbit_rotate(start: quat<f64>, delta: f64, axis: i32, snap_deg: f64) -> quat<
 /// keeps opposite points centered even when the camera is close to the ring.
 /// The radius follows the scaled box, with limits for tiny or huge objects.
 /// Example:
-///     let shown = editor::orbit_project(shell, vp, world.matrix, half, 2.0);
+///     var shell = editor::shell_new();
+///     shell.vp_w = 1200.0; shell.vp_h = 900.0;
+///     var cam = camera::camera_new();
+///     let vp = camera::view_projection(cam, 4.0 / 3.0);
+///     let world = compose(vec3<f64> { 0.0, 0.0, -8.0 },
+///                         quat<f64> { 0.0, 0.0, 0.0, 1.0 },
+///                         vec3<f64> { 1.0, 1.0, 1.0 });
+///     let half = vec3<f64> { 0.5, 0.5, 0.5 };
+///     let shown = editor::orbit_project(shell, vp, world, half, 2.0);
 fn orbit_project(s: Shell&, vp: vec4<f64>[4], world: vec4<f64>[4],
                  half: vec3<f64>, density: f64) -> bool {
     if s.vp_w <= 0.0 || s.vp_h <= 0.0 { return false; }
@@ -1906,7 +1916,9 @@ fn orbit_project(s: Shell&, vp: vec4<f64>[4], world: vec4<f64>[4],
 // Use the exact polyline shown in the viewport for both picking and dragging.
 /// Return pixel distance and angle in radians for the nearest point on a projected ring.
 /// Example:
-///     let dist, angle = editor::orbit_nearest(shell, editor::GIZMO_HANDLE_Z, x, y);
+///     var shell = editor::shell_new();
+///     let dist, angle = editor::orbit_nearest(shell, editor::GIZMO_HANDLE_Z,
+///                                            100.0, 50.0);
 fn orbit_nearest(s: Shell&, axis: i32, x: f64, y: f64) -> f64, f64 {
     var best = 1.0e30;
     var angle = 0.0;
@@ -2953,7 +2965,7 @@ fn insp_motion_name(motion: i32) -> const u8[:] {
 // A zero quaternion has no orientation. Recover identity for old edits.
 /// Normalize a rotation and substitute identity for a degenerate quaternion.
 /// Example:
-///     let q = editor::unit_rotation(t.rot);
+///     let q = editor::unit_rotation(quat<f64> { 0.0, 0.0, 0.0, 0.0 });
 fn unit_rotation(q: quat<f64>) -> quat<f64> {
     if length_sq(q) > 1.0e-20 { return normalize(q); }
     return quat<f64> { 0.0, 0.0, 0.0, 1.0 };

@@ -860,6 +860,7 @@ fn window_size(w: Window&, out_w: i32&, out_h: i32&) -> bool
 Window content size in the same logical coordinates as Cursor events.
 
 ```goose
+var w = engine::open(engine::default_config());
 var width: i32 = 0; var height: i32 = 0;
 let ok = engine::window_size(w, width, height);
 ```

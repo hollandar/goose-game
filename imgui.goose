@@ -1196,7 +1196,10 @@ extern fn eng_imgui_checkbox(ctx: u64, label: const u8[:], v: i32&) -> i32 = "en
 extern fn eng_imgui_separator(ctx: u64) -> i32 = "eng_imgui_separator";
 /// Overlay normalized handle positions on the last viewport image. Supply 48 XY pairs per rotation ring or seven XY pairs for the other modes.
 /// Example:
-///     imgui::transform_overlay(c, points, mode, 2.0);
+///     var c = imgui::context_create();
+///     var pts: f32[14] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0,
+///                        0.0, -1.0, 0.0, 1.0, 0.0, 0.0];
+///     imgui::transform_overlay(c, pts, 0, 2.0);
 fn transform_overlay(c: Context&, points: const f32[:], mode: i32, scale: f32) -> i32 {
     return eng_imgui_transform_overlay(c.ctx, points, mode, scale);
 }
