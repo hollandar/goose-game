@@ -1789,17 +1789,35 @@ let idx = editor::browser_import("models/prop.glb");
 fn browser_poll() -> i64
 ```
 
-The re-import poll (R-ASSET-6): every watched path's mtime is
+The re-import poll (R-ASSET-6): every watched path's mtime + size
 
-stat'ed; a changed mtime triggers the content-hash compare, and a
+are stat'ed; a changed mtime or size triggers the content-hash
 
-changed hash reloads the registry (drop + re-read) + refreshes the
+compare, and a changed hash reloads the registry (drop + re-read) +
 
-table's hash (scene::asset_hash_set). A touch without a content
+refreshes the table's hash (scene::asset_hash_set). A touch without
 
-change advances the watch only (the hash matched). Deleted files
+a content change advances the watch only (the hash matched).
 
-stay watched (they reload if they reappear changed).
+Deleted files stay watched (they reload if they reappear changed —
+
+both stats read -1 then, and the m >= 0 guard holds them).
+
+Why the size rides along (M7-T6, Windows sign-off): ReFS — the dev
+
+drive — drops the mtime update on rapid successive overwrites (~50%
+
+of writes in the 80_browser pattern; reproducible with plain Win32
+
+writes, no engine code, and NTFS never does it). The size update is
+
+synchronous, so a size-changing rewrite is always caught; a
+
+same-size rewrite whose mtime update gets dropped is the one hole
+
+left, and it closes on the next write (the frozen mtime is
+
+per-write-event — the following write refreshes it).
 
 The reload caveat: registry_unload destroys the entry only at
 

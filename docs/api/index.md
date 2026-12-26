@@ -10,7 +10,7 @@ Architecture: the per-subsystem docs live in [docs/arch/](../arch/); DESIGN.md i
 | Module | What it is | Functions | Examples |
 |---|---|---:|---:|
 | [anim](anim.md) | anim — skeletons & clips (from glTF), CPU pose evaluation, blending & | 85 | 85 |
-| [assets](assets.md) | assets — asset registry (path → handle, refcount, content hash), | 108 | 108 |
+| [assets](assets.md) | assets — asset registry (path → handle, refcount, content hash), | 109 | 109 |
 | [camera](camera.md) | camera — the Camera component (perspective/ortho projection, view/projection | 14 | 16 |
 | [editor](editor.md) | editor — Dear ImGui editor mode: docking shell & layout persistence, | 132 | 134 |
 | [engine](engine.md) | The engine entry module: `namespace engine`. | 70 | 76 |
