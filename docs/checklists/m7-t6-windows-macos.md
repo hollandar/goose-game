@@ -89,8 +89,12 @@ windowed render path on a real driver.
 ### Run
 
 ```
-powershell -ExecutionPolicy Bypass -File tools\win_signoff.ps1
+pwsh -ExecutionPolicy Bypass -File tools\win_signoff.ps1
 ```
+
+Requires **PowerShell 7** (`pwsh`) — Windows PowerShell 5.1 fails to parse
+the script (UTF-8 without BOM; the em-dashes mangle). Found the hard way
+on the 2026-12-26 run.
 
 The script never stops at the first failure — it enumerates every
 finding and transcribes everything to `build\m7t6-windows-signoff.log`.
@@ -116,19 +120,113 @@ design, the kill is expected).
 
 | Field | Value |
 |---|---|
-| Date | |
-| OS build | |
-| GPU / driver version | |
-| Goose version | |
-| MSVC (`cl.exe`) / CMake version | |
-| Vulkan SDK version | |
-| Script result | (attach `build\m7t6-windows-signoff.log`) |
-| ctest | (x/y pass, z skip — list the skips) |
-| Goose suite | (x pass / y skip / 0 fail — list the skips) |
-| ADR-11 audit | (ship_00/03/04 imgui counts must be 0; editor_05 > 0; sizes; SAMPLE_HASH pin) |
-| Visual check | |
-| Notes / findings | |
-| Signed off by | |
+| Date | 2026-12-26 |
+| OS build | Windows 11 Pro, build 26200.9278 |
+| GPU / driver version | AMD Radeon RX 7800 XT — 32.0.32031.5009 (discrete); AMD Radeon(TM) Graphics — 32.0.21045.35002 (integrated) |
+| Goose version | v2026.6 (runtime 7dae532b125a) |
+| MSVC (`cl.exe`) / CMake version | MSVC 14.52.37025 (VS 2026 v18.12.2, amd64 dev shell) / CMake 4.4.0 |
+| Vulkan SDK version | 1.3.296.0 |
+| Script result | 3 FAILING STEPS, all golden/hash observations (editor_05 pin, 04_physics hash, 05_game hash + red-pixel probe — findings 7–9); every build/type-check/suite step PASS. Log: `build\m7t6-windows-signoff.log` |
+| ctest | 21/21 pass, 0 skip |
+| Goose suite | 51 pass / 0 fail / 25 skip, 76 total — all 25 skips are headless-surface render tests, expected on a real driver (m0-t11 precedent): integration 40_imgui, 60_viewport, 70_gizmo, 81_mat_preview, 83_physics_debug, 84_stats_overlay, 85_console, 86_keybinds, 87_anim_panel; unit 97_pbr_sphere, 99_skybox, 100_ibl, 120_lights, 130_light_types, 140_directional_shadows, 141_csm, 142_spot_shadows, 144_post_tonemap, 145_render_settings, 150_skinning, 160_blend, 170_instancing, 194_physics_debug_draw, 215_lights_ibl_shadows, 216_pose_mem |
+| ADR-11 audit | ship_00/03/04: imgui=0, slang=0 ✓. editor_05: imgui=0 — **symbol table blind** (`/Gy` + `/OPT:REF` strip even the editor build's symbols); the "> 0" criterion is unmeasurable as scripted, size delta is the only evidence: editor 3,271,680 B vs ship avg 1,233,579 B (finding 11). SAMPLE_HASH pin: editor_05 run printed `ec940a200cb83eda` ≠ pin `738661818bf5e46f` — real-time drift, not a strip regression (finding 7) |
+| Visual check | 00_triangle ✓ (golden verified, no corruption); 04_physics ✓ animates, no Z-fighting/explosions; 05_game — **artifacts found** (dark quad across the pedestal, see-through wall/floor corners, pose-dependent) → root-caused to the depth-format bug (finding 5), fixed 127→126, re-run confirmed clean by the tester |
+| Notes / findings | Findings 1–11 below; fixes committed with this record |
+| Signed off by | _(milestone owner)_ |
+
+### Findings from the 2026-12-26 Windows run
+
+The run found six real defects (the m0-t11 pattern: sign-offs catch what
+CI cannot) and five observations. Fixes 1–6 are committed alongside this
+record; observations 7–11 are recorded, not re-pinned (re-pin policy:
+milestone owner).
+
+**Fixes:**
+
+1. **Swapchain ctest crash (0xc0000409)** — `test_swapchain` tripped its
+   zero-validation-error gate: VUID-vkCmdWriteTimestamp-None-00830 (the
+   query pool was never reset between timestamp writes) → `__fastfail`.
+   Fix: `vkCmdResetQueryPool` before each timestamp write
+   (`src/vk/eng_vk.c`). ctest 21/21 after.
+2. **`eng_now_ns` int64 overflow** — the Windows FILETIME→ns path
+   multiplied raw ticks ×100 *before* subtracting the 1601→1970 epoch
+   offset; raw ticks ×100 overflows int64 and wraps negative, so the
+   profiler clock went haywire (211_profiler red). Fix: subtract
+   116444736000000000 first, then ×100 (`src/core/eng_core.c`, QPC
+   branch).
+3. **SKIP-first-line contract, tests 84–87** — stats_overlay / console /
+   keybinds / anim_panel exited non-zero without the SKIP first line on
+   hosts without `VK_EXT_headless_surface`, so they counted as failures.
+   Fixed to the `run_tests.py` contract (first line `SKIP …` + exit 0).
+   Suite went 49 pass / 6 fail → 51 / 0.
+4. **80_browser: ReFS drops mtime updates** — the browser watch flaked
+   on this dev drive (D: is ReFS). Repro with plain .NET/Win32 writes
+   (no Goose/engine code): a write→read→write sequence drops
+   LastWriteTime on roughly half of writes, permanently (≥2 s observed;
+   the freeze is per-write-event — the next write refreshes it); file
+   **size** updates are always synchronous; `SetFileTime` un-freezes;
+   NTFS showed 0/6 freezes. Fix: the watch tracks **(mtime, size)** —
+   `eng_fs_mtime` gained sub-second precision (GetFileAttributesExW) and
+   a new `eng_fs_size` (`src/assets/eng_assets.c`, `eng_assets.h`,
+   `assets.goose` extern + wrapper), `BrowserWatch.size`, and the poll
+   predicate became "mtime **or** size changed" (`editor.goose`, R-ASSET-6
+   doc updated). 8/8 passes on ReFS. Remaining hole: a same-size rewrite
+   with a dropped mtime is caught only at the *next* write — documented
+   at the R-ASSET-6 site.
+5. **05_game depth attachment was S8_UINT, not D32** — the render pass
+   was created with depth format `127` (`VK_FORMAT_S8_UINT`,
+   stencil-only) while the comment directly above the call site specifies
+   D32, and *every* other call site in the repo passes `126`
+   (`VK_FORMAT_D32_SFLOAT`). Worse: `eng_render_depth_aspects()` maps 127
+   to `default:` → `ASPECT_DEPTH`, invalid for S8_UINT — so on the AMD
+   driver the depth test was undefined and fragments resolved in
+   submission order: draw-order overdraw that looked like "seeing inside
+   the cubes" (dark quad across the pedestal, see-through wall/floor
+   corners), varying with camera pose. Fix: `127`→`126`
+   (`examples/05_game/game.goose`). Verified: `--validation` run shows
+   zero depth/stencil/framebuffer VUIDs; tester confirmed the demo clean.
+   `SAMPLE_HASH` covers sim state only (`state_hash(world, plank, marble,
+   ch, score, flash)` — no pixels), so no pin moves. Analysis doc:
+   `INSIDE_ISSUE.md` (kept out of the commit; fold in if desired).
+6. **`win_signoff.ps1` requires pwsh 7** — Windows PowerShell 5.1 fails
+   to parse it (UTF-8 without BOM; em-dashes mangle). The Run section
+   above now says `pwsh`.
+
+**Observations (recorded, not acted on):**
+
+7. **05_game / editor_05 SAMPLE_HASH is not reproducible windowed** —
+   three distinct hashes across three runs on the *same* host
+   (`bb219f0c…`, `dfb40349…`, `e332f28a…`; win at frame 557/558/558;
+   editor_05 printed `ec940a200cb83eda`). Windowed runs pace the sim in
+   real time (frame-pacing drift); the pin `738661818bf5e46f` is the
+   Linux headless golden (deterministic 1 step/frame). The ADR-11 pin
+   check cannot pass windowed on any host — the hash check needs a
+   headless run or a windowed-only annotation (owner call).
+8. **04_physics PHYS_HASH platform delta** — `5e04f6dd3347abf4` is
+   deterministic on this host (identical across reruns) but ≠ golden
+   `c16efdaf94546ce6` (Linux/gcc): the known MSVC-vs-GCC float
+   difference, same family as the M4 open observation above.
+   `contacts=0 pts=0` is expected (Jolt sleeps settled pairs).
+9. **05_game red-pixel probe is pose-dependent windowed** —
+   `verify_sample_golden.py` gate 3 (pedestal/post red pixels ≥ 100) saw
+   6–7 px on this host. At frame 600 the scripted director has ended
+   (`HASH_FRAME = 600`) and the first-person camera pose depends on
+   real-time pacing, so the pedestal is frequently out of frame. Not a
+   render bug (post-fix frames are clean); the probe assumes the Linux
+   headless pose. Same owner call as 7.
+10. **`--validation` run: 5 pre-existing VUID classes, none
+    depth-related** — SPIR-V versioning ×3 (`pCode-08737` ×2,
+    `pCode-08742`: slangc emits SPIR-V 1.5 under Vulkan 1.0 semantics)
+    plus fence lifecycle ×2 (`vkQueueSubmit-fence-00063`,
+    `vkResetFences-pFences-01123`). The game's shutdown validation gate
+    would fail on these; follow-up candidates (shader target version,
+    fence reset ordering) — separate from M7-T6.
+11. **ADR-11 audit: symbol table blind** — `dumpbin` shows 0 imgui
+    symbols even in the editor build (`/Gy` + `/OPT:REF` strip them), so
+    the "editor_05 > 0" criterion is unmeasurable as scripted; the size
+    delta (editor 3.27 MB vs ship avg 1.23 MB) is the only evidence.
+    The audit needs a `/OPT:NOREF` build or a size-delta criterion —
+    follow-up.
 
 ## macOS manual sign-off
 
@@ -188,7 +286,9 @@ finding to record, not a script failure.
   escalated by the next CI runs after `25159d5`.
 - **`continue-on-error` on the windows job** — dropped in the record
   commit following the first green run.
-- **The sign-off runs themselves** — pending; the tables above are the
-  deliverable. A gap found by either run is recorded there and fixed as
-  a follow-up commit (the m0-t11 pattern: the sign-offs found real bugs
-  CI could not see).
+- **The sign-off runs themselves** — Windows done 2026-12-26 (record +
+  findings 1–11 above; six defects found and fixed, the m0-t11 pattern);
+  macOS pending. Follow-ups the Windows run opened, none of them M7-T6
+  blockers: headless-vs-windowed golden hash/probe policy (findings
+  7, 9 — owner call), `--validation` VUID cleanup (finding 10), ADR-11
+  audit method (finding 11).
