@@ -1109,7 +1109,7 @@ fn main() {
         // "see inside the cubes" + flicker on camera move. D32's ~256x
         // finer quantum sinks the fight below visibility (the fix's
         // regression view: the NW corner looking back at the seesaw).
-        rp = render::render_pass_create(d, info.format, 127);
+        rp = render::render_pass_create(d, info.format, 126);
         pipe = render::mesh_pipeline_lights(d, rp);
         rb = render::readback_create(d, sc, sw, sh);
         var i: i32 = 0;
