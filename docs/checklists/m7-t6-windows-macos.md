@@ -42,31 +42,64 @@ phase (`test/unit/211_profiler/game.goose`). Local: 3/3 stable, suite
 
 | Run | Commit | windows job | linux job | Notes |
 |---|---|---|---|---|
-| _(pending)_ | `25159d5` | | | first run with the fixes |
+| 51746193838 | `ccc16c3` | ✓ green | ✗ M4 hash `5204eb` | the `211_profiler` fix landed; M4 diverged — root-caused below |
+| 51943760756 | `37add8f` | ✓ green | ✗ API-docs drift | the R-ASSET-6 doc edits shipped without the `docs/api/` regen; fixed in `d4c71a2`. M4 not reached (job died at the drift gate, which runs first) |
 
-**M4 determinism hash — open observation.** Run 51689387915 (`223da74`,
-cold caches) died at the M4 gate: `FAIL hash mismatch: run 5204eb4903a7c01e
-!= golden c16efdaf94546ce6` — same code, same gcc 15.2.0, same glibc
-family, identical render pixel counts, but a different physics hash than
-local. Not cache poisoning (fully cold run), not Jolt drift (pinned
-v5.7.0), and 05_game's physics hash passed cold on the fresh-clone job.
-The latest suspect is thread-count-dependent behavior: the shim leaves
-`num_job_threads` at -1 (Jolt auto-detects `hardware_concurrency - 1` —
-11 local vs ~3 on CI runners), and Jolt's own contract (Docs/
-Architecture.md) only guarantees determinism for the *same binary*;
-cross-environment determinism needs `CROSS_PLATFORM_DETERMINISTIC=ON`
-(~8% slower) and still leaves listener-callback order non-deterministic
-(the 04 demo's contacts are print-only, so that exposure shouldn't reach
-the hash). The `211_profiler` fix unblocked the suite, so the next run
-re-reaches the M4 gate: if the hash matches, it was a one-off; if it
-diverges again, the `CROSS_PLATFORM_DETERMINISTIC` pin is the next
-experiment (it would move the local golden — re-pin only with the
-milestone owner's sign-off).
+_(no CI run is recorded for `25159d5` — the two portability/sign-off-kit
+commits pushed together, so only the tip `ccc16c3` ran.)_
 
-**`continue-on-error` on the windows job**: dropped in the record commit
-that follows the first green windows run (run ID recorded above). Until
-then it stays (M7-T3's arrangement: a red there is a portability finding,
-not a merge blocker).
+**M4 determinism hash — root-caused 2026-12-26, deferred (owner call).**
+The CI `04_physics` PHYS_HASH diverges from the local golden
+(`5204eb4903a7c01e` on CI vs `c16efdaf94546ce6` local) — reproduced
+across two CI runs (51689387915 @ `223da74`, 51746193838 @ `ccc16c3`).
+
+The earlier *thread-count* suspect is **ruled out**: a temporary
+`GOOSE_JOLT_NUM_THREADS` override (sidecar rebuilt in place, the override
+string confirmed in `libengine_native.a`) yields the golden hash at 1, 3,
+and 11 job threads alike. The real cause is **platform-dependent
+floating-point math in the camera direction path**, proven end to end:
+
+- `camera.goose` builds the move directions from `sin(yaw)` / `cos(yaw)`
+  (`forward = (-sin·cp, …, -cos·cp)`, `right = (cos, 0, -sin)`), and the
+  04 script drives *continuous* yaw (the turn at frames 165–180, the
+  settle at 451–480).
+- Those `sin`/`cos` resolve to glibc libm, where `sin`/`cos`/`sincos` are
+  **IFUNC** symbols (confirmed: `readelf --dyn-syms libm.so.6`) —
+  dispatched at load time by CPUID to SSE2/SSE4/AVX/FMA/EVEX variants
+  that differ by ulps. A 1-ulp velocity difference compounds over the
+  600-step gauntlet into a different hash.
+- Three hosts, three *deterministic-per-host* hashes — the signature of
+  platform math, not a bug: local Linux/gcc/Zen 3 `c16efdaf…` (golden),
+  CI Linux/gcc/other-CPU `5204eb…`, Windows/MSVC/UCRT `5e04f6dd…`
+  (Windows sign-off finding 8 — UCRT is a different libm entirely).
+- Consistency check: `05_game` steers with `atan2`/`sqrt` (correctly
+  rounded / hardware — CPU-independent), which is why its SAMPLE_HASH
+  stays stable on CI (the original observation recorded it passing cold
+  on the fresh-clone job) while 04_physics diverges. Jolt's own sim path
+  uses no libm transcendentals, so the divergence is entirely the
+  Goose-side camera math, not the solver.
+
+**Why the planned `CROSS_PLATFORM_DETERMINISTIC=ON` will *not* fix it:**
+that flag only adds `-ffp-contract=off` to *Jolt's* compile; the
+divergence originates in the Goose-side `sin`/`cos` that feed velocity
+*into* Jolt, so Jolt would be bit-perfect on already-different inputs
+(and at baseline ISA — no FMA instructions emitted — the flag is a no-op
+anyway). The ci.yml M4-step comment "x86-64 baseline → machine-independent"
+is wrong: baseline fixes *our* instructions, not libm's runtime dispatch.
+
+**Disposition:** deferred. The golden hashes are environment-specific by
+nature; making the gate cross-platform-stable is a design decision —
+deterministic sim-path math, or splitting "same-host determinism
+(testable on CI)" from "cross-platform golden identity (only meaningful
+in a pinned reference env)". Logged as a backlog item; **not an M7-T6
+criterion** (M7-T6 = Windows job green + macOS log). The M4 gate stays
+red on the linux job until that redesign lands.
+
+**`continue-on-error` on the windows job**: dropped in this record
+commit — the windows job is green (51746193838 @ `ccc16c3`, re-confirmed
+51943760756 @ `37add8f`; observation log above). A red there is now a
+merge blocker (M7-T3's hand-off: "M7-T6 owns making the Windows job
+green").
 
 ## Windows manual sign-off
 
@@ -282,13 +315,28 @@ finding to record, not a script failure.
   (maintainer decision, 2026-12-25 — see M7-T5's record). The tutorial
   teaches the path-import form; the git form is documented for when the
   repo goes public. Not an M7-T6 finding.
-- **M4 hash CI divergence** — open observation above; resolved or
-  escalated by the next CI runs after `25159d5`.
-- **`continue-on-error` on the windows job** — dropped in the record
-  commit following the first green run.
+- **M4 hash CI divergence — root-caused, deferred (owner call,
+  2026-12-26).** Platform-dependent libm `sin`/`cos` (glibc IFUNC on
+  Linux, UCRT on Windows) in the `camera.goose` direction path; the golden
+  hashes are environment-specific by nature. The `CROSS_PLATFORM_DETERMINISTIC`
+  experiment does **not** fix it (wrong layer — Jolt-internal, vs the
+  Goose-side math that feeds Jolt). Backlog item: the determinism-vs-golden
+  redesign (deterministic sim-path math, or split same-host determinism
+  from cross-platform golden identity). Full diagnosis in the observation
+  section above. Not an M7-T6 criterion; the M4 gate stays red on the
+  linux job until that lands.
+- **`continue-on-error` on the windows job** — dropped in this record
+  commit (windows job green: 51746193838 @ `ccc16c3`, 51943760756 @
+  `37add8f`).
+- **API-docs drift gate (red at `37add8f`)** — fixed in `d4c71a2`:
+  `docs/api/` regenerated for the R-ASSET-6 `file_size` / browser-watch
+  doc additions the Windows sign-off fixes shipped without the regen.
 - **The sign-off runs themselves** — Windows done 2026-12-26 (record +
   findings 1–11 above; six defects found and fixed, the m0-t11 pattern);
-  macOS pending. Follow-ups the Windows run opened, none of them M7-T6
-  blockers: headless-vs-windowed golden hash/probe policy (findings
-  7, 9 — owner call), `--validation` VUID cleanup (finding 10), ADR-11
-  audit method (finding 11).
+  macOS **pending** (record table left blank — fill in once
+  `tools/macos_signoff.sh` has been run on a Mac; PLAN.md's M7-T6 test
+  criterion accepts a documented blocker if no hardware is available).
+  Follow-ups the Windows run opened, none of them M7-T6 blockers:
+  headless-vs-windowed golden hash/probe policy (findings 7, 9 — owner
+  call), `--validation` VUID cleanup (finding 10), ADR-11 audit method
+  (finding 11).

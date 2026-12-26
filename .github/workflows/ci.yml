@@ -350,12 +350,12 @@ jobs:
     # M7-T3: best-effort Windows build job (R-NF-5: "Windows 10+ (best
     # effort)"). Proves the MSVC paths CMakeLists.txt already carries
     # (/W4 /WX, /Gy, the vulkan-1.lib loader candidate) and that every
-    # example compiles against the Windows Goose build. continue-on-error
-    # until M7-T6's dedicated Windows/macOS pass makes it green and drops
-    # the flag — a red here is a portability finding, not a merge blocker.
+    # example compiles against the Windows Goose build. M7-T6's
+    # Windows/macOS pass made it green (51746193838 @ ccc16c3, re-
+    # confirmed 51943760756 @ 37add8f) and dropped the continue-on-error
+    # flag — a red here is now a merge blocker.
     name: Windows (best-effort MSVC build + goose check)
     runs-on: windows-2022
-    continue-on-error: true
     env:
       GOOSE_VERSION: v2026.6
       # SHA256 of goose-v2026.6-windows-x64.zip (release SHA256SUMS).
