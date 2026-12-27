@@ -24,6 +24,10 @@
 //   un-flipped (GL-convention) output — their references mirror the
 //   GPU for the matrix they pass, so they stay valid either way.
 // - Angles are radians at the API; fov/pitch-limit config is degrees.
+// - Direction vectors and view() use detmath::sin/cos (ADR-13, M8-T1):
+//   the sim path's trig is pinned host-identical — the golden-hash gates
+//   hash these bits, and host libm's IFUNC dispatch was the c16efdaf/
+//   5204eb lottery's root cause.
 // - The controller clamps pitch to ±pitch_limit (default 89°); view() guards
 //   the look_at degenerate (forward ∥ up) case independently, so a directly
 //   edited Camera can never produce a NaN view.
@@ -43,6 +47,7 @@ import math;  // radians
 import vec;   // vec3, length
 import mat;   // look_at, perspective, ortho, mul
 import physics; // the character controller (M4-T6 physics mode; optional)
+import detmath; // pinned sin/cos — the hash path (ADR-13, M8-T1)
 
 /// Module name, for import verification and diagnostics.
 /// Example:
@@ -87,8 +92,8 @@ fn camera_new() -> Camera { Camera { .. } }
 ///     var cam = camera::camera_new();
 ///     let f = camera::forward(cam);   // { 0.0, 0.0, -1.0 }
 fn forward(c: Camera) -> vec3<f64> {
-    let cp = cos(c.pitch);
-    return vec3<f64> { -sin(c.yaw) * cp, sin(c.pitch), -cos(c.yaw) * cp };
+    let cp = detmath::cos(c.pitch);
+    return vec3<f64> { -detmath::sin(c.yaw) * cp, detmath::sin(c.pitch), -detmath::cos(c.yaw) * cp };
 }
 
 /// The horizontal look direction (yaw only, no pitch) — the WASD "forward".
@@ -96,7 +101,7 @@ fn forward(c: Camera) -> vec3<f64> {
 ///     var cam = camera::camera_new();
 ///     let f = camera::forward_flat(cam);   // { 0.0, 0.0, -1.0 }
 fn forward_flat(c: Camera) -> vec3<f64> {
-    return vec3<f64> { -sin(c.yaw), 0.0, -cos(c.yaw) };
+    return vec3<f64> { -detmath::sin(c.yaw), 0.0, -detmath::cos(c.yaw) };
 }
 
 /// The horizontal right vector (yaw only) — the WASD "right". At yaw 0 this
@@ -105,7 +110,7 @@ fn forward_flat(c: Camera) -> vec3<f64> {
 ///     var cam = camera::camera_new();
 ///     let r = camera::right(cam);   // { 1.0, 0.0, 0.0 }
 fn right(c: Camera) -> vec3<f64> {
-    return vec3<f64> { cos(c.yaw), 0.0, -sin(c.yaw) };
+    return vec3<f64> { detmath::cos(c.yaw), 0.0, -detmath::sin(c.yaw) };
 }
 
 /// The view matrix (world -> eye), from pos + yaw/pitch via the stdlib
@@ -116,8 +121,8 @@ fn right(c: Camera) -> vec3<f64> {
 ///     let v = camera::view(cam);
 fn view(c: Camera) -> vec4<f64>[4] {
     let p = clamp(c.pitch, -VIEW_PITCH_LIMIT, VIEW_PITCH_LIMIT);
-    let cp = cos(p);
-    let f = vec3<f64> { -sin(c.yaw) * cp, sin(p), -cos(c.yaw) * cp };
+    let cp = detmath::cos(p);
+    let f = vec3<f64> { -detmath::sin(c.yaw) * cp, detmath::sin(p), -detmath::cos(c.yaw) * cp };
     return look_at(c.pos, c.pos + f, vec3<f64> { 0.0, 1.0, 0.0 });
 }
 

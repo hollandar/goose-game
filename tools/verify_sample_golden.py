@@ -13,9 +13,10 @@ hashes the plank + marble synced Transforms, the character's feet, the
 score byte and the flashlight bit (FNV-1a over little-endian bytes) and
 prints one SAMPLE_HASH line. Jolt's determinism contract (its
 Docs/Architecture.md): the same binary + the same API call order — the
-build is x86-64 baseline (no -march=native, no fast-math), so the hash
-is machine-independent on this platform class; CI compares it against
-the committed examples/05_game/golden_hash.txt.
+build is x86-64 baseline (no -march=native, no fast-math), and the sim
+path's transcendentals are pinned via the detmath shim (ADR-13,
+M8-T1), so the hash is host-independent by construction; CI compares
+it against the committed examples/05_game/golden_hash.txt.
 
 Like verify_physics_golden.py, the golden frame itself is a *structural*
 smoke test (the exact pixel values depend on the device). The scene

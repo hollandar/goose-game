@@ -29,6 +29,10 @@ projection. Tests that use bare mat::perspective pin the
 un-flipped (GL-convention) output — their references mirror the
 GPU for the matrix they pass, so they stay valid either way.
 - Angles are radians at the API; fov/pitch-limit config is degrees.
+- Direction vectors and view() use detmath::sin/cos (ADR-13, M8-T1):
+the sim path's trig is pinned host-identical — the golden-hash gates
+hash these bits, and host libm's IFUNC dispatch was the c16efdaf/
+5204eb lottery's root cause.
 - The controller clamps pitch to ±pitch_limit (default 89°); view() guards
 the look_at degenerate (forward ∥ up) case independently, so a directly
 edited Camera can never produce a NaN view.

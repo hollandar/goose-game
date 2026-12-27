@@ -166,6 +166,13 @@ FetchContent_MakeAvailable(jolt) # provides the Jolt target (alias Jolt::Jolt)
 add_library(eng_core OBJECT src/core/eng_core.c)
 target_include_directories(eng_core PUBLIC src/include)
 
+# Deterministic sim math (M8-T1, ADR-13): pinned sin/cos/atan2 for the
+# golden-hash path. Pure CPU — builds and tests everywhere. Its FP
+# contract flags are the detmath-specific block after the
+# ENGINE_SHIM_OBJECTS loop below; this TU must never see fast-math.
+add_library(eng_detmath OBJECT src/core/eng_detmath.c)
+target_include_directories(eng_detmath PUBLIC src/include)
+
 add_library(eng_window OBJECT src/window/eng_window.c)
 target_link_libraries(eng_window PUBLIC eng_core)
 # The GLFW backend (eng_window_glfw.c) is compiled + linked only when the
@@ -326,8 +333,8 @@ else()
 endif()
 
 # --- Shim-wide compile flags ------------------------------------------------------
-set(ENGINE_SHIM_OBJECTS eng_core eng_window eng_vk eng_render eng_assets
-    eng_gltf eng_jolt eng_imgui)
+set(ENGINE_SHIM_OBJECTS eng_core eng_detmath eng_window eng_vk eng_render
+    eng_assets eng_gltf eng_jolt eng_imgui)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   if(MSVC)
     # /Gy: function-level linking — MSVC's equivalent of
@@ -348,9 +355,22 @@ foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   endif()
 endforeach()
 
+# eng_detmath (ADR-13): the FP semantics ARE the contract. GCC/Clang
+# default to -ffp-contract=fast, which would fuse the kernels' mul+add
+# into FMAs and diverge from the validated op order (the ULP envelope
+# is a property of that exact sequence); MSVC's default /fp:precise
+# does not contract — stated explicitly for auditability. No fast-math
+# flag exists here and none may ever be added to this target.
+if(MSVC)
+  target_compile_options(eng_detmath PRIVATE /fp:precise)
+else()
+  target_compile_options(eng_detmath PRIVATE -ffp-contract=off)
+endif()
+
 # --- engine_native: the static library Goose links -----------------------------
 add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_core>
+  $<TARGET_OBJECTS:eng_detmath>
   $<TARGET_OBJECTS:eng_window>
   $<TARGET_OBJECTS:eng_vk>
   $<TARGET_OBJECTS:eng_render>

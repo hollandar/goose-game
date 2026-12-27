@@ -13,8 +13,9 @@ hashes the five dynamic bodies' synced Transforms + the character's
 feet (FNV-1a over little-endian f64 bytes) and prints one PHYS_HASH
 line. Jolt's determinism contract (its Docs/Architecture.md): the same
 binary + the same API call order — the build is x86-64 baseline
-(no -march=native, no fast-math), so the hash is machine-independent
-on this platform class; CI compares it against the committed
+(no -march=native, no fast-math), and the sim path's transcendentals
+are pinned via the detmath shim (ADR-13, M8-T1), so the hash is
+host-independent by construction; CI compares it against the committed
 examples/04_physics/golden_hash.txt.
 
 Like verify_anim_golden.py and friends, the golden frame itself is a

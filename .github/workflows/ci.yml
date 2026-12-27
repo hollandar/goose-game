@@ -280,13 +280,13 @@ jobs:
         # synced Transforms + the character's feet and prints one
         # PHYS_HASH line. Jolt's determinism contract (Docs/
         # Architecture.md): same binary + same API order. The hash is
-        # NOT machine-independent, though: the camera direction math
-        # (camera.goose sin/cos) resolves to host libm, whose IFUNC
-        # dispatch varies by CPU — two CI runner variants were observed
-        # on identical functional code (c16efdaf vs 5204eb; the full
-        # diagnosis is in the M7-T6 record). The gate's signal is
-        # runner-dependent until the determinism-vs-golden redesign
-        # lands (backlog). tools/verify_physics_golden.py compares it
+        # host-independent by construction (ADR-13, M8-T1): the sim
+        # path's transcendentals (camera.goose sin/cos) go through the
+        # pinned eng_detmath shim, not host libm — before the pin,
+        # glibc's IFUNC dispatch made this gate runner-dependent on
+        # identical functional code (the c16efdaf/5204eb lottery; the
+        # full diagnosis is in the M7-T6 record).
+        # tools/verify_physics_golden.py compares it
         # against the committed examples/04_physics/golden_hash.txt and
         # structurally verifies the frame-600 golden (the five body
         # colors are deterministic — zero lights -> emissive exactly).
@@ -317,9 +317,10 @@ jobs:
         # Transforms, the character's feet, the score byte and the
         # flashlight bit (FNV-1a over little-endian bytes) and prints
         # one SAMPLE_HASH line. Jolt's determinism contract (Docs/
-        # Architecture.md): same binary + same API order — the build is
-        # x86-64 baseline, so the hash is machine-independent on this
-        # platform class; tools/verify_sample_golden.py compares it
+        # Architecture.md): same binary + same API order — and the sim
+        # path's transcendentals are pinned via eng_detmath (ADR-13,
+        # M8-T1), so the hash is host-independent by construction;
+        # tools/verify_sample_golden.py compares it
         # against the committed examples/05_game/golden_hash.txt and
         # structurally verifies the frame-600 golden (the scene carries
         # lights, so the families are hue predicates on the shaded

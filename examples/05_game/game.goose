@@ -33,7 +33,8 @@
 // and marble transforms, the character's feet, the score, the
 // flashlight bit; FNV-1a over little-endian bytes, 04_physics'
 // pattern). Jolt's determinism contract (same binary + same API call
-// order) makes the hash machine-independent on this platform class;
+// order) plus the pinned detmath transcendentals on the sim path
+// (ADR-13, M8-T1) make the hash host-independent by construction;
 // CI compares it against examples/05_game/golden_hash.txt and
 // structurally verifies the golden frame (tools/verify_sample_golden).
 //
@@ -58,6 +59,7 @@ import engine.assets;
 import engine.anim;    // the skeleton/clip/playback API (M6-T15's Animation panel)
 import engine.physics;
 import engine.camera;
+import engine.detmath; // pinned atan2 — the hash path (ADR-13, M8-T1)
 import engine.imgui;
 import engine.editor;
 import engine.profiler; // the CPU timers + history rings (M6-T11)
@@ -66,7 +68,7 @@ import quat;   // compose — the per-body world matrices
 import vec;    // vec3<f64> / vec4<f64>
 import mat;    // mul — the view-projection for the light cull
 import binary; // write_f64le — the byte-exact state hash
-import math;   // sqrt, atan2
+import math;   // sqrt
 import os;     // write_file / read_file / file_exists — the level + bindings files
 
 // --- constants ------------------------------------------------------------------
@@ -492,7 +494,7 @@ fn home(s: ScriptOut&, feet: vec3<f64>, tx: f64, tz: f64) -> f64 {
     let dx = tx - feet.x;
     let dz = tz - feet.z;
     let d = sqrt(dx * dx + dz * dz);
-    if d > 1.0e-6 { s.yaw = atan2(-dx, -dz); }
+    if d > 1.0e-6 { s.yaw = detmath::atan2(-dx, -dz); }
     s.forward = 1.0;
     return d;
 }
@@ -538,7 +540,7 @@ fn dir_step(d: Director&, feet: vec3<f64>,
         let dx = PED_POS.x - feet.x;
         let dz = PED_POS.z - feet.z;
         let dd = sqrt(dx * dx + dz * dz);
-        if dd > 1.0e-6 { s.yaw = atan2(-dx, -dz); } // face the pedestal
+        if dd > 1.0e-6 { s.yaw = detmath::atan2(-dx, -dz); } // face the pedestal
         if !d.jumped {
             s.forward = 1.0;
             if dd < 1.08 {
@@ -590,7 +592,7 @@ fn dir_step(d: Director&, feet: vec3<f64>,
     // care which way the camera looks.
     let dx = PLANK_POS.x - feet.x;
     let dz = PLANK_POS.z - feet.z;
-    if dx * dx + dz * dz > 1.0e-6 { s.yaw = atan2(-dx, -dz); }
+    if dx * dx + dz * dz > 1.0e-6 { s.yaw = detmath::atan2(-dx, -dz); }
     return s;
 }
 
@@ -1319,7 +1321,7 @@ fn main() {
         var pcap = camera::Camera {
             pos:        vec3<f64> { 0.0, 0.55, 2.3 },
             yaw:        0.0,
-            pitch:      -atan2(0.55, 2.3), // look down at the origin
+            pitch:      -detmath::atan2(0.55, 2.3), // look down at the origin
             fov_deg:    45.0,
             near:       0.1,
             far:        20.0,
@@ -1419,7 +1421,7 @@ fn main() {
             var acam = camera::Camera {
                 pos:        vec3<f64> { 0.0, 0.5, 2.8 },
                 yaw:        0.0,
-                pitch:      -atan2(0.5, 2.8), // look down at the origin
+                pitch:      -detmath::atan2(0.5, 2.8), // look down at the origin
                 fov_deg:    60.0,
                 near:       0.1,
                 far:        20.0,

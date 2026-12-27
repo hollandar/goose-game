@@ -33,7 +33,7 @@ Milestone overview:
 | M5 | Make it a game: ECS, actions, scenes, sample game | 11 | `05_game` playable |
 | M6 | Make it editable: ImGui editor | 16 | editor builds/plays the sample |
 | M7 | Make it yours: docs, perf, CI, release | 7 | tagged v0.1 release |
-| M8 | v0.2 direction: determinism redesign, audio + Sponza requirements | 3 | — (recorded 2026-12-27 at v0.1 release; **not started**) |
+| M8 | v0.2 direction: determinism redesign, audio + Sponza requirements | 3 | — (recorded 2026-12-27 at v0.1 release; **T1 done 2026-12-28** — ADR-13 + eng_detmath; T2/T3 not started) |
 
 ---
 
@@ -1786,11 +1786,12 @@ Milestone overview:
 
 ---
 
-## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — NOT STARTED)
+## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28; T2/T3 not started)
 
-Recorded by the maintainer after M7-T7 as the next steps. Not started;
-the order within the milestone is intent, not dependency — T1 is the
-next step, T2/T3 are requirements-definition work that can interleave.
+Recorded by the maintainer after M7-T7 as the next steps. T1 landed
+2026-12-28 (ADR-13: deterministic sim math); the order within the
+milestone is intent, not dependency — T2/T3 are requirements-definition
+work that can interleave.
 
 #### M8-T1 · Determinism-vs-golden redesign
 - **Deps:** — · **Covers:** R-PHY-10, R-NF-4
@@ -1813,6 +1814,21 @@ next step, T2/T3 are requirements-definition work that can interleave.
 - **Test:** M4 gate + meta-test determinism-04 stable across runner
   draws (meta-test fast tier 9/9 on a fresh dispatch); goldens re-
   verified on all demo gates; ADR accepted.
+- **State (2026-12-28 — done):** ADR-13 accepted (option (a): pin the
+  sim-path transcendentals; pure-Goose math, hash quantization, and
+  contract-splitting rejected). `eng_detmath` shim (sin/cos/atan2 f64 —
+  3-term Cody-Waite reduction + Taylor kernels, `-ffp-contract=off`,
+  zero libm references) + the `detmath.goose` module; camera.goose's
+  direction/view sin/cos and 05_game's five atan2 sites switched.
+  ctest test_core: ULP sweeps (≤ 3 ULP to 1e7), the 21-case C99 table
+  bit-exact, the pinned sin(PI_double) bits (the lottery's root-cause
+  value), NaN/inf contract, determinism self-check. Goldens: **no
+  re-pin needed** — the pin reproduces the reference host's bits on
+  every angle these scenes produce (`c16efdaf` / `7386618` verified
+  locally); a variant-B runner now hashes `c16efdaf` instead of
+  `5204eb`. The meta-test baseline reads golden_hash.txt dynamically —
+  unchanged. Suite 76/76. Cross-arch (Windows/macOS) hash identity:
+  expected identical, recorded at the next manual sign-off (ADR-13).
 
 #### M8-T2 · Define requirements: spatial audio
 - **Deps:** — · **Covers:** creates the R-AUD-* family; amends
@@ -1884,3 +1900,4 @@ next step, T2/T3 are requirements-definition work that can interleave.
 | ADR-10 | M6-T14 | Slang runtime hot-reload ship/no-ship — v1 = build-time-only + editor restart (R-EDIT-7's fallback); in-process path proven byte-exact (~40 ms/recompile, 3 CLI behaviors replicated) and scoped as the v1.1 upgrade behind a reflection-drift guard |
 | ADR-11 | M6-T16 | Editor native exclusion mechanism verification |
 | ADR-12 | M2-T4 | Spot & point shadow strategy — spot = shared 2D atlas tiles (per-light targets / cube maps rejected); point shadows deferred to v1.1 |
+| ADR-13 | M8-T1 | Deterministic sim math — pin the sim-path transcendentals (sin/cos/atan2 f64) in a new `eng_detmath` shim for host-independent simulation hashes; pure-Goose math, hash quantization, and contract-splitting rejected |

@@ -26,7 +26,10 @@
 // vs Intel does not matter, and the job-thread count (auto-detected,
 // so machine-dependent) is not a factor. The build is x86-64 baseline
 // (no -march=native, no fast-math; Jolt's SIMD is compile-time SSE2),
-// so the golden hash is machine-independent on this platform class.
+// and the sim path's transcendentals are pinned via the detmath shim
+// (ADR-13, M8-T1 — host libm's IFUNC dispatch was the c16efdaf/5204eb
+// lottery's root cause), so the golden hash is host-independent by
+// construction.
 //
 // Windowed runs: WASD + mouse-look (click or Esc to capture), Space
 // jump, Shift sprint, C crouch — any movement key or click hands

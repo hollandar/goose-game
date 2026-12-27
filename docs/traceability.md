@@ -65,7 +65,7 @@ docs/checklists/.
 | R-PHY-7 | M4-T4 | ctest jolt_debug; test/unit/194_physics_debug_draw | met |
 | R-PHY-8 | M4-T3 | ctest jolt_world; test/unit/180_physics (world lifecycle, M4-T3 harness) | met |
 | R-PHY-9 | M4-T4 | physics.goose world_reset (M4-T4, b05ae8d) — editor stop/level-restart path | met |
-| R-PHY-10 | — | Same-binary determinism holds (PHYS_HASH gauntlet, demo 04_physics), but cross-host golden identity is runner-dependent — libm IFUNC lottery, two CI variants observed on identical code (M7-T6 record, update 2026-12-27; the weekly meta-test's determinism-04 baseline failed the same way, run 52062677289). Redesign scheduled as PLAN M8-T1 | deferred |
+| R-PHY-10 | M8-T1 | Cross-host golden identity is now pinned by design (ADR-13): the sim path's transcendentals (camera.goose sin/cos, 05_game atan2) go through eng_detmath — fixed scalar algorithms, -ffp-contract=off, zero libm references — closing the libm IFUNC lottery (M7-T6 record) at the root. ctest test_core: ULP envelope vs host libm, 21-case C99 table bit-exact, pinned sin(PI) bits (the root-cause value); goldens verified on the reference host (the pin reproduces the committed bits — no re-pin). Cross-arch (macOS/Windows) hash identity expected identical; recorded at the next manual sign-off | met* |
 
 ### §7 Extension language (Goose as the game layer)
 
@@ -190,7 +190,7 @@ docs/checklists/.
 | R-NF-1 | M7-T2 | docs/perf/m7-t2.md: worst p95 4.227 ms vs the 16.667 ms budget (3.9× headroom) on the reference scene. Caveat recorded per the task's documented-gap rule: measured on an R9700 (above the ~RTX 3060 target class; no 3060-class hardware on hand) | met |
 | R-NF-2 | M7-T2 | docs/perf/m7-t2.md: peak device memory 65.0 MiB vs the 2 GB ceiling; per-frame churn measured zero | met |
 | R-NF-3 | M7-T3 | CI ASan/UBSan window-test job (ci.yml; UBSan halt_on_error=1); shim builds -Wall -Werror; validation-clean steps on every demo gate; Goose's memory safety is the language guarantee (no unsafe in engine code) | met |
-| R-NF-4 | — (with R-PHY-10) | Deferred with R-PHY-10 — same-binary determinism holds; cross-host golden identity is runner-dependent (libm lottery, M7-T6 record; meta-test baseline, run 52062677289). Redesign scheduled as PLAN M8-T1 | deferred |
+| R-NF-4 | M8-T1 (with R-PHY-10) | Landed with R-PHY-10 (ADR-13) — the sim path's transcendentals are pinned via eng_detmath, so golden identity is host-independent by construction on the hashed path; the structural image goldens continue to absorb render-side ULP variance per the GPU caveat | met* |
 | R-NF-5 | M7-T3, M7-T6 | CI windows job green (MSVC, blocking) + linux primary; macOS manual sign-off recorded (docs/checklists/m7-t6-windows-macos.md — Apple M5, MoltenVK 1.4.2) | met |
 | R-NF-6 | M0-T1, M7-T4 | Fresh-clone CI job green: README walkthrough + git-import gate (anonymous clone of the v0.1 tag); tools/verify_fresh_clone.py; committed SPIR-V so git import compiles as-is (M7-T4) | met |
 | R-NF-7 | M7-T1, M7-T5 | doc_lint --compile gate 794/794 + gen_api --check drift gate (CI); docs/api/ generated index; docs/arch/ subsystem pages; TUTORIAL.md + five companion branches (verify_tutorial 5/5) | met |
@@ -200,7 +200,7 @@ docs/checklists/.
 
 | Item | Disposition | Owner / trigger |
 |---|---|---|
-| R-PHY-10 + R-NF-4 (cross-host deterministic golden) | **deferred** — same-binary determinism holds; the golden-identity gate's signal is runner-dependent (libm IFUNC lottery: two CI variants observed on byte-identical functional code — M7-T6 record, update 2026-12-27; the weekly meta-test's determinism-04 baseline failed the same way, run 52062677289) | engine · **scheduled as PLAN M8-T1** (the next step) |
+| R-PHY-10 + R-NF-4 (cross-host deterministic golden) | **resolved 2026-12-28 — PLAN M8-T1 (ADR-13)**: sim-path transcendentals pinned via eng_detmath (3-term Cody-Waite + Taylor kernels, -ffp-contract=off, zero libm); the libm IFUNC lottery is closed at the root; goldens verified on the reference host (the pin reproduces the committed bits — no re-pin); cross-arch identity expected, recorded at the next manual sign-off | engine · **done (M8-T1)** |
 | R-INP-6 (gamepad) | **deferred by design** — folds into the input feed/update path when it lands (input.goose:71) | engine · v1.1 |
 | R-CAM-5 (camera shake API surface) | **deferred** — no shake/impulse hooks shipped; requirement asked for API-only | engine · v1.1 |
 | R-ASSET-8 (progress reporting) | **met\*** — async-capable interface delivered (staging-ring async uploads); editor progress reporting not built | engine · v1.1, pairs with the editor loading UX |

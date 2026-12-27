@@ -433,6 +433,7 @@ against this shape (M5-T11 grows it into the sample game).
 | `eng_jolt_*` | C++ (`extern "C"`) | Jolt Physics 5.x | opaque handles, system/memory, body & shape create, step, character controller, casts, constraints (§13) |
 | `eng_imgui_*` | C++ (`extern "C"`) | Dear ImGui + Vulkan/GLFW backends | context, frame, input feed, draw-data export; editor only |
 | `eng_slang_*` | C++ (`extern "C"`) | Slang runtime (optional, editor) | compile `.slang` source → SPIR-V + reflection JSON in-process |
+| `eng_detmath_*` | C | (none — pure algorithm) | pinned sin/cos/atan2 (f64) for the sim path: 3-term Cody-Waite reduction + Taylor kernels, `-ffp-contract=off`, zero libm references — host-independent golden hashes by construction (ADR-13, M8-T1) |
 
 All shims are compiled into **one static library `engine_native`** via
 the root CMakeLists (sidecar: `cmake_target = "engine_native"`).
