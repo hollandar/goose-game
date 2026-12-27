@@ -1011,11 +1011,11 @@ expected output either way (§6.1).
 |---|---|---|
 | 1 | ~~External import of sibling modules (`import engine.scene;`) and bare-namespace visibility inside the package~~ — **closed by ADR-01**: bare imports resolve only beside the importing file + stdlib; subdirectory roots declare the package by path (`import engine from "../..";`) then import siblings as `engine.<module>` | M0-T2 ✓ |
 | 2 | ~~`vec` package (gfx depends on it) vs stdlib `mat`/`quat`~~ — **closed by ADR-01**: `vec` is stdlib (materialized offline), engine uses stdlib `vec`/`mat`/`quat`/`math` exclusively | M0-T2 ✓ |
-| 3 | Engine's public name (working name: package `engine`, namespaces as listed) — rename touches entry file + import lines only | before M7 tag |
-| 4 | cimgui vs hand-rolled ImGui shim | M6-T1 spike |
-| 5 | cgltf shim vs porting a minimal glTF parser to Goose | M1-T3 spike |
+| 3 | Engine's public name (working name: package `engine`, namespaces as listed) — rename touches entry file + import lines only — **carried (M7-T7, 2026-12-27):** still `engine` at v0.1; a rename is cheap but is a breaking import-line change for anyone who has pinned the git form | owner: maintainer · before v0.2 |
+| 4 | ~~cimgui vs hand-rolled ImGui shim~~ — **closed by ADR-09**: hand-rolled shim (option 1), vendoring Dear ImGui at the pinned v1.93.1-docking tag | M6-T1 ✓ |
+| 5 | ~~cgltf shim vs porting a minimal glTF parser to Goose~~ — **closed by ADR-03**: vendor cgltf (sha256-pinned) behind `eng_gltf.c`; loads flatten into engine-owned arrays | M1-T3 ✓ |
 | 6 | ~~Per-type generic component stores (upgrade path for §10.3)~~ — **closed by ADR-07**: generic stores are the upgrade — caller-owned `scene::Store<T>` + `each_with`, generation-validated against the arena; side tables remain the fallback | M5-T2 ✓ |
-| 7 | Slang runtime hot-reload shim feasibility & size | M6-T14 spike |
+| 7 | ~~Slang runtime hot-reload shim feasibility & size~~ — **closed by ADR-10**: the requirement's fallback branch is in effect for v1 (build-time recompile + editor restart; the live-preview promise is material parameters via M6-T8); live shader-source recompile scoped for v1.1 by the spike's measurements | M6-T14 ✓ |
 | 8 | ~~JoltC vs custom Jolt shim coverage~~ — **closed by ADR-06**: custom `eng_jolt_*` shim over raw Jolt v5.7.0; JoltC dropped (no tags, churning API, both repos); HelloWorld spike ported through the shim (`jolt_spike` ctest), surface table in the ADR | M4-T2 ✓ |
 | 9 | ~~SPIR-V target version & Vulkan memory model (GLSL450 default vs Vulkan MM opt-in)~~ — **closed by ADR-02**: slangc default (SPIR-V 1.5, `Logical GLSL450`) is valid Vulkan and the only option (no CLI switch exists); pinned via sha256-pinned slangc release + `--check` drift gate | M0-T9 ✓ |
-| 10 | Sparse-set vs dense-only ECS storage per component density | M5 profiling |
+| 10 | Sparse-set vs dense-only ECS storage per component density — **carried (M7-T7, 2026-12-27):** no density problem observed at v0.1 scene scales; ADR-07's generic stores keep both paths open | owner: engine · trigger = profiling when scene scale demands it |
