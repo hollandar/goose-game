@@ -23,7 +23,9 @@ test criterion (`tools/verify_tutorial.py`).
   decision, 2026-12-25), so the tutorial teaches the path form (clone +
   `import engine from "../.."` at the in-repo location; your own
   directory points at your clone). The git form stays documented in the
-  README for when the repo goes public.
+  README for when the repo goes public. *(Update 2026-12-27: the repo
+  is now public — the README's git form fetches (the git-import gate
+  is green) and the tutorial keeps the path form; see M7-T6's record.)*
 - **"Brain" tutorial scope** — the PLAN's step list (import, scene,
   systems, actions, packaging) contains no rendering step, and the
   engine's draw contract is hand-built per example (~100 lines of pass/

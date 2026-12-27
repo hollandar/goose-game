@@ -30,8 +30,7 @@ You need:
 - **git**, **CMake**, and a **C compiler** (`goose toolchain` shows what
   it picks) — the engine's native part builds with CMake on first use.
 
-You are reading this guide inside the engine repo — clone it (you'll
-need access; it is currently private):
+You are reading this guide inside the engine repo — clone it:
 
 ```bash
 git clone https://github.com/hollandar/goose-game
