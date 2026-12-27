@@ -45,6 +45,7 @@ phase (`test/unit/211_profiler/game.goose`). Local: 3/3 stable, suite
 | 51746193838 | `ccc16c3` | ✓ green | ✗ M4 hash `5204eb` | the `211_profiler` fix landed; M4 diverged — root-caused below |
 | 51943760756 | `37add8f` | ✓ green | ✗ API-docs drift | the R-ASSET-6 doc edits shipped without the `docs/api/` regen; fixed in `d4c71a2`. M4 not reached (job died at the drift gate, which runs first) |
 | 52021114201 | `ece0bee` | ✓ green | ✗ doc-lint (step 13) | the macOS commit's 7 new examples didn't compile under `doc_lint --compile`; fixed in `0ec160f`. M4 not reached (job died at the doc-lint gate, which runs before the build). Windows green on the render fixes — with the windows job's `continue-on-error` now dropped, that green carries over to the merge |
+| 52025276863 | `e84832d` | ✓ green | ✓ green | the first run where every live gate passed at once (Dec 23's success predates the git-import gate going live with the v0.1 tag). M4 passed — the runner printed `c16efdaf` == golden (the runner lottery flipped back; update below). Fresh-clone: red at attempt 1 (private repo — the gate's anonymous clone 404s) → repo made public → re-run green |
 
 _(no CI run is recorded for `25159d5` — the two portability/sign-off-kit
 commits pushed together, so only the tip `ccc16c3` ran.)_
@@ -93,8 +94,23 @@ nature; making the gate cross-platform-stable is a design decision —
 deterministic sim-path math, or splitting "same-host determinism
 (testable on CI)" from "cross-platform golden identity (only meaningful
 in a pinned reference env)". Logged as a backlog item; **not an M7-T6
-criterion** (M7-T6 = Windows job green + macOS log). The M4 gate stays
-red on the linux job until that redesign lands.
+criterion** (M7-T6 = Windows job green + macOS log). The M4 gate's
+signal is runner-dependent (update below) until that redesign lands.
+
+**Update 2026-12-27 — the gate is a runner lottery.** Run 52025276863
+(`e84832d`) passed M4: the CI runner printed `PHYS_HASH
+c16efdaf94546ce6` == golden. The functional code is identical across
+all four M4-reaching runs — the only diffs in `camera.goose` /
+`physics.goose` since `105864c` are `f66c4d3`'s doc-comment examples
+and `// private:` markers (verified comment-only; `examples/04_physics/`,
+`src/physics/`, `src/jolt/` and `golden_hash.txt` untouched) — so the
+sequence green (`105864c`, Dec 23) → red `5204eb` (`223da74`,
+`ccc16c3`, Dec 24–25) → green (`e84832d`, Dec 27) is entirely the
+runner pool: at least two libm IFUNC variants are in play, and the gate
+passes or fails on which machine GitHub schedules. Direct evidence for
+the deferral: a golden-identity gate with a runner-dependent signal is
+not a reliable gate. The ci.yml M4-step comment that claimed
+machine-independence is corrected accordingly.
 
 **`continue-on-error` on the windows job**: dropped in this record
 commit — the windows job is green (51746193838 @ `ccc16c3`, re-confirmed
@@ -355,10 +371,13 @@ The failing Goose tests and their first failed assertions follow.
 
 ## Documented gaps / open items
 
-- **Fresh-clone git-import gate stays red** while the repo is private
-  (maintainer decision, 2026-12-25 — see M7-T5's record). The tutorial
-  teaches the path-import form; the git form is documented for when the
-  repo goes public. Not an M7-T6 finding.
+- **Fresh-clone git-import gate — resolved 2026-12-27.** It stayed red
+  while the repo was private (maintainer decision, 2026-12-25 — see
+  M7-T5's record): the gate's anonymous `git clone` of the git-import
+  form (`github.com/hollandar/goose-game@v0.1`) fails for outsiders.
+  The maintainer made the repo public; the re-run (52025276863,
+  attempt 2) is green. The tutorial still teaches the path-import form;
+  the git form is now fetchable by anyone.
 - **M4 hash CI divergence — root-caused, deferred (owner call,
   2026-12-26).** Platform-dependent libm `sin`/`cos` (glibc IFUNC on
   Linux, UCRT on Windows) in the `camera.goose` direction path; the golden
@@ -367,8 +386,9 @@ The failing Goose tests and their first failed assertions follow.
   Goose-side math that feeds Jolt). Backlog item: the determinism-vs-golden
   redesign (deterministic sim-path math, or split same-host determinism
   from cross-platform golden identity). Full diagnosis in the observation
-  section above. Not an M7-T6 criterion; the M4 gate stays red on the
-  linux job until that lands.
+  section above. Not an M7-T6 criterion; the gate's signal is
+  runner-dependent (2026-12-27 update in the observation section) until
+  that lands.
 - **`continue-on-error` on the windows job** — dropped in this record
   commit (windows job green: 51746193838 @ `ccc16c3`, 51943760756 @
   `37add8f`).
