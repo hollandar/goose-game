@@ -33,6 +33,7 @@ Milestone overview:
 | M5 | Make it a game: ECS, actions, scenes, sample game | 11 | `05_game` playable |
 | M6 | Make it editable: ImGui editor | 16 | editor builds/plays the sample |
 | M7 | Make it yours: docs, perf, CI, release | 7 | tagged v0.1 release |
+| M8 | v0.2 direction: determinism redesign, audio + Sponza requirements | 3 | — (recorded 2026-12-27 at v0.1 release; **not started**) |
 
 ---
 
@@ -1782,6 +1783,70 @@ Milestone overview:
   notes.
 - **Test:** Requirements traceability matrix (R-ID → test/demo/ADR)
   committed; release tagged.
+
+---
+
+## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — NOT STARTED)
+
+Recorded by the maintainer after M7-T7 as the next steps. Not started;
+the order within the milestone is intent, not dependency — T1 is the
+next step, T2/T3 are requirements-definition work that can interleave.
+
+#### M8-T1 · Determinism-vs-golden redesign
+- **Deps:** — · **Covers:** R-PHY-10, R-NF-4
+- **Work:** Root cause proven twice now: host libm `sin`/`cos` (the
+  camera.goose direction vectors) resolve through IFUNC dispatch that
+  varies by CPU — four hosts, four deterministic-per-host hashes (M7-T6
+  record), the M4 golden gate flipped green→red→green on functionally
+  identical code (runs 51254673957 / 51943760756 / 52025276863), and
+  on 2026-12-27 the same `5204eb` draw turned red twice more: the
+  weekly meta-test's determinism-04 baseline (run 52062677289 — the
+  injection's teeth are intact; the baseline is dirty) and the M4 gate
+  on the tag-move run 52093296926 (docs-only diff). Decide the design
+  in an ADR:
+  (a) deterministic sim-path math — pin the hashed/rendered-path math
+  so the hash is host-independent — or (b) split the contract:
+  same-host determinism (CI-testable) vs cross-platform golden
+  identity (pinned reference env, or per-host-class goldens).
+  Implement the chosen option, re-pin the goldens, and update the
+  meta-test baseline accordingly.
+- **Test:** M4 gate + meta-test determinism-04 stable across runner
+  draws (meta-test fast tier 9/9 on a fresh dispatch); goldens re-
+  verified on all demo gates; ADR accepted.
+
+#### M8-T2 · Define requirements: spatial audio
+- **Deps:** — · **Covers:** creates the R-AUD-* family; amends
+  REQUIREMENTS §1 (audio leaves the v1 non-goals with a defined v0.2
+  surface)
+- **Work:** Audio is a v1 non-goal (REQUIREMENTS §1) with an "API must
+  leave room for it" clause — this task defines what that room is.
+  Evaluate ValveSoftware/steam-audio
+  (https://github.com/ValveSoftware/steam-audio) as the backend
+  candidate — chosen for its cross-platform support and simple API;
+  verify those claims (license, platform matrix, API surface,
+  integration cost into the shim model) against at least one
+  alternative (e.g. OpenAL Soft + a hand-rolled HRTF path; middleware
+  like FMOD/Wwise out of scope). Draft the R-AUD-* requirements:
+  listener/source model, HRTF/binaural rendering, occlusion/
+  obstruction, propagation geometry, the Goose API shape, performance
+  budget, platform support. Take the backend ADR — a decision, not a
+  maybe.
+- **Test:** Requirements proposal + backend comparison committed; ADR
+  accepted (or the deferral documented with the reason).
+
+#### M8-T3 · Define requirements: walkable Sponza PBR scene
+- **Deps:** — · **Covers:** new demo/scene requirements (the
+  `examples/06_sponza` family); pairs with M8-T2 — first-person
+  walking is the natural spatial-audio testbed
+- **Work:** Define the requirements for a walkable demo scene showing
+  off PBR with the Sponza glTF: asset sourcing + licensing (Crytek
+  Sponza — verify the glTF variant's license and redistribution
+  terms, and record them), scale/units, lighting + IBL setup, walk
+  controls (the fp camera exists — R-CAM-1/2), performance target
+  (R-NF-1 class), determinism/golden strategy (M8-T1's lesson applies
+  directly), and the editor round-trip (scene save/load, R-ENT-4).
+- **Test:** Requirements proposal committed with the asset license
+  verified and recorded; scope approved or adjusted.
 
 ---
 
