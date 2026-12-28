@@ -33,12 +33,8 @@ Milestone overview:
 | M5 | Make it a game: ECS, actions, scenes, sample game | 11 | `05_game` playable |
 | M6 | Make it editable: ImGui editor | 16 | editor builds/plays the sample |
 | M7 | Make it yours: docs, perf, CI, release | 7 | tagged v0.1 release |
-<<<<<<< HEAD
-| M8 | v0.2 direction: determinism redesign, audio + Sponza requirements | 3 | — (recorded 2026-12-27 at v0.1 release; **T1 done 2026-12-28** — ADR-13 + eng_detmath; T2/T3 not started) |
-=======
-| M8 | Close the requirements gaps & verify v1 | 3 | requirements matrix green; v1 scope explicit |
+| M8 | v0.2 direction, requirements closure & v1 verification | 6 | requirements matrix green; v1 scope explicit |
 | M9 | Hear the world: spatial audio | 9 | `07_sponza` walkable PBR soundscape; audio CI green |
->>>>>>> 1605d28 (Coverage and Spatial Audio Requirements (Assisted GPT Luna 5.6))
 
 ---
 
@@ -1791,7 +1787,6 @@ Milestone overview:
 
 ---
 
-<<<<<<< HEAD
 ## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28; T2/T3 not started)
 
 Recorded by the maintainer after M7-T7 as the next steps. T1 landed
@@ -1869,16 +1864,10 @@ work that can interleave.
   directly), and the editor round-trip (scene save/load, R-ENT-4).
 - **Test:** Requirements proposal committed with the asset license
   verified and recorded; scope approved or adjusted.
-=======
-## M8 — Close the requirements gaps & verify v1
 
-M8 is the post-M7 closure pass. It converts requirements that were
-previously only implied by subsystem tasks into explicit implementation,
-verification, or documented-scope work. A requirement is not considered
-closed merely because a nearby feature exists: the task must name the
-behavior and its proof.
+---
 
-#### M8-T1 · Architecture, API & persistence contract closure
+#### M8-T4 · Architecture, API & persistence contract closure
 - **Deps:** M5-T3, M5-T9, M6-T16, M7-T1 · **Covers:**
   R-ARCH-1, R-ARCH-2, R-ARCH-3, R-ENT-5, R-ENT-6, R-ENT-7,
   R-EXT-2, R-EXT-3, R-EXT-5, R-ASSET-5, R-REN-12, R-INP-2,
@@ -1898,8 +1887,8 @@ behavior and its proof.
   snapshots produce identical action values; config/CLI/editor-state
   round trips preserve all fields.
 
-#### M8-T2 · Runtime requirement gap implementation
-- **Deps:** M8-T1, M7-T2 · **Covers:** R-PLAT-3, R-PHY-9,
+#### M8-T5 · Runtime requirement gap implementation
+- **Deps:** M8-T4, M7-T2 · **Covers:** R-PLAT-3, R-PHY-9,
   R-PHY-10, R-EXT-7, R-ASSET-8, R-REN-2, R-REN-8, R-REN-11,
   R-INP-6, R-SKY-2, R-SKY-3, R-SKY-4, R-ANIM-8
 - **Work:** Add the remaining runtime contracts: future-safe
@@ -1924,8 +1913,8 @@ behavior and its proof.
   render-target tests cover parameter changes. Deferred requirements have
   an owner, rationale, and follow-up task in REQUIREMENTS.
 
-#### M8-T3 · Non-functional acceptance & traceability matrix
-- **Deps:** M8-T1, M8-T2 · **Covers:** R-NF-2, R-NF-4, milestone exit
+#### M8-T6 · Non-functional acceptance & traceability matrix
+- **Deps:** M8-T4, M8-T5 · **Covers:** R-NF-2, R-NF-4, milestone exit
 - **Work:** Extend the release checklist into a generated
   requirements-to-proof matrix: each R-ID points to an implementation
   task, test/demo, and ADR or an explicit deferred/descoped decision.
@@ -2080,7 +2069,8 @@ mixing, threading, and editor workflows remain engine-owned.
   occlusion/reverb transitions, soundscape event ordering, and null/
   stereo/Steam Audio fallback. A real-GPU checklist records frame time,
   audio callback latency, memory, and asset license evidence.
->>>>>>> 1605d28 (Coverage and Spatial Audio Requirements (Assisted GPT Luna 5.6))
+
+---
 
 ---
 
@@ -2102,7 +2092,7 @@ mixing, threading, and editor workflows remain engine-owned.
 | §14 Editor | M6-T1..T16 |
 | §15 Game loop/services | M0-T8/T10, M5-T7..T9 |
 | §16 Non-functional | M0-T3, M4-T3/T5, M5-T7, M6-T16, M7-T1..T6, M8-T3 |
-| Cross-cutting closure | M8-T1..T3 |
+| Cross-cutting closure | M8-T1..T6 |
 
 ## Appendix B — Spike/ADR register
 
@@ -2117,11 +2107,8 @@ mixing, threading, and editor workflows remain engine-owned.
 | ADR-07 | M5-T2 | Generic per-type component stores vs side tables |
 | ADR-08 | M5-T10 | Game reload workflow feasibility |
 | ADR-09 | M6-T1 | cimgui vs hand-rolled ImGui shim |
-| ADR-10 | M6-T14 | Slang runtime hot-reload ship/no-ship — v1 = build-time-only + editor restart (R-EDIT-7's fallback); in-process path proven byte-exact (~40 ms/recompile, 3 CLI behaviors replicated) and scoped as the v1.1 upgrade behind a reflection-drift guard |
+| ADR-10 | M6-T14 | Slang runtime hot-reload ship/no-ship |
 | ADR-11 | M6-T16 | Editor native exclusion mechanism verification |
 | ADR-12 | M2-T4 | Spot & point shadow strategy — spot = shared 2D atlas tiles (per-light targets / cube maps rejected); point shadows deferred to v1.1 |
-<<<<<<< HEAD
 | ADR-13 | M8-T1 | Deterministic sim math — pin the sim-path transcendentals (sin/cos/atan2 f64) in a new `eng_detmath` shim for host-independent simulation hashes; pure-Goose math, hash quantization, and contract-splitting rejected |
-=======
-| ADR-13 | M9-T1 | Steam Audio backend, native device/output strategy, coordinate convention, licensing, and fallback matrix |
->>>>>>> 1605d28 (Coverage and Spatial Audio Requirements (Assisted GPT Luna 5.6))
+| ADR-14 | M9-T1 | Steam Audio backend, native device/output strategy, coordinate convention, licensing, and fallback matrix |
