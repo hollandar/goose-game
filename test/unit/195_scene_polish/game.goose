@@ -303,6 +303,29 @@ fn suite_c() {
     check("C post-clear find clean",
           scene::find_by_name("crate_stack") == scene::ENTITY_NONE);
 
+    // Component cleanup (R-ENT-7): an entity that carried components
+    // dies completely — every component query on the dead handle fails,
+    // and the reused slot (LIFO: g's slot is the free-list top) starts
+    // with an empty component mask (no stale components leak in).
+    let g = scene::entity_new();
+    check("C loaded created", g != scene::ENTITY_NONE);
+    check("C loaded transform", scene::transform_set(g, scene::Transform { .. }) == 0);
+    check("C loaded name", scene::name_set(g, "loaded-crate") == 0);
+    check("C loaded light", scene::light_set(g, scene::Light { .. }) == 0);
+    check("C loaded rigid body", scene::rigid_body_set(g, scene::RigidBody { .. }) == 0);
+    check("C loaded mask set", scene::component_mask(g) != 0);
+    check("C loaded delete", scene::entity_delete(g));
+    let _, t_ok = scene::transform_get(g);
+    let _, n_ok = scene::name_get(g);
+    let _, l_ok = scene::light_get(g);
+    let _, r_ok = scene::rigid_body_get(g);
+    check("C dead: all component queries fail", !t_ok && !n_ok && !l_ok && !r_ok);
+    let h = scene::entity_new();
+    check("C reuse takes the loaded slot",
+          scene::entity_index(h) == scene::entity_index(g));
+    check("C reused slot mask empty", scene::component_mask(h) == 0);
+    check("C post-cleanup count", scene::entity_count() == 2); // f + h
+
     scene::clear();
 }
 

@@ -1787,7 +1787,7 @@ Milestone overview:
 
 ---
 
-## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28 · T2 DONE 2026-12-29 · T3 DONE 2026-12-29; T4–T6 not started)
+## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28 · T2 DONE 2026-12-29 · T3 DONE 2026-12-29 · T4 DONE 2026-12-29; T5–T6 not started)
 
 Recorded by the maintainer after M7-T7 as the next steps. T1 landed
 2026-12-28 (ADR-13: deterministic sim math), T2 on 2026-12-29 (ADR-14:
@@ -1965,6 +1965,52 @@ dependency — the requirements-definition tasks can interleave.
   tests verify generation safety and component cleanup; repeated input
   snapshots produce identical action values; config/CLI/editor-state
   round trips preserve all fields.
+- **State (2026-12-29 — done):** Audit first: of the 18 covered R-IDs,
+  all were already met except **R-CAM-5 (deferred — the real gap)** and
+  R-CAM-3 (met\*, smooth-follow carried per its "third-person later"
+  scope); prefab/deletion/snapshot/config/CLI/layout-persistence were
+  delivered + tested in M5–M6 (195/196/198/199/50/213/50_editor). The
+  one implementation gap closed: **R-CAM-5 shake/impulse hooks** —
+  camera.goose ships the `ShakeState` envelope (`shake_new` /
+  `shake_kick` / `shake_update` / `shake_offset` / `shake_angles`),
+  API-only per the requirement (effects authored game-side, no camera
+  mutation — offsets ride a render copy), detmath-pinned per ADR-13
+  (oscillation on `detmath::sin`, geometric decay in plain arithmetic —
+  detmath has no exp); `test/unit/217_camera_shake` pins envelope
+  stacking, phase shape, decay, bit-identity and the render-copy
+  pattern. **Boundary enforcement** (Goose has no compiler-level module
+  visibility — ADR-01): new `tools/check_boundary.py`, static text
+  analysis, three rejection rules — B1 internal-module imports from
+  game code (`render_bindings`; `test/` exempt as the verification
+  harness), B2 cross-module references to private/extern/`g_*` symbols
+  (privacy imported from doc_lint — one definition), B3 flat extern
+  signatures (C-3: `&` on flat types allowed — the sanctioned FFI
+  out-param pattern; growable/static-capacity tails + `thread_fn`
+  rejected). Audited but **not** enforced: import presence (qualified
+  access resolves through the package import without a local dotted
+  import — ADR-01 finding 2; `--stats` is the coupling record). Wired
+  as a CI gate + three meta-test injection cases (one per rule, each
+  PROVEN). **docs/arch/boundaries.md** records the public surface, the
+  subsystem import graph (DAG; `editor` the one wide module by design),
+  the two boundary rules, the enforcement chain, the canonical game
+  build (path + git-tag), and the registered-system/component APIs
+  (`engine::run` frame hook pull-model; built-in components +
+  `Store<T>`/`each_with`, ADR-07). **Test hardening:** 50_logging_config
+  round-trip extended to all 10 Config fields (stats + debug) + CLI
+  `--stats`/`--debug`; 195 suite C adds component-cleanup-on-reuse
+  (delete an entity carrying transform/name/light/rigidbody → reuse →
+  `component_mask == 0`); 199 suite C adds whole-table action-snapshot
+  identity. **R-EDIT-13 → met\***: layout (editor.ini) + bindings
+  persist per user directory; open-scenes/selection/viewport-camera are
+  app-owned runtime state — recorded as an intentional v1 limitation
+  (REQUIREMENTS §18 item 12; requirement text untouched — the spec
+  stays as written). Traceability: R-CAM-5 → met, R-EDIT-13 → met\*,
+  counts 93 met / 5 met\* / 3 deferred / 3 descoped; R-ARCH-2 + R-EXT-5
+  evidence += check_boundary. Docs: boundaries.md + index link +
+  camera.md shake section; gen_api regenerated (803/803 doc_lint).
+  Clean external example: the fresh-clone gate (verify_fresh_clone.py,
+  anonymous clone of the v0.1 tag) + the examples build from the public
+  package alone — B1 is the gate that keeps it that way.
 
 #### M8-T5 · Runtime requirement gap implementation
 - **Deps:** M8-T4, M7-T2 · **Covers:** R-PLAT-3, R-PHY-9,

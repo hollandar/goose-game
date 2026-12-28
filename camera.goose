@@ -8,7 +8,10 @@
 // (fp_bind_physics) and update() drives it — gravity/jump/fly toggles, the
 // camera riding the controller's feet plus the eye offset. With no character
 // bound the controller falls back to direct movement (the M1-T8 no-clip
-// path — runs without physics behave exactly as before).
+// path — runs without physics behave exactly as before). M8-T4 added the
+// R-CAM-5 shake/impulse hooks: the ShakeState envelope (kick/update/
+// offset/angles, detmath-pinned per ADR-13) — API-level only, effects
+// authored game-side.
 //
 // Conventions (pinned by test/unit/98_fp_camera against hand-computed values):
 // - Right-handed, y up (same as geometry/render): yaw 0 looks down -z,
@@ -369,4 +372,128 @@ fn update(cam: Camera&, st: FpState&, inp: FrameInput, dt: f64) {
             cam.pos = cam.pos + vec3<f64> { 0.0, inp.up * speed * dt, 0.0 };
         }
     }
+}
+
+// === Camera shake (R-CAM-5 — v1 API surface) ==================================
+
+// The requirement asks for shake/impulse HOOKS — "API-level; effects
+// authored in game code" — so the engine ships the envelope mechanism
+// and nothing more: no built-in effects, no camera mutation. A game
+// keeps one ShakeState per shake source, kicks it on events (impact,
+// explosion, footsteps), advances it with the frame dt, and applies the
+// offsets to a RENDER COPY of its camera (never the base camera — the
+// offsets are per-frame deltas, accumulating them into the base would
+// drift):
+//
+//     var rcam = base;                              // the render copy
+//     rcam.pos   = rcam.pos   + camera::shake_offset(shake);
+//     rcam.yaw   = rcam.yaw   + a.x;               // shake_angles:
+//     rcam.pitch = rcam.pitch + a.y;               // (yaw, pitch, roll)
+//
+// Determinism (ADR-13): the oscillation runs on detmath::sin/cos — the
+// pinned kernels, host-identical bits — and the decay is plain
+// arithmetic (a geometric shrink, no exp), so a kick/update sequence is
+// bit-reproducible everywhere. test/unit/217_camera_shake pins it.
+
+/// The double literal for 2π (the shake phases are its fractions; a
+/// local literal keeps the envelope self-contained and bit-pinned).
+const SHAKE_TAU: f64 = 6.283185307179586;
+
+/// Shake envelope state (R-CAM-5): one oscillation source — a positional
+/// amplitude (m), a rotational amplitude (rad), a frequency (Hz) and a
+/// per-second decay rate. Plain data: games keep one per shake source
+/// and layer sources game-side (sum the offsets). Build with shake_new()
+/// or the `ShakeState { .. }` literal; drive it with shake_kick /
+/// shake_update; read it with shake_offset / shake_angles.
+struct ShakeState {
+    time:  f64 = 0.0,  // seconds since the last (strongest) kick
+    amp:   f64 = 0.0,  // positional amplitude (m) — per-axis bound
+    rot:   f64 = 0.0,  // rotational amplitude (rad) — per-axis bound
+    freq:  f64 = 0.0,  // oscillation frequency (Hz); 0 = static offset
+    decay: f64 = 0.0,  // per-second decay rate; 0 = sustained
+}
+
+/// A zero envelope (no shake).
+/// Example:
+///     var sh = camera::shake_new();   // amp 0 — offsets stay zero
+fn shake_new() -> ShakeState {
+    return ShakeState { .. };
+}
+
+/// The impulse hook: kick the envelope. Amplitudes stack as a max — a
+/// weaker kick never shrinks an active shake, a stronger one raises the
+/// bound and restarts the clock — while freq/decay always take the
+/// kick's values (the envelope shape is the latest kick's). Negative
+/// inputs clamp to 0. To REPLACE rather than stack, reset the state
+/// first (`st = camera::shake_new();`).
+/// Example:
+///     var sh = camera::shake_new();
+///     camera::shake_kick(sh, 0.10, 0.02, 6.0, 4.0);  // 10 cm, 6 Hz, 4/s decay
+fn shake_kick(st: ShakeState&, amp: f64, rot: f64, freq: f64, decay: f64) {
+    let a = if amp < 0.0 { 0.0 } else { amp };
+    let r = if rot < 0.0 { 0.0 } else { rot };
+    let f = if freq < 0.0 { 0.0 } else { freq };
+    let d = if decay < 0.0 { 0.0 } else { decay };
+    if a > st.amp || r > st.rot { st.time = 0.0; } // a stronger kick restarts
+    st.amp = if a > st.amp { a } else { st.amp };
+    st.rot = if r > st.rot { r } else { st.rot };
+    st.freq = f;
+    st.decay = d;
+}
+
+/// Advance the envelope one frame: the clock moves by dt (dt <= 0 is a
+/// no-op) and both amplitudes shrink by (1 − decay·dt), floored at 0 —
+/// a geometric decay ≈ exponential, plain arithmetic only so the bits
+/// stay pinned (ADR-13; detmath has no exp). decay 0 sustains.
+/// Example:
+///     var sh = camera::shake_new();
+///     camera::shake_kick(sh, 0.1, 0.0, 8.0, 5.0);
+///     camera::shake_update(sh, 1.0 / 60.0);
+fn shake_update(st: ShakeState&, dt: f64) {
+    if dt <= 0.0 { return; }
+    st.time = st.time + dt;
+    let f = 1.0 - st.decay * dt;
+    if f < 0.0 {
+        st.amp = 0.0;
+        st.rot = 0.0;
+    } else {
+        st.amp = st.amp * f;
+        st.rot = st.rot * f;
+    }
+}
+
+/// The positional shake offset (m) — a three-phase rotating circle:
+/// each axis oscillates within ±amp, 120° apart (no axis-aligned
+/// stutter). freq 0 collapses the w·t terms to a static offset. The
+/// oscillation is detmath::sin (pinned, ADR-13).
+/// Example:
+///     var sh = camera::shake_new();
+///     camera::shake_kick(sh, 0.1, 0.0, 6.0, 0.0);
+///     let off = camera::shake_offset(sh);   // within ±0.1 m per axis
+fn shake_offset(st: ShakeState) -> vec3<f64> {
+    let w = SHAKE_TAU * st.freq;
+    let t = w * st.time;
+    return vec3<f64> {
+        st.amp * detmath::sin(t),
+        st.amp * detmath::sin(t + SHAKE_TAU / 3.0),
+        st.amp * detmath::sin(t + 2.0 * SHAKE_TAU / 3.0),
+    };
+}
+
+/// The rotational shake wobble (rad) as (yaw, pitch, roll) — the same
+/// three-phase circle at the rot bound, phase-shifted a sixth of a turn
+/// from the position (the two never peak in lockstep). Camera carries
+/// yaw/pitch only; roll is for games with a roll-capable camera.
+/// Example:
+///     var sh = camera::shake_new();
+///     camera::shake_kick(sh, 0.0, 0.03, 5.0, 0.0);
+///     let a = camera::shake_angles(sh);   // within ±0.03 rad per axis
+fn shake_angles(st: ShakeState) -> vec3<f64> {
+    let w = SHAKE_TAU * st.freq;
+    let t = w * st.time + SHAKE_TAU / 6.0;
+    return vec3<f64> {
+        st.rot * detmath::sin(t),
+        st.rot * detmath::sin(t + SHAKE_TAU / 3.0),
+        st.rot * detmath::sin(t + 2.0 * SHAKE_TAU / 3.0),
+    };
 }

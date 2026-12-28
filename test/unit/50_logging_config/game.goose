@@ -79,6 +79,8 @@ fn main() {
     check("default vsync", cfg.vsync);
     cfg.scene = "levels/forest.json";
     cfg.editor = true;
+    cfg.stats = true;
+    cfg.debug = true;
     cfg.title = "qu\"ote";    // exercises JSON string escaping
     check("save_config_file", engine::save_config_file(cfg, CFG_PATH));
 
@@ -92,6 +94,8 @@ fn main() {
     check("round-trip vulkan_device", cfg2.vulkan_device == cfg.vulkan_device);
     check("round-trip scene", cfg2.scene == cfg.scene);
     check("round-trip editor", cfg2.editor == cfg.editor);
+    check("round-trip stats", cfg2.stats == cfg.stats);
+    check("round-trip debug", cfg2.debug == cfg.debug);
 
     // log_level is engine state: save writes the current level, load
     // restores it.
@@ -126,6 +130,8 @@ fn main() {
         "--editor",
         "--title=cli",
         "--log-level=error",
+        "--stats",
+        "--debug",
         "--bogus",
         "positional",
     ]);
@@ -138,7 +144,9 @@ fn main() {
     check("layer: CLI --editor", cfg3.editor);
     check("layer: CLI --title", cfg3.title == "cli");
     check("layer: CLI --log-level", engine::log_level() == engine::LOG_ERROR);
-    check("layer: 8 flags applied, unknown/positional ignored", applied == 8);
+    check("layer: CLI --stats", cfg3.stats);
+    check("layer: CLI --debug", cfg3.debug);
+    check("layer: 10 flags applied, unknown/positional ignored", applied == 10);
 
     // malformed values are ignored, not fatal
     engine::config_apply_args(cfg3, ["game", "--window-size=bad", "--log-level=nope"]);

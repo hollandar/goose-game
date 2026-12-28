@@ -5,6 +5,11 @@ nine namespaces). Each page states the subsystem's responsibility, links
 the authoritative DESIGN section (the source of truth — these pages reuse
 it, they don't restate it), and links the rendered API page.
 
+The cross-cutting record — the public package surface, the subsystem
+import graph, what crosses the boundary and how it is enforced, and the
+canonical game build — lives on the
+[`boundaries`](boundaries.md) page.
+
 | Subsystem | Responsibility | Design | API |
 |---|---|---|---|
 | [`engine`](engine.md) | Config, init/shutdown, `run()` frame loop, time services, logging facade | [§4](../../DESIGN.md), [§5](../../DESIGN.md), [§16](../../DESIGN.md) | [api/engine.md](../api/engine.md) |

@@ -13,7 +13,10 @@ mode; M4-T6 added the physics mode (R-CAM-2/3): bind a Jolt character
 (fp_bind_physics) and update() drives it — gravity/jump/fly toggles, the
 camera riding the controller's feet plus the eye offset. With no character
 bound the controller falls back to direct movement (the M1-T8 no-clip
-path — runs without physics behave exactly as before).
+path — runs without physics behave exactly as before). M8-T4 added the
+R-CAM-5 shake/impulse hooks: the ShakeState envelope (kick/update/
+offset/angles, detmath-pinned per ADR-13) — API-level only, effects
+authored game-side.
 
 Conventions (pinned by test/unit/98_fp_camera against hand-computed values):
 - Right-handed, y up (same as geometry/render): yaw 0 looks down -z,
@@ -46,7 +49,7 @@ action layer (R-INP-2) will produce from the window event snapshot. Until
 then games/tests fill it directly, which keeps the controller deterministic
 and free of the (still stubbed) input module.
 
-Public API: 14 functions (source order). Doc comments + examples come from `camera.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 19 functions (source order). Doc comments + examples come from `camera.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -326,4 +329,99 @@ what reaches FrameInput; R-INP-4).
 var cam = camera::camera_new();
 var st = camera::fp_new(0, false);
 camera::update(cam, st, camera::FrameInput { capture_pressed: true }, 0.016);
+```
+
+## `shake_new`
+
+```goose
+fn shake_new() -> ShakeState
+```
+
+A zero envelope (no shake).
+
+```goose
+var sh = camera::shake_new();   // amp 0 — offsets stay zero
+```
+
+## `shake_kick`
+
+```goose
+fn shake_kick(st: ShakeState&, amp: f64, rot: f64, freq: f64, decay: f64)
+```
+
+The impulse hook: kick the envelope. Amplitudes stack as a max — a
+
+weaker kick never shrinks an active shake, a stronger one raises the
+
+bound and restarts the clock — while freq/decay always take the
+
+kick's values (the envelope shape is the latest kick's). Negative
+
+inputs clamp to 0. To REPLACE rather than stack, reset the state
+
+first (`st = camera::shake_new();`).
+
+```goose
+var sh = camera::shake_new();
+camera::shake_kick(sh, 0.10, 0.02, 6.0, 4.0);  // 10 cm, 6 Hz, 4/s decay
+```
+
+## `shake_update`
+
+```goose
+fn shake_update(st: ShakeState&, dt: f64)
+```
+
+Advance the envelope one frame: the clock moves by dt (dt <= 0 is a
+
+no-op) and both amplitudes shrink by (1 − decay·dt), floored at 0 —
+
+a geometric decay ≈ exponential, plain arithmetic only so the bits
+
+stay pinned (ADR-13; detmath has no exp). decay 0 sustains.
+
+```goose
+var sh = camera::shake_new();
+camera::shake_kick(sh, 0.1, 0.0, 8.0, 5.0);
+camera::shake_update(sh, 1.0 / 60.0);
+```
+
+## `shake_offset`
+
+```goose
+fn shake_offset(st: ShakeState) -> vec3<f64>
+```
+
+The positional shake offset (m) — a three-phase rotating circle:
+
+each axis oscillates within ±amp, 120° apart (no axis-aligned
+
+stutter). freq 0 collapses the w·t terms to a static offset. The
+
+oscillation is detmath::sin (pinned, ADR-13).
+
+```goose
+var sh = camera::shake_new();
+camera::shake_kick(sh, 0.1, 0.0, 6.0, 0.0);
+let off = camera::shake_offset(sh);   // within ±0.1 m per axis
+```
+
+## `shake_angles`
+
+```goose
+fn shake_angles(st: ShakeState) -> vec3<f64>
+```
+
+The rotational shake wobble (rad) as (yaw, pitch, roll) — the same
+
+three-phase circle at the rot bound, phase-shifted a sixth of a turn
+
+from the position (the two never peak in lockstep). Camera carries
+
+yaw/pitch only; roll is for games with a roll-capable camera.
+
+```goose
+var sh = camera::shake_new();
+camera::shake_kick(sh, 0.0, 0.03, 5.0, 0.0);
+let a = camera::shake_angles(sh);   // within ±0.03 rad per axis
 ```

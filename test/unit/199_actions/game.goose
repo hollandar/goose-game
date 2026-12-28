@@ -420,6 +420,26 @@ fn suite_c() {
           && !d1.released && d1.held && d1.value == 1.0);
     release(input::KEY_SPACE);
     input::update();
+
+    // The whole table is one snapshot: with a second action live, every
+    // defined action's state reads identically on repeat reads in the
+    // same frame (R-INP-7 across the full table), and the reads are
+    // per-action (fire released, fwd held — not aliased).
+    let fwd = input::action_define("fwd", false);
+    check("C fwd bind", input::bind(fwd, input::SRC_KEY, input::KEY_W, 0) == 0);
+    press(input::KEY_W);
+    input::update();
+    let f1, okf1 = input::action_state("fire");
+    let f2, okf2 = input::action_state("fire");
+    let w1, okw1 = input::action_state("fwd");
+    let w2, okw2 = input::action_state("fwd");
+    check("C table reads agree", okf1 && okf2 && okw1 && okw2
+          && f1.pressed == f2.pressed && f1.held == f2.held
+          && f1.released == f2.released && f1.value == f2.value
+          && w1.pressed == w2.pressed && w1.held == w2.held
+          && w1.released == w2.released && w1.value == w2.value);
+    check("C table states distinct", f1.held != w1.held);
+    release(input::KEY_W);
     input::reset();
 }
 

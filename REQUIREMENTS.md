@@ -741,6 +741,16 @@ Each milestone ends with a runnable demo scene and its tests green.
     for contested redistribution (Khronos issue #172, open). If Intel's
     download URL rots, the sha256-pinned subset re-hosted as a release
     asset of this repository (R-DEMO-2) is unaffected. Full record: §12B.
+12. **Editor session-state persistence scope (R-EDIT-13, recorded
+    M8-T4)**: the requirement lists open scenes, selection, camera,
+    layout and bindings. v1 persists what the editor shell itself owns —
+    the panel layout (`editor.ini`) and the key bindings (the bindings
+    file) — in the per-user config directory. Open scenes, selection and
+    the viewport camera are app-owned runtime state (the game app owns
+    the scene world and the camera; selection is session-scoped entity
+    handles), so they are not persisted — an intentional v1 limitation,
+    not a gap. A future session-restore feature belongs to the app
+    consuming the editor shell, not to the shell.
 
 ---
 

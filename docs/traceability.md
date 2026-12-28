@@ -1,8 +1,8 @@
 # Requirements traceability — v0.1
 
-**Milestone:** M7-T7 (PLAN.md) · **Date:** 2026-12-27 · **Scope:** every `R-*`
-requirement in REQUIREMENTS.md (104 ids) → the task that delivered it → the
-verification that proves it → its v0.1 status.
+**Milestone:** M8-T4 (PLAN.md) · **Date:** 2026-12-29 · **Scope:** every
+`R-*` requirement in REQUIREMENTS.md (104 ids) → the task that delivered
+it → the verification that proves it → its v0.1 status.
 
 **Where statuses live.** REQUIREMENTS.md is the adopted spec and stays as
 written; this matrix is the single source of truth for per-requirement
@@ -10,8 +10,8 @@ disposition (the M7-T7 "update statuses" item). Vocabulary:
 
 - **met** — delivered and verified (93 of 104)
 - **met\*** — delivered on the requirement's stated terms, with a scoped
-  sub-item explicitly carried (4)
-- **deferred** — not delivered in v1; owner + trigger recorded below (4)
+  sub-item explicitly carried (5)
+- **deferred** — not delivered in v1; owner + trigger recorded below (3)
 - **descoped** — explicitly out of v1 scope per the requirement text (3)
 
 The task column is derived from PLAN.md's **Covers:** lines (every id is
@@ -27,7 +27,7 @@ docs/checklists/.
 | R-ID | Task | Verification (test / demo / ADR / record) | Status |
 |---|---|---|---|
 | R-ARCH-1 | M0-T2 | Repo structure: `engine.goose` package entry + `engine.build` sidecar + CMake native tree (`src/`, `CMakeLists.txt`); ADR-01; `goose check`/`goose build` run on every CI job | met |
-| R-ARCH-2 | M0-T2, M7-T1 | Per-subsystem modules (engine/render/scene/physics/assets/anim/input/camera/sky/editor), each a narrow API; doc_lint's public/private contract enforces the boundary (794/794, CI gate) | met |
+| R-ARCH-2 | M0-T2, M7-T1, M8-T4 | Per-subsystem modules (engine/render/scene/physics/assets/anim/input/camera/sky/editor), each a narrow API; doc_lint's public/private contract enforces the boundary (794/794, CI gate); M8-T4: tools/check_boundary.py (B1 internal-import / B2 cross-module-privacy / B3 flat-extern) + docs/arch/boundaries.md (import graph + audit), CI gate | met |
 | R-ARCH-3 | M0-T8 | Engine owns window/swapchain/timing; game code drives `update` per frame through the engine loop (engine.goose frame path, M0-T8); examples/05_game + tutorial demonstrate the contract | met |
 
 ### §4 Platform & window layer
@@ -75,7 +75,7 @@ docs/checklists/.
 | R-EXT-2 | M5-T9 | M5-T9; the engine ships as a Goose package importable by path (tutorial) and by git tag (README, fresh-clone gate green) | met |
 | R-EXT-3 | M5-T1..T3, M5-T5/T6 | ECS systems as functions over stores (scene.goose each_with, ADR-07); examples/05_game systems + tutorial steps 3–4; no inheritance needed | met |
 | R-EXT-4 | M5-T10 | M5-T10; editor exclusion via the import mechanism itself — ADR-11 verified shipping builds drop ImGui/Slang objects (nm audit + size diff) | met |
-| R-EXT-5 | structural (all tasks) | Structural: every engine↔game boundary is a flat `extern fn` (flat values only across all module signatures); goose check + doc_lint gates; DESIGN constraint C-3 | met |
+| R-EXT-5 | structural (all tasks), M8-T4 | Structural: every engine↔game boundary is a flat `extern fn` (flat values only across all module signatures); goose check + doc_lint gates; DESIGN constraint C-3; M8-T4: check_boundary B3 enforces the flat-signature rule repo-wide (`&` on flat types allowed — the sanctioned FFI out-param pattern; growable/static-capacity tails + thread_fn rejected) | met |
 | R-EXT-6 | M7-T1 | M7-T1: generated docs/api/ index (gen_api) + per-module doc comments with examples; TUTORIAL.md | met |
 | R-EXT-7 | — | Explicitly not planned for v1 (requirement text); revisit trigger = hot-reload limits proving painful (data-driven alternative then) | descoped |
 
@@ -129,7 +129,7 @@ docs/checklists/.
 | R-CAM-2 | M1-T8, M4-T6 | fp_bind_physics (gravity/jump/collide flight); test/unit/190_physics_character, 191_physics_camera; demo 04_physics | met |
 | R-CAM-3 | M1-T8, M4-T6 | Fly/no-clip is the default movement mode; gravity/jump toggles live in the physics-bound controller (camera.goose header, M1-T8/M4-T6). Smooth-follow modes carried — requirement scopes them 'for third-person later' | met\* |
 | R-CAM-4 | M6-T3 | test/unit/204_editor_camera; editor orbit/free camera (M6-T3) | met |
-| R-CAM-5 | — | No shake/impulse API surface shipped in v1 (the requirement asked for API-only, effects in game code). v1.1 candidate — owner: engine | deferred |
+| R-CAM-5 | M8-T4 | camera.goose ShakeState envelope — shake_new/kick/update/offset/angles: API-only hooks (the requirement asked for API-only, effects authored game-side), detmath-pinned per ADR-13; test/unit/217_camera_shake (envelope stacking / phase shape / decay / bit-identity / render-copy application); docs/arch/camera.md | met |
 
 ### §12 Skybox & atmosphere
 
@@ -169,7 +169,7 @@ docs/checklists/.
 | R-EDIT-10 | M6-T10, M6-T11 | test/unit/211_profiler (M6-T10/T11) | met |
 | R-EDIT-11 | M0-T10, M6-T12 | test/unit/212_console; engine.goose console panel (M0-T10 backend, M6-T12) | met |
 | R-EDIT-12 | M6-T13 | test/unit/213_keybinds; checklist m6-t13-keybinds | met |
-| R-EDIT-13 | M6-T2 | Editor core (M6-T2): window, docking panels, menu — editor suite test/unit/20x + goose check | met |
+| R-EDIT-13 | M6-T2, M8-T4 | Layout persists via editor.ini + bindings via the bindings file, both in the per-user config directory (test/unit/50_editor, 200_rebind); M8-T4 audit: open-scenes/selection/viewport-camera are app-owned runtime state (the game app owns the scene world + camera; selection = session-scoped handles) — carried as an intentional v1 limitation (REQUIREMENTS §18 item 12) | met\* |
 | R-EDIT-14 | M6-T16 | ADR-11 (exclusion mechanism verified: nm audit + size diff across four builds); shipping games drop ImGui/Slang objects; cimgui-vs-hand-rolled decided by ADR-09 | met |
 
 ### §15 Game loop & engine services
@@ -202,11 +202,12 @@ docs/checklists/.
 |---|---|---|
 | R-PHY-10 + R-NF-4 (cross-host deterministic golden) | **resolved 2026-12-28 — PLAN M8-T1 (ADR-13)**: sim-path transcendentals pinned via eng_detmath (3-term Cody-Waite + Taylor kernels, -ffp-contract=off, zero libm); the libm IFUNC lottery is closed at the root; goldens verified on the reference host (the pin reproduces the committed bits — no re-pin); cross-arch identity expected, recorded at the next manual sign-off | engine · **done (M8-T1)** |
 | R-INP-6 (gamepad) | **deferred by design** — folds into the input feed/update path when it lands (input.goose:71) | engine · v1.1 |
-| R-CAM-5 (camera shake API surface) | **deferred** — no shake/impulse hooks shipped; requirement asked for API-only | engine · v1.1 |
+| R-CAM-5 (camera shake API surface) | **resolved 2026-12-29 — PLAN M8-T4**: ShakeState envelope shipped (shake_new/kick/update/offset/angles — API-only per the requirement, effects authored game-side; detmath-pinned per ADR-13); test/unit/217_camera_shake | engine · **done (M8-T4)** |
 | R-ASSET-8 (progress reporting) | **met\*** — async-capable interface delivered (staging-ring async uploads); editor progress reporting not built | engine · v1.1, pairs with the editor loading UX |
 | R-CAM-3 (smooth follow) | **met\*** — fly/no-clip + gravity/jump delivered; smooth follow scoped "for third-person later" | engine · when third-person lands |
 | R-REN-2 (render-graph abstraction) | **met\*** — explicit pass ordering + barriers delivered (the requirement's allowed branch); declared-I/O graph + automatic barrier inference not built | engine · improvement, not a v1 gap |
 | R-EDIT-7 (live shader recompile) | **met\*** — delivered via the requirement's fallback branch (ADR-10: build-time recompile + editor restart; material-parameter live preview via M6-T8); live shader-source recompile scoped for v1.1 by the spike | engine · v1.1, path scoped in ADR-10 |
+| R-EDIT-13 (editor session-state persistence) | **met\*** — layout (editor.ini) + bindings persist per user directory (M8-T4 audit); open-scenes/selection/viewport-camera are app-owned runtime state, not shell state — carried as an intentional v1 limitation (REQUIREMENTS §18 item 12); a session-restore feature belongs to the app consuming the shell | engine · v1.1 candidate, app-side |
 | R-ANIM-8 (IK) | **descoped** — explicit v1 out-of-scope; two-bone IK is the expected v1.1 first step | — |
 | R-EXT-7 (interpreted logic layer) | **descoped** — explicitly not planned; revisit if hot-reload limits prove painful | — |
 | R-SKY-3 (procedural sky / runtime IBL) | **descoped** — stretch item; sky is fixture/file-sourced in v1 | engine · v1.1 candidate |

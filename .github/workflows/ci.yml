@@ -123,6 +123,14 @@ jobs:
         # the committed pages and fails on drift.
         run: python3 tools/gen_api.py --check
 
+      - name: Boundary gate (public package surface)
+        # M8-T4: the narrow-module rule (R-ARCH-2/3) made enforceable —
+        # tools/check_boundary.py statically rejects internal-module
+        # imports from game code (B1), cross-module references to private
+        # symbols (B2), and dynamic values in extern fn signatures (B3 /
+        # DESIGN C-3). Source-only, like the two gates above.
+        run: python3 tools/check_boundary.py
+
       - name: Build shaders (slangc fetch + SPIR-V + reflection tables)
         # test_render reads shaders/spv/ at runtime and render.goose embeds
         # it at Goose compile time, so this must precede ctest and every
