@@ -1787,12 +1787,14 @@ Milestone overview:
 
 ---
 
-## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28; T2/T3 not started)
+## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28 · T2 DONE 2026-12-29; T3–T6 not started)
 
 Recorded by the maintainer after M7-T7 as the next steps. T1 landed
-2026-12-28 (ADR-13: deterministic sim math); the order within the
-milestone is intent, not dependency — T2/T3 are requirements-definition
-work that can interleave.
+2026-12-28 (ADR-13: deterministic sim math) and T2 on 2026-12-29
+(ADR-14: spatial audio backend); T4–T6 (contract closure, gap
+implementation, acceptance matrix) were added 2026-12-29. The order
+within the milestone is intent, not dependency — the
+requirements-definition tasks can interleave.
 
 #### M8-T1 · Determinism-vs-golden redesign
 - **Deps:** — · **Covers:** R-PHY-10, R-NF-4
@@ -1850,6 +1852,40 @@ work that can interleave.
   maybe.
 - **Test:** Requirements proposal + backend comparison committed; ADR
   accepted (or the deferral documented with the reason).
+- **State (2026-12-29 — done):** steam-audio claims verified against
+  upstream (ADR-14): Apache-2.0 confirmed; platform matrix confirmed
+  (Windows/Linux 32+64, macOS x64+arm64 since 4.1.4, Android, iOS —
+  Linux ARM64 not listed, moot for R-NF-5); v4.8.1 (2026-02-11)
+  pinned; the bake surface exists in the core C API (`iplPathBaker*`,
+  probe batches) — no plugin dependence. Caveats recorded with teeth:
+  #581 (ARM64 bilinear HRTF phase wrap broken on NEON; open since
+  2026-10, one-line fix offered, unmerged — workaround: nearest +
+  spatialBlend 1, required at macOS sign-off); uneven upstream
+  attention (#426 build issue closed next-day by a Valve dev, #581
+  sat ~3 months); 181 MB prebuilt fetch (CI-cacheable, fetched not
+  built — R-NF-6 compatible). Alternative compared per the task:
+  OpenAL Soft 1.25.x (active; LGPL 2.0+ code, SADIE-II D1 HRTF
+  dataset Apache-2.0, MinPHR03 custom sets; HRTF + EFX reverb +
+  B-Format/UHJ output; null/wave backends for headless CI) —
+  healthier dependency, but no ray-traced occlusion, no early
+  reflections, no bake, no ambisonics decode: 5 of 14 drafted
+  requirements rewritten and the M8-T3 Sponza pairing loses its
+  headline. Decision: keep Steam Audio 4.8.1 as the spatialization
+  backend + miniaudio (public domain/MIT-0, single file, WAV/FLAC/MP3
+  built in) as the engine-owned device/decode layer; OpenAL Soft =
+  recorded fallback stack with re-evaluation triggers. REQUIREMENTS
+  amended: §2 row, §12A intro, R-AUDIO-7 scope (engine-built bake
+  orchestration; M9's riskiest task with a recorded slip path),
+  R-AUDIO-14 (documented record → ADR-14), new R-AUDIO-15
+  (determinism boundary — audio off the hash path, ADR-13's lesson)
+  and R-AUDIO-16 (≤ 2 ms/frame @ 32 sources, overrun policy,
+  headless null-device testability); §18.10 left as the historical
+  record per the §18.9/ADR-10 precedent. The task-text's §1 amendment
+  ("audio leaves the v1 non-goals") was already applied by the
+  maintainer's commit (dca9e33): §1's vision now lists spatial audio
+  and the v1 non-goals no longer exclude it — no further §1 change
+  from this task. Docs-only change: no suite/ctest impact; markdown
+  table integrity checked on the §2 edit.
 
 #### M8-T3 · Define requirements: walkable Sponza PBR scene
 - **Deps:** — · **Covers:** new demo/scene requirements (the
@@ -2111,4 +2147,5 @@ mixing, threading, and editor workflows remain engine-owned.
 | ADR-11 | M6-T16 | Editor native exclusion mechanism verification |
 | ADR-12 | M2-T4 | Spot & point shadow strategy — spot = shared 2D atlas tiles (per-light targets / cube maps rejected); point shadows deferred to v1.1 |
 | ADR-13 | M8-T1 | Deterministic sim math — pin the sim-path transcendentals (sin/cos/atan2 f64) in a new `eng_detmath` shim for host-independent simulation hashes; pure-Goose math, hash quantization, and contract-splitting rejected |
-| ADR-14 | M9-T1 | Steam Audio backend, native device/output strategy, coordinate convention, licensing, and fallback matrix |
+| ADR-14 | M8-T2 | Spatial audio backend — Steam Audio 4.8.1 verified (Apache-2.0, platform matrix, core-API bake surface, ARM64 HRTF caveat + workaround) and kept as the v0.2 spatialization backend; miniaudio (PD/MIT-0) as the engine-owned device/decode layer; OpenAL Soft recorded as the fallback stack with re-evaluation triggers |
+| ADR-15 | M9-T1 | Audio spike validation — pin the exact phonon API surface, miniaudio decode matrix, coordinate convention, and fallback matrix; builds on the ADR-14 backend decision (M8-T2) |

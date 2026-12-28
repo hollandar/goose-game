@@ -40,7 +40,7 @@ Build a 3D game engine where:
 | Windowing/input  | GLFW 3.4+                           | Window, monitor, input callbacks |
 | Physics          | Jolt Physics 5.x                    | C++ only → accessed through a C shim (§6.2) |
 | Editor UI        | Dear ImGui (docking branch)         | Vulkan backend + GLFW backend; C access via cimgui or a thin shim |
-| Spatial audio    | Steam Audio core C API (backend)   | HRTF, occlusion, reflections, reverb, ambisonics, and baked propagation behind an engine audio layer |
+| Spatial audio    | Steam Audio core C API (spatialization) + miniaudio (device/decode) | HRTF, occlusion, reflections, reverb, ambisonics, and baked propagation behind an engine audio layer; device output and asset decode are engine-owned (ADR-14, M8-T2) |
 | Model format     | glTF 2.0 (`.gltf` / `.glb`)         | Plus textures (`.png/.jpg/.ktx2`), materials embedded in glTF |
 | Math             | Engine math module in Goose         | Vec/Mat/Quat/AABB/Ray, SIMD-friendly flat layouts |
 | Build (native)   | CMake ≥ 3.27                        | Builds GLFW, Vulkan loader, Jolt shim, ImGui shim, engine static libs |
@@ -367,9 +367,12 @@ end-to-end.
 ## 12A. Spatial Audio
 
 The engine owns audio playback, source/listener lifetime, scene integration,
-and the public Goose API. Steam Audio is the first propagation/spatialization
-backend, accessed through an `extern "C"` shim; the engine must retain a
-backend-neutral path for simple stereo fallback and future providers.
+device output, asset decoding, and the public Goose API. Steam Audio (pinned
+4.8.1, Apache-2.0) is the spatialization backend, accessed through an
+`extern "C"` shim; miniaudio (public domain / MIT-0) is the engine-owned
+device/decode layer (ADR-14, M8-T2). The engine must retain a backend-neutral
+path for simple stereo fallback and future providers — OpenAL Soft is the
+recorded fallback stack (ADR-14's re-evaluation triggers).
 
 - **R-AUDIO-1** The engine shall provide an audio device, mixer, and
   backend-neutral `audio` Goose module. Native audio and Steam Audio handles
@@ -391,7 +394,10 @@ backend-neutral path for simple stereo fallback and future providers.
   maximum paths, reverb mix, and update rate.
 - **R-AUDIO-7** Static scene propagation shall support an offline bake
   workflow that produces versioned, relocatable data; runtime may combine
-  baked results with dynamic occlusion and moving sources/listeners.
+  baked results with dynamic occlusion and moving sources/listeners. v0.2
+  scope: bake orchestration is engine-built against the Steam Audio C API
+  (probe batches / `iplPathBaker*`), with no dependence on the Unity/Unreal
+  plugin tools (ADR-14).
 - **R-AUDIO-8** The audio API shall support first- and higher-order
   ambisonic assets and routing, including rotation with the listener and
   HRTF decoding to the final output where supported.
@@ -414,7 +420,21 @@ backend-neutral path for simple stereo fallback and future providers.
 - **R-AUDIO-14** The spatial audio implementation shall document Steam Audio
   version, license, platform support, backend limitations, and data
   compatibility; engine code must not depend on Steam Audio editor plugins
-  or proprietary middleware integrations.
+  or proprietary middleware integrations. The documented record for the
+  pinned backend — version, license, platform matrix, known correctness
+  caveats with workarounds, and the upstream-health re-evaluation
+  triggers — lives in ADR-14.
+- **R-AUDIO-15** Audio shall sit outside the determinism contract (R-NF-4,
+  ADR-13): no audio state feeds the golden-hash path, and propagation
+  queries read by gameplay (occlusion coefficients, path state) shall be
+  deterministic for the same binary + scene + query order, so gameplay
+  logic branching on them is reproducible.
+- **R-AUDIO-16** Performance budget: spatialization + mixing shall fit
+  ≤ 2 ms CPU per frame for 32 active sources on a 2020-class x86-64
+  desktop at 48 kHz; the audio thread shall use bounded queues and flat
+  snapshots (R-AUDIO-13) with an explicit overrun policy (drop or
+  tail-cut, never block the render thread); the engine shall be testable
+  headless via a null playback device.
 
 ---
 
