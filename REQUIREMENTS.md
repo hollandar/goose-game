@@ -438,6 +438,102 @@ recorded fallback stack (ADR-14's re-evaluation triggers).
 
 ---
 
+## 12B. Walkable Sponza Demo (v0.2 showcase)
+
+A walkable first-person PBR showcase (`examples/07_sponza`) built on
+Intel's 2022 Sponza — the v0.2 integration testbed for the renderer,
+camera, physics, and spatial-audio stacks (pairs with §12A; recorded by
+M8-T3, implemented by M9-T9). Asset provenance and licensing were
+verified against primary sources on 2026-12-29 and are part of this
+record: "Sponza" is three different models with different licensing
+situations, and only Intel's 2022 variant has a clear license from its
+owner.
+
+- **R-DEMO-1** The demo shall ship only assets whose redistributable
+  license is verified and recorded in the provenance table below.
+  Every distributed copy (repo, release archives, fetched subset)
+  shall carry the attribution (Frank Meinl / Intel, "Sponza Base
+  Scene", 2022), the CC BY 4.0 license text, and a note of
+  modifications (subset reduction, texture rescale) per CC BY 4.0 §3.
+  The provenance table and rejected-variant record shall be maintained
+  in this section. Demo assets are licensed for engine demo/educational
+  use only; the engine's license does not extend them to downstream
+  commercial games.
+- **R-DEMO-2** Sourcing shall be a build-time fetch, not a repo commit:
+  a reduced subset (base geometry only — no candles/ivy/trees/curtains
+  add-ons in v0.2; textures rescaled ≤ 2048², PNG/JPEG per R-ASSET-2,
+  no KTX2/AVIF before v1.1) shall be authored once by a recorded script
+  from Intel's package, sha256-pinned, and re-hosted as a release asset
+  of this repository; CI fetches it with caching. The fetch is on-demand
+  (separate preset/target), so the fresh-clone budget (R-NF-6) is
+  unaffected and the 3.71 GB Intel package is never committed nor
+  CI-fetched.
+- **R-DEMO-3** Scale and units: 1 glTF unit = 1 meter, Y-up (glTF
+  convention); the demo docs shall record the measured scene bounding
+  box checked against the real Sponza Palace atrium (Dubrovnik);
+  collision geometry shall match the visual scale 1:1.
+- **R-DEMO-4** The scene shall demonstrate the full lighting stack: IBL
+  / environment lighting, directional sun with shadows, tonemapping,
+  and distance fog (R-REN-3..9, §12), with a recorded light rig and at
+  least two quality tiers (texture resolution / geometry reduction) so
+  low-spec and headless-CI configurations stay runnable.
+- **R-DEMO-5** Walkability: a first-person walking route using the
+  R-CAM-2 controller with Jolt character-controller collision (R-PHY-5)
+  against static compound colliders built from the base meshes, spawn
+  points, and a recorded checkpoint route for probes (R-DEMO-7);
+  editor fly/no-clip (R-CAM-3) for authoring.
+- **R-DEMO-6** Performance target: R-NF-1 methodology (60 FPS at 1080p,
+  RTX 3060-class) with a demo-specific recorded budget — triangle count
+  (Intel's base is 3.75M, above R-NF-1's 2M reference-scene budget; the
+  demo is not the reference scene, so the budget is recorded at import
+  with a reduction option), GPU memory within R-NF-2's 2 GB with margin,
+  and measured texture memory. Headless CI runs the reduced tier.
+- **R-DEMO-7** Determinism and goldens per R-NF-4 and ADR-13's lesson:
+  the demo's physics/hash paths shall not depend on demo assets or
+  GPU-varying render output; fixed-route checkpoint probes (position,
+  collision state, deterministic sim state) shall be CI-verifiable;
+  pixel goldens only where the CI driver is pinned (the existing
+  golden.ppm pattern); structural probes (shadow presence, fog
+  behavior, occlusion transitions) for GPU-varying output.
+- **R-DEMO-8** The demo scene shall round-trip through the R-ENT-4 scene
+  format and the editor (open, edit, re-save) with all fields preserved
+  (the M8-T4 contract); audio sources placed in the demo survive the
+  round trip.
+- **R-DEMO-9** The demo shall serve as the §12A integration testbed: at
+  least one ambient bed, localized architectural one-shots, reverberation
+  zones, occlusion transitions behind walls/columns, and listener motion
+  tied to the camera (M9-T9); the audio CI (null device, R-AUDIO-16)
+  exercises these paths headless.
+
+### Asset provenance & licensing (verified 2026-12-29)
+
+| Variant | Lineage | License status (verified) | Disposition |
+|---|---|---|---|
+| 2002 original (Marko Dabrovic) | OBJ/3ds, non-PBR | Never licensed; McGuire's archive labels it CC BY-NC "as its own reading" | Rejected — no clear license, no PBR |
+| 2010 rebuild (Frank Meinl / Crytek) | OBJ/3ds + PNG, non-PBR | 2010 release text: "donated to the public for radiosity … for use with various commercial 3D applications and renderers"; Crytek's current listing puts it under the CRYENGINE Limited License Agreement; third-party labels conflict (RadeonRays SDK: "CC BY 3.0 © 2010 Frank Meinl, Crytek") | Rejected — unclear current terms, not PBR |
+| 2016 Crytek marketplace "Sponza Sample Scene" + Pestana PBR textures → the Khronos glTF-Sample-Assets copy | glTF + JPG/KTX, PBR | Labeled CRYENGINE Limited License Agreement; redistribution contested — Khronos issue #172 (open since 2025-03): EULA §2.1.4 grants publishing "Games in object code form only", not redistributing the asset data itself; derivatives (Arntzen's PNG-texture glTF, the ludicon/sponza-gltf cleanup) inherit the same lineage, and the ludicon copy ships no license file | Rejected for bundling — contested redistribution; our repo/dist would re-distribute asset data |
+| **2022 Intel Sponza (commissioned from Frank Meinl)** | **glTF (plus USD/FBX/MAX sources), PBR, 4k textures** | Intel Samples Library: "Downloads are available under the Creative Commons Attribution license"; the package ships the full CC BY 4.0 text plus an extra line "For personal use and educational use. Limited commercial use for marketing and print purposes." (reading of `credits_license.txt`, pmndrs 2026-12); base = 3.75M tris, full package 3.71 GB, direct download | **Selected** — the only variant with a clear owner license, and it ships glTF from the licensor |
+
+Selected-variant caveats (recorded, with teeth):
+
+1. The extra line is an unconfirmed reading (pmndrs' open question #1 —
+   Intel has not confirmed; they proceed with credit meanwhile). The
+   engine's use — a personal/educational demo inside a source-available
+   engine — sits inside "personal use and educational use"; bundling the
+   demo asset into a downstream commercial game is **not** licensed
+   (R-DEMO-1 records this).
+2. Intel's download URLs (cdrdv2.intel.com) can rot; the reduced subset
+   is re-hosted as a release asset of this repository and fetched with a
+   sha256 pin (R-DEMO-2), provenance traced back to Intel's package.
+3. Measured asset faults to handle during subset authoring: on the 29
+   nodes carrying rotation, stored tangents already have the rotation
+   applied (double-transform → wrongly lit normal maps there; fix or
+   record); all 24 punctual lights in the file have intensity 0
+   (positions/colors kept, brightness authored engine-side — the engine
+   ignores glTF light extensions regardless).
+
+---
+
 ## 13. Animation
 
 - **R-ANIM-1** Import glTF skeletal animation: joints, inverse bind
@@ -588,7 +684,7 @@ branch) with its Vulkan + GLFW backends, accessed through a C shim
 | M6 | Make it editable | ImGui editor: viewports, hierarchy, inspector, gizmos, play modes | R-EDIT-1..6, R-EDIT-9..13 |
 | M7 | Make it yours | Engine-as-package API freeze, sample game, docs, CI | R-EXT-1..6, R-NF-* |
 | M8 | Close the requirements gaps & verify v1 | Explicit implementation/proof for previously implicit requirements; v1.1 and stretch scope recorded | R-ARCH-1,2,3; R-ENT-5,6,7; R-EXT-2,3,5,7; R-ASSET-5,8; R-REN-2,8,11,12; R-INP-2,6,7; R-CAM-3,5; R-SKY-2,3,4; R-ANIM-8; R-EDIT-13; R-LOOP-5,6; R-PHY-9,10; R-PLAT-3; R-NF-2,4 |
-| M9 | Hear the world | Engine audio device/mixer, 3D sources/listener, Steam Audio propagation, baking, editor tools, and spatial-audio demo | R-AUDIO-1..14 |
+| M9 | Hear the world | Engine audio device/mixer, 3D sources/listener, Steam Audio propagation, baking, editor tools, and the walkable Sponza spatial-audio demo | R-AUDIO-1..16; R-DEMO-1..9 |
 
 Each milestone ends with a runnable demo scene and its tests green.
 
@@ -635,10 +731,20 @@ Each milestone ends with a runnable demo scene and its tests green.
     responsibilities. M9-T1 must pin the supported Steam Audio version,
     verify the Apache-2.0 core distribution and platform binaries, and
     define the fallback behavior if the backend is unavailable.
+11. **Sponza asset licensing**: Intel's 2022 Sponza package ships the CC
+    BY 4.0 text plus an extra line ("For personal use and educational
+    use. Limited commercial use for marketing and print purposes.")
+    whose reading is unconfirmed — Intel has not responded; pmndrs
+    proceeds with credit meanwhile. The engine demo's use is
+    personal/educational and defensible; downstream commercial bundling
+    is not licensed (R-DEMO-1). Every Crytek-lineage variant is rejected
+    for contested redistribution (Khronos issue #172, open). If Intel's
+    download URL rots, the sha256-pinned subset re-hosted as a release
+    asset of this repository (R-DEMO-2) is unaffected. Full record: §12B.
 
 ---
 
-## 19. References (researched 2026-12-10)
+## 19. References (researched 2026-12-10; Sponza licensing 2026-12-29)
 
 - Goose language: <https://aardappel.github.io/goose/> — tutorial (C
   interop via `extern fn`, packages, threads, limitations), README
@@ -664,3 +770,21 @@ Each milestone ends with a runnable demo scene and its tests green.
   animation, physics module breakdown), kateusz/GameEngine scene
   render pipeline (pass ordering: lights → directional shadow → opaque →
   post).
+- Sponza asset licensing (M8-T3, researched 2026-12-29): Intel GPU
+  Research Samples Library
+  <https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html>
+  — "Downloads are available under the Creative Commons Attribution
+  license"; Sponza Base Scene ships 3ds Max/USD/GLTF/FBX (3.71 GB).
+  pmndrs/rendering issue #1
+  <https://github.com/pmndrs/rendering/issues/1> — the three-variant
+  license table; reading of Intel's `credits_license.txt` (CC BY 4.0 +
+  the personal/educational extra line); measured package contents and
+  the tangent/lights faults. KhronosGroup/glTF-Sample-Assets issue #172
+  <https://github.com/KhronosGroup/glTF-Sample-Assets/issues/172> —
+  the CRYENGINE EULA dispute over the Khronos Sponza copy (open since
+  2025-03; EULA §2.1.4 "Games in object code form only"). Castaño, "An
+  Updated Sponza glTF"
+  <https://www.ludicon.com/castano/blog/2026/02/an-updated-sponza-gltf/>
+  — ludicon/sponza-gltf = Khronos geometry + Arntzen PNG textures (no
+  license file shipped); texture-size table (PNG 103 MB / AVIF-hi
+  17.6 MB on disk).

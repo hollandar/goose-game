@@ -1787,14 +1787,14 @@ Milestone overview:
 
 ---
 
-## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28 · T2 DONE 2026-12-29; T3–T6 not started)
+## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28 · T2 DONE 2026-12-29 · T3 DONE 2026-12-29; T4–T6 not started)
 
 Recorded by the maintainer after M7-T7 as the next steps. T1 landed
-2026-12-28 (ADR-13: deterministic sim math) and T2 on 2026-12-29
-(ADR-14: spatial audio backend); T4–T6 (contract closure, gap
-implementation, acceptance matrix) were added 2026-12-29. The order
-within the milestone is intent, not dependency — the
-requirements-definition tasks can interleave.
+2026-12-28 (ADR-13: deterministic sim math), T2 on 2026-12-29 (ADR-14:
+spatial audio backend), and T3 on 2026-12-29 (R-DEMO family, §12B);
+T4–T6 (contract closure, gap implementation, acceptance matrix) were
+added 2026-12-29. The order within the milestone is intent, not
+dependency — the requirements-definition tasks can interleave.
 
 #### M8-T1 · Determinism-vs-golden redesign
 - **Deps:** — · **Covers:** R-PHY-10, R-NF-4
@@ -1900,6 +1900,49 @@ requirements-definition tasks can interleave.
   directly), and the editor round-trip (scene save/load, R-ENT-4).
 - **Test:** Requirements proposal committed with the asset license
   verified and recorded; scope approved or adjusted.
+- **State (2026-12-29 — done):** Asset licensing verified against
+  primary sources and recorded as new REQUIREMENTS §12B (Walkable
+  Sponza Demo) with R-DEMO-1..9. Finding: "Sponza" is three models
+  with different licensing situations — the 2002 Dabrovic original
+  (never licensed; McGuire labels it CC BY-NC as his own reading), the
+  2010 Meinl/Crytek rebuild (2010 "donated to the public" text vs
+  Crytek's current CRYENGINE-EULA listing; third-party labels conflict),
+  and the 2016 Crytek-marketplace glTF (Khronos copy labeled CRYENGINE
+  Limited License; redistribution contested — Khronos issue #172, open
+  since 2025-03; EULA §2.1.4 grants object-code game distribution, not
+  asset-data redistribution; the Arntzen/ludicon derivatives inherit
+  the lineage and ludicon ships no license file). All Crytek-lineage
+  variants rejected for bundling. **Selected: Intel's 2022 Sponza**
+  (commissioned from Meinl) — the only variant with a clear owner
+  license (Intel's library: "Downloads are available under the Creative
+  Commons Attribution license"; the package ships CC BY 4.0 text plus a
+  personal/educational extra line, reading unconfirmed → §18.11), and
+  the licensor ships glTF directly (3.71 GB package; base 3.75M tris).
+  R-DEMO family: provenance/attribution record (CC BY 4.0 §3 +
+  modification notes; downstream commercial bundling not licensed),
+  build-time sha256-pinned fetch of a reduced subset re-hosted as a
+  repo release asset (package never committed/CI-fetched; on-demand →
+  R-NF-6 safe; PNG/JPEG ≤ 2048² per R-ASSET-2; Intel's tangent
+  double-rotation + zero-intensity-light faults recorded), meters/Y-up
+  scale contract, lighting/IBL + quality tiers, walk route on R-CAM-2 +
+  Jolt character collision, R-NF-1-class budget with a recorded
+  triangle count (base 3.75M > R-NF-1's 2M reference budget — the demo
+  is not the reference scene), ADR-13-aligned determinism (checkpoint
+  probes; pixel goldens only on the pinned CI driver), R-ENT-4 editor
+  round trip, and the §12A audio-testbed pairing (R-DEMO-9). Closure
+  edits: §17 M9 row → R-AUDIO-1..16 + R-DEMO; §18.11 added; §19
+  references added; M9-T9 Covers extended (R-DEMO-1..9, R-AUDIO-1..16),
+  M9-T7 Covers → R-AUDIO-1..15 and M9-T8 Covers += R-AUDIO-16 (closing
+  coverage for the R-AUDIO-15/16 additions so M8-T6's traceability gate
+  finds no uncovered R-IDs); Appendix A row added. Task-text
+  staleness: `examples/06_sponza` → the demo is `examples/07_sponza`
+  (06 is reserved for `06_audio`, M9-T7); the §1 non-goal amendment
+  was already applied by the maintainer (dca9e33). Intel's full
+  package not downloaded for this task (3.71 GB); subset authoring +
+  sha256 pin is M9-T9 work, verified against Intel's live listing +
+  pmndrs' 2026-12-11 measurements. Scope approved by the maintainer
+  2026-12-29 (Intel variant + extra-line reading + re-host fetch
+  strategy). Docs-only: no suite/ctest impact.
 
 ---
 
@@ -2058,7 +2101,7 @@ mixing, threading, and editor workflows remain engine-owned.
   builds exclude editor-only audio diagnostics.
 
 #### M9-T7 · Audio demo & integration hardening
-- **Deps:** M9-T2..T6, M3-T7, M4-T7, M6-T16 · **Covers:** R-AUDIO-1..14
+- **Deps:** M9-T2..T6, M3-T7, M4-T7, M6-T16 · **Covers:** R-AUDIO-1..15
 - **Work:** Add `examples/06_audio`: moving listener, positional
   one-shots, looping ambience, occlusion through walls, material-driven
   reflections/reverb, ambisonic bed, baked room propagation, gamepad
@@ -2070,8 +2113,8 @@ mixing, threading, and editor workflows remain engine-owned.
 
 #### M9-T8 · Spatial-audio performance, portability & release gate
 - **Deps:** M9-T7, M7-T2, M7-T3, M7-T6 · **Covers:** R-AUDIO-9,
-  R-AUDIO-13, R-AUDIO-14, R-NF-3, R-NF-5, R-NF-6, R-NF-7,
-  R-NF-8, milestone exit
+  R-AUDIO-13, R-AUDIO-14, R-AUDIO-16, R-NF-3, R-NF-5, R-NF-6,
+  R-NF-7, R-NF-8, milestone exit
 - **Work:** Benchmark source counts, HRTF/propagation quality tiers,
   bake-vs-runtime costs, streaming memory, callback latency, and
   worker queue depth on Linux; document Windows/macOS behavior and
@@ -2087,7 +2130,7 @@ mixing, threading, and editor workflows remain engine-owned.
 - **Deps:** M9-T8, M1-T5, M1-T7, M1-T8, M2-T1..T6, M4-T6 ·
   **Covers:** R-ASSET-1, R-ASSET-3, R-ASSET-5, R-REN-3, R-REN-4,
   R-REN-5, R-REN-6, R-REN-7, R-REN-8, R-REN-9, R-CAM-1, R-CAM-2,
-  R-AUDIO-1..14
+  R-AUDIO-1..16, R-DEMO-1..9
 - **Work:** Import a redistributable Sponza glTF scene with recorded
   provenance/license, authored PBR materials, environment lighting,
   directional/point/spot lighting, shadows, tonemapping, and distance
@@ -2124,6 +2167,7 @@ mixing, threading, and editor workflows remain engine-owned.
 | §11 Camera | M1-T8, M4-T6, M6-T3 |
 | §12 Skybox | M1-T9/T10 |
 | §12A Spatial audio | M9-T1..T9 |
+| §12B Walkable Sponza demo | M8-T3, M9-T9 |
 | §13 Animation | M3-T1..T8, M6-T15 |
 | §14 Editor | M6-T1..T16 |
 | §15 Game loop/services | M0-T8/T10, M5-T7..T9 |
