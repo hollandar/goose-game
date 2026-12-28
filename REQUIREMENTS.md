@@ -18,12 +18,11 @@ Build a 3D game engine where:
 - It covers the features needed to build a first/third-person 3D game:
   PBR rendering, lighting with shadows, skeletal animation, model loading,
   rigid-body physics (Jolt), an entity framework, a skybox, a first-person
-  camera, and user-rebindable actions.
+  camera, user-rebindable actions, and spatial audio.
 
 ### Non-goals (for v1)
 
 - Networking / multiplayer.
-- Audio (out of scope; the engine API must leave room for it later).
 - VR/AR, ray tracing, Nanite-style geometry, global illumination.
 - A visual scripting language — Goose *is* the script layer.
 - Cross-platform mobile (Linux is the primary target; Windows/macOS are
@@ -41,6 +40,7 @@ Build a 3D game engine where:
 | Windowing/input  | GLFW 3.4+                           | Window, monitor, input callbacks |
 | Physics          | Jolt Physics 5.x                    | C++ only → accessed through a C shim (§6.2) |
 | Editor UI        | Dear ImGui (docking branch)         | Vulkan backend + GLFW backend; C access via cimgui or a thin shim |
+| Spatial audio    | Steam Audio core C API (backend)   | HRTF, occlusion, reflections, reverb, ambisonics, and baked propagation behind an engine audio layer |
 | Model format     | glTF 2.0 (`.gltf` / `.glb`)         | Plus textures (`.png/.jpg/.ktx2`), materials embedded in glTF |
 | Math             | Engine math module in Goose         | Vec/Mat/Quat/AABB/Ray, SIMD-friendly flat layouts |
 | Build (native)   | CMake ≥ 3.27                        | Builds GLFW, Vulkan loader, Jolt shim, ImGui shim, engine static libs |
@@ -364,6 +364,60 @@ end-to-end.
 
 ---
 
+## 12A. Spatial Audio
+
+The engine owns audio playback, source/listener lifetime, scene integration,
+and the public Goose API. Steam Audio is the first propagation/spatialization
+backend, accessed through an `extern "C"` shim; the engine must retain a
+backend-neutral path for simple stereo fallback and future providers.
+
+- **R-AUDIO-1** The engine shall provide an audio device, mixer, and
+  backend-neutral `audio` Goose module. Native audio and Steam Audio handles
+  remain opaque and never cross into Goose as C++ types.
+- **R-AUDIO-2** Audio sources shall be ECS-compatible components with a
+  position, orientation, velocity, gain, pitch, inner/outer cone, minimum/
+  maximum distance, spatialization mode, and looping/ playback state.
+- **R-AUDIO-3** The listener shall be driven by an active camera or explicit
+  game transform, including position, orientation, velocity, and selectable
+  output mode (binaural, stereo, or multichannel where supported).
+- **R-AUDIO-4** The default spatializer shall support HRTF-based binaural
+  localization, with a graceful stereo/pan fallback when the backend,
+  device, or user configuration cannot provide HRTF.
+- **R-AUDIO-5** Static and dynamic scene geometry shall be usable for
+  propagation queries. Audio materials shall expose absorption/transmission
+  parameters that control occlusion and frequency-dependent transmission.
+- **R-AUDIO-6** The engine shall support direct sound plus configurable
+  early reflections and late reverberation, with controls for quality,
+  maximum paths, reverb mix, and update rate.
+- **R-AUDIO-7** Static scene propagation shall support an offline bake
+  workflow that produces versioned, relocatable data; runtime may combine
+  baked results with dynamic occlusion and moving sources/listeners.
+- **R-AUDIO-8** The audio API shall support first- and higher-order
+  ambisonic assets and routing, including rotation with the listener and
+  HRTF decoding to the final output where supported.
+- **R-AUDIO-9** Audio assets shall support at least one short-clip format
+  and one streamable music/long-form format, with decode, preload, unload,
+  looping, progress/error reporting, and bounded memory behavior.
+- **R-AUDIO-10** The mixer shall provide master, bus, and per-source gain
+  control, pause/mute/solo, effect-send routing, user volume categories,
+  and configuration persistence through the engine config system.
+- **R-AUDIO-11** Audio events shall integrate with the engine event bus and
+  animation markers so gameplay can trigger one-shots without retaining
+  native references or relying on callback execution on the audio thread.
+- **R-AUDIO-12** The editor shall expose source/listener placement, audio
+  material properties, bus levels, propagation debug visualization, bake
+  settings/status, and a preview path without requiring a game rebuild.
+- **R-AUDIO-13** Audio processing shall run off the main thread where the
+  backend permits, use bounded queues and flat snapshots at thread
+  boundaries, and degrade to direct/stereo output with an explicit error
+  when device, backend, bake, or resource initialization fails.
+- **R-AUDIO-14** The spatial audio implementation shall document Steam Audio
+  version, license, platform support, backend limitations, and data
+  compatibility; engine code must not depend on Steam Audio editor plugins
+  or proprietary middleware integrations.
+
+---
+
 ## 13. Animation
 
 - **R-ANIM-1** Import glTF skeletal animation: joints, inverse bind
@@ -513,6 +567,8 @@ branch) with its Vulkan + GLFW backends, accessed through a C shim
 | M5 | Make it a game | ECS polish, scenes save/load, actions + rebinding, event bus | R-ENT-1..7, R-INP-1..7, R-LOOP-2..6 |
 | M6 | Make it editable | ImGui editor: viewports, hierarchy, inspector, gizmos, play modes | R-EDIT-1..6, R-EDIT-9..13 |
 | M7 | Make it yours | Engine-as-package API freeze, sample game, docs, CI | R-EXT-1..6, R-NF-* |
+| M8 | Close the requirements gaps & verify v1 | Explicit implementation/proof for previously implicit requirements; v1.1 and stretch scope recorded | R-ARCH-1,2,3; R-ENT-5,6,7; R-EXT-2,3,5,7; R-ASSET-5,8; R-REN-2,8,11,12; R-INP-2,6,7; R-CAM-3,5; R-SKY-2,3,4; R-ANIM-8; R-EDIT-13; R-LOOP-5,6; R-PHY-9,10; R-PLAT-3; R-NF-2,4 |
+| M9 | Hear the world | Engine audio device/mixer, 3D sources/listener, Steam Audio propagation, baking, editor tools, and spatial-audio demo | R-AUDIO-1..14 |
 
 Each milestone ends with a runnable demo scene and its tests green.
 
@@ -553,6 +609,12 @@ Each milestone ends with a runnable demo scene and its tests green.
    the shim proves painful, fall back to build-time-only shaders with
    editor restart on shader changes. Decision point: spike in M6
    alongside the ImGui shim.
+10. **Spatial audio backend and licensing**: Steam Audio provides a C API
+    and the required HRTF/propagation features, but device output, asset
+    decoding, threading, and editor workflows remain engine
+    responsibilities. M9-T1 must pin the supported Steam Audio version,
+    verify the Apache-2.0 core distribution and platform binaries, and
+    define the fallback behavior if the backend is unavailable.
 
 ---
 
@@ -568,6 +630,10 @@ Each milestone ends with a runnable demo scene and its tests green.
   coverage, opaque-handle design, RefTarget AddRef/Release discipline.
 - Dear ImGui: <https://github.com/ocornut/imgui> — Vulkan + GLFW
   backends, docking branch; bindings wiki for non-C++ languages.
+- Steam Audio: <https://github.com/ValveSoftware/steam-audio> and
+  <https://valvesoftware.github.io/steam-audio/> — C API, HRTF,
+  occlusion/reflection/reverb, ambisonics, runtime and baked propagation;
+  Steam Audio 4.8.1 documentation and Apache-2.0 core distribution.
 - Slang shading language: <https://shader-slang.org/> ·
   <https://github.com/shader-slang/slang> — NVIDIA-developed, HLSL 2020
   dialect, first-class SPIR-V/Vulkan target, reflection API, ships with

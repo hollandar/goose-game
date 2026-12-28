@@ -33,7 +33,12 @@ Milestone overview:
 | M5 | Make it a game: ECS, actions, scenes, sample game | 11 | `05_game` playable |
 | M6 | Make it editable: ImGui editor | 16 | editor builds/plays the sample |
 | M7 | Make it yours: docs, perf, CI, release | 7 | tagged v0.1 release |
+<<<<<<< HEAD
 | M8 | v0.2 direction: determinism redesign, audio + Sponza requirements | 3 | — (recorded 2026-12-27 at v0.1 release; **T1 done 2026-12-28** — ADR-13 + eng_detmath; T2/T3 not started) |
+=======
+| M8 | Close the requirements gaps & verify v1 | 3 | requirements matrix green; v1 scope explicit |
+| M9 | Hear the world: spatial audio | 9 | `07_sponza` walkable PBR soundscape; audio CI green |
+>>>>>>> 1605d28 (Coverage and Spatial Audio Requirements (Assisted GPT Luna 5.6))
 
 ---
 
@@ -1786,6 +1791,7 @@ Milestone overview:
 
 ---
 
+<<<<<<< HEAD
 ## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28; T2/T3 not started)
 
 Recorded by the maintainer after M7-T7 as the next steps. T1 landed
@@ -1863,6 +1869,218 @@ work that can interleave.
   directly), and the editor round-trip (scene save/load, R-ENT-4).
 - **Test:** Requirements proposal committed with the asset license
   verified and recorded; scope approved or adjusted.
+=======
+## M8 — Close the requirements gaps & verify v1
+
+M8 is the post-M7 closure pass. It converts requirements that were
+previously only implied by subsystem tasks into explicit implementation,
+verification, or documented-scope work. A requirement is not considered
+closed merely because a nearby feature exists: the task must name the
+behavior and its proof.
+
+#### M8-T1 · Architecture, API & persistence contract closure
+- **Deps:** M5-T3, M5-T9, M6-T16, M7-T1 · **Covers:**
+  R-ARCH-1, R-ARCH-2, R-ARCH-3, R-ENT-5, R-ENT-6, R-ENT-7,
+  R-EXT-2, R-EXT-3, R-EXT-5, R-ASSET-5, R-REN-12, R-INP-2,
+  R-INP-7, R-CAM-3, R-CAM-5, R-EDIT-13, R-LOOP-5, R-LOOP-6
+- **Work:** Audit the public package boundary and every subsystem import
+  for the narrow-module rule; document the canonical game build and
+  registered-system/component APIs; enforce flat values at engine/game
+  and thread boundaries; complete prefab instantiation, safe entity
+  deletion, action snapshots, camera mode/impulse hooks, layered
+  configuration and CLI parsing; persist editor state per user
+  directory. Add examples to any newly exposed API and record
+  intentional v1 limitations in REQUIREMENTS.
+- **Test:** A clean external example builds with `goose build` using only
+  the public package; compile-time/API checks reject an internal-module
+  import and a reference crossing a boundary; prefab and entity-delete
+  tests verify generation safety and component cleanup; repeated input
+  snapshots produce identical action values; config/CLI/editor-state
+  round trips preserve all fields.
+
+#### M8-T2 · Runtime requirement gap implementation
+- **Deps:** M8-T1, M7-T2 · **Covers:** R-PLAT-3, R-PHY-9,
+  R-PHY-10, R-EXT-7, R-ASSET-8, R-REN-2, R-REN-8, R-REN-11,
+  R-INP-6, R-SKY-2, R-SKY-3, R-SKY-4, R-ANIM-8
+- **Work:** Add the remaining runtime contracts: future-safe
+  multi-window/swapchain handles; resettable physics worlds with
+  deterministic fixed-step ordering; async-capable asset API with
+  synchronous v1 implementation and progress callbacks; explicit render
+  graph pass/resource declarations, sky parameter controls and distance
+  fog; allocator/pool ownership rules that avoid steady-state
+  per-frame churn; standard gamepad mapping, deadzones, hot-plug events
+  and vibration hooks. Provide the API-level camera/sky/animation
+  extension points required for procedural sky and IK without claiming
+  stretch or v1.1 behavior as shipped. Record R-EXT-7, R-SKY-3 and
+  R-ANIM-8 as deferred v1.1 scope unless their documented stubs are
+  sufficient for the release boundary.
+- **Test:** Two windows can be created and destroyed through the public
+  handle API even if v1 renders only the primary window; reset-and-replay
+  produces identical physics hashes for 600 steps; async-shaped asset
+  calls report monotonic progress and equivalent synchronous results;
+  render-graph validation catches undeclared resource hazards; allocator
+  counters show no frame-loop growth; scripted gamepad connect/input/
+  disconnect and deadzone cases match golden snapshots; sky/fog and
+  render-target tests cover parameter changes. Deferred requirements have
+  an owner, rationale, and follow-up task in REQUIREMENTS.
+
+#### M8-T3 · Non-functional acceptance & traceability matrix
+- **Deps:** M8-T1, M8-T2 · **Covers:** R-NF-2, R-NF-4, milestone exit
+- **Work:** Extend the release checklist into a generated
+  requirements-to-proof matrix: each R-ID points to an implementation
+  task, test/demo, and ADR or an explicit deferred/descoped decision.
+  Add GPU-memory measurement for the reference scene, deterministic
+  physics replay capture, and a clean-clone acceptance run. Update
+  REQUIREMENTS with the final v1 status and evidence links.
+- **Test:** CI fails on an uncovered R-ID, missing proof link, or stale
+  generated matrix; the reference scene stays within the 2 GB GPU budget;
+  the same fixed-input capture produces the same physics hash; the
+  documented clean-clone workflow completes on the supported Linux
+  preset.
+
+---
+
+## M9 — Hear the world (spatial audio)
+
+M9 adds a first-class engine audio subsystem. The public API is Goose and
+backend-neutral; Steam Audio is the initial propagation/spatialization
+backend selected through the M9 spike, while device output, decoding,
+mixing, threading, and editor workflows remain engine-owned.
+
+#### M9-T1 · Audio architecture & Steam Audio backend spike
+- **Deps:** M8-T2, M8-T3 · **Covers:** R-AUDIO-1, R-AUDIO-4,
+  R-AUDIO-5, R-AUDIO-6, R-AUDIO-7, R-AUDIO-8, R-AUDIO-13,
+  R-AUDIO-14
+- **Work:** Define the `audio` Goose module and flat source/listener/
+  material/bake descriptors; inventory the Steam Audio core C API and
+  required platform binaries; choose the native device/output backend;
+  define callback/thread ownership, sample format, channel layouts,
+  coordinate conversion, error/fallback states, and versioned baked-data
+  format. Keep all Steam Audio types behind `extern "C"` handles.
+- **Test:** A native spike creates/destroys the backend, renders a
+  deterministic impulse through HRTF and stereo fallback paths, reports
+  occlusion/reflection/reverb results for a fixture scene, and loads a
+  version-matched bake. ADR records the dependency, license/platform
+  decision, coordinate convention, and fallback behavior.
+
+#### M9-T2 · Native device, mixer & asset streaming
+- **Deps:** M9-T1, M1-T2, M0-T10 · **Covers:** R-AUDIO-1,
+  R-AUDIO-9, R-AUDIO-10, R-AUDIO-13
+- **Work:** Implement the native audio device shim and fixed-size
+  real-time mixer; add short-clip decode plus streamable music/long-form
+  playback, preload/unload, loop points, bounded decode buffers,
+  master/bus/source gain, mute/solo, pause, effect sends, and config
+  persistence. Expose progress and errors through flat queues rather than
+  calling Goose code on the audio thread.
+- **Test:** Headless mixer tests verify exact sample counts, loop
+  boundaries, bus gain/mute/solo, pause/resume, underrun reporting, and
+  bounded allocation; fixture clips decode and stream with a stable hash;
+  an invalid device falls back to a silent/null backend with an explicit
+  logged error.
+
+#### M9-T3 · Sources, listener & 3D spatialization
+- **Deps:** M9-T2, M5-T1, M5-T4, M1-T8 · **Covers:** R-AUDIO-2,
+  R-AUDIO-3, R-AUDIO-4, R-AUDIO-10, R-AUDIO-11
+- **Work:** Add `AudioSource` and `AudioListener` components, source
+  handles, one-shot/loop control, velocity-aware Doppler, distance
+  attenuation, cone/spread, active-listener selection, camera binding,
+  output-mode selection, and animation/event-bus triggers. Snapshot all
+  spatial state before handing it to the audio worker.
+- **Test:** Golden impulse renders validate left/right localization,
+  distance/cone attenuation, Doppler direction, listener switching,
+  camera-relative updates, one-shot cleanup, and animation-marker
+  triggering; stale entity/source handles fail safely.
+
+#### M9-T4 · Geometry, materials & runtime propagation
+- **Deps:** M9-T1, M9-T3, M1-T5, M5-T1, M8-T2 · **Covers:** R-AUDIO-5,
+  R-AUDIO-6, R-AUDIO-13
+- **Work:** Convert renderable scene geometry into audio meshes without
+  exposing Vulkan objects; add audio material absorption/transmission;
+  support dynamic transform/mesh updates, direct sound, occlusion,
+  early reflections, late reverb, quality/path/update budgets, and
+  runtime backend reinitialization.
+- **Test:** Corridor, doorway, and material fixtures compare direct,
+  occluded, reflected, and reverberant output against toleranced golden
+  metrics; moving geometry invalidates only affected audio data; update
+  budgets and backend failure remain bounded and log actionable errors.
+
+#### M9-T5 · Ambisonics & baked propagation pipeline
+- **Deps:** M9-T4, M1-T3, M1-T4, M7-T4 · **Covers:** R-AUDIO-7,
+  R-AUDIO-8, R-AUDIO-9, R-AUDIO-14
+- **Work:** Add ambisonic asset metadata, channel-order/normalization
+  conversion, listener rotation and HRTF decoding; implement a CLI/editor
+  bake command with scene/material/settings hashes, versioned outputs,
+  relocation support, cancellation, progress, and stale-bake detection.
+  Combine baked static propagation with dynamic source/listener
+  occlusion at runtime.
+- **Test:** First- and higher-order ambisonic fixtures rotate with the
+  listener and decode to expected channel hashes; bake/reload is
+  reproducible, detects changed geometry/settings, rejects incompatible
+  versions, and produces equivalent results from a relocated project.
+
+#### M9-T6 · Editor audio authoring & diagnostics
+- **Deps:** M9-T3, M9-T4, M9-T5, M6-T6, M6-T7, M6-T12 · **Covers:**
+  R-AUDIO-2, R-AUDIO-3, R-AUDIO-5, R-AUDIO-6, R-AUDIO-7,
+  R-AUDIO-10, R-AUDIO-12, R-AUDIO-14
+- **Work:** Add source/listener inspectors, audio-material fields,
+  bus/mixer controls, preview playback, propagation path/occlusion/
+  reflection/reverb debug overlays, bake settings/progress/errors,
+  stale-data warnings, backend/device status, and persisted editor
+  audio settings.
+- **Test:** Editor fixture changes update live source/material/bus state;
+  preview does not leak handles; debug overlays match backend counters;
+  bake cancellation and stale-data warnings are visible; shipping-game
+  builds exclude editor-only audio diagnostics.
+
+#### M9-T7 · Audio demo & integration hardening
+- **Deps:** M9-T2..T6, M3-T7, M4-T7, M6-T16 · **Covers:** R-AUDIO-1..14
+- **Work:** Add `examples/06_audio`: moving listener, positional
+  one-shots, looping ambience, occlusion through walls, material-driven
+  reflections/reverb, ambisonic bed, baked room propagation, gamepad
+  volume controls, and a debug toggle. Add public API docs and a
+  deterministic headless audio trace.
+- **Test:** Demo runs with the real backend and null/stereo fallback;
+  headless trace verifies event ordering, resource lifetime, fallback,
+  and bake selection; ASan/UBSan and native warning-as-error builds pass.
+
+#### M9-T8 · Spatial-audio performance, portability & release gate
+- **Deps:** M9-T7, M7-T2, M7-T3, M7-T6 · **Covers:** R-AUDIO-9,
+  R-AUDIO-13, R-AUDIO-14, R-NF-3, R-NF-5, R-NF-6, R-NF-7,
+  R-NF-8, milestone exit
+- **Work:** Benchmark source counts, HRTF/propagation quality tiers,
+  bake-vs-runtime costs, streaming memory, callback latency, and
+  worker queue depth on Linux; document Windows/macOS behavior and
+  unsupported backend features; add CI fixtures for null, stereo, and
+  Steam Audio paths where available.
+- **Test:** Reference audio scene meets the documented callback-latency,
+  CPU, memory, and source-count budgets without audio-thread allocation;
+  CI catches underruns, leaks, stale bake data, ABI/version mismatch, and
+  missing documentation; release notes include backend/license/platform
+  requirements and the fallback matrix.
+
+#### M9-T9 · Walkable Sponza PBR & spatial-audio showcase
+- **Deps:** M9-T8, M1-T5, M1-T7, M1-T8, M2-T1..T6, M4-T6 ·
+  **Covers:** R-ASSET-1, R-ASSET-3, R-ASSET-5, R-REN-3, R-REN-4,
+  R-REN-5, R-REN-6, R-REN-7, R-REN-8, R-REN-9, R-CAM-1, R-CAM-2,
+  R-AUDIO-1..14
+- **Work:** Import a redistributable Sponza glTF scene with recorded
+  provenance/license, authored PBR materials, environment lighting,
+  directional/point/spot lighting, shadows, tonemapping, and distance
+  fog. Add a walkable first-person route with physics collision and
+  spawn points. Author a soundscape with ambient beds, localized
+  architectural one-shots, reverberation zones, material-aware
+  occlusion through walls and columns, reflected corridors, and listener
+  movement tied to the camera. Include quality-tier configuration,
+  audio fallback, and editor propagation/debug overlays.
+- **Test:** Add `examples/07_sponza`; it builds and runs headless/offscreen
+  for renderer and asset checks, and windowed for the manual showcase.
+  Golden probes verify PBR material/IBL/tonemap output, shadow presence,
+  fog behavior, and camera collision at fixed route checkpoints.
+  Audio trace fixtures verify source placement, listener movement,
+  occlusion/reverb transitions, soundscape event ordering, and null/
+  stereo/Steam Audio fallback. A real-GPU checklist records frame time,
+  audio callback latency, memory, and asset license evidence.
+>>>>>>> 1605d28 (Coverage and Spatial Audio Requirements (Assisted GPT Luna 5.6))
 
 ---
 
@@ -1879,10 +2097,12 @@ work that can interleave.
 | §10 Input/actions | M0-T5, M5-T4..T6, M6-T13 |
 | §11 Camera | M1-T8, M4-T6, M6-T3 |
 | §12 Skybox | M1-T9/T10 |
+| §12A Spatial audio | M9-T1..T9 |
 | §13 Animation | M3-T1..T8, M6-T15 |
 | §14 Editor | M6-T1..T16 |
 | §15 Game loop/services | M0-T8/T10, M5-T7..T9 |
-| §16 Non-functional | M0-T3, M4-T3/T5, M5-T7, M6-T16, M7-T1..T6 |
+| §16 Non-functional | M0-T3, M4-T3/T5, M5-T7, M6-T16, M7-T1..T6, M8-T3 |
+| Cross-cutting closure | M8-T1..T3 |
 
 ## Appendix B — Spike/ADR register
 
@@ -1900,4 +2120,8 @@ work that can interleave.
 | ADR-10 | M6-T14 | Slang runtime hot-reload ship/no-ship — v1 = build-time-only + editor restart (R-EDIT-7's fallback); in-process path proven byte-exact (~40 ms/recompile, 3 CLI behaviors replicated) and scoped as the v1.1 upgrade behind a reflection-drift guard |
 | ADR-11 | M6-T16 | Editor native exclusion mechanism verification |
 | ADR-12 | M2-T4 | Spot & point shadow strategy — spot = shared 2D atlas tiles (per-light targets / cube maps rejected); point shadows deferred to v1.1 |
+<<<<<<< HEAD
 | ADR-13 | M8-T1 | Deterministic sim math — pin the sim-path transcendentals (sin/cos/atan2 f64) in a new `eng_detmath` shim for host-independent simulation hashes; pure-Goose math, hash quantization, and contract-splitting rejected |
+=======
+| ADR-13 | M9-T1 | Steam Audio backend, native device/output strategy, coordinate convention, licensing, and fallback matrix |
+>>>>>>> 1605d28 (Coverage and Spatial Audio Requirements (Assisted GPT Luna 5.6))
