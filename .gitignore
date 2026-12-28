@@ -5,8 +5,10 @@ cmake-build-*/
 dist/
 __pycache__/
 
-# Goose-built executables land beside their root file
+# Goose-built executables land beside their root file (Linux `game`;
+# Windows builds name it `game.exe`)
 examples/*/game
+examples/*/game.exe
 
 # Demo golden screenshot (each examples/* demo writes it headless; CI runs
 # them in turn and uploads each as an artifact). The native reference golden
