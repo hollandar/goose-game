@@ -2156,7 +2156,7 @@ dependency — the requirements-definition tasks can interleave.
 
 ---
 
-## M9 — Hear the world (spatial audio)
+## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29
 
 M9 adds a first-class engine audio subsystem. The public API is Goose and
 backend-neutral; Steam Audio is the initial propagation/spatialization
@@ -2178,6 +2178,58 @@ mixing, threading, and editor workflows remain engine-owned.
   occlusion/reflection/reverb results for a fixture scene, and loads a
   version-matched bake. ADR records the dependency, license/platform
   decision, coordinate convention, and fallback behavior.
+- **State (2026-12-29 — done):** Landed as four commits. **c1** —
+  tools/fetch_audio.py: the pinned 4.8.1 release-zip fetch (sha256-
+  verified; the VERSION marker is commit marker + CI cache key;
+  --zip/--check/--force). The linux CI job fetches before both build
+  trees; the fresh-clone and Windows jobs deliberately stay phonon-
+  free so the fallback is exercised continuously. **c2** — the shim:
+  src/include/eng_audio.h (flat C contract: u64 handles
+  (type<<32)|slot+1 with 0 invalid, thread-local status, the 24-byte
+  EAMB bake container, the occlusion convention 1 = clear recorded
+  where it is consumed) + src/audio/eng_audio.c (one TU, two compile
+  shapes — ENGINE_HAS_PHONON, the GLFW/eng_vk pattern; fallback =
+  every create fails NO_BACKEND, renders report it, readouts
+  zero-fill) + CMake wiring (full-path libphonon + an explicit rpath
+  as a link LIBRARY — the Goose response file carries libraries
+  only, M6-T16) + test/native/test_audio_spike.c, the task's test
+  criterion: the phonon suite (fixture scene; occlusion EXACTLY
+  0.0/1.0 — the raycast is binary; attenuation monotonic; IR valid
+  4ch x 96000; reverb render + decode; HRTF/stereo left-source L>R
+  with bit-identical fresh-instance double renders; direct-effect
+  gain mapping — occluded silence, clear unity on the exact first
+  frame; bake round-trip + the version gate rejecting foreign
+  format/phonon/magic/truncated) and the fallback suite (explicit
+  degradation, no crashes). The first ASan run caught a real shutdown
+  leak (the slot sweep cleared the CTX slot before iplContextRelease
+  read the handle — 48+24 bytes leaked inside phonon; fixed by
+  capturing the handle pre-sweep), and a staged raw-phonon bisect
+  confirmed phonon leaks nothing under these patterns and surfaced
+  the wrap-after-release UAF hazard the copy-then-release bake path
+  avoids. **c3** — audio.goose (namespace audio: the Status enum over
+  ENG_AUDIO_STATUS_*, Listener/Material descriptors, DirectOutputs/
+  ReflectionOutputs readouts, to_sim, scene/sim/source lifecycle +
+  mesh_add, the three render paths + reverb render/decode, the
+  versioned bake, the private Raw shim layer) + the ABI alignment
+  the module forced on the shim: (ptr, count) pairs became eng_types.h
+  slice structs ({ data, len } — the package convention; counts
+  derive from the lengths so they can never disagree with the
+  pointers), init takes scalars, no shim takes an input struct (the
+  two readout structs stay out-only Raw mirrors, layout
+  _Static_assert-pinned in the spike); test/unit/224_audio gates the
+  module on whichever backend compiled in with IDENTICAL stdout on
+  both shapes (the fallback branch verified via a clean GOOSE_HOME +
+  stashed fetch — nm-confirmed phonon-free sidecar); 00_smoke's
+  module sweep gains engine.audio; docs/api generated (audio.md).
+  **c4** — ADR-15 (the dependency shape + the complete pinned phonon
+  API surface, occlusion semantics verified against phonon's source,
+  the coordinate convention, threading/ownership, sample format +
+  channel layouts, the error/fallback matrix, the versioned container,
+  the miniaudio decode matrix pinning M9-T2, and the module surface
+  incl. the slice ABI) + this closure. Gates: doc_lint --compile
+  865/865 (audio 39/39, examples compile), gen_api --check,
+  check_boundary, traceability clean; ctest 22/22; ASan+UBSan+LSan
+  spike clean post-refactor; run_tests.py 84/84.
 
 #### M9-T2 · Native device, mixer & asset streaming
 - **Deps:** M9-T1, M1-T2, M0-T10 · **Covers:** R-AUDIO-1,

@@ -1,0 +1,324 @@
+# ADR-15: Audio architecture — pinned phonon surface, shim contract, conventions, fallback matrix
+
+Status: **Accepted** — 2026-12-29 (task M9-T1, PLAN.md)
+
+## Context
+
+ADR-14 (M8-T2) decided the backend: Steam Audio 4.8.1 (Apache-2.0,
+version-pinned, fetched prebuilt) for spatialization; miniaudio
+(PD/MIT-0, vendored) for the device/decode layer in M9-T2. M9-T1 turns
+that decision into an architecture: the `audio` Goose module surface,
+the native shim's contract, and every convention the module + shim
+must agree on (PLAN.md M9-T1: "define callback/thread ownership,
+sample format, channel layouts, coordinate conversion, error/fallback
+states, and versioned baked-data format"; the M9 task list: pin the
+exact phonon API surface, the miniaudio decode matrix, the coordinate
+convention, and the fallback matrix). This ADR is that record. The
+executable record is `src/include/eng_audio.h` (the shim contract) +
+`src/audio/eng_audio.c` (the implementation) +
+`test/native/test_audio_spike.c` (the spike).
+
+## Decisions
+
+### 1. Dependency shape: optional fetched backend, explicit fallback
+
+- **Fetch**: `tools/fetch_audio.py` (committed, M9-T1 c1) extracts the
+  pinned 4.8.1 release zip — sha256
+  `4a0aa5ec1176f38f0b0993a37c2259d9e86f27e22d5e24f83ec4c3cb9a1d5449`,
+  181,171,027 bytes — into `tools/steamaudio/` (gitignored). The
+  `VERSION` marker is written last and doubles as the commit marker
+  and the CI cache key input (the slangc precedent). Never built from
+  source, never vendored (ADR-14's platform-binaries decision).
+- **Compile shape**: one shim TU, two compile shapes, selected by
+  `ENGINE_HAS_PHONON` (CMake detects
+  `tools/steamaudio/include/phonon.h` + a platform library; the
+  GLFW/eng_vk optional-backend pattern). With the fetch present, every
+  `eng_audio_*` entry maps to an `ipl*` call. Without it, the shim
+  compiles an **explicit fallback**: every symbol exists, every create
+  fails with `ENG_AUDIO_STATUS_NO_BACKEND`, renders report the same
+  status, readouts zero-fill. Programs linking `engine_native` build
+  and run everywhere; the CI fresh-clone job (deliberately phonon-
+  free) and the Windows job (fallback until M9-T8's DLL-placement
+  pass) exercise it continuously. This is R-AUDIO-13's "degrade …
+  with an explicit error" at the backend layer; the device-layer
+  degradation (null backend) lands in M9-T2 on top of it.
+- **Library propagation**: `eng_audio.o` joins `ENGINE_SHIM_OBJECTS`;
+  when phonon is found, `engine_native` links the full-path library
+  **plus an explicit `-Wl,-rpath,<dir>` entry as a link LIBRARY**. The
+  Goose sidecar's response file is built from the target's link
+  LIBRARIES only (M6-T16: link options never travel), so rpath is the
+  only mechanism that reaches goose-built programs too — the first
+  non-system shared library in the engine's link graph makes this the
+  load-bearing detail. CMake-built tests get the same directory via
+  build-rpath automatically.
+- **Version gate**: the test binary hardcodes `EXPECTED_PHONON_VERSION
+  = 4.8.1` — bumping the fetch without bumping the pin fails the spike.
+  `eng_audio_version()` returns the live `STEAMAUDIO_VERSION`, so a
+  misconfigured build announces itself instead of misbehaving.
+
+### 2. Pinned phonon API surface (4.8.1, `phonon.h`)
+
+The complete surface the shim consumes — nothing else is called:
+
+| Area | Calls | Notes |
+|---|---|---|
+| Context | `iplContextCreate/Release` | `IPLContextSettings{version=STEAMAUDIO_VERSION, logCallback, allocateCallback, freeCallback, simdLevel, flags}`. The version field is the handshake. |
+| Scene | `iplSceneCreate`, `iplSceneCommit`, `iplSceneRelease` | `IPL_SCENETYPE_DEFAULT` = built-in ray tracer. |
+| Geometry | `iplStaticMeshCreate/Add/Release` | `IPLStaticMeshSettings{numVertices, numTriangles, numMaterials, vertices, triangles, materialIndices, materials}`. phonon.h does not document whether the arrays are copied — the conservative contract wins: they must stay valid until the mesh is destroyed (the Goose module copies into its own storage, M9-T4). Triangles are `IPLTriangle{indices[3]}`, CCW. |
+| Materials | `IPLMaterial` | 7 floats: `absorption[3]` + `scattering` + `transmission[3]`. `IPL_NUM_BANDS == 3` in the standard build (11 only under the opt-in `IPL_ENABLE_OCTAVE_BANDS`) — the shim `_Static_assert`s 3. |
+| Simulation | `iplSimulatorCreate/SetScene/Commit/RunDirect/RunReflections/Release`, `iplSimulatorAddProbeBatch` | `IPLSimulationSettings{sceneType, reflectionType, maxNumOcclusionSamples, maxNumRays, numDiffuseSamples, maxDuration, maxOrder, maxNumSources, numThreads, rayBatchSize, samplingRate, frameSize, flags}`. **`flags` is required** (0 simulates nothing). |
+| Sources | `iplSourceCreate/Add/Remove/Release`, `iplSourceSetInputs`, `iplSourceGetOutputs` | Per-source `IPLSimulationInputs{flags, directFlags, source, distanceAttenuationModel, airAbsorptionModel, directivity, occlusionType, numOcclusionSamples, reverbScale[3]}`; shared `IPLSimulationSharedInputs{listener, numRays, numBounces, duration, order, irradianceMinDistance}` via `iplSimulatorSetSharedInputs`. `directFlags` must be set explicitly (0 = no direct effects). |
+| Direct effects | `iplDirectEffectCreate/Apply/Release` | `IPLDirectEffectParams{flags, transmissionType, distanceAttenuation, airAbsorption[3], directivity, occlusion, transmission[3]}`; `IPL_DIRECTEFFECTFLAGS_APPLY*` gate each term. **Stateful**: the internal `GainEffect` scales exactly on the first apply, then interpolates gain changes over 4 frames (click smoothing, `kNumInterpolationFrames = 4`) — module/golden-render consumers must not assume instantaneous gain. |
+| Panning | `iplPanningEffectCreate/Apply/Release` | Stereo layout; in 1 plane → out 2 planes. |
+| Binaural | `iplBinauralEffectCreate/Apply/Release` | `IPLBinauralEffectParams{direction, interpolation, spatialBlend, hrtf, peakDelays}`. |
+| HRTF | `iplHRTFCreate/Release` | `IPL_HRTFTYPE_DEFAULT` (built-in dataset — no SOFA file); **expensive, not thread-safe** → created once on the audio worker at init. |
+| Reflections | `iplReflectionEffectCreate/Apply/Release` | Convolution type; `irSize = ceil(duration × samplingRate)`, `numChannels = (order+1)²` (order 1 → 4ch Ambisonics). The simulation's IR is an **opaque handle with no public accessors** — consumable only via effect apply. |
+| Ambisonics | `iplAmbisonicsDecodeEffectCreate/Apply/Release` | Ambisonics → stereo, binaural through the HRTF (`IPLAmbisonicsDecodeEffectParams{order, hrtf, orientation, binaural}`). |
+| Baking | `iplProbeBatchCreate/AddProbe/Commit/GetNumProbes/GetDataSize/Save/Load/Release`, `iplSerializedObjectCreate/GetSize/GetData/Release` | `IPLSerializedObjectSettings{data, size}` — NULL data = empty (phonon allocates on save; the canonical target); non-NULL = wrap for deserialize. |
+
+Error model: every call returns `IPLerror` (0 = success); the shim
+converts to its own status enum and never lets an `IPL*` type past the
+TU boundary (R-AUDIO-1's opaque-handles rule). Effect **apply** cannot
+fail (`IPLAudioEffectState` has only `TAILREMAINING`/`TAILCOMPLETE` —
+both success); render functions return OK after apply.
+
+Spike constants (M9-T4 turns them into module parameters):
+`maxDuration = 2.0 s`, `maxOrder = 1`, `maxNumSources = 32`
+(R-AUDIO-16's budget), `maxNumRays = 100`, `numBounces = 8`,
+`maxNumOcclusionSamples = 16`, `numDiffuseSamples = 8`,
+`rayBatchSize = 32`, `irradianceMinDistance = 1.0`, reflection type
+`CONVOLUTION`, occlusion type `RAYCAST` (binary + deterministic —
+R-AUDIO-15), directivity zeroed (omni), `numThreads = 1` default.
+`simdLevel`: phonon has **no AUTO enumerator** — `memset(0)` would mean
+SSE2, and the maximum value (`IPL_SIMDLEVEL_AVX512`) means "phonon
+picks the best the CPU has" (the guide's default behavior).
+
+### 3. Occlusion semantics (phonon's convention, verified against source)
+
+phonon's header says "factor between 0 and 1" without direction; the
+guide's example sentence contradicts its own code sample. The
+authoritative consumption is in phonon's direct-effect source:
+`overallGain *= directPath.occlusion` and the raycast path returns
+`0.0f` occluded / `1.0f` clear. **Recorded convention: 1 = NOT
+occluded, 0 = fully occluded.** Raycast occlusion is binary, so the
+spike asserts exact values (wall → 0.0, clear → 1.0), not
+tolerance bands; the exact gain mapping for volumetric occlusion is
+M9-T3's golden-render concern. Same robust-property rule for renders:
+L/R energy **ordering** (left source → left-ear dominance), never
+exact sample hashes across processes — phonon picks its SIMD level per
+CPU, and R-AUDIO-15 keeps audio off the golden-hash path anyway.
+
+### 4. Coordinate convention
+
+Engine and phonon share one convention: **right-handed, +x right,
++y up, forward −z** (camera.goose's yaw-0 axes). Conversion is then
+purely mechanical, owned by the Goose module (the shim takes plain
+f32 triples — no matrix types cross the boundary):
+
+- f64 (engine, ADR-04) → f32 (phonon): width narrowing at the
+  module's marshaling step.
+- Column-major (engine matrices) ↔ row-major (`IPLCoordinateSpace3`,
+  `IPLMatrix4x4`): a transpose, applied where a matrix crosses.
+- `direction` in effect params is the **unit vector listener → source,
+  in the listener's coordinate system** (phonon's convention; the
+  module converts world → listener space before calling).
+
+### 5. Threading & ownership
+
+- The shim API is **synchronous and single-caller**: flat 256-slot
+  object table, no locks, handles are `(type << 32) | (slot + 1)`
+  (0 invalid; the eng_jolt rule — callers never decode). The contract
+  is recorded here because it is load-bearing: the **engine's audio
+  module owns the single audio worker thread** (M9-T2) and is the only
+  caller; `engine.build`'s `main_thread_only = true` keeps Goose-side
+  calls on the main thread, and the module's flat queues carry
+  commands to the worker (R-AUDIO-13's bounded-queue boundary).
+- Expensive, non-thread-safe phonon resources (`iplContextCreate`,
+  `iplHRTFCreate`) happen **once, on the worker, at init** — never
+  per-frame, never racing.
+- Callbacks: `logCallback` is NULL for the spike (phonon stays
+  silent; the shim reports through status codes). M9-T2 wires the
+  engine log there once the device layer owns log plumbing.
+  Allocate/free callbacks stay default (OS aligned allocators).
+
+### 6. Sample format & channel layouts
+
+- **Planar float32** end to end (phonon's `IPLAudioBuffer{numChannels,
+  numSamples, data}` is deinterleaved planes; the shim wraps caller
+  buffers directly — no copy, no conversion in the hot path).
+- Layouts: direct = 1 plane; stereo/panning/binaural = 2 planes;
+  reverb render = `(order+1)²` Ambisonics planes (order 1 → 4);
+  decode = N Ambisonics planes → 2 planes.
+- Sampling rate + frame size are context parameters (spike: 48 kHz /
+  1024); effects and the reverb renderer share them.
+- Impulse determinism is proven **across fresh effect instances**
+  (bit-identical output for identical input — convolution state is
+  per-instance), which is the reproducibility R-AUDIO-15 asks of
+  gameplay readouts without claiming cross-process hash stability.
+
+### 7. Error & fallback matrix
+
+| Failure | Status | Behavior |
+|---|---|---|
+| No phonon at build time | `ENG_AUDIO_STATUS_NO_BACKEND` | Every create returns 0 with this status; renders return it; readouts zero-fill; teardowns are no-ops. The program runs with silent audio (R-AUDIO-13's explicit error). |
+| Context/effect/HRTF creation fails | `ENG_AUDIO_STATUS_INIT_FAILED` | Slot released, handle 0; caller degrades (module falls back to the stereo path per R-AUDIO-4). |
+| Bad handle / NULL arg / bad size | `ENG_AUDIO_STATUS_INVALID_HANDLE` / `INVALID_ARG` | No-op or zero-fill; `eng_audio_last_error()` reports (thread-local — safe under the single-caller contract, diagnostic under any). |
+| Bake container mismatch | `ENG_AUDIO_STATUS_VERSION_MISMATCH` | Magic, container format version, **and** the baking phonon version must all match; anything else is rejected, never misread (R-AUDIO-7's versioned-data gate). |
+| Output buffer too small | `ENG_AUDIO_STATUS_BUFFER_TOO_SMALL` | Bake save reports the required size instead of truncating. |
+
+The module-level fallback (M9-T2/T3) stacks on this: backend absent →
+stereo-only path with a logged error; device absent → null backend
+(miniaudio); HRTF creation fails → panning fallback (R-AUDIO-4).
+
+### 8. Versioned baked-data container
+
+24-byte header + phonon serialized-object payload:
+
+```c
+typedef struct {          // src/include/eng_audio.h
+    uint32_t magic;          // 'EAMB' = 0x45414D42
+    uint32_t format_version; // container revision (1)
+    uint32_t phonon_version; // STEAMAUDIO_VERSION at bake time
+    uint32_t reserved;
+    uint64_t payload_size;   // bytes following the header
+} EngAudioBakeHeader;
+```
+
+The payload is phonon's own serialization (probe-batch round-trip
+proven by the spike; full `iplPathBaker*` orchestration is M9-T5,
+which owns probe placement, path baking, and the relocatable-data
+policy). The container is self-describing: a blob from another
+container revision, another phonon version, or a foreign format is
+rejected with `VERSION_MISMATCH`/`INVALID_ARG` at load — the
+relocatability R-AUDIO-7 demands across engine upgrades is enforced
+by the gate, not by convention.
+
+### 9. miniaudio decode matrix (pins M9-T2's vendor step)
+
+miniaudio vendors as a single header; decoding of compressed formats
+comes from dr_libs/stb single-file backends included **before**
+`miniaudio.h` (verified against upstream's README):
+
+| Format | Decoder | Role (R-AUDIO-9) |
+|---|---|---|
+| WAV | built-in (miniaudio) | short clips — always available |
+| FLAC | `dr_flac.h` | long-form/streaming candidate |
+| MP3 | `dr_mp3.h` | long-form/streaming candidate |
+| Vorbis | `stb_vorbis.c` (custom-decoder hook) | optional — only if a fixture demands it |
+
+Vendoring itself (which decoders, exact pins) lands in M9-T2; this
+matrix is the decision it implements. Headless test path: miniaudio's
+null backend (the mixer unit tests never need a real device —
+R-AUDIO-16's headless testability).
+
+### 10. Module surface (Goose side — landed in c3)
+
+`audio.goose` (namespace `audio`) is a thin, typed shell over the
+shim — no phonon type, no C++ type, no native handle past it
+(R-AUDIO-1): lifecycle (`init`/`shutdown` — scalars, 0 = default),
+`version()`/`backend()`/`last_status()` + a `Status` enum mirroring
+`ENG_AUDIO_STATUS_*`; the `Listener` (basis + position, camera-axis
+defaults) and `Material` (phonon's 7-float layout; `material_data()`
+flattens) descriptors, `DirectOutputs`/`ReflectionOutputs` readouts;
+the `to_sim` coordinate helper (f64 scene → f32 sim — the only
+conversion that crosses in c3; no matrix crosses the boundary, so no
+transpose helper exists yet); scene/sim/source lifecycle +
+`mesh_add`; the three render entry points (`render_direct` with
+`DIRECT_APPLY_*` flags, `render_stereo`, `render_binaural`) +
+`reverb_render`/`reverb_decode`; the versioned bake (probe batches,
+`bake_save`/`bake_load`, `sim_add_baked`). Source orientation/gain
+and a render-mode enum are M9-T3's source-component surface — the
+module stays point-source until then.
+
+Building the module forced the shim's ABI alignment (c3): the
+package's marshaling convention is `{ data, len }` slice structs
+(eng_types.h) — `(ptr, count)` pairs have no precedent in any shim
+and Goose cannot call them — so `mesh_add`/`set_listener`/
+`source_set`/`render_*`/`probe_add`/`bake_*` take slices (counts
+derive from the lengths: they can never disagree with the pointers),
+and `init` takes scalars. No shim takes an input struct; struct usage
+stays out-only (the two readout structs are Goose Raw mirrors, their
+layout `_Static_assert`-pinned in the spike — the test_jolt_debug
+pattern). The extern bindings are the `eng_audio_*` C symbols
+directly — scalars/slices/mirror-struct& signatures only
+(check_boundary B3) — matching every other engine module's pattern.
+
+## Consequences
+
+- Programs link everywhere: the fallback keeps the fresh-clone job,
+  the Windows job (until M9-T8), and phonon-less machines building and
+  running with explicit `NO_BACKEND` degradation instead of link
+  failures.
+- The rpath-as-library trick is now load-bearing for any future
+  non-system shared dependency; recorded here so the next person does
+  not "clean it up".
+- phonon internals stay unsanitized (prebuilt binary — ADR-14's
+  recorded limitation); the ASan job exercises the shim around it.
+- Occlusion convention (1 = clear) is now executable documentation:
+  the spike's direct-effect test is the record, and M9-T3's golden
+  renders assert against it.
+- Bake format v1 ships with a hard version gate; M9-T5 builds the
+  full baker on top without touching the container.
+- M9-T2 inherits: worker-thread ownership, log callback wiring,
+  miniaudio vendoring per §9, and the null-device test path.
+
+## Verification (M9-T1 spike — `test_audio_spike`, ctest `audio_spike`)
+
+The spike binary branches on `eng_audio_backend()`: the phonon suite
+below runs when the fetch is present; the fallback suite (every create
+→ `NO_BACKEND`, renders report it, teardowns no-op, no crashes) runs
+otherwise — both suites are permanent CI coverage.
+
+Phonon suite (Linux x86-64, gcc, dev preset; re-run under ASan):
+
+- Backend create/destroy: version reported as 4.8.1 (pin gate),
+  context + fixture scene (floor + two-sided wall, one material)
+  created and released cleanly.
+- Occlusion (relational + exact): source behind the wall → occlusion
+  **exactly 0.0**; clear line → **exactly 1.0** (raycast is binary).
+- Distance attenuation monotonic: 2 m gain > 8 m gain.
+- Reflections: IR valid, 4 channels (order 1 → (1+1)²), 96,000 samples
+  (2.0 s × 48 kHz); reverb render energy > 0; Ambisonics → binaural
+  stereo decode finite.
+- Deterministic impulse renders: left-source impulse through **HRTF**
+  and **stereo panning** — left-ear energy > right-ear in both, and
+  double renders through fresh effect instances are **bit-identical**.
+- Direct-effect gain mapping end to end: occlusion 0 → silence;
+  occlusion 1 → unity pass-through on the first (exact-gain) frame —
+  the executable record of §3, and of the `GainEffect` smoothing note
+  in §2.
+- Versioned bake: 3-probe batch saved (header magic/format/phonon
+  version verified), loaded back with probe count preserved, attached
+  to the simulator; foreign container version, foreign phonon version,
+  bad magic, and truncated containers all rejected
+  (`VERSION_MISMATCH` / `INVALID_ARG`).
+
+Goose module gate (c3 — `test/unit/224_audio`, deterministic stdout):
+the module surface on whichever backend compiled in — the pure
+surface (material flattening, `to_sim`, apply flags) asserted
+everywhere; the phonon branch re-runs the spike's fixture through the
+module (exact occlusion 0.0/1.0, monotonic attenuation, IR shape,
+reverb energy, fresh-instance gain exactness, L > R with bit-
+identical double renders, bake round-trip + version gate); the
+fallback branch asserts the degradation (creates refused, `NoBackend`
+renders, zero-filled readouts). Both shapes verified: phonon via the
+dev tree; fallback via a clean `GOOSE_HOME` with the fetch stashed
+(nm-confirmed phonon-free sidecar) — identical stdout on both.
+
+Sanitizer runs (CI's ASan step shape: `-fsanitize=address,undefined`,
+`detect_leaks=1`, UBSan `halt_on_error=1`, repo LSan suppressions):
+
+- The first ASan run **caught a real shim bug**: `eng_audio_shutdown`'s
+  object sweep clears every live slot — the CTX slot included — and the
+  context handle was read *after* the sweep, so `iplContextRelease`
+  received NULL and the context (48 + 24 bytes inside phonon) leaked at
+  exit. Fixed by capturing the handle before the sweep; the rerun is
+  clean (exit 0, no leaks, no UB). This is ADR-14's promise cashed:
+  the ASan job covers the engine shim around the prebuilt phonon.
+- A staged raw-phonon bisect (scene / sim+run / effects / reverb /
+  bake-save+load+`iplSimulatorAddProbeBatch` / mesh-after-scene
+  teardown) confirmed phonon itself leaks nothing under these usage
+  patterns — and surfaced one phonon API hazard now encoded in the
+  shim: wrapping a serialized object's buffer **after** releasing the
+  object is a heap-use-after-free inside phonon; `bake_save` therefore
+  copies the payload into the caller's buffer before releasing.
