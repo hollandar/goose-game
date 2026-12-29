@@ -991,6 +991,9 @@ fn main() {
     var cli: (const u8[:])[>..] = [];
     for a in args() { cli.push(a); }
     engine::config_apply_args(cfg, cli[..]);
+    var trace_env: u8[>..] = [];
+    let trace = env("GOOSE_SAMPLE_TRACE", trace_env)
+            && trace_env.len == 1 && trace_env[0] == 49;
 
     // --- init: window (or headless fallback) + device + swapchain -------------------
     guard engine::init(cfg) else {
@@ -2383,6 +2386,28 @@ fn main() {
                   " gpu_ns ", str(render::gpu_frame_ns(sc)),
                   " draws ", str(pst.draw_calls),
                   " tris ", str(pst.triangles));
+        }
+        if trace {
+            let pt, pok = scene::transform_get(lvl.plank);
+            let mt, mok = scene::transform_get(lvl.marble);
+            let feet = physics::character_get_position(world, ph.ch);
+            print("TRACE ", f, " ", dir.phase, " ", score, " ",
+                  if won { 1 } else { 0 }, " ",
+                  feet.x, " ", feet.y, " ", feet.z, " ",
+                  if mok { mt.pos.x } else { 0.0 }, " ",
+                  if mok { mt.pos.y } else { 0.0 }, " ",
+                  if mok { mt.pos.z } else { 0.0 }, " ",
+                  if mok { mt.rot.x } else { 0.0 }, " ",
+                  if mok { mt.rot.y } else { 0.0 }, " ",
+                  if mok { mt.rot.z } else { 0.0 }, " ",
+                  if mok { mt.rot.w } else { 0.0 }, " ",
+                  if pok { pt.pos.x } else { 0.0 }, " ",
+                  if pok { pt.pos.y } else { 0.0 }, " ",
+                  if pok { pt.pos.z } else { 0.0 }, " ",
+                  if pok { pt.rot.x } else { 0.0 }, " ",
+                  if pok { pt.rot.y } else { 0.0 }, " ",
+                  if pok { pt.rot.z } else { 0.0 }, " ",
+                  if pok { pt.rot.w } else { 0.0 });
         }
         f = f + 1;
     } };
