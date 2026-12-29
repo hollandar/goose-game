@@ -1787,7 +1787,7 @@ Milestone overview:
 
 ---
 
-## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28 · T2 DONE 2026-12-29 · T3 DONE 2026-12-29 · T4 DONE 2026-12-29; T5–T6 not started)
+## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28 · T2 DONE 2026-12-29 · T3 DONE 2026-12-29 · T4 DONE 2026-12-29 · T5 DONE 2026-12-29; T6 not started)
 
 Recorded by the maintainer after M7-T7 as the next steps. T1 landed
 2026-12-28 (ADR-13: deterministic sim math), T2 on 2026-12-29 (ADR-14:
@@ -2037,6 +2037,67 @@ dependency — the requirements-definition tasks can interleave.
   disconnect and deadzone cases match golden snapshots; sky/fog and
   render-target tests cover parameter changes. Deferred requirements have
   an owner, rationale, and follow-up task in REQUIREMENTS.
+- **State (2026-12-29 — done):** Audit first — the 13 covered R-IDs
+  split: already delivered (verified + tested here): R-PHY-9/10
+  world_reset, R-SKY-2 rotation + intensity, R-SKY-4 distance fog,
+  R-REN-8 (pointer), R-ASSET-8 async uploads, R-REN-11 allocator
+  selection, R-PLAT-3 handle API; real gaps implemented: R-SKY-2 blur,
+  R-ASSET-8 progress, R-INP-6 gamepad, R-REN-2 declared graph;
+  recorded deferrals: R-EXT-7, R-SKY-3, R-ANIM-8 (REQUIREMENTS
+  §18.14–16 — each with owner, rationale and extension point).
+  **R-INP-6 gamepad (the big gap):** backend-agnostic C device table
+  (eng_window.c — 4 slots, GLFW standard-mapping layout: 6 axes LX LY
+  LT RX RY RT, 15 buttons A..dpad-right) + hot-plug ring (drop-newest,
+  the window-ring rule); the GLFW backend drives it from
+  glfwSetJoystickCallback + a per-pump glfwGetGamepadState poll, the
+  stub backend changes only through inject hooks (the
+  eng_window_inject_resize precedent). Goose layer:
+  EV_GAMEPAD_CONNECT/DISCONNECT kinds, Event.GamepadConnected/
+  Disconnected variants, engine::pump folds the global ring into the
+  window snapshot (before the quiet-frame early return); input.goose
+  ships the domain API — GP_AXIS_*/GP_BTN_* constants, gamepad_state,
+  gamepad_stick (radial deadzone, magnitude rescaled [dz,1]→[0,1], dz
+  clamped [0, 0.99]), gamepad_axis (per-axis, triggers),
+  gamepad_vibrate (pass-through seam — GLFW has no haptics API:
+  accepted-and-dropped, documented). test/unit/223_gamepad golden:
+  scripted connect/input/disconnect lifecycle + deadzone cases (floats
+  print as ×1000 ints, exact in binary); 10_event_decode extended with
+  both kinds. SRC_GAMEPAD action-binding integration = v1.1 follow-up
+  (polled-state edges folded into update(); the requirement text asks
+  for mapping/deadzones/vibration/hot-plug — all here).
+  **R-REN-2 declared render graph:** render.goose Graph — resource
+  table + ordered passes + barriers (graph_new/add_res/add_pass/
+  add_barrier) + graph_validate hazard detection (GRAPH_UNDECLARED,
+  GRAPH_NO_BARRIER on the last-write rule, GRAPH_BAD_BARRIER);
+  engine_graph declares the recorder's pass order (shadow → opaque →
+  skybox → transparent → post → UI/editor) + its two explicit barriers
+  and validates GRAPH_OK; test/unit/222_render_graph pins every code +
+  the engine graph. v1 does not execute the graph — the recorder keeps
+  explicit barriers (the requirement's allowed branch); the runtime
+  executor is the v1.1 follow-up.
+  **R-ASSET-8 progress:** stepped batch API (batch_begin_paths/mem →
+  batch_step → batch_progress → batch_finish/close) — monotonic
+  done/total, results byte-identical to the per-item path; test 218.
+  **R-PHY-9/10 reset determinism:** eng_jolt_world_reset now recreates
+  the PhysicsSystem + temp allocator (Jolt-internal residue that
+  survived body destruction was breaking replay) — reset-and-replay
+  hash-identical for 600 steps × 3 runs; test 219; the jolt_constraints
+  foreign-refusal check relocated to the empty reset world.
+  **R-PLAT-3:** test 221 — two windows created/destroyed through the
+  public handle API (distinct handles, per-window event independence,
+  close invalidation, slot reuse); v1 renders the primary only.
+  **R-REN-11:** test 220 — 60-frame loop, memory counters at zero
+  bytes / zero allocations. **R-SKY-2:** the Environment.blur field
+  (the third exposed control) + the 99_skybox round trip; global-bias
+  consumption = §18.13 follow-up (owner render).
+  Traceability: R-ASSET-8/R-REN-2/R-INP-6 → met, R-SKY-3/R-ANIM-8 →
+  deferred, R-EXT-7 stays descoped (standing non-goal); counts 96 met /
+  5 met* / 2 deferred / 1 descoped (the stale 84/20 mapping claim
+  corrected to 102/2); ledger rows resolved + the R-SKY-2 bias-
+  consumption follow-up row added. Gates: Goose suite 83/83 (218–223
+  added, 10_event_decode extended); ctest 21/21; asan-glfw 21/21;
+  doc_lint 826/826 (+17 fns); gen_api regenerated (15 pages);
+  check_boundary clean; meta_test fast tier 12/12.
 
 #### M8-T6 · Non-functional acceptance & traceability matrix
 - **Deps:** M8-T4, M8-T5 · **Covers:** R-NF-2, R-NF-4, milestone exit
