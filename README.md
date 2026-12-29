@@ -26,7 +26,7 @@ frame as `golden.ppm`.
 | [`REQUIREMENTS.md`](REQUIREMENTS.md) | What the engine must do (features, NFRs, milestones M0–M7) |
 | [`DESIGN.md`](DESIGN.md) | Code structure, module map, native shim design, API model |
 | [`PLAN.md`](PLAN.md) | Fine-grained task breakdown with test criteria |
-| [`docs/traceability.md`](docs/traceability.md) | Requirements traceability matrix — every R-ID → task → verification → v0.1 status |
+| [`docs/traceability.md`](docs/traceability.md) | Requirements traceability matrix — every R-ID → task → verification → status (v0.1 dispositions + planned M9 rows; gate-checked by `tools/check_traceability.py`) |
 
 ---
 

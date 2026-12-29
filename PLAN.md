@@ -1787,7 +1787,7 @@ Milestone overview:
 
 ---
 
-## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28 · T2 DONE 2026-12-29 · T3 DONE 2026-12-29 · T4 DONE 2026-12-29 · T5 DONE 2026-12-29; T6 not started)
+## M8 — v0.2 direction (recorded 2026-12-27 at the v0.1 release — T1 DONE 2026-12-28 · T2 DONE 2026-12-29 · T3 DONE 2026-12-29 · T4 DONE 2026-12-29 · T5 DONE 2026-12-29 · T6 DONE 2026-12-29)
 
 Recorded by the maintainer after M7-T7 as the next steps. T1 landed
 2026-12-28 (ADR-13: deterministic sim math), T2 on 2026-12-29 (ADR-14:
@@ -2112,6 +2112,47 @@ dependency — the requirements-definition tasks can interleave.
   the same fixed-input capture produces the same physics hash; the
   documented clean-clone workflow completes on the supported Linux
   preset.
+- **State (2026-12-29 — done):** Audit first — the M7-T7 release
+  checklist was the manual audit; this task turns it into a generated,
+  gated artifact. **Matrix gate:** tools/check_traceability.py —
+  coverage (every R-* id defined in REQUIREMENTS has exactly one
+  matrix row; no phantoms; every id is Covered by >=1 PLAN Covers:
+  line; rows sit under their section heading), proof links (non-empty
+  verification cells; every machine-resolvable link exists — test/unit
+  dirs, examples, tools/docs/src/shaders paths, root *.goose modules,
+  ADRs, REQUIREMENTS sections + §18 items, checklists, root .md docs;
+  deferred/descoped rows cite their §18 record), status vocabulary
+  (met/met*/deferred/descoped/planned), task tokens name real PLAN
+  tasks (the task column is curated delivery history — references are
+  existence-checked; PLAN coverage is gated the other way), and the
+  GENERATED census block is drift-gated (--write regenerates).
+  Deliberately not gated: bare commit hashes (shallow CI checkouts)
+  and ctest names (need a configured build). **Matrix closure:** 25
+  planned rows (§12A R-AUDIO-1..16 + §12B R-DEMO-1..9 — task pointers
+  derived from PLAN Covers; the M8-T3 closure edit made them
+  derivable); census 96 met / 5 met* / 2 deferred / 1 descoped / 25
+  planned = 129; the gate's first run corrected two rows (R-REN-6's
+  task cell — a duplicate plus a task that does not cover the id →
+  M2-T3a/T3b/T4; R-EDIT-13's proof cited test/unit/50_editor, which
+  never existed → editor.goose layout_path + 200_rebind); met*
+  escaping normalized; R-NF-2/NF-4 rows += M8-T6 evidence. **GPU
+  budget:** tools/verify_gpu_budget.py — runs the R-NF-1 reference
+  scene bench (--frames=2 --warmup=0; the budget is a setup-peak
+  property) and fails above 2 GiB; the engine-side device-byte counter
+  is device-honest: 62.0 MiB lavapipe vs 65.0 MiB the m7-t2 hardware
+  run (33x under budget; zero runtime delta). **Physics capture:**
+  standing CI gate re-verified locally — demo 04 PHYS_HASH
+  c16efdaf94546ce6 == examples/04_physics/golden_hash.txt,
+  verify_physics_golden PASS (ADR-13 pinning makes the hash
+  host-independent). **Clean clone:** standing CI job "Fresh-clone
+  build (R-NF-6)" + local run on this commit: PASS — 399 s of the
+  600 s R-NF-6 budget, all six steps green (checklist §4).
+  **Wiring:** CI steps "Traceability gate" + "GPU memory budget gate
+  (R-NF-2)"; three new fast-tier meta-test cases (uncovered/proof/
+  stale — all PROVEN); check_traceability joins tools/release.py's
+  gates. REQUIREMENTS §17 gains the v1-status subsection (matrix
+  pointer + gate citation + dated snapshot counts; spec text
+  untouched). Record: docs/checklists/m8-t6-acceptance.md.
 
 ---
 
