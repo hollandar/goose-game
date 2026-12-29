@@ -46,6 +46,11 @@ tools/slang/
 tools/slang.old/
 tools/slang_new/
 
+# Fetched spatial-audio backend (regenerate: python3 tools/fetch_audio.py;
+# M9-T1, ADR-14 — Steam Audio 4.8.1 prebuilt, sha256-pinned, never built
+# from source, never vendored)
+tools/steamaudio/
+
 # Local/editor state
 .cache/
 *.user

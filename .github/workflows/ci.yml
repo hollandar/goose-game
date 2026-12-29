@@ -78,7 +78,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.goose
-          key: goose-build-v1-${{ runner.os }}-${{ env.GOOSE_VERSION }}-${{ hashFiles('*.goose', 'engine.build', 'CMakeLists.txt', 'src/**', 'shaders/passes/*.slang', 'tools/build_shaders.py') }}
+          # The Steam Audio fetch tool + its VERSION marker join the key
+          # (M9-T1): ENGINE_HAS_PHONON is decided at CMake configure
+          # time, and the marker only exists after the fetch — hashing it
+          # forces a fresh sidecar configure exactly when phonon appears,
+          # so a cached pre-fetch build can never go stale post-fetch.
+          key: goose-build-v1-${{ runner.os }}-${{ env.GOOSE_VERSION }}-${{ hashFiles('*.goose', 'engine.build', 'CMakeLists.txt', 'src/**', 'shaders/passes/*.slang', 'tools/build_shaders.py', 'tools/fetch_audio.py', 'tools/steamaudio/VERSION') }}
 
       - name: Resolve pinned slangc version (cache key)
         id: slangver
@@ -91,6 +96,20 @@ jobs:
         with:
           path: tools/slang
           key: slangc-v1-${{ steps.slangver.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Resolve pinned Steam Audio version (cache key)
+        id: audiover
+        run: |
+          V=$(python3 -c "import re; print(re.search(r'AUDIO_VERSION\s*=\s*\"([^\"]+)\"', open('tools/fetch_audio.py').read()).group(1))")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Steam Audio (pinned fetch)
+        # M9-T1 (ADR-14): the 181 MB prebuilt phonon zip's extracted
+        # tree — fetched, sha256-verified, never built from source.
+        uses: actions/cache@v4
+        with:
+          path: tools/steamaudio
+          key: steamaudio-v1-${{ steps.audiover.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Cache CMake FetchContent deps (vulkan-headers, GLFW, Jolt)
         uses: actions/cache@v4
@@ -145,6 +164,16 @@ jobs:
         # goose step. Fetches the pinned slangc (tools/slang/, sha256-
         # verified) on a cold cache.
         run: python3 tools/build_shaders.py
+
+      - name: Fetch Steam Audio (phonon, R-AUDIO-*)
+        # M9-T1 (ADR-14): idempotent pinned fetch — no-op on a cache hit
+        # (tools/fetch_audio.py checks the VERSION marker), downloads +
+        # sha256-verifies on a miss. Runs before every configure so both
+        # build trees (ci + asan-glfw) see the same backend decision.
+        # Without it the audio shim compiles its explicit fallback path
+        # (the degradation R-AUDIO-13 requires); the spike test covers
+        # whichever backend is present.
+        run: python3 tools/fetch_audio.py
 
       - name: Configure (ci preset)
         run: cmake --preset ci
@@ -383,7 +412,11 @@ jobs:
     # example compiles against the Windows Goose build. M7-T6's
     # Windows/macOS pass made it green (51746193838 @ ccc16c3, re-
     # confirmed 51943760756 @ 37add8f) and dropped the continue-on-error
-    # flag — a red here is now a merge blocker.
+    # flag — a red here is now a merge blocker. M9-T1: this job does NOT
+    # fetch Steam Audio — the audio shim compiles its explicit fallback
+    # path (the degradation R-AUDIO-13 requires); the Windows phonon
+    # path (DLL placement + the spike test) lands with M9-T8's
+    # portability pass.
     name: Windows (best-effort MSVC build + goose check)
     runs-on: windows-2022
     env:
@@ -465,7 +498,10 @@ jobs:
     # examples/05_game` works from a CLEAN Goose cache. No build caches
     # on this job on purpose — it IS the clean-machine proof (the linux
     # job's caches would defeat it); the Goose toolchain itself is a
-    # prerequisite, so it is cached like the linux job's.
+    # prerequisite, so it is cached like the linux job's. M9-T1: Steam
+    # Audio is deliberately NOT fetched here — R-NF-6 budgets the core
+    # workflow; the audio shim degrades to its explicit fallback and
+    # phonon is an opt-in fetch (tools/fetch_audio.py, ADR-14).
     name: Fresh-clone build (R-NF-6)
     runs-on: ubuntu-latest
     timeout-minutes: 45
