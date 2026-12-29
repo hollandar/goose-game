@@ -21,6 +21,8 @@
 // --- stable hash (FNV-1a over the decoded f32 bytes) --------------------------
 // Pins the exact decoded samples: any change to the fixture bytes, the
 // miniaudio pin (0.11.26), or its s16->f32 conversion moves this value.
+// `n` is the FLOAT COUNT (frames x channels) — call sites must pass the
+// whole buffer, or the golden silently covers only its prefix.
 static unsigned long long hash_f32(const float* p, size_t n)
 {
     unsigned long long h = 1469598103934665603ULL;
@@ -34,7 +36,14 @@ static unsigned long long hash_f32(const float* p, size_t n)
 
 // Decoded-clip goldens (pinned by this test; regenerate only by re-pinning —
 // see tools/gen_audio_fixtures.py for the fixture recipe).
-#define GOLDEN_CLIP_HASH  0xae68e295a1d1360fULL  // clip.wav / clip.flac (stereo)
+//
+// 2026-12-30 re-pin (M9-T2 c3): the clip hash used to be computed over 96000
+// FLOATS — half the stereo buffer — because the call site passed the frame
+// count where hash_f32 takes a float count. The mono click was unaffected
+// (frames == floats). GOLDEN_CLIP_HASH now pins the FULL 192000-float buffer,
+// as its "pins the exact decoded samples" comment always promised;
+// GOLDEN_CLICK_HASH is unchanged (same samples, same whole-buffer coverage).
+#define GOLDEN_CLIP_HASH  0x206970f723b37ffdULL  // clip.wav / clip.flac (stereo, full)
 #define GOLDEN_CLICK_HASH 0x1c039d3787036797ULL  // click.wav / click.flac (mono)
 
 // --- decode one file to planar-free interleaved f32 ---------------------------
@@ -117,7 +126,9 @@ int main(void)
     CHECK(nc == na);
     CHECK(memcmp(clip_a, clip_c, na * sizeof(float)) == 0);
 
-    unsigned long long clip_hash = hash_f32(clip_a, na);
+    // Full buffer: frames x channels floats (ch is 2 here — the clip's
+    // channel count from the last decode above).
+    unsigned long long clip_hash = hash_f32(clip_a, na * ch);
     printf("clip   hash=%016llx (%zu frames, %u ch, %u Hz)\n",
            clip_hash, na, ch, rate);
     CHECK(clip_hash == GOLDEN_CLIP_HASH);
@@ -136,7 +147,9 @@ int main(void)
     CHECK(ch == 1);
     CHECK(memcmp(click_a, click_b, ka * sizeof(float)) == 0);
 
-    unsigned long long click_hash = hash_f32(click_a, ka);
+    // Full buffer: frames x channels floats (ch is 1 here — mono, so this
+    // is the same whole-buffer hash as before the re-pin).
+    unsigned long long click_hash = hash_f32(click_a, ka * ch);
     printf("click  hash=%016llx (%zu frames, %u ch, %u Hz)\n",
            click_hash, ka, ch, rate);
     CHECK(click_hash == GOLDEN_CLICK_HASH);
