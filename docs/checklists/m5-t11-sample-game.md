@@ -4,11 +4,11 @@ The automated half of M5-T11's test criteria is deterministic and runs in
 CI: the game runs a 600-frame scripted playthrough headless (the director
 is a pure function of the frame number over the fixed 1/60 step — settle,
 collect both floor orbs, jump-collect the pedestal orb, kick the marble
-off the seesaw, settle) and prints one `SAMPLE_HASH` line — the FNV-1a
-hash of the plank + marble synced Transforms, the character's feet, the
-score byte and the flashlight bit. `tools/verify_sample_golden.py`
-compares it against the committed `examples/05_game/golden_hash.txt`
-(the determinism gate) and structurally verifies the frame-600 golden;
+off the seesaw, settle) and prints one `SAMPLE_HASH` line — the FNV-1a hash of the deterministic
+gameplay state (score, flashlight, win state, and director phase).
+`tools/verify_sample_golden.py` compares it against the committed
+`examples/05_game/golden_hash.txt`, then checks the dynamic physics
+state with tolerant bounds and structurally verifies the frame-600 golden;
 the CI step also greps the win line and re-runs under `--validation`.
 Jolt's determinism contract (its `Docs/Architecture.md`): same binary
 + same API call order — the build is x86-64 baseline, so the hash is

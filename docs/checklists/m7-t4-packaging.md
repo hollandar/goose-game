@@ -59,7 +59,7 @@ uncommitted work is correctly invisible to it).
 | — path-import game outside the repo | 0.6s (wrapper content-keyed cache hit) |
 | Git-import mechanics (`--git-import file://<bare>@<tag>`, clean `GOOSE_HOME`) | **PASS — 163s**; Goose accepts `file://` git URLs, so the fetch-and-build path is proven before the real tag exists |
 | Engine archive payload | 95 files; extracted + path-imported game **builds** (350K exe) — payload self-contained |
-| Sample archive | `goose check` OK; full `goose run` from the extracted tree: **`SAMPLE_HASH 738661818bf5e46f`** = committed `golden_hash.txt`, 601 frames, WON |
+| Sample archive | `goose check` OK; full `goose run` from the extracted tree: **`SAMPLE_HASH f5c63c87f8e8f487`** = committed `golden_hash.txt`, 601 frames, WON |
 | `SHA256SUMS` | `sha256sum -c` all OK |
 | `release` preset | configures clean |
 | Repo gates | doc_lint 782/782 · `gen_api --check` up to date · `goose check` 05_game OK · meta-test fast 9/9 PROVEN (with the prerequisite commit) |
