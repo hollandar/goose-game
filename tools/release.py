@@ -118,6 +118,7 @@ def run_gates():
     run([PY, "tools/build_shaders.py", "--check"])
     run([PY, "tools/doc_lint.py"])
     run([PY, "tools/gen_api.py", "--check"])
+    run([PY, "tools/check_traceability.py"])
 
 
 def engine_files():

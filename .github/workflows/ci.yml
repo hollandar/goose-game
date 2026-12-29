@@ -131,6 +131,14 @@ jobs:
         # DESIGN C-3). Source-only, like the two gates above.
         run: python3 tools/check_boundary.py
 
+      - name: Traceability gate (requirements -> proof matrix)
+        # M8-T6: the M8-T6 test criterion — every R-ID in REQUIREMENTS
+        # has a matrix row with a resolvable proof link, PLAN Covers
+        # covers every id, statuses come from the vocabulary, and the
+        # generated census block is not stale. Source-only, like the
+        # gates above.
+        run: python3 tools/check_traceability.py
+
       - name: Build shaders (slangc fetch + SPIR-V + reflection tables)
         # test_render reads shaders/spv/ at runtime and render.goose embeds
         # it at Goose compile time, so this must precede ctest and every
@@ -351,6 +359,14 @@ jobs:
           name: sample-golden
           path: sample_golden.ppm
           if-no-files-found: error
+
+      - name: GPU memory budget gate (R-NF-2)
+        # M8-T6: the reference scene (R-NF-1's 200-character crowd) must
+        # stay within the 2 GB GPU budget. tools/verify_gpu_budget.py
+        # runs the bench headless (lavapipe on CI) — the measurement is
+        # the engine's cumulative device-byte counter (device-honest;
+        # steady-state churn is zero — R-REN-11, test/unit/220).
+        run: python3 tools/verify_gpu_budget.py
 
       - name: Upload test results
         if: failure()

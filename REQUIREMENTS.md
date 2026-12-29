@@ -688,6 +688,21 @@ branch) with its Vulkan + GLFW backends, accessed through a C shim
 
 Each milestone ends with a runnable demo scene and its tests green.
 
+### v1 status (M8-T6, 2026-12-29)
+
+v1 closes at M8. The per-requirement disposition — task, verification,
+status, and the carried/deferred/descoped ledger with owners — lives in
+[docs/traceability.md](docs/traceability.md), the requirements-to-proof
+matrix; the M8-T6 gate (tools/check_traceability.py, a CI step) fails
+the build on an uncovered R-ID, a missing proof link, or a stale
+generated census. Snapshot at the M8-T6 commit: 96 met, 5 met\* (scoped
+sub-items carried with owners), 2 deferred to v1.1 (§18 items 15–16),
+1 descoped (§18 item 14) — the 104 v0.1-scope ids; the 25 M9-scope ids
+(R-AUDIO-1..16, R-DEMO-1..9) ride as planned rows with PLAN task
+pointers. The R-NF-2 GPU budget is gated by tools/verify_gpu_budget.py
+(the reference-scene bench run); the R-NF-4 fixed-input capture is the
+standing demo-04 CI hash gate (examples/04_physics/golden_hash.txt).
+
 ---
 
 ## 18. Risks & Open Questions

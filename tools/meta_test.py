@@ -34,6 +34,9 @@ Gates covered (the CI jobs that own them are cited per case):
                                              committed shaders/spv/ leg)
   doc-lint       doc_lint.py                (linux: doc-lint gate)
   api-drift      gen_api.py --check         (linux: API docs drift gate)
+  traceability   check_traceability.py      (linux: traceability gate —
+                                             uncovered R-ID / dead proof
+                                             link / stale census cases)
   goose-check    goose check <example>      (linux: goose check step)
   goose-suite    run_tests.py --filter      (linux: Goose test suite)
   ctest-core     ctest -R core              (linux: ctest step)
@@ -164,6 +167,12 @@ def gate_check_boundary(ctx: Ctx) -> int:
     # Static text analysis (no compile, no run) — the whole-repo scan
     # costs under a second, so no --filter-style narrowing is needed.
     return ctx.run([PY, "tools/check_boundary.py"])
+
+
+def gate_traceability(ctx: Ctx) -> int:
+    # linux job: "Traceability gate (requirements -> proof matrix)".
+    # Pure text analysis over REQUIREMENTS/PLAN/docs — sub-second.
+    return ctx.run([PY, "tools/check_traceability.py"])
 
 
 def gate_goose_check(ctx: Ctx) -> int:
@@ -382,6 +391,42 @@ CASES = [
                 "\n"
                 "fn atan2(y: f64, x: f64) -> f64 {")],
         gate=gate_check_boundary,
+    ),
+    Case(
+        name="traceability-uncovered", tier="fast",
+        summary="rename an R-ID's matrix row to an id REQUIREMENTS does "
+                "not define; the coverage gate must reject the uncovered "
+                "id and the phantom row (census counts unchanged — the "
+                "failure is coverage's, not the drift check's)",
+        inject_note="docs/traceability.md: R-LOOP-3 row -> R-LOOP-99",
+        paths=["docs/traceability.md"],
+        edits=[("docs/traceability.md",
+                "| R-LOOP-3 | M5-T7 |",
+                "| R-LOOP-99 | M5-T7 |")],
+        gate=gate_traceability,
+    ),
+    Case(
+        name="traceability-proof", tier="fast",
+        summary="point a row's proof at a test that does not exist; the "
+                "proof-link gate must reject the dead reference",
+        inject_note="docs/traceability.md: R-LOOP-3 proof "
+                    "test/unit/203_time -> test/unit/999_no_such",
+        paths=["docs/traceability.md"],
+        edits=[("docs/traceability.md",
+                "test/unit/203_time (M5-T7)",
+                "test/unit/999_no_such (M5-T7)")],
+        gate=gate_traceability,
+    ),
+    Case(
+        name="traceability-stale", tier="fast",
+        summary="perturb the generated census total; the drift gate must "
+                "reject committed-vs-regenerated mismatch",
+        inject_note="docs/traceability.md: census total 129 -> 128",
+        paths=["docs/traceability.md"],
+        edits=[("docs/traceability.md",
+                "| **total** | **129** |",
+                "| **total** | **128** |")],
+        gate=gate_traceability,
     ),
     Case(
         name="goose-check", tier="fast",
