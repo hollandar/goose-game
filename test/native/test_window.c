@@ -8,6 +8,9 @@
 #include "check.h"
 #include "eng_window.h"
 
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+
 #include <string.h>
 
 // Build an EngStr (the { data, len } slice Goose's `const u8[:]` arrives as)
@@ -38,6 +41,31 @@ int main(void) {
     for (int i = 0; i < 10; i++) {
         int32_t n = eng_window_poll_events(win, out);
         CHECK(n >= 0);
+    }
+
+    // Exercise the real callback with an absent slot, including a missed
+    // disconnect and the distinction between hardware and injected devices.
+    int slot = -1;
+    for (int i = 0; i < ENG_GAMEPAD_MAX; i++) {
+        if (!glfwJoystickPresent(i)) { slot = i; break; }
+    }
+    if (slot >= 0) {
+        GLFWjoystickfun callback = glfwSetJoystickCallback(NULL);
+        CHECK(callback != NULL);
+        glfwSetJoystickCallback(callback);
+        callback(-1, GLFW_CONNECTED);
+        callback(ENG_GAMEPAD_MAX, GLFW_CONNECTED);
+        callback(slot, GLFW_CONNECTED);
+        CHECK(eng_gamepad_present(slot) == 1);
+        CHECK(eng_window_poll_events(win, out) >= 0);
+        CHECK(eng_gamepad_present(slot) == 0);
+
+        callback(slot, GLFW_CONNECTED);
+        callback(slot, GLFW_DISCONNECTED);
+        eng_gamepad_inject_connect(slot);
+        CHECK(eng_window_poll_events(win, out) >= 0);
+        CHECK(eng_gamepad_present(slot) == 1);
+        eng_gamepad_inject_disconnect(slot);
     }
 
     // --- synthetic resize through the same path as the GLFW callback ---

@@ -1203,8 +1203,8 @@ uint64_t eng_audio_bake_load(uint64_t ctx_handle, EngU8ConstSlice data_in)
         set_error(ENG_AUDIO_STATUS_VERSION_MISMATCH);
         return 0;
     }
-    if (buf_len < (int64_t)(sizeof(EngAudioBakeHeader) + header.payload_size)
-        || header.payload_size == 0) {
+    if (header.payload_size == 0
+        || header.payload_size > (uint64_t)(buf_len - (int64_t)sizeof(EngAudioBakeHeader))) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return 0;
     }

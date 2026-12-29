@@ -413,6 +413,20 @@ static void run_phonon_suite(void)
     CHECK(eng_audio_bake_load(ctx, (EngU8ConstSlice){ blob, 8 }) == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
 
+    const uint64_t invalid_sizes[] = {
+        0, header.payload_size + 1, (uint64_t)INT64_MAX,
+        UINT64_MAX - sizeof(EngAudioBakeHeader) + 1, UINT64_MAX
+    };
+    for (size_t i = 0; i < sizeof(invalid_sizes) / sizeof(invalid_sizes[0]); i++) {
+        EngAudioBakeHeader malformed = header;
+        malformed.payload_size = invalid_sizes[i];
+        memcpy(bad, &malformed, sizeof(malformed));
+        CHECK(eng_audio_bake_load(ctx, (EngU8ConstSlice){ bad,
+                                                          (int64_t)blob_len })
+              == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+    }
+
     printf("[phonon] bake: %llu bytes saved, %llu probes round-tripped, "
            "version gate rejects foreign format/phonon/magic\n",
            (unsigned long long)blob_len,
