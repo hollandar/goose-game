@@ -1,9 +1,9 @@
 // Deterministic math shim — ADR-13 (M8-T1, PLAN.md).
 //
-// Pinned sin/cos/atan2 (f64) for the simulation path. The golden-hash
-// gates (04_physics PHYS_HASH, 05_game SAMPLE_HASH) hash simulation
-// state bit-exactly, so every transcendental feeding a hash must produce
-// the same bits on every host. The stdlib's sin/cos resolve to host
+// Pinned sin/cos/atan2 (f64) for the simulation path. The 04_physics
+// and 05_game gates hash coarse movement and discrete gameplay outcomes,
+// respectively, and check physics poses with tolerances. The pin does
+// not guarantee identical physics trajectories. The stdlib's sin/cos resolve to host
 // libm, whose IFUNC dispatch varies by CPU — sin(PI) is not
 // bit-identically zero across libm implementations, and the ~1e-16 wish-
 // velocity difference amplifies through contact/friction dynamics into a

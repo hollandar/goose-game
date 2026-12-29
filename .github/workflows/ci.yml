@@ -315,16 +315,16 @@ jobs:
             golden_late.ppm
           if-no-files-found: error
 
-      - name: M4 demo — headless physics run + determinism hash + golden verify + validation-clean (04_physics)
+      - name: M4 demo — headless physics run + outcome hash + golden verify + validation-clean (04_physics)
         # M4-T10 exit criterion (the M4 milestone gate): CI builds + runs
         # the physics playground (crate stack + pushable box + hinged
         # plank + CharacterVirtual character over the Jolt shim) and runs
         # its 600-step scripted run: the director is a pure function of
         # the frame number and the sim steps at a fixed 1/60. At frame
-        # 600 the demo hashes stable run metadata and prints one
-        # PHYS_HASH line; dynamic poses are checked with tolerant bounds.
+        # 600 the demo hashes coarse box/plank movement outcomes and prints
+        # one PHYS_HASH line; dynamic poses are checked with tolerant bounds.
         # tools/verify_physics_golden.py compares it
-        # against the committed stable hash
+        # against the committed outcome hash
         # examples/04_physics/golden_hash.txt and
         # structurally verifies the frame-600 golden (the five body
         # colors are deterministic — zero lights -> emissive exactly).
@@ -333,6 +333,7 @@ jobs:
         # glfwInit fails -> engine::init falls back to VK_EXT_headless_
         # surface, so the demo caps at FRAME_CAP and saves golden.ppm).
         run: |
+          python3 tools/test_verify_physics_golden.py
           goose run examples/04_physics/game.goose > physics_run.log
           python3 tools/verify_physics_golden.py golden.ppm physics_run.log examples/04_physics/golden_hash.txt --width 1280 --height 720
           goose run examples/04_physics/game.goose -- --validation

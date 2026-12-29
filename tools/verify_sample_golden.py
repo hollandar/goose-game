@@ -215,7 +215,7 @@ def main():
         fail(f"cannot read {args.golden}: {e}")
     if hashes[0] != golden:
         fail(f"hash mismatch: run {hashes[0]} != golden {golden} — the "
-             f"the gameplay outcome changed")
+             f"gameplay outcome changed")
     ok(f"SAMPLE_HASH matches golden: {hashes[0]}")
 
     # Gate 6: tolerant physics behavior. The exact rigid-body poses are

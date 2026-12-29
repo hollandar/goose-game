@@ -489,13 +489,13 @@ CASES = [
     ),
     Case(
         name="determinism-04", tier="fast",
-        summary="change the state hash's FNV prime; the 04_physics "
-                "determinism gate must reject the moved PHYS_HASH",
-        inject_note="examples/04_physics/game.goose: fnv1a prime +2",
+        summary="remove the box shove; the 04_physics outcome gate "
+                "must reject the stationary box",
+        inject_note="examples/04_physics/game.goose: suppress box impulse",
         paths=["examples/04_physics/game.goose"],
         edits=[("examples/04_physics/game.goose",
-                "        h = h * 1099511628211;",
-                "        h = h * 1099511628213; // meta-test injection")],
+                "    let imp = 25.0 * (target - bvn) * 0.5;",
+                "    let imp = 25.0 * (target - bvn) * 0.0; // meta-test injection")],
         gate=gate_determinism_04,
     ),
     Case(

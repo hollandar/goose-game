@@ -84,7 +84,7 @@ the test criterion was already true.
 | Goose test suite | `goose-suite` | remove `set_time_scale`'s negative clamp (203_time catches it) |
 | ctest (native units) | `ctest-core` | `eng_version()` returns patch+1 (parenthesized so it compiles under `-Werror` — the gate must fail at the *test*, not the build) |
 | M0 golden (00_triangle) | `golden-00` | clear color → red (top-corner check rejects) |
-| M4 determinism (04_physics) | `determinism-04` | FNV prime +2 (PHYS_HASH moves) |
+| M4 physics outcomes (04_physics) | `determinism-04` | suppress box impulse (the outcome gate fails) |
 | ASan job | `asan-heap-oob` | 1-byte heap overflow past a `malloc(4)` in `eng_version()` |
 | ASan/UBSan job | `ubsan-overflow` | signed overflow through a volatile (needs `halt_on_error=1`) |
 

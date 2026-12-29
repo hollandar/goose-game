@@ -28,7 +28,8 @@
 //   GPU for the matrix they pass, so they stay valid either way.
 // - Angles are radians at the API; fov/pitch-limit config is degrees.
 // - Direction vectors and view() use detmath::sin/cos (ADR-13, M8-T1):
-//   the 05_game gameplay-hash path's trig is pinned host-identical.
+//   the camera's trig is pinned for identical inputs; physics poses
+//   and gameplay trajectories are not guaranteed bit-identical.
 //   Host libm's IFUNC dispatch was the original 04_physics hash
 //   divergence's root cause; 04 now uses tolerant pose checks.
 // - The controller clamps pitch to ±pitch_limit (default 89°); view() guards
@@ -50,7 +51,7 @@ import math;  // radians
 import vec;   // vec3, length
 import mat;   // look_at, perspective, ortho, mul
 import physics; // the character controller (M4-T6 physics mode; optional)
-import detmath; // pinned sin/cos — 05_game hash path (ADR-13, M8-T1)
+import detmath; // pinned sin/cos (ADR-13, M8-T1)
 
 /// Module name, for import verification and diagnostics.
 /// Example:

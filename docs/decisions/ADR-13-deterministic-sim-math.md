@@ -3,12 +3,16 @@
 Status: **Accepted** — 2026-12-28 (task M8-T1, PLAN.md)
 
 **Scope amendment (2026-12-29):** ADR-13 remains the deterministic math
-contract for `05_game`'s discrete gameplay hash. `04_physics` no longer
-hashes exact rigid-body poses; its gate uses stable run metadata plus
-tolerant physics-state and structural checks, so this ADR is not a claim
-that Jolt poses are bit-identical across hosts.
+contract for the math used by `05_game`'s discrete gameplay hash.
+`04_physics` hashes coarse box/plank movement outcomes and checks poses
+with tolerances; `05_game` also checks poses with tolerances. Neither
+gate requires bit-identical Jolt poses across hosts. The build presets
+and `engine.build` no longer set Jolt's `CROSS_PLATFORM_DETERMINISTIC`;
+the detmath pin alone does not guarantee identical physics trajectories.
+The original exact-pose hash design, predictions and verification plan
+below are historical, not the current gate contract.
 
-## Context
+## Historical context
 
 The golden gates hash simulation state — `PHYS_HASH` (04_physics: the
 five dynamic bodies' synced Transforms + the character's feet, FNV-1a
@@ -55,7 +59,7 @@ are IEEE-754 correctly rounded; the director's `PI` is a constant.
 `physics.goose`/`scene.goose`/`sky.goose`/`editor.goose` trig is
 debug-draw/render/editor-only — not on the hash path.
 
-## Decision
+## Original decision
 
 **Pin the sim-path transcendentals in a native shim.**
 
@@ -123,7 +127,7 @@ the public API surface exists either way.)
    golden-identity gate whose signal depends on the scheduler is not a
    gate.
 
-## Consequences
+## Original consequences (superseded where they promise exact pose hashes)
 
 - One `PHYS_HASH` + one `SAMPLE_HASH` on every host. On x86-64 this is
   guaranteed by construction and proven across runner draws by CI; the
@@ -150,7 +154,7 @@ the public API surface exists either way.)
   the lottery (or wrongly claimed machine-independence) are corrected
   to describe the pin.
 
-## Verification plan
+## Original verification plan
 
 The algorithm + constants were validated first in a Python prototype
 (IEEE-754 doubles, no FMA — the same op order the shim computes under
