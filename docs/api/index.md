@@ -20,6 +20,6 @@ Architecture: the per-subsystem docs live in [docs/arch/](../arch/); DESIGN.md i
 | [input](input.md) | input — the action system: raw events in, semantic action state out | 34 | 34 |
 | [physics](physics.md) | physics — the Jolt world wrapper: rigid bodies & shapes, ECS sync, | 51 | 51 |
 | [profiler](profiler.md) | profiler.goose — the profiler & stats overlay's CPU side (M6-T11; R-EDIT-10). | 14 | 14 |
-| [render](render.md) | render — Vulkan device & queues, swapchain, frame graph and passes | 74 | 84 |
+| [render](render.md) | render — Vulkan device & queues, swapchain, frame graph and passes | 80 | 93 |
 | [scene](scene.md) | scene — the entity arena, the built-in components, the transform | 73 | 74 |
 | [sky](sky.md) | sky — the environment/skybox singleton (M1-T9, R-SKY-1/2) and the | 13 | 13 |

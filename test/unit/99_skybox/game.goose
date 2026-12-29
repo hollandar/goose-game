@@ -343,6 +343,21 @@ fn main() {
     let fp0 = sky::pack_fog(sky::fog_new());
     check("pack_fog: density 0 = identity", fp0[0] == 0.0 && fp0[3] == 0.0);
 
+    // R-SKY-2's three exposed sky parameters: rotation (yaw/pitch/roll,
+    // pinned above via sky_block's rotation columns), intensity/exposure
+    // (params.x above), and the reflection-blur amount. blur round-trips
+    // through the singleton — the environment-level control point. (The
+    // per-surface blur mechanism is the material roughness selecting a mip
+    // on the prefiltered cube, R-REN-5; the global-bias consumption is a
+    // recorded follow-up, REQUIREMENTS §18.13.)
+    let env_save = sky::environment();
+    check("environment_new: blur defaults 0", sky::environment_new().blur == 0.0);
+    var envb = sky::environment_new();
+    envb.blur = 0.375;
+    sky::set_environment(envb);
+    check("blur round-trips", sky::environment().blur == 0.375);
+    sky::set_environment(env_save);   // restore the singleton
+
     // --- GPU setup (SKIP contract: no device -> visible SKIP, exit 0) -----
     var d = render::init(false, "");
     if d.handle == 0 {

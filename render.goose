@@ -2467,3 +2467,245 @@ fn readback_destroy(rb: Readback&) {
         rb.handle = 0;
     }
 }
+
+// --- Render graph (R-REN-2) ----------------------------------------------------
+//
+// The declarative frame graph: the frame's passes in execution order, the
+// graph resources each pass reads/writes, and the explicit barriers
+// between passes. R-REN-2 asks for "passes with declared inputs/outputs,
+// automatic barrier inference or explicit barriers" — v1 takes the second
+// clause literally: the recorder places explicit barriers (the shadow map's
+// barrier_depth_read, M2-T3a; the scene color's barrier_color_read, M2-T5),
+// and this declaration is the graph those barriers belong to.
+// graph_validate() is the gate that keeps the declaration honest: it
+// rejects passes touching UNDECLARED resources and reads that follow a
+// write with no declared barrier in between — the two hazard classes that
+// reach the GPU as corruption instead of an error.
+//
+// Granularity: frame-level resources (attachments, the shadow map, the
+// font atlas). Per-draw sampled textures are pipeline inputs, not graph
+// edges — the graph orders passes, it does not bind. Blending reads its
+// destination implicitly (the blend unit), so a blending pass declares a
+// write, not a read+write; write-write between ordered passes (opaque ->
+// skybox -> transparent all into the scene color) is the normal shape, not
+// a hazard.
+//
+// v1 does not EXECUTE the graph at runtime — frames are recorded directly,
+// in this order (the examples and the pass functions). The declaration is
+// the contract that order is checked against, and the data a future graph
+// executor reads (v1.1 follow-up; the ordering clause of R-REN-2 is
+// satisfied by the declared order + the explicit barriers).
+
+// Resource kinds for graph_add_res.
+const GR_COLOR: i32 = 0;    // color attachment / render target
+const GR_DEPTH: i32 = 1;    // depth attachment
+const GR_TEXTURE: i32 = 2;  // sampled texture (shadow map, atlas, ...)
+const GR_BUFFER: i32 = 3;   // uniform / storage buffer
+
+// graph_validate results (first failure wins; 0 = clean).
+const GRAPH_OK: i32 = 0;
+const GRAPH_UNDECLARED: i32 = 1;  // a pass reads/writes an id not in the table
+const GRAPH_NO_BARRIER: i32 = 2;  // read-after-write, no barrier in between
+const GRAPH_BAD_BARRIER: i32 = 3; // a barrier names an unknown resource/pass
+
+/// The frame-graph declaration: a resource table (kind per id, -1 = empty),
+/// the ordered pass list with declared read/write ids (flattened: pass p's
+/// io slot s lives at pass_reads[p * 8 + s], 8 ids per direction), and the
+/// explicit barriers ("after pass i, resource R was transitioned"). All
+/// tables are fixed capacity (16 resources, 16 passes, 16 barriers); the
+/// builders reject overflow rather than grow.
+/// Example:
+///     var g = render::graph_new();
+struct Graph {
+    res_kind:      i32[16] = [-1; 16],   // resource id -> kind (-1 = empty)
+    pass_count:    i32 = 0,
+    pass_read_n:   i32[16] = [0; 16],    // pass -> declared read count
+    pass_write_n:  i32[16] = [0; 16],    // pass -> declared write count
+    pass_reads:    i32[128] = [0; 128],  // flattened pass*8 + slot -> id
+    pass_writes:   i32[128] = [0; 128],
+    barrier_count: i32 = 0,
+    barrier_after: i32[16] = [0; 16],    // barrier -> pass index it follows
+    barrier_res:   i32[16] = [-1; 16],   // barrier -> resource it covers
+}
+
+/// An empty graph: every table zeroed, every resource slot empty (-1).
+/// Example:
+///     var g = render::graph_new();
+///     // g.pass_count == 0, graph_validate(g) == render::GRAPH_OK
+fn graph_new() -> Graph {
+    return Graph {
+        res_kind: [-1; 16], pass_count: 0,
+        pass_read_n: [0; 16], pass_write_n: [0; 16],
+        pass_reads: [0; 128], pass_writes: [0; 128],
+        barrier_count: 0, barrier_after: [0; 16], barrier_res: [-1; 16],
+    };
+}
+
+/// Declare resource `id` (0..15) with kind `kind` (GR_*). Returns 0; -1 on
+/// an out-of-range id or kind, or an id already declared (ids are unique —
+/// a re-declare would silently re-point every pass that names it).
+/// Example:
+///     var g = render::graph_new();
+///     render::graph_add_res(g, 0, render::GR_TEXTURE);   // shadow map
+fn graph_add_res(g: Graph&, id: i32, kind: i32) -> i32 {
+    if id < 0 || id >= 16 { return -1; }
+    if kind < GR_COLOR || kind > GR_BUFFER { return -1; }
+    if g.res_kind[id] >= 0 { return -1; }
+    g.res_kind[id] = kind;
+    return 0;
+}
+
+/// Append a pass — the graph's execution order is declaration order — with
+/// its declared read/write resource ids (the inputs/outputs of R-REN-2).
+/// Returns the pass index; -1 if the graph is full or a list exceeds the 8
+/// ids per direction. Ids are NOT checked here: an undeclared id is a
+/// hazard graph_validate reports (GRAPH_UNDECLARED), not a builder error.
+/// Example:
+///     var g = render::graph_new();
+///     var w: i32[1] = [0];
+///     render::graph_add_pass(g, [], w);   // a pass writing resource 0
+fn graph_add_pass(g: Graph&, reads: const i32[:], writes: const i32[:]) -> i32 {
+    let p = g.pass_count;
+    if p >= 16 { return -1; }
+    if reads.len > 8 || writes.len > 8 { return -1; }
+    g.pass_read_n[p] = reads.len as i32;
+    g.pass_write_n[p] = writes.len as i32;
+    var i: i32 = 0;
+    while i < reads.len as i32 {
+        g.pass_reads[p * 8 + i] = reads[i];
+        i += 1;
+    }
+    i = 0;
+    while i < writes.len as i32 {
+        g.pass_writes[p * 8 + i] = writes[i];
+        i += 1;
+    }
+    g.pass_count = p + 1;
+    return p;
+}
+
+/// Declare an explicit barrier: after pass `after` completes, resource
+/// `res` was transitioned (the engine's barrier_depth_read /
+/// barrier_color_read placements). Returns 0; -1 if the barrier table is
+/// full. Semantics (declared resource, real pass index) are graph_validate's
+/// job — a barrier naming an unknown resource is a hazard (GRAPH_BAD_BARRIER),
+/// not a builder error.
+/// Example:
+///     var g = render::graph_new();
+///     render::graph_add_barrier(g, 0, 0);   // after pass 0, resource 0
+fn graph_add_barrier(g: Graph&, after: i32, res: i32) -> i32 {
+    let b = g.barrier_count;
+    if b >= 16 { return -1; }
+    g.barrier_after[b] = after;
+    g.barrier_res[b] = res;
+    g.barrier_count = b + 1;
+    return 0;
+}
+
+/// Validate the declaration; returns GRAPH_OK or the first hazard found:
+///   GRAPH_UNDECLARED — a pass reads/writes an id not in the resource
+///     table (the undeclared-resource hazard the criterion names);
+///   GRAPH_NO_BARRIER — pass j reads a resource an earlier pass wrote and
+///     no barrier sits between the LAST such write and j (a stale read);
+///   GRAPH_BAD_BARRIER — a barrier names an unknown resource or a pass
+///     index outside [0, pass_count).
+/// Pure — no device; the same checks a graph executor would run before
+/// recording (test 222 pins each code).
+/// Example:
+///     let code = render::graph_validate(render::engine_graph());
+///     // code == render::GRAPH_OK
+fn graph_validate(g: Graph) -> i32 {
+    // 1. Undeclared resources: every id a pass declares must be in the table.
+    var p: i32 = 0;
+    while p < g.pass_count {
+        var s: i32 = 0;
+        while s < g.pass_read_n[p] {
+            let r = g.pass_reads[p * 8 + s];
+            if r < 0 || r >= 16 || g.res_kind[r] < 0 { return GRAPH_UNDECLARED; }
+            s += 1;
+        }
+        s = 0;
+        while s < g.pass_write_n[p] {
+            let r = g.pass_writes[p * 8 + s];
+            if r < 0 || r >= 16 || g.res_kind[r] < 0 { return GRAPH_UNDECLARED; }
+            s += 1;
+        }
+        p += 1;
+    }
+    // 2. Barriers must name a declared resource and a real pass.
+    var b: i32 = 0;
+    while b < g.barrier_count {
+        let r = g.barrier_res[b];
+        let a = g.barrier_after[b];
+        if r < 0 || r >= 16 || g.res_kind[r] < 0 { return GRAPH_BAD_BARRIER; }
+        if a < 0 || a >= g.pass_count { return GRAPH_BAD_BARRIER; }
+        b += 1;
+    }
+    // 3. Read-after-write: a read must follow the LAST write of that
+    //    resource with a declared barrier in between (a barrier after an
+    //    EARLIER write does not cover a later one — the stale-read hazard).
+    p = 0;
+    while p < g.pass_count {
+        var s: i32 = 0;
+        while s < g.pass_read_n[p] {
+            let r = g.pass_reads[p * 8 + s];
+            var w = -1;   // last pass before p that writes r
+            var q: i32 = 0;
+            while q < p {
+                var t: i32 = 0;
+                while t < g.pass_write_n[q] {
+                    if g.pass_writes[q * 8 + t] == r { w = q; }
+                    t += 1;
+                }
+                q += 1;
+            }
+            if w >= 0 {
+                var covered = false;
+                var c: i32 = 0;
+                while c < g.barrier_count {
+                    if g.barrier_res[c] == r
+                       && g.barrier_after[c] >= w
+                       && g.barrier_after[c] < p { covered = true; }
+                    c += 1;
+                }
+                if !covered { return GRAPH_NO_BARRIER; }
+            }
+            s += 1;
+        }
+        p += 1;
+    }
+    return GRAPH_OK;
+}
+
+/// The engine's v1 frame graph, declared: the pass order the recorder uses
+/// (R-REN-2's ordering clause — shadow -> opaque PBR -> skybox ->
+/// transparent -> post -> UI/editor; the depth prepass is optional and v1
+/// folds depth into the opaque pass), the frame resources they touch, and
+/// the two explicit barriers the recorder places (the shadow map's
+/// write->read after the shadow pass, M2-T3a; the scene color's write->read
+/// after transparent, M2-T5). graph_validate(engine_graph()) is GRAPH_OK —
+/// test 222 pins that, so a future pass reorder that breaks a barrier
+/// placement fails the gate instead of the GPU.
+/// Example:
+///     let g = render::engine_graph();
+///     // graph_validate(g) == render::GRAPH_OK
+fn engine_graph() -> Graph {
+    var g = graph_new();
+    // Frame resources.
+    graph_add_res(g, 0, GR_TEXTURE);  // shadow map (depth texture)
+    graph_add_res(g, 1, GR_COLOR);    // scene color (HDR offscreen target)
+    graph_add_res(g, 2, GR_DEPTH);    // depth attachment (opaque writes it)
+    graph_add_res(g, 3, GR_COLOR);    // backbuffer (swapchain image)
+    graph_add_res(g, 4, GR_TEXTURE);  // font atlas (imgui overlay)
+    // Ordered passes.
+    graph_add_pass(g, [], [0]);       // 0 shadow: depth-only into the map
+    graph_add_pass(g, [0], [1, 2]);   // 1 opaque PBR: samples the shadow map
+    graph_add_pass(g, [], [1]);       // 2 skybox
+    graph_add_pass(g, [], [1]);       // 3 transparent (blends into color)
+    graph_add_pass(g, [1], [3]);      // 4 post: tonemap scene color -> backbuffer
+    graph_add_pass(g, [4], [3]);      // 5 UI/editor: imgui overlay
+    // Explicit barriers (the placements the recorder uses).
+    graph_add_barrier(g, 0, 0);       // shadow map write->read
+    graph_add_barrier(g, 3, 1);       // scene color write->read
+    return g;
+}

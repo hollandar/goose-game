@@ -10,7 +10,7 @@ REQUIREMENTS R-REN-*; DESIGN.md §3/§9. M0-T6: the Vulkan device layer
 below (instance, device selection, logical device). Substance grows:
 swapchain M0-T7, shaders M0-T9, passes M1/M2.
 
-Public API: 74 functions (source order). Doc comments + examples come from `render.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 80 functions (source order). Doc comments + examples come from `render.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -1769,4 +1769,143 @@ Destroy a readback target (unmap + free); destroying twice is safe.
 ```goose
 var rb = render::Readback { .. };
 render::readback_destroy(rb);
+```
+
+## `graph_new`
+
+```goose
+fn graph_new() -> Graph
+```
+
+An empty graph: every table zeroed, every resource slot empty (-1).
+
+```goose
+var g = render::graph_new();
+// g.pass_count == 0, graph_validate(g) == render::GRAPH_OK
+```
+
+## `graph_add_res`
+
+```goose
+fn graph_add_res(g: Graph&, id: i32, kind: i32) -> i32
+```
+
+Declare resource `id` (0..15) with kind `kind` (GR_*). Returns 0; -1 on
+
+an out-of-range id or kind, or an id already declared (ids are unique —
+
+a re-declare would silently re-point every pass that names it).
+
+```goose
+var g = render::graph_new();
+render::graph_add_res(g, 0, render::GR_TEXTURE);   // shadow map
+```
+
+## `graph_add_pass`
+
+```goose
+fn graph_add_pass(g: Graph&, reads: const i32[:], writes: const i32[:]) -> i32
+```
+
+Append a pass — the graph's execution order is declaration order — with
+
+its declared read/write resource ids (the inputs/outputs of R-REN-2).
+
+Returns the pass index; -1 if the graph is full or a list exceeds the 8
+
+ids per direction. Ids are NOT checked here: an undeclared id is a
+
+hazard graph_validate reports (GRAPH_UNDECLARED), not a builder error.
+
+```goose
+var g = render::graph_new();
+var w: i32[1] = [0];
+render::graph_add_pass(g, [], w);   // a pass writing resource 0
+```
+
+## `graph_add_barrier`
+
+```goose
+fn graph_add_barrier(g: Graph&, after: i32, res: i32) -> i32
+```
+
+Declare an explicit barrier: after pass `after` completes, resource
+
+`res` was transitioned (the engine's barrier_depth_read /
+
+barrier_color_read placements). Returns 0; -1 if the barrier table is
+
+full. Semantics (declared resource, real pass index) are graph_validate's
+
+job — a barrier naming an unknown resource is a hazard (GRAPH_BAD_BARRIER),
+
+not a builder error.
+
+```goose
+var g = render::graph_new();
+render::graph_add_barrier(g, 0, 0);   // after pass 0, resource 0
+```
+
+## `graph_validate`
+
+```goose
+fn graph_validate(g: Graph) -> i32
+```
+
+Validate the declaration; returns GRAPH_OK or the first hazard found:
+
+  GRAPH_UNDECLARED — a pass reads/writes an id not in the resource
+
+```goose
+table (the undeclared-resource hazard the criterion names);
+```
+
+  GRAPH_NO_BARRIER — pass j reads a resource an earlier pass wrote and
+
+```goose
+no barrier sits between the LAST such write and j (a stale read);
+```
+
+  GRAPH_BAD_BARRIER — a barrier names an unknown resource or a pass
+
+```goose
+index outside [0, pass_count).
+```
+
+Pure — no device; the same checks a graph executor would run before
+
+recording (test 222 pins each code).
+
+```goose
+let code = render::graph_validate(render::engine_graph());
+// code == render::GRAPH_OK
+```
+
+## `engine_graph`
+
+```goose
+fn engine_graph() -> Graph
+```
+
+The engine's v1 frame graph, declared: the pass order the recorder uses
+
+(R-REN-2's ordering clause — shadow -> opaque PBR -> skybox ->
+
+transparent -> post -> UI/editor; the depth prepass is optional and v1
+
+folds depth into the opaque pass), the frame resources they touch, and
+
+the two explicit barriers the recorder places (the shadow map's
+
+write->read after the shadow pass, M2-T3a; the scene color's write->read
+
+after transparent, M2-T5). graph_validate(engine_graph()) is GRAPH_OK —
+
+test 222 pins that, so a future pass reorder that breaks a barrier
+
+placement fails the gate instead of the GPU.
+
+```goose
+let g = render::engine_graph();
+// graph_validate(g) == render::GRAPH_OK
 ```

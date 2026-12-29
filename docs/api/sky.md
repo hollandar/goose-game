@@ -51,7 +51,7 @@ fn environment_new() -> Environment
 
 No environment (tex 0 = the fallback white stands in; the sky draws
 
-flat). intensity 1.0 = untouched radiance.
+flat). intensity 1.0 = untouched radiance; blur 0 = per-material.
 
 ```goose
 var e = sky::environment_new();

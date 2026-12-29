@@ -41,9 +41,10 @@ fn name() -> u8[:] { "sky" }
 /// The scene's environment: what the skybox pass draws and what M1-T10's
 /// IBL will sample from. tex/samp are GPU handles (0 = none — the
 /// pipeline's white fallback stands in); intensity multiplies the sampled
-/// radiance (an exposure control, R-SKY-2); cubemap selects the shader's
-/// TextureCube path (the cubemap texture import arrives with M1-T10 —
-/// until then keep it false).
+/// radiance (an exposure control, R-SKY-2); blur is the environment-level
+/// reflection-blur amount (R-SKY-2 — see the field note); cubemap selects
+/// the shader's TextureCube path (the cubemap texture import arrives with
+/// M1-T10 — until then keep it false).
 struct Environment {
     tex:       u64,   // equirectangular environment texture handle
     samp:      u64,   // sampler handle (REPEAT u / CLAMP v recommended)
@@ -51,17 +52,25 @@ struct Environment {
     pitch:     f32,
     roll:      f32,
     intensity: f32,   // radiance multiplier / exposure (R-SKY-2)
+    // R-SKY-2's third parameter: the environment-level reflection-blur
+    // amount. The per-surface blur mechanism is the material roughness
+    // selecting a mip on the prefiltered environment cube (R-REN-5's IBL
+    // chain — shipped); this field is the sky-side control point a global
+    // IBL mip-bias would read. Consuming it as a uniform bias is a
+    // render-side follow-up (recorded in REQUIREMENTS §18.13) — exposing
+    // the parameter is what R-SKY-2 asks for.
+    blur:      f32,   // reflection-blur amount (R-SKY-2); 0 = per-material
     cubemap:   bool,  // sample env_cube instead of the equirect path
 }
 
 /// No environment (tex 0 = the fallback white stands in; the sky draws
-/// flat). intensity 1.0 = untouched radiance.
+/// flat). intensity 1.0 = untouched radiance; blur 0 = per-material.
 /// Example:
 ///     var e = sky::environment_new();
 fn environment_new() -> Environment {
     return Environment {
         tex:       0, samp: 0, yaw: 0.0, pitch: 0.0, roll: 0.0,
-        intensity: 1.0, cubemap: false,
+        intensity: 1.0, blur: 0.0, cubemap: false,
     };
 }
 
