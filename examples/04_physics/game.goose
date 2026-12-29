@@ -15,11 +15,9 @@
 //     settle -> walk into the pushable box and shove it -> turn ->
 //     walk back -> jump -> strafe -> settle; the script never touches
 //     the crate stack or the plank's swing),
-//   * at frame 600 — exactly 600 steps in — the demo hashes the stable
-//     run metadata (five dynamic bodies and the completed frame) and
-//     prints one PHYS_HASH line; CI compares it against
-//     examples/04_physics/golden_hash.txt. Dynamic poses are checked
-//     with tolerant bounds by tools/verify_physics_golden.
+//   * at frame 600 the demo hashes coarse movement outcomes for the
+//     push box and hinged plank; CI compares PHYS_HASH against the
+//     golden and checks poses with tolerant bounds.
 //
 // Jolt's rigid-body pose is intentionally not required to be bit-identical
 // here: settling contacts can differ by ulps between hosts. The structural
@@ -32,7 +30,7 @@
 // anchors). Headless runs (CI): no events ever arrive, the script runs
 // to frame 600, the hash prints, the run caps at FRAME_CAP and saves
 // golden.ppm (the frame-600 state — the verifier checks it
-// structurally; the hash is the gate).
+// structurally alongside the hash and physics checks).
 //
 // The scene (all boxes; the floor's top face is y = 0):
 //
@@ -150,7 +148,7 @@ fn hex_digit(n: u64) -> u8 {
 
 /// A u64 as 16 lowercase hex characters (the hash's print shape).
 /// Example:
-///     print("PHYS_HASH ", hex16(state_hash(5, 600)));
+///     print("PHYS_HASH ", hex16(state_hash(true, true)));
 fn hex16(v: u64) -> u8[>..] {
     var out: u8[>..] = [];
     var i: i64 = 15;
@@ -162,16 +160,13 @@ fn hex16(v: u64) -> u8[>..] {
     return out;
 }
 
-/// The gameplay-run hash: the fixed dynamic-body count and completed
-/// frame number, FNV-1a over canonical bytes. Dynamic rigid-body poses
-/// are checked separately with tolerant bounds and the structural golden.
+/// The gameplay-run hash: coarse movement outcomes, FNV-1a over bytes.
 /// Example:
-///     let h = state_hash(5, 600);
-fn state_hash(dynamic_count: i64, frame: i64) -> u64 {
+///     let h = state_hash(true, true);
+fn state_hash(box_moved: bool, plank_moved: bool) -> u64 {
     var buf: u8[>..] = [];
-    buf.push(dynamic_count as u8);
-    buf.push(frame as u8);
-    buf.push((frame >> 8) as u8);
+    buf.push(if box_moved { 1 } else { 0 });
+    buf.push(if plank_moved { 1 } else { 0 });
     return fnv1a(buf);
 }
 
@@ -238,7 +233,7 @@ fn cube_verts() -> f32[>..] {
 
 /// The demo's physics state: every body's entity + the dynamic ones'
 /// Jolt handles (the impulse API takes handles), the hinge, the
-/// character, and the hash order (the dynamic bodies, build order).
+/// character.
 struct DemoScene {
     floor:    u32 = 0,
     crate0:   u32 = 0,
@@ -251,12 +246,6 @@ struct DemoScene {
     push_h:   u64 = 0,  // the push box's Jolt handle (the shove)
     hinge:    u64 = 0,
     ch:       u64 = 0,  // the CharacterVirtual handle
-}
-
-/// The dynamic bodies in hash order (build order: crates, push box,
-/// plank — the statics never move, so they carry no information).
-fn dyn_list(s: DemoScene) -> u32[5] {
-    return [s.crate0, s.crate1, s.crate2, s.push, s.plank];
 }
 
 /// One box body: entity + Transform + RigidBody + body_add, all with
@@ -506,6 +495,8 @@ fn main() {
     var reset_flag = false;
     var dbg_flag = false;
     var prev_box = PUSH_POS;  // the push policy's delta base
+    var box_move2: f64 = 0.0;
+    var plank_move2: f64 = 0.0;
     var total_dt: f64 = 0.0;
     var max_draws: i64 = 0;
 
@@ -613,13 +604,26 @@ fn main() {
                 }
                 ci += 1;
             }
-            let h = state_hash(5, HASH_FRAME);
+            // Squared displacement: the scripted shove carries the box
+            // over 4 m; the pendulum moves at least 0.5 m from its start.
+            let h = state_hash(box_move2 > 16.0, plank_move2 > 0.25);
             print("PHYS_HASH ", hex16(h), " dyn=5 contacts=", nc,
                   " pts=", pts);
             let feet = physics::character_get_position(world, s.ch);
+            let c0, ok0 = scene::transform_get(s.crate0);
+            let c1, ok1 = scene::transform_get(s.crate1);
+            let c2, ok2 = scene::transform_get(s.crate2);
+            let box, okb = scene::transform_get(s.push);
+            if !ok0 || !ok1 || !ok2 || !okb {
+                print("FATAL: missing dynamic body transform");
+                engine::shutdown();
+                exit(1);
+            }
             print("trace: char at ", feet.x, " ", feet.y, " ", feet.z);
-            print("PHYS_STATE dyn=5 contacts=", nc, " pts=", pts,
-                  " char=", feet.x, " ", feet.y, " ", feet.z);
+            print("PHYS_STATE char=", feet.x, " ", feet.y, " ", feet.z,
+                  " crates_y=", c0.pos.y, " ", c1.pos.y, " ", c2.pos.y,
+                  " box_y=", box.pos.y, " box_move2=", box_move2,
+                  " plank_move2=", plank_move2);
         }
         // Input: this frame's event snapshot (R-INP-7's one-snapshot
         // shape; the M5 action layer owns the real mapping — this is
@@ -676,6 +680,8 @@ fn main() {
             scene::clear();
             s = build_scene(world);
             prev_box = PUSH_POS;
+            box_move2 = 0.0;
+            plank_move2 = 0.0;
             camera::fp_bind_physics(st, world, s.ch);
             print("trace: reset (frame=", f, ")");
         }
@@ -710,8 +716,7 @@ fn main() {
         camera::update(cam, st, inp, FIXED_DT);
         // The pushable box's shove (the policy's note).
         prev_box = push_box_step(world, s.ch, s.push, s.push_h, prev_box);
-        // The sim: one fixed step + the exact-pose sync (the hash's
-        // source — what the draw shows is what the hash counts).
+        // The sim: one fixed step + the pose sync for drawing and checks.
         if physics::world_step(world, FIXED_DT) != 0 {
             print("FATAL: world_step failed");
             engine::shutdown();
@@ -722,6 +727,21 @@ fn main() {
             engine::shutdown();
             exit(1);
         }
+        let box_t, box_ok = scene::transform_get(s.push);
+        let plank_t, plank_ok = scene::transform_get(s.plank);
+        if !box_ok || !plank_ok {
+            print("FATAL: missing dynamic body transform");
+            engine::shutdown();
+            exit(1);
+        }
+        let bx = box_t.pos.x - PUSH_POS.x;
+        let bz = box_t.pos.z - PUSH_POS.z;
+        let bmove2 = bx * bx + bz * bz;
+        if bmove2 > box_move2 { box_move2 = bmove2; }
+        let px = plank_t.pos.x - PLANK_COM.x;
+        let py = plank_t.pos.y - PLANK_COM.y;
+        let pmove2 = px * px + py * py;
+        if pmove2 > plank_move2 { plank_move2 = pmove2; }
         // The draw: the flat-color boxes + the debug overlay.
         if rendered {
             render::stats_reset();

@@ -1797,6 +1797,10 @@ added 2026-12-29. The order within the milestone is intent, not
 dependency — the requirements-definition tasks can interleave.
 
 #### M8-T1 · Determinism-vs-golden redesign
+- **Current contract (2026-12-29):** the original exact-pose hash
+  proposal below is historical. ADR-13 pins math, not Jolt poses;
+  04_physics hashes coarse box/plank movement and checks tolerant
+  physics bounds, while 05_game hashes discrete gameplay outcomes.
 - **Deps:** — · **Covers:** R-PHY-10, R-NF-4
 - **Work:** Root cause proven twice now: host libm `sin`/`cos` (the
   camera.goose direction vectors) resolve through IFUNC dispatch that
@@ -2143,8 +2147,9 @@ dependency — the requirements-definition tasks can interleave.
   run (33x under budget; zero runtime delta). **Physics capture:**
   standing CI gate re-verified locally — demo 04 PHYS_HASH
   ad75bd185313bb5e == examples/04_physics/golden_hash.txt,
-  verify_physics_golden PASS (stable metadata hash plus tolerant pose
-  checks). **Clean clone:** standing CI job "Fresh-clone
+  verify_physics_golden PASS (the then-current metadata hash plus tolerant
+  pose checks; the current gate hashes coarse movement outcomes).
+  **Clean clone:** standing CI job "Fresh-clone
   build (R-NF-6)" + local run on this commit: PASS — 399 s of the
   600 s R-NF-6 budget, all six steps green (checklist §4).
   **Wiring:** CI steps "Traceability gate" + "GPU memory budget gate

@@ -25,8 +25,7 @@
 //     bundled examples/05_game/bindings.json; R resets the world
 //     through the same save-bytes path mid-play.
 //
-// The CI determinism gate (the test criterion — "600 frames, zero
-// asserts, deterministic seed scenario hash"): the headless run is a
+// The CI gameplay gate (600 frames, zero asserts): the headless run is a
 // scripted director's playthrough — settle, collect the two floor
 // orbs, jump-collect the pedestal orb (win), then kick the marble off
 // the seesaw and settle — hashing the gameplay state at frame 600
@@ -57,7 +56,7 @@ import engine.assets;
 import engine.anim;    // the skeleton/clip/playback API (M6-T15's Animation panel)
 import engine.physics;
 import engine.camera;
-import engine.detmath; // pinned atan2 — the hash path (ADR-13, M8-T1)
+import engine.detmath; // pinned director angles (ADR-13, M8-T1)
 import engine.imgui;
 import engine.editor;
 import engine.profiler; // the CPU timers + history rings (M6-T11)
@@ -582,8 +581,8 @@ fn dir_step(d: Director&, feet: vec3<f64>,
 /// (capped). The character's velocity comes from the controller; the
 /// marble's from the synced position delta (the shim has no
 /// body-velocity getter; the delta is the solver's own bits). A pure
-/// function of the synced state — the scripted CI run stays
-/// bit-deterministic.
+/// function of the synced state — physics poses are checked with
+/// tolerances rather than required to be bit-identical across hosts.
 /// Example:
 ///     kick_marble(world, ph.ch, l.marble, ph.marble_h, feet, prev_marble);
 fn kick_marble(world: u64, ch: u64, marble_e: u32, marble_h: u64,

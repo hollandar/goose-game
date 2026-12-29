@@ -1,20 +1,20 @@
 // detmath — deterministic math for the simulation path (M8-T1, ADR-13).
 //
-// The 05_game gameplay gate hashes discrete simulation outcomes bit-exactly,
-// so every transcendental feeding that gate must produce the same bits on
-// every host. The 04_physics gate hashes stable run metadata and validates
-// dynamic poses with tolerant bounds. The stdlib's sin/cos/atan2
+// The 05_game gate hashes discrete gameplay outcomes, not exact physics
+// poses. The 04_physics gate hashes coarse movement outcomes and validates
+// poses with tolerant bounds. The stdlib's sin/cos/atan2
 // resolve to host libm, whose IFUNC dispatch varies by CPU — the
 // c16efdaf/5204eb lottery (M7-T6 record; ADR-13 has the full diagnosis).
 // These wrappers bind the eng_detmath shim: fixed scalar algorithms
 // (3-term Cody-Waite reduction + Taylor kernels) compiled with pinned FP
 // semantics (-ffp-contract=off, no fast-math), so the bits are
-// host-identical by construction for the gameplay hash path.
+// stable for identical inputs under the specified FP semantics; this
+// does not guarantee bit-identical physics trajectories across hosts.
 //
 // Accuracy vs the host libm: <= 2 ULP for |x| <= 1e5 rad, <= 3 ULP to
 // 1e7 (sin/cos); <= 3 ULP (atan2) — ctest-verified, ADR-13. The
 // engine's angle domain is |x| < 1e4, three orders of magnitude inside.
-// Non-hash paths (sky, editor, render debug) may keep the stdlib; the
+// Other paths (sky, editor, render debug) may keep the stdlib; the
 // structural image goldens absorb their ULP variance (R-NF-4).
 //
 // The extern bindings below are the raw shim layer — private by
