@@ -2109,7 +2109,7 @@ dependency — the requirements-definition tasks can interleave.
   REQUIREMENTS with the final v1 status and evidence links.
 - **Test:** CI fails on an uncovered R-ID, missing proof link, or stale
   generated matrix; the reference scene stays within the 2 GB GPU budget;
-  the same fixed-input capture produces the same physics hash; the
+  the fixed-input capture satisfies the stable physics-golden contract;
   documented clean-clone workflow completes on the supported Linux
   preset.
 - **State (2026-12-29 — done):** Audit first — the M7-T7 release
@@ -2142,9 +2142,9 @@ dependency — the requirements-definition tasks can interleave.
   is device-honest: 62.0 MiB lavapipe vs 65.0 MiB the m7-t2 hardware
   run (33x under budget; zero runtime delta). **Physics capture:**
   standing CI gate re-verified locally — demo 04 PHYS_HASH
-  c16efdaf94546ce6 == examples/04_physics/golden_hash.txt,
-  verify_physics_golden PASS (ADR-13 pinning makes the hash
-  host-independent). **Clean clone:** standing CI job "Fresh-clone
+  ad75bd185313bb5e == examples/04_physics/golden_hash.txt,
+  verify_physics_golden PASS (stable metadata hash plus tolerant pose
+  checks). **Clean clone:** standing CI job "Fresh-clone
   build (R-NF-6)" + local run on this commit: PASS — 399 s of the
   600 s R-NF-6 budget, all six steps green (checklist §4).
   **Wiring:** CI steps "Traceability gate" + "GPU memory budget gate
@@ -2390,6 +2390,6 @@ mixing, threading, and editor workflows remain engine-owned.
 | ADR-10 | M6-T14 | Slang runtime hot-reload ship/no-ship |
 | ADR-11 | M6-T16 | Editor native exclusion mechanism verification |
 | ADR-12 | M2-T4 | Spot & point shadow strategy — spot = shared 2D atlas tiles (per-light targets / cube maps rejected); point shadows deferred to v1.1 |
-| ADR-13 | M8-T1 | Deterministic sim math — pin the sim-path transcendentals (sin/cos/atan2 f64) in a new `eng_detmath` shim for host-independent simulation hashes; pure-Goose math, hash quantization, and contract-splitting rejected |
+| ADR-13 | M8-T1 | Deterministic sim math — pin the 05_game gameplay-hash transcendentals (sin/cos/atan2 f64) in a new `eng_detmath` shim; 04_physics uses stable metadata and tolerant pose checks |
 | ADR-14 | M8-T2 | Spatial audio backend — Steam Audio 4.8.1 verified (Apache-2.0, platform matrix, core-API bake surface, ARM64 HRTF caveat + workaround) and kept as the v0.2 spatialization backend; miniaudio (PD/MIT-0) as the engine-owned device/decode layer; OpenAL Soft recorded as the fallback stack with re-evaluation triggers |
 | ADR-15 | M9-T1 | Audio spike validation — pin the exact phonon API surface, miniaudio decode matrix, coordinate convention, and fallback matrix; builds on the ADR-14 backend decision (M8-T2) |

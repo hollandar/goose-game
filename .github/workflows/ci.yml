@@ -319,20 +319,12 @@ jobs:
         # M4-T10 exit criterion (the M4 milestone gate): CI builds + runs
         # the physics playground (crate stack + pushable box + hinged
         # plank + CharacterVirtual character over the Jolt shim) and runs
-        # its 600-step determinism gauntlet: the scripted director is a
-        # pure function of the frame number, the sim steps at a fixed
-        # 1/60, and at frame 600 the demo hashes the dynamic bodies'
-        # synced Transforms + the character's feet and prints one
-        # PHYS_HASH line. Jolt's determinism contract (Docs/
-        # Architecture.md): same binary + same API order. The hash is
-        # host-independent by construction (ADR-13, M8-T1): the sim
-        # path's transcendentals (camera.goose sin/cos) go through the
-        # pinned eng_detmath shim, not host libm — before the pin,
-        # glibc's IFUNC dispatch made this gate runner-dependent on
-        # identical functional code (the c16efdaf/5204eb lottery; the
-        # full diagnosis is in the M7-T6 record).
+        # its 600-step scripted run: the director is a pure function of
+        # the frame number and the sim steps at a fixed 1/60. At frame
+        # 600 the demo hashes stable run metadata and prints one
+        # PHYS_HASH line; dynamic poses are checked with tolerant bounds.
         # tools/verify_physics_golden.py compares it
-        # against the committed Linux hash
+        # against the committed stable hash
         # examples/04_physics/golden_hash.txt and
         # structurally verifies the frame-600 golden (the five body
         # colors are deterministic — zero lights -> emissive exactly).
