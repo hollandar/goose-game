@@ -547,8 +547,9 @@ fn batch_begin_paths(device: u64, paths: const (const u8[:])[:],
 /// batch_begin_paths (the tests run on it; the editor's glTF embedded
 /// images will ride the same shape in v1.1). Same unit semantics; the
 /// bytes are copied, so the caller's array need not outlive the call.
+/// This example uses a one-pixel binary PPM.
 /// Example:
-///     let data: const u8[:] = embed_file("fixtures/a.png");
+///     let data: const u8[:] = "P6\n1 1\n255\nRGB";
 ///     let n = assets::batch_begin_mem(0, [data], true, true);
 fn batch_begin_mem(device: u64, datas: const (const u8[:])[:],
                    srgb: bool, want_mips: bool) -> i32 {
