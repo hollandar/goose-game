@@ -240,6 +240,12 @@ struct World {
     std::unique_ptr<JPH::TempAllocatorImpl>    temp_allocator;
     uint32_t num_object_layers = cNumLayers; // per-body layer validation
     bool     broadphase_dirty  = true;       // bodies added/removed since last step
+    // M8-T5/R-PHY-9: the creation parameters, kept for world_reset's
+    // PhysicsSystem + scratch-allocator recreate (a reset must leave a
+    // bit-identical world to a fresh create — see the reset's comment).
+    uint32_t init_max_bodies   = 0;
+    uint32_t init_max_pairs    = 0;
+    uint32_t init_max_contacts = 0;
     // Live shim-created body handles (BodyID + 1), creation order. Feeds
     // body_count / world_reset / is_valid (R-PHY-9). Linear search is fine
     // at editor scale; revisit only if profiling says otherwise.
@@ -589,6 +595,27 @@ void eng_jolt_shutdown(void)
     g_system.initialized = false;
 }
 
+// M8-T5: the per-step scratch size from the world's contact pool. The
+// dominant per-step temp allocation Jolt makes is the contact-constraint
+// buffer: max_contacts x cMaxConstraintSize bytes (ContactConstraint-
+// Manager::PrepareConstraintBuffer). cMaxConstraintSize is Jolt-private
+// — 504 bytes at the v5.7.0 pin — so the per-constraint size is a
+// documented constant here (rounded up to 512); the 65536-contact world
+// in test/unit/180_physics is the regression gate if a pin bump outgrows
+// the headroom. The 3x covers the rest of the step (the body-pair buffer
+// is 16384 x 8 B, plus island-builder links and solver scratch — Jolt's
+// own samples run their pools at ~30% of a fixed 32 MB). The 10 MB floor
+// keeps HelloWorld-scale worlds at HelloWorld's scratch. world_reset's
+// recreate (R-PHY-9) reuses this so a reset world's scratch matches a
+// fresh world's byte-for-byte.
+static uint64_t temp_allocator_bytes(uint32_t max_contacts)
+{
+    constexpr uint64_t c_per_constraint_bytes = 512;
+    return std::max<uint64_t>(
+        10ull * 1024 * 1024,
+        (uint64_t)max_contacts * c_per_constraint_bytes * 3 + (1ull << 20));
+}
+
 uint64_t eng_jolt_world_create_ex(uint64_t system, uint32_t max_bodies,
                                   uint32_t max_body_pairs, uint32_t max_contacts,
                                   const eng_jolt_filter_config *config)
@@ -606,28 +633,19 @@ uint64_t eng_jolt_world_create_ex(uint64_t system, uint32_t max_bodies,
     auto world = std::make_unique<World>();
     world->layers = std::make_unique<LayerConfig>(config, num_obj, num_bp);
     world->num_object_layers = num_obj;
+    world->init_max_bodies   = max_bodies;
+    world->init_max_pairs    = max_body_pairs;
+    world->init_max_contacts = max_contacts;
     world->physics = std::make_unique<JPH::PhysicsSystem>();
     world->physics->Init(max_bodies, 0, max_body_pairs, max_contacts,
                          world->layers->bp_layers, *world->layers->obj_vs_bp,
                          world->layers->pair_filter);
-    // Per-step scratch scales with the world's pools. Jolt's dominant
-    // per-step temp allocation is the contact-constraint buffer:
-    // max_contacts x cMaxConstraintSize bytes (ContactConstraintManager::
-    // PrepareConstraintBuffer). cMaxConstraintSize is Jolt-private —
-    // 504 bytes at the v5.7.0 pin — so the per-constraint size is a
-    // documented constant here (rounded up to 512); the 65536-contact
-    // world in test/unit/180_physics is the regression gate if a pin
-    // bump outgrows the headroom. The 3x covers the rest of the step
-    // (the body-pair buffer is 16384 x 8 B, plus island-builder links
-    // and solver scratch — Jolt's own samples run their pools at ~30%
-    // of a fixed 32 MB). The 10 MB floor keeps HelloWorld-scale
-    // worlds at HelloWorld's scratch.
-    constexpr uint64_t c_per_constraint_bytes = 512;
-    const uint64_t scratch = std::max<uint64_t>(
-        10ull * 1024 * 1024,
-        (uint64_t)max_contacts * c_per_constraint_bytes * 3 + (1ull << 20));
+    // Per-step scratch scales with the world's pools — the formula lives
+    // in temp_allocator_bytes() above (world_reset's recreate reuses it
+    // so a reset world's scratch matches a fresh world's byte-for-byte).
     world->temp_allocator =
-        std::make_unique<JPH::TempAllocatorImpl>((size_t)scratch);
+        std::make_unique<JPH::TempAllocatorImpl>(
+            (size_t)temp_allocator_bytes(max_contacts));
 
     // M4-T9: the contact-capture listener (the debug overlay's manifold
     // readout). Jolt stores a raw pointer — ~World detaches it before
@@ -758,6 +776,31 @@ void eng_jolt_world_reset(uint64_t world)
         std::lock_guard<std::mutex> lock(w->contact_mutex);
         w->contacts.clear();
     }
+
+    // M8-T5/R-PHY-9: recreate the PhysicsSystem + scratch allocator so
+    // the post-reset world is BIT-IDENTICAL to a fresh create. Destroying
+    // every body leaves residual internals behind — the DBV's tree shape,
+    // the body-slot free lists, the contact containers — and they survive
+    // into the next run, perturbing the float ordering of the first
+    // contacts (the reset-and-replay gate test/unit/219 measured exactly
+    // this divergence at the first floor contact; a fresh world hashes
+    // identically, a reused one did not). Everything the world owns
+    // outside the system survives by contract (layers/filters, the world
+    // handle); gravity is read back before the swap and re-applied after,
+    // and the listener is re-registered (Jolt stores a raw pointer;
+    // ~World's detach still covers teardown).
+    const JPH::Vec3 gravity = w->physics->GetGravity();
+    w->physics->SetContactListener(nullptr);
+    w->physics.reset();
+    w->temp_allocator.reset();
+    w->physics = std::make_unique<JPH::PhysicsSystem>();
+    w->physics->Init(w->init_max_bodies, 0, w->init_max_pairs,
+                     w->init_max_contacts, w->layers->bp_layers,
+                     *w->layers->obj_vs_bp, w->layers->pair_filter);
+    w->temp_allocator = std::make_unique<JPH::TempAllocatorImpl>(
+        (size_t)temp_allocator_bytes(w->init_max_contacts));
+    w->physics->SetContactListener(w->listener.get());
+    w->physics->SetGravity(gravity);
 }
 
 void eng_jolt_body_params_init(eng_jolt_body_params *p)

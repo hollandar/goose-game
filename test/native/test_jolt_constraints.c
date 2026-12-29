@@ -285,6 +285,22 @@ static void test_lifecycle(void)
     CHECK(eng_jolt_constraint_count(world) == 0);
     CHECK(eng_jolt_world_body_count(world) == 0);
 
+    // Foreign-handle refusal, against the empty reset world. The reset
+    // recreates the PhysicsSystem (R-PHY-9's bit-identical-world rule), so
+    // the handle space restarts — a reset world IS a fresh world and a
+    // foreign handle's value can coincide with a local one (the per-world
+    // handle contract: a handle only means anything inside the world it is
+    // passed to). The one state where a foreign handle is guaranteed
+    // non-live is before any local body exists. Two distinct world2 bodies
+    // clear the resolve + same-body gates and then die on the live_bodies
+    // membership test — the refusal this check guards.
+    const uint64_t f2 =
+        eng_jolt_body_create_box(world2, F32(half), F32(apos),
+                                 ENG_JOLT_MOTION_STATIC, NULL);
+    CHECK(f2 != 0);
+    CHECK(eng_jolt_constraint_create_point(world, foreign, f2, F32(anch)) == 0);
+    CHECK(eng_jolt_constraint_count(world) == 0); // still refused
+
     // Fresh bodies after the reset (the old ones are gone).
     const uint64_t s1 =
         eng_jolt_body_create_box(world, F32(half), F32(apos),
@@ -296,12 +312,12 @@ static void test_lifecycle(void)
                                     ENG_JOLT_MOTION_DYNAMIC, NULL);
     CHECK(s2 != 0);
 
-    // Refusals: bad world, invalid/foreign/same bodies, short slices,
-    // zero/NaN axis.
+    // Refusals: bad world, invalid/same bodies, short slices, zero/NaN
+    // axis. (The foreign-handle refusal is above, against the empty reset
+    // world — see the handle-restart note there.)
     CHECK(eng_jolt_constraint_create_point(0, s1, s2, F32(anch)) == 0);
     CHECK(eng_jolt_constraint_create_point(world, 0, s2, F32(anch)) == 0);
     CHECK(eng_jolt_constraint_create_point(world, s1, 0, F32(anch)) == 0);
-    CHECK(eng_jolt_constraint_create_point(world, foreign, s2, F32(anch)) == 0);
     CHECK(eng_jolt_constraint_create_point(world, s2, s2, F32(anch)) == 0);
     static const float short_a[2] = { 0.0f, 0.0f };
     CHECK(eng_jolt_constraint_create_point(world, s1, s2,
