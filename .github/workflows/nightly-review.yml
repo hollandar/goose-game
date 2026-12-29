@@ -81,11 +81,13 @@ jobs:
             echo "count=$COUNT"
             if [ "$COUNT" -eq 0 ]; then
               echo "has_new=false"
-              echo "No new commits on main since ${BASE:0:8} — nothing to review."
             else
               echo "has_new=true"
             fi
           } >> "$GITHUB_OUTPUT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "No new commits on main since ${BASE:0:8} — nothing to review."
+          fi
 
       - name: Prepare review context
         if: steps.range.outputs.has_new == 'true'
