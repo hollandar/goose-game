@@ -2,6 +2,12 @@
 
 Status: **Accepted** — 2026-12-28 (task M8-T1, PLAN.md)
 
+**Scope amendment (2026-12-29):** ADR-13 remains the deterministic math
+contract for `05_game`'s discrete gameplay hash. `04_physics` no longer
+hashes exact rigid-body poses; its gate uses stable run metadata plus
+tolerant physics-state and structural checks, so this ADR is not a claim
+that Jolt poses are bit-identical across hosts.
+
 ## Context
 
 The golden gates hash simulation state — `PHYS_HASH` (04_physics: the

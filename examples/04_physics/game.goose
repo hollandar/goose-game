@@ -377,7 +377,8 @@ fn script(f: i64) -> ScriptOut {
 /// (half-correction per step, capped at 2.5 m/s). The box's velocity
 /// comes from the synced position delta (the shim has no velocity
 /// getter; the delta is the solver's own bits). A pure function of the
-/// synced state — the scripted CI run stays bit-deterministic.
+/// synced state — the scripted CI run remains repeatable even when
+/// host-specific rigid-body ULPs differ.
 /// Returns the box's current position (the next frame's delta base).
 /// Example:
 ///     prev = push_box_step(world, s.ch, s.push, s.push_h, prev);

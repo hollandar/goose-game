@@ -12,7 +12,7 @@ records the final v1 status in REQUIREMENTS §17.
 |---|---|---|
 | CI fails on an uncovered R-ID, missing proof link, or stale generated matrix | `tools/check_traceability.py` — CI step "Traceability gate"; three meta-test injection cases prove the teeth | gate clean: 129 R-IDs / 129 rows / census in sync / all proof links resolve; meta cases traceability-uncovered, traceability-proof, traceability-stale all PROVEN |
 | The reference scene stays within the 2 GB GPU budget | `tools/verify_gpu_budget.py` — CI step "GPU memory budget gate (R-NF-2)" | 62.0 MiB of 2048 MiB on lavapipe (64,979,904 bytes, 41 allocations, zero runtime delta); §2 below |
-| The same fixed-input capture produces the same physics hash | the standing M4 demo CI step (PHYS_HASH vs `examples/04_physics/golden_hash.txt`); meta case determinism-04 proves the gate's teeth | local re-run: PHYS_HASH `c16efdaf94546ce6` == golden; verify_physics_golden PASS; §3 below |
+| The fixed-input capture satisfies the physics golden contract | the standing M4 demo CI step (stable PHYS_HASH plus tolerant physics-state checks vs `examples/04_physics/golden_hash.txt`); meta case determinism-04 proves the hash gate's teeth | local re-run: PHYS_HASH `ad75bd185313bb5e` == golden; verify_physics_golden PASS; §3 below |
 | The documented clean-clone workflow completes on the supported Linux preset | the standing CI job "Fresh-clone build (R-NF-6)" (`tools/verify_fresh_clone.py`, no build caches on purpose) + a local run on this commit | §4 below |
 
 ## Deliverables
@@ -102,13 +102,13 @@ agree to within 3 MiB).
 
 The fixed-input capture is the standing CI gate, re-verified locally
 for this record: `goose run examples/04_physics/game.goose` (600 fixed
-steps, scripted inputs) prints `PHYS_HASH c16efdaf94546ce6
-dyn=5 contacts=0 pts=0`; `tools/verify_physics_golden.py` confirms it
-against `examples/04_physics/golden_hash.txt` and the structural frame
-gate — PASS. The hash is host-independent by construction (ADR-13: the
-sim path's transcendentals are pinned via eng_detmath; x86-64 baseline
-build, `-ffp-contract=off`). The meta-test case determinism-04 proves
-the gate's teeth (a perturbed hash fails the verify).
+steps, scripted inputs) prints `PHYS_HASH ad75bd185313bb5e
+dyn=5 contacts=0 pts=0`; `tools/verify_physics_golden.py` confirms the
+stable metadata hash, tolerant character bounds, and structural frame
+gate — PASS. The exact rigid-body poses are intentionally not part of
+the cross-host contract because settling contacts can vary by ulps.
+The meta-test case determinism-04 proves the hash gate's teeth (a
+perturbed hash fails the verify).
 
 ## 4. Clean-clone acceptance (R-NF-6)
 
@@ -137,6 +137,6 @@ commits.
 - meta_test fast tier — **15/15 cases proven** (the three new
   traceability cases among them; tree clean after the run)
 - `verify_gpu_budget.py` — within budget (62.0 MiB / 2048 MiB)
-- demo 04 — PHYS_HASH == golden (local, above)
+- demo 04 — stable PHYS_HASH and tolerant physics checks pass (local, above)
 - gen_api / doc_lint / check_boundary — untouched (no module changes
   this task); `goose check` unaffected

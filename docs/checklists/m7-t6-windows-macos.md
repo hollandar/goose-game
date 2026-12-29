@@ -81,21 +81,20 @@ floating-point math in the camera direction path**, proven end to end:
   uses no libm transcendentals, so the divergence is entirely the
   Goose-side camera math, not the solver.
 
-**Why the planned `CROSS_PLATFORM_DETERMINISTIC=ON` will *not* fix it:**
-that flag only adds `-ffp-contract=off` to *Jolt's* compile; the
+**Why the planned Jolt floating-point determinism option would not fix it:**
+that option only adds `-ffp-contract=off` to *Jolt's* compile; the
 divergence originates in the Goose-side `sin`/`cos` that feed velocity
 *into* Jolt, so Jolt would be bit-perfect on already-different inputs
 (and at baseline ISA — no FMA instructions emitted — the flag is a no-op
 anyway). The ci.yml M4-step comment "x86-64 baseline → machine-independent"
 is wrong: baseline fixes *our* instructions, not libm's runtime dispatch.
 
-**Disposition:** deferred. The golden hashes are environment-specific by
-nature; making the gate cross-platform-stable is a design decision —
-deterministic sim-path math, or splitting "same-host determinism
-(testable on CI)" from "cross-platform golden identity (only meaningful
-in a pinned reference env)". Logged as a backlog item; **not an M7-T6
-criterion** (M7-T6 = Windows job green + macOS log). The M4 gate's
-signal is runner-dependent (update below) until that redesign lands.
+**Disposition:** superseded by the follow-up resilient-golden design.
+The exact rigid-body hash was replaced with stable run metadata plus
+tolerant physics-state and structural checks; the Jolt build option is
+no longer configured. This record remains the historical diagnosis for
+the original runner-dependent hashes and is **not an M7-T6 criterion**
+(M7-T6 = Windows job green + macOS log).
 
 **Update 2026-12-27 — the gate is a runner lottery.** Run 52025276863
 (`e84832d`) passed M4: the CI runner printed `PHYS_HASH
@@ -378,17 +377,15 @@ The failing Goose tests and their first failed assertions follow.
   The maintainer made the repo public; the re-run (52025276863,
   attempt 2) is green. The tutorial still teaches the path-import form;
   the git form is now fetchable by anyone.
-- **M4 hash CI divergence — root-caused, deferred (owner call,
-  2026-12-26).** Platform-dependent libm `sin`/`cos` (glibc IFUNC on
+- **M4 hash CI divergence — root-caused, superseded by the resilient
+  golden (2026-12-29).** Platform-dependent libm `sin`/`cos` (glibc IFUNC on
   Linux, UCRT on Windows) in the `camera.goose` direction path; the golden
-  hashes are environment-specific by nature. The `CROSS_PLATFORM_DETERMINISTIC`
-  experiment does **not** fix it (wrong layer — Jolt-internal, vs the
-  Goose-side math that feeds Jolt). Backlog item: the determinism-vs-golden
-  redesign (deterministic sim-path math, or split same-host determinism
-  from cross-platform golden identity). Full diagnosis in the observation
-  section above. Not an M7-T6 criterion; the gate's signal is
-  runner-dependent (2026-12-27 update in the observation section) until
-  that lands.
+  hashes were environment-specific by nature. The Jolt floating-point
+  experiment did **not** fix it (wrong layer — Jolt-internal, vs the
+  Goose-side math that feeds Jolt). The follow-up now splits the
+  contracts: 05_game uses pinned gameplay math, while 04_physics uses
+  stable metadata plus tolerant pose and structural checks. Full diagnosis
+  remains in the observation section above. Not an M7-T6 criterion.
 - **`continue-on-error` on the windows job** — dropped in this record
   commit (windows job green: 51746193838 @ `ccc16c3`, 51943760756 @
   `37add8f`).
