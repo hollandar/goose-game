@@ -353,6 +353,39 @@ if(ENGINE_PHONON_FOUND)
   target_link_libraries(eng_audio PUBLIC ${ENGINE_PHONON_LIB})
 endif()
 
+# miniaudio — the engine-owned device/decode layer (M9-T2, ADR-14/ADR-15
+# §9). Vendored VERBATIM as a single header (third_party/miniaudio/
+# miniaudio.h, v0.11.26, sha256 6b376c7fbb1352ba1e0e432ab66069b335ea9405e
+# 45cb6c30b97ef0f3c9c3e0e, public domain / MIT-0 — the license statements
+# live at the end of the header). Unlike phonon (a fetched prebuilt binary
+# with an explicit fallback), the device/mixer is core — every game needs
+# output — so it is committed, not fetched: always present, fresh-clone and
+# Windows included. v0.11.x embeds dr_wav/dr_flac/dr_mp3 (MA_HAS_* on by
+# default), so this ONE header is the whole ADR-15 §9 decode matrix (WAV
+# clips + FLAC/MP3 long-form); Vorbis stays opt-in via stb_vorbis and is
+# skipped (ADR-15: "only if a fixture demands it").
+#
+# miniaudio dlopen()s every platform audio backend at runtime (WASAPI via
+# mmdevapi.dll, ALSA via libasound, CoreAudio via its framework path, ...),
+# so miniaudio_impl carries NO link-time dependency on any platform audio
+# library — the undefined-symbol set is libc + libm only (dlopen/dlsym/
+# pthread_* are in libc on glibc >= 2.34, the CI/dev targets; exp/log/pow
+# come from the -lm engine_native already links PUBLIC). It is static
+# (bundled into engine_native.a), so unlike libphonon.so there is no rpath
+# to propagate and --gc-sections drops it from games that never call an
+# ma_* symbol. The implementation lives in its own TU (miniaudio_impl.c,
+# the stb_impl pattern) compiled with warnings off; the device shim and the
+# decode test include only the declarations (warning-clean under -Werror —
+# verified). Update procedure: drop in the new miniaudio.h, re-pin the
+# sha256 above + the decode goldens in test_audio_decode.c.
+add_library(miniaudio_impl OBJECT src/audio/miniaudio_impl.c)
+target_include_directories(miniaudio_impl PRIVATE third_party/miniaudio)
+if(MSVC)
+  target_compile_options(miniaudio_impl PRIVATE /w)
+else()
+  target_compile_options(miniaudio_impl PRIVATE -w)
+endif()
+
 # Dear ImGui editor shim (M6-T1, R-EDIT-14, ADR-09): the hand-rolled
 # eng_imgui_* surface over the vendored Dear ImGui (vendor/imgui/,
 # v1.93.1-docking — verbatim upstream copy, README.md pins the rules).
@@ -426,6 +459,7 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:cgltf_impl>
   $<TARGET_OBJECTS:eng_jolt>
   $<TARGET_OBJECTS:eng_audio>
+  $<TARGET_OBJECTS:miniaudio_impl>
   $<TARGET_OBJECTS:eng_imgui>)
 # stb_image's HDR path calls pow() (M1-T2): libm on ELF platforms; MSVC's
 # CRT has it built in. PUBLIC so every consumer (tests, the Goose
@@ -703,6 +737,19 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_audio_spike test/native/test_audio_spike.c)
   target_link_libraries(test_audio_spike PRIVATE engine_native)
   add_test(NAME audio_spike COMMAND test_audio_spike)
+
+  # Audio decode-matrix gate (M9-T2, ADR-15 §9): the vendored miniaudio
+  # header decodes the committed fixtures headless with stable hashes, and
+  # its null backend opens with no real device (R-AUDIO-16). Pure CPU + the
+  # null backend — runs under every preset (dev/ci/asan), no phonon fetch,
+  # no audio hardware, no display. Links engine_native (which bundles
+  # miniaudio_impl); the test includes miniaudio.h's declarations directly.
+  add_executable(test_audio_decode test/native/test_audio_decode.c)
+  target_link_libraries(test_audio_decode PRIVATE engine_native)
+  target_include_directories(test_audio_decode PRIVATE third_party/miniaudio)
+  target_compile_definitions(test_audio_decode PRIVATE
+    ENG_AUDIO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/audio")
+  add_test(NAME audio_decode COMMAND test_audio_decode)
 
   # Shim core gate (M4-T3): gravity vs analytic, trimesh rest stability,
   # determinism state hash, params round-trips, layers/filters (R-PHY-8),
