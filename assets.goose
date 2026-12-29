@@ -434,6 +434,201 @@ fn sampler_destroy(sampler: u64) {
     if sampler != 0 { eng_render_sampler_destroy(sampler); }
 }
 
+// === Stepped batch loads + progress (R-ASSET-8, M8-T5) =======================
+//
+// The editor loads many assets and needs progress without the API
+// taking a threading dependency (R-ASSET-8: "v1 may be synchronous";
+// the async capability is the staging-ring + fence shape texture_upload
+// already has — issue now, texture_wait later). A batch makes that
+// shape explicit: begin records the work, each step processes ONE unit
+// (CPU decode -> async upload issue -> the CPU image is released), and
+// the editor polls progress() between steps — done/total advance
+// monotonically within one operation. Results are identical to the
+// per-item image_load + texture_upload calls: a batch is those
+// primitives in a loop, nothing more (the equivalence test 218_asset_batch
+// pins both halves).
+//
+//   var d = render::init(false, "");
+//   let n = assets::batch_begin_paths(d.handle, ["a.png", "b.png"], false, true);
+//   while assets::batch_step() { }
+//   let texs = assets::batch_textures();   // wait each with texture_wait
+//   assets::batch_finish();
+//
+// The begin entry points COPY the sources (path strings or encoded
+// bytes) into the batch's own buffer — the caller's arrays need not
+// outlive the call, and the batch's CPU footprint is flat: one copy of
+// the sources plus the issued textures, nothing per step.
+//
+// The glTF scene loader (v1.1 follow-up, REQUIREMENTS §18) adopts the
+// same stepped pattern for its embedded-image + mesh units.
+
+/// A stepped batch load's progress (R-ASSET-8): the editor polls
+/// progress() once per frame while stepping. `done` is monotonically
+/// non-decreasing within one operation; `total` is fixed at begin;
+/// `stage` is a BATCH_STAGE_* value (0 idle, 1 uploading — the only
+/// active shape in v1; the field exists so a multi-phase operation can
+/// report phases without changing this struct).
+struct LoadProgress {
+    active: bool,   // a batch is open (begin .. finish)
+    stage:  i32,    // BATCH_STAGE_*
+    done:   i64,    // units completed in this operation
+    total:  i64,    // units in this operation (fixed at begin)
+}
+
+/// LoadProgress.stage values.
+const BATCH_STAGE_IDLE:   i32 = 0;
+const BATCH_STAGE_UPLOAD: i32 = 1;
+
+var g_batch_mem:    bool       = false;  // true = decode from bytes, not paths
+var g_batch_dev:    u64        = 0;
+var g_batch_srgb:   bool       = false;
+var g_batch_mips:   bool       = false;
+var g_batch_data:   u8[>..]    = [];    // the copied sources, concatenated
+var g_batch_off:    i64[>..]   = [];    // unit i's start offset in g_batch_data
+var g_batch_len:    i64[>..]   = [];    // unit i's byte length
+var g_batch_next:   i64        = 0;
+var g_batch_texs:   Texture[>..] = [];  // upload results, index-aligned
+var g_batch_active: bool       = false;
+var g_batch_done:   i64        = 0;
+var g_batch_total:  i64        = 0;
+
+// private: the step engine's shared teardown — the copied sources go (the final done/total stay for one last poll until the next begin).
+fn batch_close() {
+    g_batch_data = [];
+    g_batch_off = [];
+    g_batch_len = [];
+    g_batch_texs = [];
+    g_batch_next = 0;
+    g_batch_active = false;
+}
+
+// private: copy one source slice into the batch buffer, recording its offset/length.
+fn batch_add_source(src: const u8[:]) {
+    let off = g_batch_data.len;
+    var i = 0;
+    while i < src.len {
+        g_batch_data.push(src[i]);
+        i = i + 1;
+    }
+    g_batch_off.push(off);
+    g_batch_len.push(src.len);
+}
+
+/// Open a batch over file paths: each unit decodes its path (stb, the
+/// exact image_load decode) and issues its upload (the exact
+/// texture_upload async shape). device 0 = decode-only: every unit's
+/// texture comes back handle 0, exactly like texture_upload(0, ...).
+/// Returns the unit count (paths.len). Replaces any open batch; the
+/// path strings are copied, so the caller's array need not outlive the
+/// call.
+/// Example:
+///     let n = assets::batch_begin_paths(0, ["textures/a.png"], true, true);
+fn batch_begin_paths(device: u64, paths: const (const u8[:])[:],
+                     srgb: bool, want_mips: bool) -> i32 {
+    batch_close();
+    g_batch_mem = false;
+    g_batch_dev = device;
+    g_batch_srgb = srgb;
+    g_batch_mips = want_mips;
+    g_batch_done = 0;
+    var i = 0;
+    while i < paths.len {
+        batch_add_source(paths[i]);
+        g_batch_texs.push(Texture { 0, 0, 0, 0, 0 });
+        i = i + 1;
+    }
+    g_batch_total = g_batch_len.len;
+    g_batch_active = g_batch_total > 0;
+    return g_batch_total as i32;
+}
+
+/// Open a batch over in-memory encoded bytes (embed_file data, the
+/// exact image_load_mem decode) — the cwd-free twin of
+/// batch_begin_paths (the tests run on it; the editor's glTF embedded
+/// images will ride the same shape in v1.1). Same unit semantics; the
+/// bytes are copied, so the caller's array need not outlive the call.
+/// Example:
+///     let data: const u8[:] = embed_file("fixtures/a.png");
+///     let n = assets::batch_begin_mem(0, [data], true, true);
+fn batch_begin_mem(device: u64, datas: const (const u8[:])[:],
+                   srgb: bool, want_mips: bool) -> i32 {
+    batch_close();
+    g_batch_mem = true;
+    g_batch_dev = device;
+    g_batch_srgb = srgb;
+    g_batch_mips = want_mips;
+    g_batch_done = 0;
+    var i = 0;
+    while i < datas.len {
+        batch_add_source(datas[i]);
+        g_batch_texs.push(Texture { 0, 0, 0, 0, 0 });
+        i = i + 1;
+    }
+    g_batch_total = g_batch_len.len;
+    g_batch_active = g_batch_total > 0;
+    return g_batch_total as i32;
+}
+
+/// Process the next unit of the open batch: decode (path or mem, per
+/// the begin entry point), issue the upload (async staging ring —
+/// texture_wait before sampling), release the CPU image (the batch's
+/// CPU footprint stays flat), advance progress by one. Returns true
+/// when this call did work, false when the batch is exhausted or
+/// closed (no work happened); the editor drives this once per frame
+/// (or in a tight loop — both are valid).
+/// Example:
+///     while assets::batch_step() { }
+fn batch_step() -> bool {
+    if !g_batch_active || g_batch_next >= g_batch_total { return false; }
+    let i = g_batch_next;
+    let off = g_batch_off[i];
+    let src = g_batch_data[off..off + g_batch_len[i]];
+    var img = Image { 0, 0, 0 };
+    if g_batch_mem {
+        img = image_load_mem(src);
+    } else {
+        img = image_load(src);
+    }
+    let tex = texture_upload(g_batch_dev, img, g_batch_srgb, g_batch_mips);
+    image_destroy(img);   // the GPU copy lives in the Texture now
+    g_batch_texs[i] = tex;
+    g_batch_next = i + 1;
+    g_batch_done = g_batch_next;
+    return true;
+}
+
+/// The batch's textures so far (index-aligned with the sources; a
+/// not-yet-stepped or failed slot is handle 0) — a copy, safe to hold
+/// across the next begin. Valid during stepping and after; the caller
+/// texture_wait()s each before sampling.
+/// Example:
+///     let texs = assets::batch_textures();
+fn batch_textures() -> Texture[>..] {
+    return copy(g_batch_texs);
+}
+
+/// The open batch's progress snapshot (R-ASSET-8's editor surface):
+/// poll between batch_step calls — done advances monotonically, total
+/// stays fixed, stage is BATCH_STAGE_IDLE until a batch opens and
+/// BATCH_STAGE_UPLOAD while one is mid-flight or finished-but-open.
+/// Example:
+///     let p = assets::progress();
+fn progress() -> LoadProgress {
+    var stage = BATCH_STAGE_IDLE;
+    if g_batch_active { stage = BATCH_STAGE_UPLOAD; }
+    return LoadProgress { g_batch_active, stage, g_batch_done, g_batch_total };
+}
+
+/// Close the open batch (idempotent): the copied sources are released;
+/// the textures stay queryable via batch_textures() until the next
+/// begin, and progress reports inactive with the final done/total. The
+/// editor calls this after the last texture_wait.
+/// Example:
+///     assets::batch_finish();
+fn batch_finish() {
+    batch_close();
+}
+
 // === glTF import (eng_gltf shim, M1-T3) =========================================
 //
 // Vendored cgltf (pinned commit — ADR-03) parses .glb/.gltf into flat,

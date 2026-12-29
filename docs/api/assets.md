@@ -21,7 +21,7 @@ equirectangular → cubemap conversion (eng_image_cube_from_equirect)
 + cubemap GPU upload (cube_upload) for the IBL/sky cubemap paths
 (R-REN-4).
 
-Public API: 109 functions (source order). Doc comments + examples come from `assets.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 115 functions (source order). Doc comments + examples come from `assets.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -382,6 +382,129 @@ Destroy a sampler (sampler_create); handle 0 is a no-op.
 var d = render::init(false, "");
 var s = assets::sampler_create(d.handle, 0, 0, 0, 0, 1);
 assets::sampler_destroy(s);
+```
+
+## `batch_begin_paths`
+
+```goose
+fn batch_begin_paths(device: u64, paths: const (const u8[:])[:], srgb: bool, want_mips: bool) -> i32
+```
+
+Open a batch over file paths: each unit decodes its path (stb, the
+
+exact image_load decode) and issues its upload (the exact
+
+texture_upload async shape). device 0 = decode-only: every unit's
+
+texture comes back handle 0, exactly like texture_upload(0, ...).
+
+Returns the unit count (paths.len). Replaces any open batch; the
+
+path strings are copied, so the caller's array need not outlive the
+
+call.
+
+```goose
+let n = assets::batch_begin_paths(0, ["textures/a.png"], true, true);
+```
+
+## `batch_begin_mem`
+
+```goose
+fn batch_begin_mem(device: u64, datas: const (const u8[:])[:], srgb: bool, want_mips: bool) -> i32
+```
+
+Open a batch over in-memory encoded bytes (embed_file data, the
+
+exact image_load_mem decode) — the cwd-free twin of
+
+batch_begin_paths (the tests run on it; the editor's glTF embedded
+
+images will ride the same shape in v1.1). Same unit semantics; the
+
+bytes are copied, so the caller's array need not outlive the call.
+
+```goose
+let data: const u8[:] = embed_file("fixtures/a.png");
+let n = assets::batch_begin_mem(0, [data], true, true);
+```
+
+## `batch_step`
+
+```goose
+fn batch_step() -> bool
+```
+
+Process the next unit of the open batch: decode (path or mem, per
+
+the begin entry point), issue the upload (async staging ring —
+
+texture_wait before sampling), release the CPU image (the batch's
+
+CPU footprint stays flat), advance progress by one. Returns true
+
+when this call did work, false when the batch is exhausted or
+
+closed (no work happened); the editor drives this once per frame
+
+(or in a tight loop — both are valid).
+
+```goose
+while assets::batch_step() { }
+```
+
+## `batch_textures`
+
+```goose
+fn batch_textures() -> Texture[>..]
+```
+
+The batch's textures so far (index-aligned with the sources; a
+
+not-yet-stepped or failed slot is handle 0) — a copy, safe to hold
+
+across the next begin. Valid during stepping and after; the caller
+
+texture_wait()s each before sampling.
+
+```goose
+let texs = assets::batch_textures();
+```
+
+## `progress`
+
+```goose
+fn progress() -> LoadProgress
+```
+
+The open batch's progress snapshot (R-ASSET-8's editor surface):
+
+poll between batch_step calls — done advances monotonically, total
+
+stays fixed, stage is BATCH_STAGE_IDLE until a batch opens and
+
+BATCH_STAGE_UPLOAD while one is mid-flight or finished-but-open.
+
+```goose
+let p = assets::progress();
+```
+
+## `batch_finish`
+
+```goose
+fn batch_finish()
+```
+
+Close the open batch (idempotent): the copied sources are released;
+
+the textures stay queryable via batch_textures() until the next
+
+begin, and progress reports inactive with the final done/total. The
+
+editor calls this after the last texture_wait.
+
+```goose
+assets::batch_finish();
 ```
 
 ## `gltf_load`
