@@ -34,6 +34,7 @@ typedef struct EngWindow {
 
 static EngWindow g_windows[ENG_WINDOW_MAX];
 static int g_glfw_ready = 0;
+static int g_hw_gamepad[ENG_GAMEPAD_MAX]; // slot last seen on real hardware
 
 // --- internals -----------------------------------------------------------------
 
@@ -211,8 +212,9 @@ int32_t eng_window_poll_events(uint64_t handle, EngEventSlice out) {
     // mapping (glfwGetGamepadState — the Xbox-style layout) for every
     // present joystick, and reconcile presence from glfwJoystickPresent
     // (the joystick callback is the primary source; this is the safety net
-    // for a missed one). Idempotent per frame; multi-window pumps it once
-    // per window, harmlessly.
+    // for a missed one). Only slots seen on real hardware are disconnected
+    // here, so injected devices survive the poll. Idempotent per frame;
+    // multi-window pumps it once per window, harmlessly.
     for (int slot = 0; slot < ENG_GAMEPAD_MAX; slot++) {
         if (glfwJoystickPresent(slot)) {
             GLFWgamepadstate st;
@@ -225,8 +227,10 @@ int32_t eng_window_poll_events(uint64_t handle, EngEventSlice out) {
                 }
             }
             eng__gamepad_hotplug(slot, 1);
-        } else {
+            g_hw_gamepad[slot] = 1;
+        } else if (g_hw_gamepad[slot]) {
             eng__gamepad_hotplug(slot, 0);
+            g_hw_gamepad[slot] = 0;
         }
     }
 

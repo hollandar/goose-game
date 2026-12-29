@@ -728,7 +728,7 @@ query never fails.
 
 ```goose
 let st = input::gamepad_state(0);
-if st.present && st.buttons[input::GP_BTN_A] != 0 { jump(); }
+let jump_pressed = st.present && st.buttons[input::GP_BTN_A] != 0;
 ```
 
 ## `gamepad_stick`

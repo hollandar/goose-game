@@ -424,8 +424,10 @@ images will ride the same shape in v1.1). Same unit semantics; the
 
 bytes are copied, so the caller's array need not outlive the call.
 
+This example uses a one-pixel binary PPM.
+
 ```goose
-let data: const u8[:] = embed_file("fixtures/a.png");
+let data: const u8[:] = "P6\n1 1\n255\nRGB";
 let n = assets::batch_begin_mem(0, [data], true, true);
 ```
 

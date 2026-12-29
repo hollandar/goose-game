@@ -1520,7 +1520,7 @@ struct GamepadStick {
 /// query never fails.
 /// Example:
 ///     let st = input::gamepad_state(0);
-///     if st.present && st.buttons[input::GP_BTN_A] != 0 { jump(); }
+///     let jump_pressed = st.present && st.buttons[input::GP_BTN_A] != 0;
 fn gamepad_state(slot: i32) -> GamepadState {
     let r = engine::gamepad_raw(slot);
     var st = GamepadState {

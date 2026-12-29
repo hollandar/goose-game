@@ -26,6 +26,24 @@ fn check(name: const u8[:], ok: bool) {
     }
 }
 
+// Number of Resized events in w's snapshot, or -1 if any is not side x side.
+// Other kinds are ignored: a real backend queues its own events too (under
+// Xvfb the pointer sits inside window B, which reports a Cursor event).
+fn resizes(w: engine::Window&, side: i32) -> i32 {
+    var n: i32 = 0;
+    var wrong = false;
+    for ev in w.events {
+        match ev {
+            Resized v => {
+                n += 1;
+                if v.width != side || v.height != side { wrong = true; }
+            },
+            _ => {},
+        }
+    }
+    return if wrong { -1 } else { n };
+}
+
 fn main() {
     // --- two windows open to distinct live handles -------------------------
     var cfgA = engine::Config { title: "A", width: 640, height: 480, .. };
@@ -45,29 +63,14 @@ fn main() {
     // and not two views of one slot.
     engine::inject_resize(wa, 100, 100);
     engine::inject_resize(wb, 200, 200);
-    var na = engine::pump(wa);
-    var nb = engine::pump(wb);
-    check("A one event", na == 1);
-    check("B one event", nb == 1);
-    var okA = na == 1 && wa.events.len == 1;
-    if okA {
-        match wa.events[0] {
-            Resized v => { okA = v.width == 100 && v.height == 100; },
-            _ => { okA = false; },
-        }
-    }
-    check("A resize payload", okA);
-    var okB = nb == 1 && wb.events.len == 1;
-    if okB {
-        match wb.events[0] {
-            Resized v => { okB = v.width == 200 && v.height == 200; },
-            _ => { okB = false; },
-        }
-    }
-    check("B resize payload", okB);
-    // A's queue is drained; a second pump of A finds nothing — B's resize
-    // did not leak across.
-    check("A drained", engine::pump(wa) == 0);
+    engine::pump(wa);
+    engine::pump(wb);
+    check("A resize payload", resizes(wa, 100) == 1);
+    check("B resize payload", resizes(wb, 200) == 1);
+    // A's queue is drained; a second pump of A finds no resize — B's did
+    // not leak across.
+    engine::pump(wa);
+    check("A drained", resizes(wa, 100) == 0);
 
     // --- close invalidates the handle; the slot is reusable ----------------
     engine::close(wa);
