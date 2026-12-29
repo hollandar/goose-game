@@ -701,7 +701,7 @@ sub-items carried with owners), 2 deferred to v1.1 (§18 items 15–16),
 (R-AUDIO-1..16, R-DEMO-1..9) ride as planned rows with PLAN task
 pointers. The R-NF-2 GPU budget is gated by tools/verify_gpu_budget.py
 (the reference-scene bench run); the R-NF-4 fixed-input capture is the standing demo-04 CI hash gate
-(examples/04_physics/golden_hash_<platform>.txt).
+(examples/04_physics/golden_hash.txt).
 
 ---
 

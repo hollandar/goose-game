@@ -5,8 +5,8 @@ CI: the demo runs a 600-step scripted gauntlet headless (a pure
 function of the frame number over the fixed 1/60 step) and prints one
 `PHYS_HASH` line — the FNV-1a hash of the five dynamic bodies' synced
 Transforms + the character's feet. `tools/verify_physics_golden.py`
-compares it against the committed platform-specific hash
-(`examples/04_physics/golden_hash_<platform>.txt`) and structurally
+compares it against the committed cross-platform hash
+(`examples/04_physics/golden_hash.txt`) and structurally
 verifies the frame-600 golden.
 Jolt's determinism contract (its `Docs/Architecture.md`): same binary
 + same API call order — the build is x86-64 baseline, so the hash is

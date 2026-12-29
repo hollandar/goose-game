@@ -211,7 +211,7 @@ def stage_sample(tmp: Path):
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ef_src, dst)
     for name in ("level.scene", "bindings.json", "config.json",
-                 "golden_hash_linux.txt", "golden_hash_windows.txt"):
+                 "golden_hash.txt"):
         p = REPO / SAMPLE_GAME / name
         if p.exists():
             (top / SAMPLE_GAME / name).write_bytes(p.read_bytes())

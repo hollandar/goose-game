@@ -19,7 +19,8 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "ENGINE_BUILD_GLFW": "ON",
-        "ENGINE_BUILD_VULKAN": "ON"
+        "ENGINE_BUILD_VULKAN": "ON",
+        "CROSS_PLATFORM_DETERMINISTIC": "ON"
       }
     },
     {
@@ -32,7 +33,8 @@
         "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
-        "ENGINE_BUILD_GLFW": "OFF"
+        "ENGINE_BUILD_GLFW": "OFF",
+        "CROSS_PLATFORM_DETERMINISTIC": "ON"
       }
     },
     {

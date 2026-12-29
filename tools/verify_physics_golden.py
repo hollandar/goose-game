@@ -15,8 +15,8 @@ line. Jolt's determinism contract (its Docs/Architecture.md): the same
 binary + the same API call order — the build is x86-64 baseline
 (no -march=native, no fast-math), and the sim path's transcendentals
 are pinned via the detmath shim (ADR-13, M8-T1). The physics backend
-still has platform-specific floating-point results, so each platform
-uses its own committed hash file.
+uses the cross-platform deterministic build for test and demo runs, so
+one committed hash covers all supported hosts.
 
 Like verify_anim_golden.py and friends, the golden frame itself is a
 *structural* smoke test (the exact pixel values depend on the device):
@@ -34,7 +34,7 @@ Like verify_anim_golden.py and friends, the golden frame itself is a
 
 Usage:
   python3 tools/verify_physics_golden.py golden.ppm physics_run.log \
-      examples/04_physics/golden_hash_linux.txt
+      examples/04_physics/golden_hash.txt
   python3 tools/verify_physics_golden.py ... --width 1280 --height 720
 
 Exit code 0 = pass, 1 = fail.
@@ -135,7 +135,7 @@ def main():
     ap.add_argument("ppm", help="the frame-600 golden PPM")
     ap.add_argument("log", help="the demo's captured stdout (hash + FATAL gates)")
     ap.add_argument("golden", help="the committed hash file "
-                    "(examples/04_physics/golden_hash_<platform>.txt)")
+                    "(examples/04_physics/golden_hash.txt)")
     ap.add_argument("--width", type=int, default=0,
                     help="require this exact width (0 = any)")
     ap.add_argument("--height", type=int, default=0,

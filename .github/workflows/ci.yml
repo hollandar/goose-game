@@ -333,7 +333,7 @@ jobs:
         # full diagnosis is in the M7-T6 record).
         # tools/verify_physics_golden.py compares it
         # against the committed Linux hash
-        # examples/04_physics/golden_hash_linux.txt and
+        # examples/04_physics/golden_hash.txt and
         # structurally verifies the frame-600 golden (the five body
         # colors are deterministic — zero lights -> emissive exactly).
         # Then re-runs it under --validation.
@@ -342,7 +342,7 @@ jobs:
         # surface, so the demo caps at FRAME_CAP and saves golden.ppm).
         run: |
           goose run examples/04_physics/game.goose > physics_run.log
-          python3 tools/verify_physics_golden.py golden.ppm physics_run.log examples/04_physics/golden_hash_linux.txt --width 1280 --height 720
+          python3 tools/verify_physics_golden.py golden.ppm physics_run.log examples/04_physics/golden_hash.txt --width 1280 --height 720
           goose run examples/04_physics/game.goose -- --validation
 
       - name: Upload physics golden screenshot
