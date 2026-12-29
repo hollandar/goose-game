@@ -81,13 +81,12 @@ floating-point math in the camera direction path**, proven end to end:
   uses no libm transcendentals, so the divergence is entirely the
   Goose-side camera math, not the solver.
 
-**Why the planned Jolt floating-point determinism option would not fix it:**
-that option only adds `-ffp-contract=off` to *Jolt's* compile; the
-divergence originates in the Goose-side `sin`/`cos` that feed velocity
-*into* Jolt, so Jolt would be bit-perfect on already-different inputs
-(and at baseline ISA — no FMA instructions emitted — the flag is a no-op
-anyway). The ci.yml M4-step comment "x86-64 baseline → machine-independent"
-is wrong: baseline fixes *our* instructions, not libm's runtime dispatch.
+**Jolt floating-point option proposal (superseded).** This diagnosis
+predates the current gates and is not a request to enable a Jolt build
+option. ADR-13 pins the gameplay hash path's trigonometry; the 04_physics
+gate now hashes stable run metadata and checks poses tolerantly. Neither
+gate currently relies on `CROSS_PLATFORM_DETERMINISTIC`, so no preset-only
+or CMake-level setting is part of the current contract.
 
 **Disposition:** superseded by the follow-up resilient-golden design.
 The exact rigid-body hash was replaced with stable run metadata plus
