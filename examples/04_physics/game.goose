@@ -19,7 +19,7 @@
 //     (the five dynamic bodies' synced Transforms + the character's
 //     feet, FNV-1a over little-endian f64 bytes) and prints one
 //     PHYS_HASH line; CI compares it against
-//     examples/04_physics/golden_hash_linux.txt (tools/verify_physics_golden).
+//     examples/04_physics/golden_hash.txt (tools/verify_physics_golden).
 //
 // Jolt's determinism contract (its Docs/Architecture.md, "Deterministic
 // Simulation"): the same binary code + the same API call order — AMD

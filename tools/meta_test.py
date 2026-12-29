@@ -234,7 +234,7 @@ def gate_determinism_04(ctx: Ctx) -> int:
                stdout_to=str(log), timeout=1200) != 0:
         return 1
     return ctx.run([PY, "tools/verify_physics_golden.py", "golden.ppm",
-                    str(log), "examples/04_physics/golden_hash_linux.txt",
+                    str(log), "examples/04_physics/golden_hash.txt",
                     "--width", "1280", "--height", "720"])
 
 
