@@ -1,0 +1,335 @@
+// Audio backend shim (M9-T1): flat C ABI over Steam Audio (phonon) 4.8.1.
+// R-AUDIO-1/4/5/6/7/8/13/14, DESIGN.md §6.2: every phonon type stays
+// behind this boundary — Goose code never sees an IPL* type (the
+// "extern C handles" rule of R-AUDIO-1). Handles are opaque u64s, 0 is
+// invalid everywhere, exactly like the eng_jolt_* surface.
+//
+// Two build shapes, one API (the GLFW optional-backend pattern):
+//   * ENGINE_HAS_PHONON=1 (CMake links the fetched libphonon —
+//     tools/fetch_audio.py, ADR-14): the real Steam Audio backend.
+//   * otherwise: the explicit fallback — every create call fails with
+//     ENG_AUDIO_STATUS_NO_BACKEND, renders report the same status. This
+//     is the degradation R-AUDIO-13 requires ("degrade to direct/stereo
+//     output with an explicit error when device, backend, bake, or
+//     resource initialization fails"): programs linking engine_native
+//     still build and run everywhere (fresh-clone job, machines without
+//     the fetch), they just get no spatialization.
+//
+// Threading (ADR-15): this API is synchronous and single-caller. The
+// engine's audio module owns the worker thread and the flat queues
+// (engine.build is main_thread_only, so Goose never calls in from an
+// audio callback); phonon context/simulator creation is expensive and
+// not thread-safe, so it happens once, on that worker, at init.
+//
+// Sample format (ADR-15): 32-bit float, DEINTERLEAVED planar
+// (IPLAudioBuffer{numChannels, numSamples, data[ch]}). Render calls take
+// a mono input and write N output channels as N contiguous planes of
+// `num_samples` floats: out = [ch0 samples..., ch1 samples..., ...].
+//
+// Coordinates (ADR-15): the engine and phonon share one convention —
+// right-handed, +x right, +y up, forward -z (camera.goose). Conversion
+// is width (f64->f32) plus the column-major (engine, ADR-04) to
+// row-major (IPLMatrix4x4) transpose; this shim takes plain f32 triples
+// so the Goose module owns that conversion.
+//
+// Example — the M9-T1 spike scenario (fixture room, wall between):
+//   uint64_t ctx = eng_audio_init(&(EngAudioInit){ 48000, 1024 });
+//   uint64_t scene = eng_audio_scene_create(ctx);
+//   uint64_t wall = eng_audio_mesh_add(scene, verts, 8, tris, 2,
+//                                      mats, 1, mat_ids);   // flat arrays
+//   eng_audio_scene_commit(scene);
+//   uint64_t sim = eng_audio_sim_create(ctx, scene, 1);
+//   uint64_t src = eng_audio_source_create(sim);
+//   eng_audio_sim_set_listener(sim, right, up, ahead, listener_pos);
+//   eng_audio_source_set(sim, src, source_pos);
+//   eng_audio_sim_commit(sim);
+//   eng_audio_sim_run_direct(sim);
+//   EngAudioDirectOutputs out;
+//   eng_audio_source_get_direct(sim, src, &out);   // out.occlusion etc.
+//   uint64_t fx = eng_audio_effects_create(ctx, 48000, 1024);
+//   float lr[2 * 1024];
+//   eng_audio_render_binaural(fx, &(EngAudioRenderParams){ .direction = {1,0,0} },
+//                             impulse, 1024, lr);  // HRTF path
+//   eng_audio_render_stereo(fx, ...);              // stereo fallback path
+//   eng_audio_effects_destroy(fx);
+//   eng_audio_shutdown(ctx);
+#ifndef ENG_AUDIO_H
+#define ENG_AUDIO_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// --- Backend selection -------------------------------------------------------
+
+// Which backend this build compiled (eng_audio_backend()).
+#define ENG_AUDIO_BACKEND_FALLBACK 0u  // no phonon: explicit degradation
+#define ENG_AUDIO_BACKEND_PHONON   1u  // Steam Audio (ADR-14)
+
+// Status codes for calls that can fail (eng_audio_last_error()). Handle-
+// returning calls ALSO return 0 on failure — the status says why.
+enum {
+    ENG_AUDIO_STATUS_OK              = 0,
+    ENG_AUDIO_STATUS_NO_BACKEND      = 1,  // built without phonon (fallback)
+    ENG_AUDIO_STATUS_INIT_FAILED     = 2,  // context/effect creation failed
+    ENG_AUDIO_STATUS_INVALID_ARG     = 3,  // bad parameter (NULL, size, ...)
+    ENG_AUDIO_STATUS_INVALID_HANDLE  = 4,  // 0 / wrong-type / stale handle
+    ENG_AUDIO_STATUS_VERSION_MISMATCH = 5, // bake container version gate
+    ENG_AUDIO_STATUS_BUFFER_TOO_SMALL = 6, // caller buffer too small
+};
+
+// Packed phonon version this shim was compiled against
+// (major<<16 | minor<<8 | patch; 0 in the fallback build). The version
+// handshake itself is phonon's: iplContextCreate fails when the linked
+// library does not implement STEAMAUDIO_VERSION.
+uint64_t eng_audio_version(void);
+
+// Which backend compiled in (ENG_AUDIO_BACKEND_*).
+uint64_t eng_audio_backend(void);
+
+// Status of the most recent failed call on THIS thread (thread-local:
+// the audio worker and the main thread never share a status).
+uint64_t eng_audio_last_error(void);
+
+// --- Lifecycle ----------------------------------------------------------------
+
+// Init parameters (all fields optional, 0 = default):
+//   sampling_rate  Hz (default 48000 — R-AUDIO-16's budget rate)
+//   frame_size     samples per processing block (default 1024)
+typedef struct {
+    int32_t sampling_rate;
+    int32_t frame_size;
+} EngAudioInit;
+
+// Create the backend context (the phonon version handshake happens
+// here). Returns a context handle, 0 on failure (see eng_audio_last_error).
+uint64_t eng_audio_init(const EngAudioInit* params);
+
+// Tear down the context and every object still alive in it. Safe to call
+// with 0 / after a failed init.
+void eng_audio_shutdown(uint64_t ctx);
+
+// --- Scene + geometry (R-AUDIO-5) ---------------------------------------------
+
+// Create an empty static scene (phonon's built-in ray tracer).
+uint64_t eng_audio_scene_create(uint64_t ctx);
+
+// Add one triangle mesh. Flat arrays, no C++ types across the boundary:
+//   verts       num_verts * 3 floats  (x, y, z)
+//   tris        num_tris  * 3 int32   (vertex indices, CCW winding —
+//                                      phonon's convention, same as the
+//                                      engine's front faces)
+//   materials   num_mats  * 7 floats  (absorption[3], scattering,
+//                                      transmission[3] — IPLMaterial's
+//                                      layout, 500 Hz/1 kHz/2 kHz bands)
+//   mat_indices num_tris  * 1 int32   (material index per triangle)
+// Returns a mesh handle (kept alive by the scene), 0 on failure.
+// phonon does not document copying the arrays: they must stay valid
+// until the mesh is destroyed (the Goose module copies into its own
+// storage — M9-T4).
+uint64_t eng_audio_mesh_add(uint64_t scene,
+                            const float* verts, int64_t num_verts,
+                            const int32_t* tris, int64_t num_tris,
+                            const float* materials, int64_t num_mats,
+                            const int32_t* mat_indices);
+
+// Commit pending mesh changes (required after mesh_add before simulating).
+void eng_audio_scene_commit(uint64_t scene);
+
+void eng_audio_scene_destroy(uint64_t scene);
+
+// --- Simulation (R-AUDIO-5/6/15) ------------------------------------------------
+
+// Create a simulator over a scene. num_threads: ray-tracing threads
+// (0 = 1). The spike uses 1: propagation readouts must be deterministic
+// for a fixed binary + scene + query order (R-AUDIO-15); multi-threaded
+// tracing is per-ray deterministic too, but the golden gate wants the
+// cheap guarantee. maxDuration/maxOrder are fixed spike constants
+// (2 s / Ambisonics order 1 — ADR-15); M9-T4 makes them parameters.
+uint64_t eng_audio_sim_create(uint64_t ctx, uint64_t scene, int32_t num_threads);
+
+// Create a source (direct + reflections simulation flags).
+uint64_t eng_audio_source_create(uint64_t sim);
+void eng_audio_source_destroy(uint64_t sim, uint64_t src);
+
+// Listener coordinate space: right/up/ahead are unit triples, pos is
+// the origin. Identity basis = the engine's camera axes at yaw 0
+// (camera.goose: forward -z, up +y, right +x).
+void eng_audio_sim_set_listener(uint64_t sim,
+                                const float right[3], const float up[3],
+                                const float ahead[3], const float pos[3]);
+
+// Source position (point source, identity orientation — cones/directivity
+// land with M9-T3's source component).
+void eng_audio_source_set(uint64_t sim, uint64_t src, const float pos[3]);
+
+// Commit pending listener/source changes (required before running).
+void eng_audio_sim_commit(uint64_t sim);
+
+// Run the direct simulation (distance attenuation, air absorption,
+// directivity, occlusion) for all sources. Synchronous — the audio
+// worker owns this call (ADR-15); phonon's own docs warn it must not run
+// on the audio processing thread when occlusion is enabled, which is
+// exactly why the engine module snapshots state onto a worker.
+void eng_audio_sim_run_direct(uint64_t sim);
+
+// Run the reflections simulation (generates the reverb IR). Same
+// ownership rules as run_direct.
+void eng_audio_sim_run_reflections(uint64_t sim);
+
+// Direct-simulation readout for one source. occlusion follows phonon's
+// convention: a factor in [0, 1] where 1 = NOT occluded and 0 = fully
+// occluded (the spike asserts the wall/no-wall ordering; the exact gain
+// mapping is M9-T3's golden-render concern). distance_attenuation is a
+// linear gain in [0, 1]; air_absorption is per-band [3]; directivity is
+// the pattern gain at the listener.
+typedef struct {
+    float occlusion;
+    float distance_attenuation;
+    float air_absorption[3];
+    float directivity;
+} EngAudioDirectOutputs;
+
+void eng_audio_source_get_direct(uint64_t sim, uint64_t src,
+                                 EngAudioDirectOutputs* out);
+
+// Reflections readout for one source: the simulation's impulse response
+// handle (opaque to callers — only the reverb renderer below consumes
+// it) and whether it is valid. num_channels/ir_size describe the IR the
+// reverb effect was created for (Ambisonics order 1 -> 4 channels).
+typedef struct {
+    int valid;          // 1 when the simulation produced an IR
+    int num_channels;   // (order+1)^2
+    int ir_size;        // duration * sampling_rate
+} EngAudioReflectionOutputs;
+
+void eng_audio_source_get_reflections(uint64_t sim, uint64_t src,
+                                      EngAudioReflectionOutputs* out);
+
+// --- Effects: direct / stereo / HRTF (R-AUDIO-4/6) --------------------------------
+
+// Render parameters shared by the panning + binaural paths:
+//   direction      unit vector pointing from the LISTENER towards the
+//                  source (phonon's convention — the module converts
+//                  source - listener positions into it)
+//   spatial_blend  binaural only: 0 = dry input, 1 = fully spatialized
+typedef struct {
+    float direction[3];
+    float spatial_blend;
+} EngAudioRenderParams;
+
+// Direct-effect parameters (R-AUDIO-6): gains read off the simulation
+// (or set explicitly) + which of them to apply.
+#define ENG_AUDIO_DIRECT_APPLY_DISTANCEATTENUATION  1u
+#define ENG_AUDIO_DIRECT_APPLY_AIRABSORPTION        2u
+#define ENG_AUDIO_DIRECT_APPLY_DIRECTIVITY          4u
+#define ENG_AUDIO_DIRECT_APPLY_OCCLUSION            8u
+#define ENG_AUDIO_DIRECT_APPLY_ALL \
+    (ENG_AUDIO_DIRECT_APPLY_DISTANCEATTENUATION | ENG_AUDIO_DIRECT_APPLY_AIRABSORPTION | \
+     ENG_AUDIO_DIRECT_APPLY_DIRECTIVITY | ENG_AUDIO_DIRECT_APPLY_OCCLUSION)
+
+typedef struct {
+    float distance_attenuation;
+    float air_absorption[3];
+    float directivity;
+    float occlusion;
+    uint32_t flags;  // ENG_AUDIO_DIRECT_APPLY_* bitmask
+} EngAudioDirectParams;
+
+// Create the effect bundle: direct (1-channel) + panning (stereo) +
+// binaural (HRTF, phonon's built-in dataset). sampling_rate/frame_size
+// must match the context's. The HRTF load is the expensive part (and is
+// NOT thread-safe — ADR-15): it happens here, once, on the audio worker.
+uint64_t eng_audio_effects_create(uint64_t ctx, int32_t sampling_rate,
+                                  int32_t frame_size);
+void eng_audio_effects_destroy(uint64_t effects);
+
+// Render paths. Input: num_samples mono floats. Output: deinterleaved
+// planar f32 — stereo/binaural write 2 planes (L then R) of
+// num_samples floats; direct writes 1 plane. Returns ENG_AUDIO_STATUS_OK
+// or an error (buffers are the caller's; the shim never allocates).
+uint64_t eng_audio_render_direct(uint64_t effects,
+                                 const EngAudioDirectParams* params,
+                                 const float* in, int64_t num_samples,
+                                 float* out);
+uint64_t eng_audio_render_stereo(uint64_t effects,
+                                 const EngAudioRenderParams* params,
+                                 const float* in, int64_t num_samples,
+                                 float* out);
+uint64_t eng_audio_render_binaural(uint64_t effects,
+                                   const EngAudioRenderParams* params,
+                                   const float* in, int64_t num_samples,
+                                   float* out);
+
+// --- Reflections -> reverb rendering (R-AUDIO-6/8) -------------------------------
+
+// Create the reverb renderer: a convolution reflection effect + an
+// Ambisonics decode effect (order-1 IR -> 4 channels -> stereo, binaural
+// via the same HRTF convention as the binaural path). duration/order MUST
+// match the simulator's maxDuration/maxOrder (2 s / 1 — ADR-15).
+uint64_t eng_audio_reverb_create(uint64_t ctx, int32_t sampling_rate,
+                                 int32_t frame_size,
+                                 float duration, int32_t order);
+void eng_audio_reverb_destroy(uint64_t reverb);
+
+// Render one source's reflections output (the simulation IR) against a
+// mono input: out is (order+1)^2 Ambisonics planes of num_samples floats.
+uint64_t eng_audio_reverb_render(uint64_t reverb, uint64_t sim, uint64_t src,
+                                 const float* in, int64_t num_samples,
+                                 float* out);
+
+// Decode Ambisonics -> stereo (binaural decode through the HRTF).
+// in_amb is num_amb_ch planes; out is 2 planes (L then R).
+uint64_t eng_audio_reverb_decode(uint64_t reverb, const float* in_amb,
+                                 int64_t num_amb_ch, int64_t num_samples,
+                                 float* out);
+
+// --- Versioned baked data (R-AUDIO-7) --------------------------------------------
+
+// The engine's bake container (ADR-15): a 24-byte header in front of
+// phonon's serialized-object payload. The version gate is the point —
+// a blob baked by a different phonon or a different container revision
+// is rejected with ENG_AUDIO_STATUS_VERSION_MISMATCH instead of being
+// misread.
+#define ENG_AUDIO_BAKE_MAGIC   0x45414D42u  // 'EAMB'
+#define ENG_AUDIO_BAKE_VERSION 1u
+
+typedef struct {
+    uint32_t magic;           // ENG_AUDIO_BAKE_MAGIC
+    uint32_t format_version;  // ENG_AUDIO_BAKE_VERSION
+    uint32_t phonon_version;  // STEAMAUDIO_VERSION at bake time
+    uint32_t reserved;        // 0
+    uint64_t payload_size;    // bytes following the header
+} EngAudioBakeHeader;         // 24 bytes, no padding on any target ABI
+
+// Probe-batch lifecycle (the bake unit): create, add probes (sphere
+// centers), commit, then save/load through the container above.
+uint64_t eng_audio_probe_batch_create(uint64_t ctx);
+void eng_audio_probe_batch_add_probe(uint64_t batch,
+                                     const float center[3], float radius);
+void eng_audio_probe_batch_commit(uint64_t batch);
+uint64_t eng_audio_probe_batch_num_probes(uint64_t batch);
+void eng_audio_probe_batch_destroy(uint64_t batch);
+
+// Serialize the batch into a versioned container. Writes the header +
+// payload into buf (at least 24 + payload bytes); returns bytes written
+// or 0 (ENG_AUDIO_STATUS_BUFFER_TOO_SMALL / INVALID_HANDLE / ...).
+uint64_t eng_audio_bake_save(uint64_t batch, uint8_t* buf, int64_t buf_len);
+
+// Load a version-matched bake: magic + format + phonon version must all
+// match, then the payload becomes a probe batch handle (0 on failure —
+// the status distinguishes VERSION_MISMATCH from a corrupt payload).
+uint64_t eng_audio_bake_load(uint64_t ctx, const uint8_t* buf, int64_t buf_len);
+
+// Attach a loaded batch's baked layers to a simulator (reverb / static
+// source / pathing data — R-AUDIO-7's "runtime may combine baked results
+// with dynamic occlusion").
+void eng_audio_sim_add_baked(uint64_t sim, uint64_t batch);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // ENG_AUDIO_H

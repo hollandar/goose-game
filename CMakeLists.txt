@@ -307,6 +307,52 @@ else()
   target_compile_options(eng_jolt PRIVATE -fno-rtti -fno-exceptions)
 endif()
 
+# Steam Audio (phonon) spatial-audio backend (M9-T1, ADR-14): an OPTIONAL,
+# fetched dependency — tools/fetch_audio.py extracts the pinned 4.8.1
+# prebuilt (sha256-verified, never built from source, never vendored) into
+# tools/steamaudio/ (gitignored). When the tree is present, the audio shim
+# compiles + links the real backend (ENGINE_HAS_PHONON); when it is absent
+# the shim compiles its explicit fallback (ENG_AUDIO_STATUS_NO_BACKEND —
+# the degradation R-AUDIO-13 requires), so programs linking engine_native
+# still build and run everywhere (fresh-clone job; machines without the
+# fetch). The Windows phonon path (import lib + DLL placement) lands with
+# M9-T8's portability pass; this detection is Linux/macOS-shaped for now.
+set(ENGINE_PHONON_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/tools/steamaudio)
+set(ENGINE_PHONON_FOUND OFF)
+set(ENGINE_PHONON_LIB "")
+if(EXISTS ${ENGINE_PHONON_ROOT}/include/phonon.h)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_phonon_candidate ${ENGINE_PHONON_ROOT}/lib/linux-x64/libphonon.so)
+  elseif(APPLE)
+    set(_phonon_candidate ${ENGINE_PHONON_ROOT}/lib/osx/libphonon.dylib)
+  elseif(WIN32)
+    set(_phonon_candidate ${ENGINE_PHONON_ROOT}/lib/windows-x64/phonon.lib)
+  endif()
+  if(EXISTS ${_phonon_candidate})
+    set(ENGINE_PHONON_FOUND ON)
+    set(ENGINE_PHONON_LIB ${_phonon_candidate})
+    message(STATUS "Steam Audio (phonon): ${ENGINE_PHONON_LIB}")
+  else()
+    message(WARNING
+      "tools/steamaudio/include present but no libphonon for this "
+      "platform — the audio shim builds its explicit fallback "
+      "(run tools/fetch_audio.py for the real backend).")
+  endif()
+endif()
+
+# Audio backend shim (M9-T1): flat C ABI over phonon — see
+# src/include/eng_audio.h for the API + the ADR-15 architecture notes.
+# Headers-always / backend-optional, the eng_vk pattern: the shim TU
+# compiles either way; ENGINE_HAS_PHONON picks the backend at compile
+# time. Pure C (phonon.h is C-compatible); no C++ runtime dependency.
+add_library(eng_audio OBJECT src/audio/eng_audio.c)
+target_include_directories(eng_audio PUBLIC src/include)
+if(ENGINE_PHONON_FOUND)
+  target_include_directories(eng_audio PRIVATE ${ENGINE_PHONON_ROOT}/include)
+  target_compile_definitions(eng_audio PRIVATE ENGINE_HAS_PHONON=1)
+  target_link_libraries(eng_audio PUBLIC ${ENGINE_PHONON_LIB})
+endif()
+
 # Dear ImGui editor shim (M6-T1, R-EDIT-14, ADR-09): the hand-rolled
 # eng_imgui_* surface over the vendored Dear ImGui (vendor/imgui/,
 # v1.93.1-docking — verbatim upstream copy, README.md pins the rules).
@@ -334,7 +380,7 @@ endif()
 
 # --- Shim-wide compile flags ------------------------------------------------------
 set(ENGINE_SHIM_OBJECTS eng_core eng_detmath eng_window eng_vk eng_render
-    eng_assets eng_gltf eng_jolt eng_imgui)
+    eng_assets eng_gltf eng_jolt eng_audio eng_imgui)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   if(MSVC)
     # /Gy: function-level linking — MSVC's equivalent of
@@ -379,6 +425,7 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_gltf>
   $<TARGET_OBJECTS:cgltf_impl>
   $<TARGET_OBJECTS:eng_jolt>
+  $<TARGET_OBJECTS:eng_audio>
   $<TARGET_OBJECTS:eng_imgui>)
 # stb_image's HDR path calls pow() (M1-T2): libm on ELF platforms; MSVC's
 # CRT has it built in. PUBLIC so every consumer (tests, the Goose
@@ -423,6 +470,28 @@ endif()
 # consumers never have to know Jolt exists (DESIGN.md §6.4).
 if(TARGET Jolt)
   target_link_libraries(engine_native PUBLIC Jolt)
+endif()
+# eng_audio.o references libphonon's symbols when the fetch is present —
+# same $<TARGET_OBJECTS> propagation as above. Two extra moves beyond
+# the Vulkan/GLFW/Jolt patterns, because libphonon.so is the first
+# NON-system shared lib in the link graph:
+#   1. CMake adds the full-path lib's directory to the build RPATH of the
+#      CMake-built tests automatically.
+#   2. The Goose sidecar does NOT: its response file is built from this
+#      target's link LIBRARIES only (M6-T16 — link options never travel),
+#      so a goose-built program that calls into the audio shim gets
+#      DT_NEEDED=libphonon.so with no way to find it. An explicit
+#      -Wl,-rpath entry rides the LIBRARY list (the "-lm"-style flag
+#      entries in the response file prove flags-as-libraries travel),
+#      which is the only mechanism that reaches both link shapes.
+# MSVC: no -Wl (and the windows job deliberately builds the fallback —
+# the DLL-placement story is M9-T8's).
+if(ENGINE_PHONON_FOUND)
+  target_link_libraries(engine_native PUBLIC ${ENGINE_PHONON_LIB})
+  if(NOT MSVC)
+    get_filename_component(ENGINE_PHONON_DIR ${ENGINE_PHONON_LIB} DIRECTORY)
+    target_link_libraries(engine_native PUBLIC "-Wl,-rpath,${ENGINE_PHONON_DIR}")
+  endif()
 endif()
 # Jolt's C++ objects need the C++ runtime: a physics game's goose-built
 # link pulls __cxa_guard_*, operator new/delete and the std::thread /
@@ -620,6 +689,20 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_jolt_spike test/native/test_jolt_spike.c)
   target_link_libraries(test_jolt_spike PRIVATE engine_native)
   add_test(NAME jolt_spike COMMAND test_jolt_spike)
+
+  # Audio spike test (M9-T1): builds everywhere (the shim always does,
+  # GLFW/eng_vk pattern); branches internally on eng_audio_backend() —
+  # the phonon suite runs the full M9-T1 scenario (backend
+  # create/destroy, fixture scene, HRTF + stereo impulse renders,
+  # occlusion/reflection/reverb readouts, versioned bake round-trip)
+  # when tools/fetch_audio.py has run, and the fallback suite asserts
+  # the explicit degradation (R-AUDIO-13: every create fails with
+  # ENG_AUDIO_STATUS_NO_BACKEND) when it has not. Pure CPU — the phonon
+  # path is headless (no device), so it runs under every preset incl.
+  # ASan (ADR-14's promise: ASan covers the shim around phonon).
+  add_executable(test_audio_spike test/native/test_audio_spike.c)
+  target_link_libraries(test_audio_spike PRIVATE engine_native)
+  add_test(NAME audio_spike COMMAND test_audio_spike)
 
   # Shim core gate (M4-T3): gravity vs analytic, trimesh rest stability,
   # determinism state hash, params round-trips, layers/filters (R-PHY-8),
