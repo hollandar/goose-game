@@ -18,7 +18,7 @@ init -> run -> shutdown lifecycle over window + swapchain (DESIGN.md
 Everything here is main-thread only (engine.build sets
 main_thread_only = true), matching the native shims behind it.
 
-Public API: 72 functions (source order). Doc comments + examples come from `engine.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 79 functions (source order). Doc comments + examples come from `engine.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `init`
 
@@ -766,9 +766,19 @@ fn pump(w: Window&) -> i32
 
 Drain the shim's queue into w.events — one snapshot per frame
 
-(DESIGN.md §14) — and return how many events were decoded. Sets
+(DESIGN.md §14) — and return how many events were decoded. Gamepad
 
-w.closed on a CLOSE event or when the backend asks to close.
+hot-plug events (R-INP-6) ride along: devices are global, not per-
+
+window, so the shim's global gamepad ring is drained into the same
+
+snapshot (the first pump to drain gets them; v1 games are single-
+
+window — multi-window fan-out lands with the R-PLAT-3 multi-window
+
+renderer). Sets w.closed on a CLOSE event or when the backend asks
+
+to close.
 
 ```goose
 var w = engine::open(engine::default_config());
@@ -810,6 +820,115 @@ trip can be tested without a window manager resizing the window.
 var w = engine::open(engine::default_config());
 engine::inject_resize(w, 800, 600);
 engine::pump(w);   // w.events gains a Resized
+```
+
+## `gamepad_present`
+
+```goose
+fn gamepad_present(slot: i32) -> bool
+```
+
+Presence of `slot`: true when connected. A bad slot reads as absent
+
+(false) — presence is a state, not an error.
+
+```goose
+if engine::gamepad_present(0) { print("pad 0"); }
+```
+
+## `gamepad_raw`
+
+```goose
+fn gamepad_raw(slot: i32) -> EngGamepadRaw
+```
+
+Raw polled state of `slot` (the EngGamepadRaw mirror of the C struct).
+
+Absent or bad slot: present 0 + zeroed state — absence is a state, not
+
+an error, so callers never branch on the return.
+
+```goose
+let r = engine::gamepad_raw(0);
+// r.axes[0] = left stick x (standard mapping)
+```
+
+## `gamepad_vibrate`
+
+```goose
+fn gamepad_vibrate(slot: i32, weak: f32, strong: f32) -> bool
+```
+
+Vibration hook (R-INP-6): the pass-through point to platform haptics.
+
+GLFW has no haptics API — a request for a present slot is accepted and
+
+dropped there (this is the seam a haptics-capable backend plugs into).
+
+False for a bad or absent slot. weak/strong: 0..1, passed through.
+
+```goose
+engine::gamepad_vibrate(0, 0.0, 0.5);   // strong rumble only
+```
+
+## `gamepad_inject_connect`
+
+```goose
+fn gamepad_inject_connect(slot: i32)
+```
+
+Test/debug hook (R-INP-6; the inject_resize precedent): script a
+
+gamepad connection — queues the hot-plug event through the same path
+
+the GLFW joystick callback uses. A transition, not a level: re-
+
+connecting a present slot queues nothing.
+
+```goose
+engine::gamepad_inject_connect(0);
+```
+
+## `gamepad_inject_disconnect`
+
+```goose
+fn gamepad_inject_disconnect(slot: i32)
+```
+
+Test/debug hook (R-INP-6): script a gamepad disconnection (the
+
+transition half of gamepad_inject_connect; clears the slot's state).
+
+```goose
+engine::gamepad_inject_disconnect(0);
+```
+
+## `gamepad_inject_axis`
+
+```goose
+fn gamepad_inject_axis(slot: i32, axis: i32, value: f32)
+```
+
+Test/debug hook (R-INP-6): script an axis value (axis: GP_AXIS_* in
+
+input.goose's standard mapping; bad slot/axis: no-op).
+
+```goose
+engine::gamepad_inject_axis(0, 0, 0.875);   // left stick x
+```
+
+## `gamepad_inject_button`
+
+```goose
+fn gamepad_inject_button(slot: i32, button: i32, pressed: i32)
+```
+
+Test/debug hook (R-INP-6): script a button state (button: GP_BTN_* in
+
+input.goose's standard mapping; bad slot/button: no-op).
+
+```goose
+engine::gamepad_inject_button(0, 0, 1);   // A pressed
 ```
 
 ## `resize`

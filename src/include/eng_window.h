@@ -47,6 +47,10 @@ void eng__set_last_error(const char* msg);
 //   MOUSE_BUTTON  — code = GLFW button, action, mods
 //   CURSOR        — x, y = cursor position in window coordinates
 //   SCROLL        — x, y = scroll deltas
+//   GAMEPAD_CONNECT / GAMEPAD_DISCONNECT — gamepad hot-plug (R-INP-6):
+//     code = device slot. These ride a GLOBAL ring (devices are global,
+//     not per-window) drained by eng_gamepad_poll_events; engine::pump
+//     folds them into the window's event snapshot.
 // Action: 0 = release, 1 = press, 2 = repeat. Mods: GLFW's bitmask passed
 // through (SHIFT/CTRL/ALT/SUPER...). Scancodes are not queued (v1).
 typedef enum EngEventKind {
@@ -58,6 +62,8 @@ typedef enum EngEventKind {
     ENG_EVENT_MOUSE_BUTTON,
     ENG_EVENT_CURSOR,
     ENG_EVENT_SCROLL,
+    ENG_EVENT_GAMEPAD_CONNECT,
+    ENG_EVENT_GAMEPAD_DISCONNECT,
 } EngEventKind;
 
 // Flat, fixed-size (24 bytes): no pointers, no padding surprises. The
@@ -150,6 +156,72 @@ int32_t eng_window_get_cursor_mode(uint64_t handle);
 // GLFW framebuffer-size callback uses, so the queue->drain round trip can
 // be tested without an X11 window manager resizing the window.
 void eng_window_inject_resize(uint64_t handle, int32_t width, int32_t height);
+
+// --- Gamepads (M8-T5, R-INP-6) ---------------------------------------------------
+//
+// Standard-mapping gamepads (GLFW's glfwGetGamepadState layout — the
+// Xbox-style convention: 6 axes LX LY LT RX RY RT, 15 buttons A..dpad-
+// right). The device table is backend-agnostic (shared eng_window.c): the
+// GLFW backend fills it from glfwGetGamepadState each pump plus the
+// joystick connect/disconnect callbacks; the headless stub backend has no
+// hardware and changes only through the inject hooks below. Hot-plug
+// events ride a global ring (devices are global, not per-window) drained
+// by eng_gamepad_poll_events. Main-thread only, like everything here.
+
+#define ENG_GAMEPAD_MAX     4   // device slots (GLFW jids 0..3; extras ignored)
+#define ENG_GAMEPAD_AXES    6   // GLFW_GAMEPAD_AXIS_LAST + 1
+#define ENG_GAMEPAD_BUTTONS 15  // GLFW_GAMEPAD_BUTTON_LAST + 1
+
+// Full state copy for polling. Fixed size, no pointers (the Goose mirror
+// EngGamepadRaw in engine.goose declares matching fields). present:
+// 1 = connected, 0 = absent. axes: standard-mapping axis values (-1..1
+// sticks, 0..1 triggers); buttons: 0/1 per button.
+typedef struct EngGamepadState {
+    int32_t present;
+    float   axes[ENG_GAMEPAD_AXES];
+    int32_t buttons[ENG_GAMEPAD_BUTTONS];
+} EngGamepadState;
+
+// Presence of `slot` (0..ENG_GAMEPAD_MAX-1): 1 present, 0 absent,
+// ENG_ERR_BAD_ARG for a bad slot.
+int32_t eng_gamepad_present(int32_t slot);
+
+// Poll `slot`'s full state into out: ENG_OK, or ENG_ERR_BAD_ARG for a bad
+// slot or NULL out (an ABSENT slot is ENG_OK with present = 0 and zeroed
+// state — absence is a state, not an error).
+int32_t eng_gamepad_state(int32_t slot, EngGamepadState* out);
+
+// Drain queued gamepad hot-plug events (GAMEPAD_CONNECT / GAMEPAD_DISCONNECT
+// kinds, code = slot) into out — up to out.len, returning how many were
+// drained, or ENG_ERR_BAD_ARG. The global twin of eng_window_poll_events
+// (same drop-newest ring rule); engine::pump folds the drain into the
+// window's event snapshot.
+int32_t eng_gamepad_poll_events(EngEventSlice out);
+
+// Vibration hook (R-INP-6): the pass-through point a haptics-capable
+// backend plugs into. GLFW has no haptics API — a request for a present
+// slot is accepted (ENG_OK) and dropped there; the hook exists so games
+// bind vibration once and a future backend lights it up. ENG_ERR_BAD_ARG
+// for a bad or absent slot (weak/strong: 0..1 pass-through, not clamped).
+int32_t eng_gamepad_vibrate(int32_t slot, float weak, float strong);
+
+// Test/debug injection (M8-T5 R-INP-6; the eng_window_inject_resize
+// precedent): script the device table and hot-plug events without
+// hardware. connect/disconnect are TRANSITIONS (idempotent — re-connecting
+// a present slot queues nothing); disconnect clears the slot's state.
+// axis/button set the polled values directly (bad slots/indices: no-ops).
+void eng_gamepad_inject_connect(int32_t slot);
+void eng_gamepad_inject_disconnect(int32_t slot);
+void eng_gamepad_inject_axis(int32_t slot, int32_t axis, float value);
+void eng_gamepad_inject_button(int32_t slot, int32_t button, int32_t pressed);
+
+// Internal (backend -> shared table; double underscore = native-internal):
+// the GLFW backend's joystick callback + per-pump poll drive these.
+// hotplug is the transition path (sets present + queues the event +
+// clears state on disconnect); set_axis/set_button write polled values.
+void eng__gamepad_hotplug(int32_t slot, int32_t present);
+void eng__gamepad_set_axis(int32_t slot, int32_t axis, float value);
+void eng__gamepad_set_button(int32_t slot, int32_t button, int32_t pressed);
 
 // Last error message from any eng_ call (empty string = none). Never NULL.
 const char* eng_last_error(void);

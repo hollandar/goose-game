@@ -799,14 +799,28 @@ struct EngEventRaw {
 }
 
 // Event kinds — must stay in sync with EngEventKind in eng_window.h.
-let EV_NONE:         i32 = 0;
-let EV_CLOSE:        i32 = 1;
-let EV_RESIZE:       i32 = 2;
-let EV_KEY:          i32 = 3;
-let EV_CHAR:         i32 = 4;
-let EV_MOUSE_BUTTON: i32 = 5;
-let EV_CURSOR:       i32 = 6;
-let EV_SCROLL:       i32 = 7;
+let EV_NONE:             i32 = 0;
+let EV_CLOSE:            i32 = 1;
+let EV_RESIZE:           i32 = 2;
+let EV_KEY:              i32 = 3;
+let EV_CHAR:             i32 = 4;
+let EV_MOUSE_BUTTON:     i32 = 5;
+let EV_CURSOR:           i32 = 6;
+let EV_SCROLL:           i32 = 7;
+let EV_GAMEPAD_CONNECT:    i32 = 8;  // R-INP-6: code = device slot
+let EV_GAMEPAD_DISCONNECT: i32 = 9;  // R-INP-6: code = device slot
+
+// Raw gamepad state mirroring C's EngGamepadState (R-INP-6): fixed size,
+// no pointers, same field order — the packed layout equals the C layout.
+// axes: the standard mapping (GLFW's glfwGetGamepadState — Xbox-style:
+// LX LY LT RX RY RT); buttons: 0/1 per standard-mapping button (A..dpad-
+// right, 15 of them). input.goose's gamepad_state wraps this into the
+// domain struct.
+struct EngGamepadRaw {
+    present: i32,         // 1 = connected, 0 = absent
+    axes:    f32[6],
+    buttons: i32[15],
+}
 
 // Decoded event — what game code sees from pump().
 enum Event {
@@ -817,6 +831,8 @@ enum Event {
     MouseButton { button: i32, action: i32, mods: i32 },
     Cursor { x: f32, y: f32 },
     Scroll { x: f32, y: f32 },
+    GamepadConnected { slot: i32 },    // R-INP-6 hot-plug (code = slot)
+    GamepadDisconnected { slot: i32 }, // R-INP-6 hot-plug (code = slot)
     Unknown { kind: i32 },    // a kind this decode doesn't know
 }
 
@@ -837,6 +853,10 @@ fn decode_event(r: EngEventRaw) -> Event {
         },
         EV_CURSOR => Event.Cursor { x: r.x, y: r.y },
         EV_SCROLL => Event.Scroll { x: r.x, y: r.y },
+        EV_GAMEPAD_CONNECT =>
+            Event.GamepadConnected { slot: r.code },
+        EV_GAMEPAD_DISCONNECT =>
+            Event.GamepadDisconnected { slot: r.code },
         _ => Event.Unknown { kind: r.kind },
     }
 }
@@ -854,6 +874,20 @@ extern fn eng_window_inject_resize(handle: u64, width: i32, height: i32) = "eng_
 extern fn eng_window_resize(handle: u64, width: i32, height: i32) -> i32 = "eng_window_resize";
 extern fn eng_window_size(handle: u64, w: i32&, h: i32&) -> i32 = "eng_window_size";
 extern fn eng_window_framebuffer_size(handle: u64, w: i32&, h: i32&) -> i32 = "eng_window_framebuffer_size";
+
+// Gamepads (M8-T5 R-INP-6): the shim's backend-agnostic device table —
+// polling, hot-plug drain, the vibration pass-through hook, and the
+// inject hooks that script a device without hardware (the
+// eng_window_inject_resize precedent). input.goose wraps these into the
+// gamepad domain API (mapping constants, deadzones, GamepadState).
+extern fn eng_gamepad_present(slot: i32) -> i32 = "eng_gamepad_present";
+extern fn eng_gamepad_state(slot: i32, out: EngGamepadRaw&) -> i32 = "eng_gamepad_state";
+extern fn eng_gamepad_poll_events(out: EngEventRaw[:]) -> i32 = "eng_gamepad_poll_events";
+extern fn eng_gamepad_vibrate(slot: i32, weak: f32, strong: f32) -> i32 = "eng_gamepad_vibrate";
+extern fn eng_gamepad_inject_connect(slot: i32) = "eng_gamepad_inject_connect";
+extern fn eng_gamepad_inject_disconnect(slot: i32) = "eng_gamepad_inject_disconnect";
+extern fn eng_gamepad_inject_axis(slot: i32, axis: i32, value: f32) = "eng_gamepad_inject_axis";
+extern fn eng_gamepad_inject_button(slot: i32, button: i32, pressed: i32) = "eng_gamepad_inject_button";
 
 // --- Config & window -----------------------------------------------------------
 
@@ -1166,8 +1200,13 @@ let EVENT_ZERO: EngEventRaw =
     EngEventRaw { kind: 0, code: 0, action: 0, mods: 0, x: 0.0, y: 0.0 };
 
 /// Drain the shim's queue into w.events — one snapshot per frame
-/// (DESIGN.md §14) — and return how many events were decoded. Sets
-/// w.closed on a CLOSE event or when the backend asks to close.
+/// (DESIGN.md §14) — and return how many events were decoded. Gamepad
+/// hot-plug events (R-INP-6) ride along: devices are global, not per-
+/// window, so the shim's global gamepad ring is drained into the same
+/// snapshot (the first pump to drain gets them; v1 games are single-
+/// window — multi-window fan-out lands with the R-PLAT-3 multi-window
+/// renderer). Sets w.closed on a CLOSE event or when the backend asks
+/// to close.
 /// Example:
 ///     var w = engine::open(engine::default_config());
 ///     engine::pump(w);
@@ -1183,7 +1222,15 @@ fn pump(w: Window&) -> i32 {
     var buf: EngEventRaw[>..] = [];
     buf.resize(MAX_EVENTS, EVENT_ZERO);
     let n = eng_window_poll_events(w.handle, buf);
-    if n <= 0 { return 0; }
+    // Gamepad hot-plug drain (R-INP-6) — before the early return: a
+    // quiet window frame still reports a connect/disconnect.
+    let gn = eng_gamepad_poll_events(buf);
+    var g: i32 = 0;
+    while g < gn {
+        w.events.push(decode_event(buf[g]));
+        g += 1;
+    }
+    if n <= 0 { return gn; }
     for i in 0..n {
         let ev = decode_event(buf[i]);
         match ev {
@@ -1193,7 +1240,7 @@ fn pump(w: Window&) -> i32 {
         w.events.push(ev);
     }
     if eng_window_should_close(w.handle) == 1 { w.closed = true; }
-    return n;
+    return n + gn;
 }
 
 /// Destroy the window and invalidate the handle; closing twice is safe.
@@ -1218,6 +1265,78 @@ fn inject_resize(w: Window&, width: i32, height: i32) {
     if w.handle != 0 {
         eng_window_inject_resize(w.handle, width, height);
     }
+}
+
+// --- Gamepad platform primitives (M8-T5, R-INP-6) --------------------------------
+//
+// Thin wrappers over the shim's backend-agnostic device table (the gamepad
+// section of eng_window.h). input.goose builds the domain API on top
+// (mapping constants, deadzones, GamepadState); these are the platform
+// primitives — polling, the vibration hook, and the test injection hooks
+// that script a device without hardware.
+
+/// Presence of `slot`: true when connected. A bad slot reads as absent
+/// (false) — presence is a state, not an error.
+/// Example:
+///     if engine::gamepad_present(0) { print("pad 0"); }
+fn gamepad_present(slot: i32) -> bool {
+    return eng_gamepad_present(slot) == 1;
+}
+
+/// Raw polled state of `slot` (the EngGamepadRaw mirror of the C struct).
+/// Absent or bad slot: present 0 + zeroed state — absence is a state, not
+/// an error, so callers never branch on the return.
+/// Example:
+///     let r = engine::gamepad_raw(0);
+///     // r.axes[0] = left stick x (standard mapping)
+fn gamepad_raw(slot: i32) -> EngGamepadRaw {
+    var r = EngGamepadRaw { present: 0, axes: [0.0; 6], buttons: [0; 15] };
+    eng_gamepad_state(slot, r);
+    return r;
+}
+
+/// Vibration hook (R-INP-6): the pass-through point to platform haptics.
+/// GLFW has no haptics API — a request for a present slot is accepted and
+/// dropped there (this is the seam a haptics-capable backend plugs into).
+/// False for a bad or absent slot. weak/strong: 0..1, passed through.
+/// Example:
+///     engine::gamepad_vibrate(0, 0.0, 0.5);   // strong rumble only
+fn gamepad_vibrate(slot: i32, weak: f32, strong: f32) -> bool {
+    return eng_gamepad_vibrate(slot, weak, strong) == 0;
+}
+
+/// Test/debug hook (R-INP-6; the inject_resize precedent): script a
+/// gamepad connection — queues the hot-plug event through the same path
+/// the GLFW joystick callback uses. A transition, not a level: re-
+/// connecting a present slot queues nothing.
+/// Example:
+///     engine::gamepad_inject_connect(0);
+fn gamepad_inject_connect(slot: i32) {
+    eng_gamepad_inject_connect(slot);
+}
+
+/// Test/debug hook (R-INP-6): script a gamepad disconnection (the
+/// transition half of gamepad_inject_connect; clears the slot's state).
+/// Example:
+///     engine::gamepad_inject_disconnect(0);
+fn gamepad_inject_disconnect(slot: i32) {
+    eng_gamepad_inject_disconnect(slot);
+}
+
+/// Test/debug hook (R-INP-6): script an axis value (axis: GP_AXIS_* in
+/// input.goose's standard mapping; bad slot/axis: no-op).
+/// Example:
+///     engine::gamepad_inject_axis(0, 0, 0.875);   // left stick x
+fn gamepad_inject_axis(slot: i32, axis: i32, value: f32) {
+    eng_gamepad_inject_axis(slot, axis, value);
+}
+
+/// Test/debug hook (R-INP-6): script a button state (button: GP_BTN_* in
+/// input.goose's standard mapping; bad slot/button: no-op).
+/// Example:
+///     engine::gamepad_inject_button(0, 0, 1);   // A pressed
+fn gamepad_inject_button(slot: i32, button: i32, pressed: i32) {
+    eng_gamepad_inject_button(slot, button, pressed);
 }
 
 /// Resize the window (M0-T7): the GLFW backend calls glfwSetWindowSize

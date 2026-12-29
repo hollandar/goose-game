@@ -99,6 +99,7 @@ namespace input;
 import std;
 import os;   // bindings.json file I/O + the config-dir env (M5-T5)
 import json; // bindings.json parse (M5-T5)
+import math; // gamepad_stick's radial deadzone (M8-T5 R-INP-6)
 import engine; // pump/Window/Event + log facade — sibling-module pattern
 // (scene.goose does the same); engine does not import
 // input, so there is no cycle.
@@ -1452,4 +1453,127 @@ fn when_pressed<F>(name: const u8[:]) {
 fn when_held<F>(name: const u8[:]) {
     let a = action_by_name(name);
     if a != 0 && g_states[a as i64 - 1].held { F(); }
+}
+
+// --- Gamepads (M8-T5, R-INP-6) ---------------------------------------------------
+//
+// Standard-mapping gamepads (GLFW's glfwGetGamepadState layout — the
+// Xbox-style convention: 6 axes LX LY LT RX RY RT, 15 buttons A..dpad-
+// right), polled from the shim's backend-agnostic device table through
+// engine.goose's platform primitives. Hot-plug events arrive as
+// Event.GamepadConnected / GamepadDisconnected through the window's event
+// snapshot (engine::pump folds the global gamepad ring in) — match them
+// like any other event; feed() passes them through (they are lifecycle,
+// not action input).
+//
+// Granularity: raw polled state + mapping/deadzone helpers. Action
+// bindings for gamepad sources (a SRC_GAMEPAD) are a follow-up: the
+// binding system's edge latches are event-driven, and analog buttons need
+// the polled state folded into update() instead (v1.1 — R-INP-6's text
+// asks for mapping, deadzones, the vibration hook and hot-plug events,
+// all of which are here).
+
+// Standard-mapping axes (GLFW_GAMEPAD_AXIS_* — the Xbox-style layout).
+const GP_AXIS_LX: i32 = 0;  // left stick x
+const GP_AXIS_LY: i32 = 1;  // left stick y
+const GP_AXIS_LT: i32 = 2;  // left trigger
+const GP_AXIS_RX: i32 = 3;  // right stick x
+const GP_AXIS_RY: i32 = 4;  // right stick y
+const GP_AXIS_RT: i32 = 5;  // right trigger
+
+// Standard-mapping buttons (GLFW_GAMEPAD_BUTTON_* — Xbox-style names).
+const GP_BTN_A: i32 = 0;
+const GP_BTN_B: i32 = 1;
+const GP_BTN_X: i32 = 2;
+const GP_BTN_Y: i32 = 3;
+const GP_BTN_LB: i32 = 4;
+const GP_BTN_RB: i32 = 5;
+const GP_BTN_BACK: i32 = 6;
+const GP_BTN_START: i32 = 7;
+const GP_BTN_GUIDE: i32 = 8;
+const GP_BTN_L3: i32 = 9;    // left stick click
+const GP_BTN_R3: i32 = 10;   // right stick click
+const GP_BTN_DPAD_UP: i32 = 11;
+const GP_BTN_DPAD_DOWN: i32 = 12;
+const GP_BTN_DPAD_LEFT: i32 = 13;
+const GP_BTN_DPAD_RIGHT: i32 = 14;
+
+// Device slots (the shim's ENG_GAMEPAD_MAX).
+const GP_MAX: i32 = 4;
+
+/// One gamepad's polled state (gamepad_state): presence + the raw
+/// standard-mapping axes/buttons. buttons are 0/1 (pressed).
+struct GamepadState {
+    present: bool = false,
+    axes:    f32[6]  = [0.0; 6],
+    buttons: i32[15] = [0; 15],
+}
+
+/// A stick's deadzone-corrected output (gamepad_stick).
+struct GamepadStick {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+}
+
+/// Poll `slot`'s gamepad state. An absent or bad slot reads as not
+/// present with zeroed state — absence is a state, not an error, so the
+/// query never fails.
+/// Example:
+///     let st = input::gamepad_state(0);
+///     if st.present && st.buttons[input::GP_BTN_A] != 0 { jump(); }
+fn gamepad_state(slot: i32) -> GamepadState {
+    let r = engine::gamepad_raw(slot);
+    var st = GamepadState {
+        present: r.present != 0,
+        axes: r.axes,
+        buttons: r.buttons,
+    };
+    return st;
+}
+
+/// Radial stick deadzone (the standard gamepad shape): magnitude <= dz
+/// -> (0, 0) (stick drift and the resting notch); above -> direction
+/// preserved, magnitude rescaled from [dz, 1] to [0, 1] so the stick's
+/// full throw still reaches full output. dz is clamped to [0, 0.99];
+/// typical 0.25.
+/// Example:
+///     let st = input::gamepad_state(0);
+///     let s = input::gamepad_stick(
+///         st.axes[input::GP_AXIS_LX], st.axes[input::GP_AXIS_LY], 0.25);
+fn gamepad_stick(lx: f32, ly: f32, dz: f32) -> GamepadStick {
+    var d = dz;
+    if d < 0.0 { d = 0.0; }
+    if d > 0.99 { d = 0.99; }
+    let len = sqrt(lx * lx + ly * ly);
+    if len <= d {
+        return GamepadStick { x: 0.0, y: 0.0 };
+    }
+    let scale = (len - d) / (1.0 - d) / len;
+    return GamepadStick { x: lx * scale, y: ly * scale };
+}
+
+/// Per-axis deadzone (triggers, or a single axis): |v| <= dz -> 0;
+/// above -> sign preserved, magnitude rescaled from [dz, 1] to [0, 1].
+/// Same clamping as gamepad_stick.
+/// Example:
+///     let st = input::gamepad_state(0);
+///     let lt = input::gamepad_axis(st.axes[input::GP_AXIS_LT], 0.25);
+fn gamepad_axis(v: f32, dz: f32) -> f32 {
+    var d = dz;
+    if d < 0.0 { d = 0.0; }
+    if d > 0.99 { d = 0.99; }
+    let a = if v < 0.0 { -v } else { v };
+    if a <= d { return 0.0; }
+    let s = (a - d) / (1.0 - d);
+    return if v < 0.0 { -s } else { s };
+}
+
+/// Vibration hook (R-INP-6): the pass-through point to platform haptics.
+/// GLFW has no haptics API — a request for a present slot is accepted and
+/// dropped there (the seam a haptics-capable backend plugs into). False
+/// for a bad or absent slot. weak/strong: 0..1, passed through unclamped.
+/// Example:
+///     input::gamepad_vibrate(0, 0.0, 0.5);   // strong rumble only
+fn gamepad_vibrate(slot: i32, weak: f32, strong: f32) -> bool {
+    return engine::gamepad_vibrate(slot, weak, strong);
 }

@@ -1,0 +1,17 @@
+connect slot 0
+axis lx 875 ly 0
+button x 1
+stick 500 0
+stick 1000 0
+stick 0 0
+stick 0 0
+stick 180 180
+axis 833
+axis -333
+axis 0
+vibrate ok
+disconnect slot 0
+absent 0
+reconnect neutral
+bad slot absent
+gamepad ok

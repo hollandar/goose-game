@@ -97,6 +97,14 @@ static void cb_scroll(GLFWwindow* win, double dx, double dy) {
     eng_window_push(w, ENG_EVENT_SCROLL, 0, 0, 0, (float)dx, (float)dy);
 }
 
+// Gamepad hot-plug (R-INP-6): GLFW's joystick callback is global (not
+// per-window) and fires inside glfwPollEvents. Forward the transition to
+// the shared device table, which queues the hot-plug event; out-of-range
+// jids are dropped there (only ENG_GAMEPAD_MAX slots exist).
+static void cb_joystick(int jid, int event) {
+    eng__gamepad_hotplug(jid, event == GLFW_CONNECTED ? 1 : 0);
+}
+
 static int eng_glfw_cursor_for(int32_t mode) {
     switch (mode) {
         case 0:  return GLFW_CURSOR_NORMAL;
@@ -118,6 +126,7 @@ uint64_t eng_window_create(int32_t width, int32_t height, EngStr title) {
             eng__set_last_error("glfwInit failed (no display / no GLFW backends?)");
             return 0;
         }
+        glfwSetJoystickCallback(cb_joystick); // gamepad hot-plug (R-INP-6)
         g_glfw_ready = 1;
     }
 
@@ -197,6 +206,29 @@ int32_t eng_window_poll_events(uint64_t handle, EngEventSlice out) {
     if (!w || !out.data) return ENG_ERR_BAD_ARG;
 
     glfwPollEvents(); // pump first: callbacks may queue more events
+
+    // Gamepad poll (R-INP-6): refresh the shared table from GLFW's standard
+    // mapping (glfwGetGamepadState — the Xbox-style layout) for every
+    // present joystick, and reconcile presence from glfwJoystickPresent
+    // (the joystick callback is the primary source; this is the safety net
+    // for a missed one). Idempotent per frame; multi-window pumps it once
+    // per window, harmlessly.
+    for (int slot = 0; slot < ENG_GAMEPAD_MAX; slot++) {
+        if (glfwJoystickPresent(slot)) {
+            GLFWgamepadstate st;
+            if (glfwGetGamepadState(slot, &st)) {
+                for (int a = 0; a < ENG_GAMEPAD_AXES; a++) {
+                    eng__gamepad_set_axis(slot, a, st.axes[a]);
+                }
+                for (int b = 0; b < ENG_GAMEPAD_BUTTONS; b++) {
+                    eng__gamepad_set_button(slot, b, st.buttons[b]);
+                }
+            }
+            eng__gamepad_hotplug(slot, 1);
+        } else {
+            eng__gamepad_hotplug(slot, 0);
+        }
+    }
 
     // Drain as many queued events as fit in the caller's slice (physics
     // package's *_events_into pattern: copy min(count, len), return count).

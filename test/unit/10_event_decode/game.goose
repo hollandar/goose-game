@@ -15,6 +15,8 @@ fn main() {
     raw.push(engine::EngEventRaw { kind: engine::EV_MOUSE_BUTTON, code: 0, action: 2, mods: 0, x: 0.0, y: 0.0 });
     raw.push(engine::EngEventRaw { kind: engine::EV_CURSOR, code: 0, action: 0, mods: 0, x: 12.5, y: 37.25 });
     raw.push(engine::EngEventRaw { kind: engine::EV_SCROLL, code: 0, action: 0, mods: 0, x: 0.0, y: -1.5 });
+    raw.push(engine::EngEventRaw { kind: engine::EV_GAMEPAD_CONNECT, code: 2, action: 0, mods: 0, x: 0.0, y: 0.0 });
+    raw.push(engine::EngEventRaw { kind: engine::EV_GAMEPAD_DISCONNECT, code: 3, action: 0, mods: 0, x: 0.0, y: 0.0 });
     raw.push(engine::EngEventRaw { kind: 99, code: 7, action: 0, mods: 0, x: 0.0, y: 0.0 }); // future kind
     raw.push(engine::EngEventRaw { kind: engine::EV_NONE, code: 0, action: 0, mods: 0, x: 0.0, y: 0.0 });
 
@@ -29,6 +31,8 @@ fn main() {
             MouseButton v => print("mouse -> Button ", v.button, " ", v.action, " ", v.mods),
             Cursor v => print("cursor -> Cursor ", v.x, " ", v.y),
             Scroll v => print("scroll -> Scroll ", v.x, " ", v.y),
+            GamepadConnected v => print("gamepad -> Connected ", v.slot),
+            GamepadDisconnected v => print("gamepad -> Disconnected ", v.slot),
             Unknown v => print("unknown -> Unknown ", v.kind),
         }
     }

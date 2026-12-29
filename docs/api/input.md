@@ -100,7 +100,7 @@ takes the NEXT key/mouse press (swallowed — it does not fire its
 action), `capture_take()` collects it. The release of a captured
 press still passes through (a documented one-frame artifact).
 
-Public API: 34 functions (source order). Doc comments + examples come from `input.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 38 functions (source order). Doc comments + examples come from `input.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -712,4 +712,78 @@ source down).
 ```goose
 var steps = 0;
 input::when_held("move_forward") { steps += 1; };
+```
+
+## `gamepad_state`
+
+```goose
+fn gamepad_state(slot: i32) -> GamepadState
+```
+
+Poll `slot`'s gamepad state. An absent or bad slot reads as not
+
+present with zeroed state — absence is a state, not an error, so the
+
+query never fails.
+
+```goose
+let st = input::gamepad_state(0);
+if st.present && st.buttons[input::GP_BTN_A] != 0 { jump(); }
+```
+
+## `gamepad_stick`
+
+```goose
+fn gamepad_stick(lx: f32, ly: f32, dz: f32) -> GamepadStick
+```
+
+Radial stick deadzone (the standard gamepad shape): magnitude <= dz
+
+-> (0, 0) (stick drift and the resting notch); above -> direction
+
+preserved, magnitude rescaled from [dz, 1] to [0, 1] so the stick's
+
+full throw still reaches full output. dz is clamped to [0, 0.99];
+
+typical 0.25.
+
+```goose
+let st = input::gamepad_state(0);
+let s = input::gamepad_stick(
+    st.axes[input::GP_AXIS_LX], st.axes[input::GP_AXIS_LY], 0.25);
+```
+
+## `gamepad_axis`
+
+```goose
+fn gamepad_axis(v: f32, dz: f32) -> f32
+```
+
+Per-axis deadzone (triggers, or a single axis): |v| <= dz -> 0;
+
+above -> sign preserved, magnitude rescaled from [dz, 1] to [0, 1].
+
+Same clamping as gamepad_stick.
+
+```goose
+let st = input::gamepad_state(0);
+let lt = input::gamepad_axis(st.axes[input::GP_AXIS_LT], 0.25);
+```
+
+## `gamepad_vibrate`
+
+```goose
+fn gamepad_vibrate(slot: i32, weak: f32, strong: f32) -> bool
+```
+
+Vibration hook (R-INP-6): the pass-through point to platform haptics.
+
+GLFW has no haptics API — a request for a present slot is accepted and
+
+dropped there (the seam a haptics-capable backend plugs into). False
+
+for a bad or absent slot. weak/strong: 0..1, passed through unclamped.
+
+```goose
+input::gamepad_vibrate(0, 0.0, 0.5);   // strong rumble only
 ```
