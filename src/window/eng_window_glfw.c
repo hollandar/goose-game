@@ -103,7 +103,9 @@ static void cb_scroll(GLFWwindow* win, double dx, double dy) {
 // the shared device table, which queues the hot-plug event; out-of-range
 // jids are dropped there (only ENG_GAMEPAD_MAX slots exist).
 static void cb_joystick(int jid, int event) {
-    eng__gamepad_hotplug(jid, event == GLFW_CONNECTED ? 1 : 0);
+    int connected = event == GLFW_CONNECTED ? 1 : 0;
+    if (jid >= 0 && jid < ENG_GAMEPAD_MAX) g_hw_gamepad[jid] = connected;
+    eng__gamepad_hotplug(jid, connected);
 }
 
 static int eng_glfw_cursor_for(int32_t mode) {
