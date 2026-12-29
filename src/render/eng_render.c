@@ -2467,7 +2467,7 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     p->frame_size = frame_size;
     p->normal_binding = normal_binding;
     p->push_size = push_size;
-    p->has_vertex_input = vertex_input;
+    p->has_vertex_input = (int32_t)vertex_input;
     {
         int ti = 0, si = 0;
         for (int32_t i = 0; i < binding_count; i++) {
@@ -2814,7 +2814,7 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     VkPipelineVertexInputStateCreateInfo vi;
     VkVertexInputBindingDescription vbd[2];
     VkVertexInputAttributeDescription vad[6];
-    eng_render_mesh_vi(vertex_input, &vi, vbd, vad);
+    eng_render_mesh_vi((int32_t)vertex_input, &vi, vbd, vad);
     VkPipelineInputAssemblyStateCreateInfo ia = {0};
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
