@@ -2146,7 +2146,7 @@ dependency — the requirements-definition tasks can interleave.
   is device-honest: 62.0 MiB lavapipe vs 65.0 MiB the m7-t2 hardware
   run (33x under budget; zero runtime delta). **Physics capture:**
   standing CI gate re-verified locally — demo 04 PHYS_HASH
-  ad75bd185313bb5e == examples/04_physics/golden_hash.txt,
+  ad75bd185313bb5e == the then-current examples/04_physics/golden_hash.txt,
   verify_physics_golden PASS (the then-current metadata hash plus tolerant
   pose checks; the current gate hashes coarse movement outcomes).
   **Clean clone:** standing CI job "Fresh-clone

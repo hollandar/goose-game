@@ -345,21 +345,20 @@ jobs:
           path: golden.ppm
           if-no-files-found: error
 
-      - name: M5 sample game — 600-frame headless run + win + determinism hash + golden verify + validation-clean (05_game)
+      - name: M5 sample game — 600-frame headless run + win + gameplay hash + golden verify + validation-clean (05_game)
         # M5-T11 exit criterion (the M5 milestone gate): CI builds + runs
         # the sample level (FP character over CharacterVirtual, three
         # collectible pickups, a hinge-seesaw puzzle prop, an
         # action-driven flashlight) and runs its 600-frame scripted
-        # determinism gauntlet: the director is a pure function of the
-        # frame number, the sim steps at a fixed 1/60 headless, and at
-        # frame 600 the game hashes the plank + marble synced
-        # Transforms, the character's feet, the score byte and the
-        # flashlight bit (FNV-1a over little-endian bytes) and prints
-        # one SAMPLE_HASH line. Jolt's determinism contract (Docs/
-        # Architecture.md): same binary + same API order — and the sim
-        # path's transcendentals are pinned via eng_detmath (ADR-13,
-        # M8-T1), so the hash is host-independent by construction;
-        # tools/verify_sample_golden.py compares it
+        # run: the director is a pure function of the frame number and
+        # the sim steps at a fixed 1/60 headless. At frame 600 the game
+        # hashes the discrete gameplay state (score, flashlight, win,
+        # director phase — FNV-1a over canonical bytes) and prints one
+        # SAMPLE_HASH line; dynamic poses are checked with tolerant
+        # bounds (the marble/plank contact can vary by ulps between
+        # physics hosts), and the director's math path stays pinned via
+        # eng_detmath (ADR-13, M8-T1).
+        # tools/verify_sample_golden.py compares the hash
         # against the committed examples/05_game/golden_hash.txt and
         # structurally verifies the frame-600 golden (the scene carries
         # lights, so the families are hue predicates on the shaded
