@@ -14,8 +14,7 @@
 //   C. the overhead: a fixed integer-hash workload with one begin/end
 //      pair per simulated frame, measured with and without the
 //      profiler — the with/without delta must stay under 1% (the
-//      criterion; min-of-3 INTERLEAVED rounds against noise, both
-//      paths warmed — M7-T6: sequential phases biased the delta on
+//      criterion; paired rounds with alternating order reduce noise on
 //      shared CI VMs; see part_c).
 //
 // Pure CPU: no engine::init, no device (the 194 part-A pattern) — the
@@ -153,17 +152,16 @@ const FRAMES: i64 = 400;
 // this denominator, so the FIXED per-pair clock cost (vDSO vs syscall —
 // varies by machine/VM) stays far under the 1% budget even on noisy CI
 // runners (M7-T6: at 50k the gate went red on CI — measurement noise,
-// not the profiler). Regression detection keeps its teeth: a
-// pathological begin/end (per-call allocation, a scan over all timers)
-// lands far above 1% at this scale.
-const OPS:    i64 = 250000;
+// not the profiler).
+const OPS: i64 = 250000;
 
 var g_sink: i64 = 0;
 
-fn workload_plain() -> u64 {
+fn workload(profiled: bool) -> u64 {
     var t0 = eng_now_ns();
     var fr: i64 = 0;
     while fr < FRAMES {
+        if profiled { profiler::begin("scene"); }
         var h: i64 = 1;
         var i: i64 = 0;
         while i < OPS {
@@ -171,54 +169,59 @@ fn workload_plain() -> u64 {
             i = i + 1;
         }
         g_sink = g_sink + h;
+        if profiled { profiler::end("scene"); }
         fr = fr + 1;
     }
     return eng_now_ns() - t0;
 }
 
-fn workload_prof() -> u64 {
-    var t0 = eng_now_ns();
-    var fr: i64 = 0;
-    while fr < FRAMES {
-        profiler::begin("scene");
-        var h: i64 = 1;
-        var i: i64 = 0;
-        while i < OPS {
-            h = h * 31 + i;
-            i = i + 1;
-        }
-        g_sink = g_sink + h;
-        profiler::end("scene");
-        fr = fr + 1;
-    }
-    return eng_now_ns() - t0;
+fn under_budget(plain: u64, profiled: u64) -> bool {
+    if plain == 0 || profiled == 0 { return false; }
+    return profiled as f64 / plain < 1.01;
 }
 
 fn part_c() {
     profiler::reset();
-    // Warm both paths (caches + branch predictors), then three
-    // INTERLEAVED rounds per path, min per phase. Interleaving cancels
-    // slow frequency/thermal drift between the phases — sequential
-    // blocks (all plain, then all profiled) bias the delta on
-    // shared/throttled VMs, which is how this gate went red on CI
-    // (M7-T6); the min-of-3 resists spike noise. A negative delta
-    // (noise in our favour) counts as zero overhead.
-    workload_plain();
-    workload_prof();
-    var a = workload_plain();
-    var b = workload_prof();
-    var a2 = workload_plain();
-    var b2 = workload_prof();
-    var a3 = workload_plain();
-    var b3 = workload_prof();
-    if a2 < a { a = a2; }
-    if a3 < a { a = a3; }
-    if b2 < b { b = b2; }
-    if b3 < b { b = b3; }
-    var over: f64 = 0.0;
-    if b > a { over = (b - a) as f64 / a; }
-    check("C overhead under 1%", over < 0.01);
-    check("C workload ran", a > 0 && b > 0 && g_sink != 0);
+    check("C budget below", under_budget(10000, 10099));
+    check("C budget at limit", !under_budget(10000, 10100));
+    check("C budget above", !under_budget(10000, 10200));
+    check("C budget zero", !under_budget(0, 0) && !under_budget(10000, 0));
+
+    // Both paths share the same loop body to avoid code layout differences.
+    // Pair adjacent measurements and alternate their order to reduce drift;
+    // the median of five paired ratios rejects isolated scheduling spikes.
+    workload(false);
+    workload(true);
+    var plain:    u64[5] = [0; 5];
+    var profiled: u64[5] = [0; 5];
+    var passed:   i64    = 0;
+    var clock_ok = true;
+    var round: i64 = 0;
+    while round < 5 {
+        if round % 2 == 0 {
+            plain[round] = workload(false);
+            profiled[round] = workload(true);
+        } else {
+            profiled[round] = workload(true);
+            plain[round] = workload(false);
+        }
+        if plain[round] == 0 || profiled[round] == 0 { clock_ok = false; }
+        if under_budget(plain[round], profiled[round]) { passed = passed + 1; }
+        round = round + 1;
+    }
+    if passed < 3 || !clock_ok {
+        var line: u8[>..] = [];
+        round = 0;
+        while round < 5 {
+            format(line, "C round ", round, ": plain ns ", plain[round],
+                   ", profiled ns ", profiled[round], "\n");
+            round = round + 1;
+        }
+        write_stderr(line);
+    }
+    check("C clock", clock_ok);
+    check("C overhead under 1%", passed >= 3);
+    check("C workload ran", g_sink != 0);
 }
 
 fn main() {
