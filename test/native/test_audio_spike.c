@@ -31,6 +31,7 @@
 #include "eng_audio.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -40,6 +41,30 @@
 
 #define SAMPLE_RATE 48000
 #define FRAME_SIZE  1024
+
+// --- 0. the mirror layouts (the header pins the offsets; audio.goose's
+//        EngAudioDirectRaw/EngAudioReflectionRaw must stay byte-identical
+//        — a drift here is an FFI trap, the test_jolt_debug pattern) -----
+
+_Static_assert(offsetof(EngAudioDirectOutputs, occlusion) == 0,
+               "direct.occlusion");
+_Static_assert(offsetof(EngAudioDirectOutputs, distance_attenuation) == 4,
+               "direct.distance_attenuation");
+_Static_assert(offsetof(EngAudioDirectOutputs, air_absorption) == 8,
+               "direct.air_absorption");
+_Static_assert(offsetof(EngAudioDirectOutputs, directivity) == 20,
+               "direct.directivity");
+_Static_assert(sizeof(EngAudioDirectOutputs) == 24,
+               "sizeof(EngAudioDirectOutputs)");
+
+_Static_assert(offsetof(EngAudioReflectionOutputs, valid) == 0,
+               "reflections.valid");
+_Static_assert(offsetof(EngAudioReflectionOutputs, num_channels) == 4,
+               "reflections.num_channels");
+_Static_assert(offsetof(EngAudioReflectionOutputs, ir_size) == 8,
+               "reflections.ir_size");
+_Static_assert(sizeof(EngAudioReflectionOutputs) == 12,
+               "sizeof(EngAudioReflectionOutputs)");
 
 // Mean-square energy of one plane of `num_samples` floats.
 static double plane_energy(const float* plane, int64_t num_samples)
@@ -114,8 +139,7 @@ static void run_phonon_suite(void)
     CHECK(eng_audio_version() == EXPECTED_PHONON_VERSION);
 
     // --- lifecycle: create/destroy the backend --------------------------------
-    const EngAudioInit init = { SAMPLE_RATE, FRAME_SIZE };
-    const uint64_t ctx = eng_audio_init(&init);
+    const uint64_t ctx = eng_audio_init(SAMPLE_RATE, FRAME_SIZE);
     CHECK(ctx != 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_OK);
 
@@ -143,11 +167,14 @@ static void run_phonon_suite(void)
     tris[9] = 4; tris[10] = 6; tris[11] = 7;
     tris[12] = 6; tris[13] = 5; tris[14] = 4;
     tris[15] = 7; tris[16] = 6; tris[17] = 4;
-    int32_t mat_ids[18];
-    for (int i = 0; i < 18; i++)
+    int32_t mat_ids[6];  // one material index per triangle
+    for (int i = 0; i < 6; i++)
         mat_ids[i] = 0;
-    const uint64_t mesh = eng_audio_mesh_add(scene, verts, 8, tris, 6,
-                                             kMat, 1, mat_ids);
+    const uint64_t mesh = eng_audio_mesh_add(scene,
+                                             (EngF32Slice){ verts, 24 },
+                                             (EngI32Slice){ tris, 18 },
+                                             (EngF32Slice){ kMat, 7 },
+                                             (EngI32Slice){ mat_ids, 6 });
     CHECK(mesh != 0);
     eng_audio_scene_commit(scene);
 
@@ -156,13 +183,15 @@ static void run_phonon_suite(void)
     CHECK(sim != 0);
     const uint64_t src = eng_audio_source_create(sim);
     CHECK(src != 0);
-    eng_audio_sim_set_listener(sim, kListenerRight, kListenerUp,
-                               kListenerAhead, kListenerPos);
+    eng_audio_sim_set_listener(sim, (EngF32Slice){ kListenerRight, 3 },
+                               (EngF32Slice){ kListenerUp, 3 },
+                               (EngF32Slice){ kListenerAhead, 3 },
+                               (EngF32Slice){ kListenerPos, 3 });
 
     // Occlusion WITH the wall in the path: raycast occlusion is binary
     // (phonon direct_simulator.cpp) — expect exactly 0.0 (fully
     // occluded; 1 = clear per phonon's convention).
-    eng_audio_source_set(sim, src, kSourceBlocked);
+    eng_audio_source_set(sim, src, (EngF32Slice){ kSourceBlocked, 3 });
     eng_audio_sim_commit(sim);
     eng_audio_sim_run_direct(sim);
     EngAudioDirectOutputs blocked;
@@ -172,7 +201,7 @@ static void run_phonon_suite(void)
     CHECK(blocked.distance_attenuation <= 1.0f);
 
     // Occlusion WITHOUT geometry in the path: exactly 1.0 (clear).
-    eng_audio_source_set(sim, src, kSourceClear);
+    eng_audio_source_set(sim, src, (EngF32Slice){ kSourceClear, 3 });
     eng_audio_sim_commit(sim);
     eng_audio_sim_run_direct(sim);
     EngAudioDirectOutputs clear;
@@ -182,12 +211,12 @@ static void run_phonon_suite(void)
     // Distance attenuation is monotonic in distance (DEFAULT model:
     // inverse distance, no attenuation within 1 m — exact values are
     // phonon-internal; the ordering is the contract).
-    eng_audio_source_set(sim, src, kSourceNear);
+    eng_audio_source_set(sim, src, (EngF32Slice){ kSourceNear, 3 });
     eng_audio_sim_commit(sim);
     eng_audio_sim_run_direct(sim);
     EngAudioDirectOutputs near_out;
     eng_audio_source_get_direct(sim, src, &near_out);
-    eng_audio_source_set(sim, src, kSourceFar);
+    eng_audio_source_set(sim, src, (EngF32Slice){ kSourceFar, 3 });
     eng_audio_sim_commit(sim);
     eng_audio_sim_run_direct(sim);
     EngAudioDirectOutputs far_out;
@@ -201,7 +230,7 @@ static void run_phonon_suite(void)
     // --- reflections + reverb -------------------------------------------------------
     // Source back behind the wall for the reflection run (the fixture's
     // interesting case: reflections through/around the occluder).
-    eng_audio_source_set(sim, src, kSourceBlocked);
+    eng_audio_source_set(sim, src, (EngF32Slice){ kSourceBlocked, 3 });
     eng_audio_sim_commit(sim);
     eng_audio_sim_run_reflections(sim);
     EngAudioReflectionOutputs refl;
@@ -219,7 +248,9 @@ static void run_phonon_suite(void)
     make_impulse(impulse, FRAME_SIZE);
     float amb[4 * FRAME_SIZE];
     memset(amb, 0, sizeof(amb));
-    CHECK(eng_audio_reverb_render(rev, sim, src, impulse, FRAME_SIZE, amb)
+    CHECK(eng_audio_reverb_render(rev, sim, src,
+                                  (EngF32Slice){ impulse, FRAME_SIZE },
+                                  (EngF32SliceMut){ amb, 4 * FRAME_SIZE })
           == ENG_AUDIO_STATUS_OK);
     double amb_energy = 0.0;
     for (int c = 0; c < 4; c++)
@@ -230,7 +261,9 @@ static void run_phonon_suite(void)
     // non-zero.
     float stereo[2 * FRAME_SIZE];
     memset(stereo, 0, sizeof(stereo));
-    CHECK(eng_audio_reverb_decode(rev, amb, 4, FRAME_SIZE, stereo)
+    CHECK(eng_audio_reverb_decode(rev,
+                                  (EngF32Slice){ amb, 4 * FRAME_SIZE },
+                                  (EngF32SliceMut){ stereo, 2 * FRAME_SIZE })
           == ENG_AUDIO_STATUS_OK);
     double rev_lr = plane_energy(stereo, FRAME_SIZE)
                     + plane_energy(stereo + FRAME_SIZE, FRAME_SIZE);
@@ -243,7 +276,7 @@ static void run_phonon_suite(void)
     // --- deterministic impulse renders: HRTF + stereo ------------------------------
     // Source to the LEFT (-x): direction listener->source = (-1, 0, 0).
     // Both paths must put more energy in the left plane.
-    const EngAudioRenderParams kLeft = { { -1.0f, 0.0f, 0.0f }, 1.0f };
+    static const float kLeftDir[3] = { -1.0f, 0.0f, 0.0f };
 
     // Fresh bundle per render: the effect carries convolution state, so
     // bit-identity is proven across instances (same binary, same input,
@@ -257,10 +290,14 @@ static void run_phonon_suite(void)
     float hr_a[2 * FRAME_SIZE], hr_b[2 * FRAME_SIZE];
     memset(hr_a, 0, sizeof(hr_a));
     memset(hr_b, 0, sizeof(hr_b));
-    CHECK(eng_audio_render_binaural(fx_a, &kLeft, impulse, FRAME_SIZE,
-                                    hr_a) == ENG_AUDIO_STATUS_OK);
-    CHECK(eng_audio_render_binaural(fx_b, &kLeft, impulse, FRAME_SIZE,
-                                    hr_b) == ENG_AUDIO_STATUS_OK);
+    CHECK(eng_audio_render_binaural(fx_a, (EngF32Slice){ kLeftDir, 3 }, 1.0f,
+                                    (EngF32Slice){ impulse, FRAME_SIZE },
+                                    (EngF32SliceMut){ hr_a, 2 * FRAME_SIZE })
+          == ENG_AUDIO_STATUS_OK);
+    CHECK(eng_audio_render_binaural(fx_b, (EngF32Slice){ kLeftDir, 3 }, 1.0f,
+                                    (EngF32Slice){ impulse, FRAME_SIZE },
+                                    (EngF32SliceMut){ hr_b, 2 * FRAME_SIZE })
+          == ENG_AUDIO_STATUS_OK);
     // Bit-identical across fresh instances.
     CHECK(memcmp(hr_a, hr_b, sizeof(hr_a)) == 0);
     double e_l = plane_energy(hr_a, FRAME_SIZE);
@@ -272,10 +309,14 @@ static void run_phonon_suite(void)
     float st_a[2 * FRAME_SIZE], st_b[2 * FRAME_SIZE];
     memset(st_a, 0, sizeof(st_a));
     memset(st_b, 0, sizeof(st_b));
-    CHECK(eng_audio_render_stereo(fx_a, &kLeft, impulse, FRAME_SIZE,
-                                  st_a) == ENG_AUDIO_STATUS_OK);
-    CHECK(eng_audio_render_stereo(fx_b, &kLeft, impulse, FRAME_SIZE,
-                                  st_b) == ENG_AUDIO_STATUS_OK);
+    CHECK(eng_audio_render_stereo(fx_a, (EngF32Slice){ kLeftDir, 3 }, 1.0f,
+                                  (EngF32Slice){ impulse, FRAME_SIZE },
+                                  (EngF32SliceMut){ st_a, 2 * FRAME_SIZE })
+          == ENG_AUDIO_STATUS_OK);
+    CHECK(eng_audio_render_stereo(fx_b, (EngF32Slice){ kLeftDir, 3 }, 1.0f,
+                                  (EngF32Slice){ impulse, FRAME_SIZE },
+                                  (EngF32SliceMut){ st_b, 2 * FRAME_SIZE })
+          == ENG_AUDIO_STATUS_OK);
     CHECK(memcmp(st_a, st_b, sizeof(st_a)) == 0);
     double s_l = plane_energy(st_a, FRAME_SIZE);
     double s_r = plane_energy(st_a + FRAME_SIZE, FRAME_SIZE);
@@ -293,17 +334,21 @@ static void run_phonon_suite(void)
     // smoothing — gain_effect.cpp). So each case gets a fresh direct
     // effect (fx_a's and fx_b's were untouched by the panning/binaural
     // renders above) and asserts on that exact first frame.
+    static const float kAir[3] = { 1.0f, 1.0f, 1.0f };
     float dir_out[FRAME_SIZE];
     memset(dir_out, 0xAA, sizeof(dir_out));  // poison: must be overwritten
-    EngAudioDirectParams dp = { 1.0f, { 1, 1, 1 }, 1.0f, 0.0f,
-                                ENG_AUDIO_DIRECT_APPLY_OCCLUSION };
-    CHECK(eng_audio_render_direct(fx_a, &dp, impulse, FRAME_SIZE,
-                                  dir_out) == ENG_AUDIO_STATUS_OK);
+    CHECK(eng_audio_render_direct(fx_a, 1.0f, (EngF32Slice){ kAir, 3 },
+                                  1.0f, 0.0f, ENG_AUDIO_DIRECT_APPLY_OCCLUSION,
+                                  (EngF32Slice){ impulse, FRAME_SIZE },
+                                  (EngF32SliceMut){ dir_out, FRAME_SIZE })
+          == ENG_AUDIO_STATUS_OK);
     CHECK(plane_energy(dir_out, FRAME_SIZE) == 0.0);  // fully occluded
-    dp.occlusion = 1.0f;
     memset(dir_out, 0, sizeof(dir_out));
-    CHECK(eng_audio_render_direct(fx_b, &dp, impulse, FRAME_SIZE,
-                                  dir_out) == ENG_AUDIO_STATUS_OK);
+    CHECK(eng_audio_render_direct(fx_b, 1.0f, (EngF32Slice){ kAir, 3 },
+                                  1.0f, 1.0f, ENG_AUDIO_DIRECT_APPLY_OCCLUSION,
+                                  (EngF32Slice){ impulse, FRAME_SIZE },
+                                  (EngF32SliceMut){ dir_out, FRAME_SIZE })
+          == ENG_AUDIO_STATUS_OK);
     CHECK(dir_out[0] == 1.0f);  // clear: unity pass-through (first frame)
 
     eng_audio_effects_destroy(fx_a);
@@ -315,15 +360,15 @@ static void run_phonon_suite(void)
     const float p1[3] = { 0, 1.5f, 0 };
     const float p2[3] = { 3, 1.5f, 0 };
     const float p3[3] = { -3, 1.5f, 0 };
-    eng_audio_probe_batch_add_probe(batch, p1, 0.5f);
-    eng_audio_probe_batch_add_probe(batch, p2, 0.5f);
-    eng_audio_probe_batch_add_probe(batch, p3, 0.5f);
+    eng_audio_probe_batch_add_probe(batch, (EngF32Slice){ p1, 3 }, 0.5f);
+    eng_audio_probe_batch_add_probe(batch, (EngF32Slice){ p2, 3 }, 0.5f);
+    eng_audio_probe_batch_add_probe(batch, (EngF32Slice){ p3, 3 }, 0.5f);
     eng_audio_probe_batch_commit(batch);
     CHECK(eng_audio_probe_batch_num_probes(batch) == 3);
 
     uint8_t blob[65536];
-    const uint64_t blob_len = eng_audio_bake_save(batch, blob,
-                                                  (int64_t)sizeof(blob));
+    const uint64_t blob_len = eng_audio_bake_save(
+        batch, (EngU8Slice){ blob, (int64_t)sizeof(blob) });
     CHECK(blob_len > sizeof(EngAudioBakeHeader));
     EngAudioBakeHeader header;
     memcpy(&header, blob, sizeof(header));
@@ -333,8 +378,8 @@ static void run_phonon_suite(void)
     CHECK(header.payload_size == blob_len - sizeof(EngAudioBakeHeader));
 
     // Version-matched load: round-trips the probes.
-    const uint64_t batch2 = eng_audio_bake_load(ctx, blob,
-                                                (int64_t)blob_len);
+    const uint64_t batch2 = eng_audio_bake_load(
+        ctx, (EngU8ConstSlice){ blob, (int64_t)blob_len });
     CHECK(batch2 != 0);
     CHECK(eng_audio_probe_batch_num_probes(batch2) == 3);
     // Baked data attaches to the simulator without crashing (the layer
@@ -347,19 +392,25 @@ static void run_phonon_suite(void)
     memcpy(bad, blob, (size_t)blob_len);
     EngAudioBakeHeader* bh = (EngAudioBakeHeader*)(void*)bad;
     bh->format_version = ENG_AUDIO_BAKE_VERSION + 1;
-    CHECK(eng_audio_bake_load(ctx, bad, (int64_t)blob_len) == 0);
+    CHECK(eng_audio_bake_load(ctx, (EngU8ConstSlice){ bad,
+                                                      (int64_t)blob_len })
+          == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_VERSION_MISMATCH);
     bh->format_version = ENG_AUDIO_BAKE_VERSION;
     bh->phonon_version = EXPECTED_PHONON_VERSION - 1;
-    CHECK(eng_audio_bake_load(ctx, bad, (int64_t)blob_len) == 0);
+    CHECK(eng_audio_bake_load(ctx, (EngU8ConstSlice){ bad,
+                                                      (int64_t)blob_len })
+          == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_VERSION_MISMATCH);
     bh->phonon_version = (uint32_t)EXPECTED_PHONON_VERSION;
     bh->magic = 0xDEADBEEFu;
-    CHECK(eng_audio_bake_load(ctx, bad, (int64_t)blob_len) == 0);
+    CHECK(eng_audio_bake_load(ctx, (EngU8ConstSlice){ bad,
+                                                      (int64_t)blob_len })
+          == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
 
     // Truncated container: rejected, not read past the end.
-    CHECK(eng_audio_bake_load(ctx, blob, 8) == 0);
+    CHECK(eng_audio_bake_load(ctx, (EngU8ConstSlice){ blob, 8 }) == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
 
     printf("[phonon] bake: %llu bytes saved, %llu probes round-tripped, "
@@ -384,10 +435,9 @@ static void run_fallback_suite(void)
     CHECK(eng_audio_version() == 0);
 
     // Every create fails explicitly with NO_BACKEND.
-    CHECK(eng_audio_init(NULL) == 0);
+    CHECK(eng_audio_init(0, 0) == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
-    const EngAudioInit init = { SAMPLE_RATE, FRAME_SIZE };
-    CHECK(eng_audio_init(&init) == 0);
+    CHECK(eng_audio_init(SAMPLE_RATE, FRAME_SIZE) == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
     CHECK(eng_audio_scene_create(1) == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
@@ -403,14 +453,20 @@ static void run_fallback_suite(void)
     float impulse[16];
     make_impulse(impulse, 16);
     float out[32];
-    EngAudioRenderParams rp = { { 1, 0, 0 }, 1.0f };
-    EngAudioDirectParams dp = { 1.0f, { 1, 1, 1 }, 1.0f, 1.0f,
-                                ENG_AUDIO_DIRECT_APPLY_ALL };
-    CHECK(eng_audio_render_direct(1, &dp, impulse, 16, out)
+    static const float kDir[3] = { 1.0f, 0.0f, 0.0f };
+    static const float kAir[3] = { 1.0f, 1.0f, 1.0f };
+    CHECK(eng_audio_render_direct(1, 1.0f, (EngF32Slice){ kAir, 3 },
+                                  1.0f, 1.0f, ENG_AUDIO_DIRECT_APPLY_ALL,
+                                  (EngF32Slice){ impulse, 16 },
+                                  (EngF32SliceMut){ out, 16 })
           == ENG_AUDIO_STATUS_NO_BACKEND);
-    CHECK(eng_audio_render_stereo(1, &rp, impulse, 16, out)
+    CHECK(eng_audio_render_stereo(1, (EngF32Slice){ kDir, 3 }, 1.0f,
+                                  (EngF32Slice){ impulse, 16 },
+                                  (EngF32SliceMut){ out, 32 })
           == ENG_AUDIO_STATUS_NO_BACKEND);
-    CHECK(eng_audio_render_binaural(1, &rp, impulse, 16, out)
+    CHECK(eng_audio_render_binaural(1, (EngF32Slice){ kDir, 3 }, 1.0f,
+                                    (EngF32Slice){ impulse, 16 },
+                                    (EngF32SliceMut){ out, 32 })
           == ENG_AUDIO_STATUS_NO_BACKEND);
     EngAudioDirectOutputs dout;
     eng_audio_source_get_direct(1, 1, &dout);
@@ -419,9 +475,12 @@ static void run_fallback_suite(void)
 
     // Bake paths report NO_BACKEND too.
     uint8_t blob[64];
-    CHECK(eng_audio_bake_save(1, blob, (int64_t)sizeof(blob)) == 0);
+    CHECK(eng_audio_bake_save(1, (EngU8Slice){ blob, (int64_t)sizeof(blob) })
+          == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
-    CHECK(eng_audio_bake_load(1, blob, (int64_t)sizeof(blob)) == 0);
+    CHECK(eng_audio_bake_load(1, (EngU8ConstSlice){ blob,
+                                                    (int64_t)sizeof(blob) })
+          == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
 
     // Teardown + no-op paths never crash.

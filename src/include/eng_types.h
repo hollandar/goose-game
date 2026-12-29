@@ -19,6 +19,11 @@ typedef struct { const char* data; int64_t len; } EngStr;
 // pattern).
 typedef struct { uint8_t* data; int64_t len; } EngU8Slice;
 
+// A Goose `const u8[:]` over bytes (read-only byte slice — M9-T1's bake
+// container loading; same { data, len } marshaling as EngStr but over
+// u8, the shim never writes through `data`).
+typedef struct { const uint8_t* data; int64_t len; } EngU8ConstSlice;
+
 // A Goose `const f32[:]` (read-only float slice — same { data, len }
 // marshaling; eng_render_bind_uniform's uniform data).
 typedef struct { const float* data; int64_t len; } EngF32Slice;
@@ -34,6 +39,11 @@ typedef struct { float* data; int64_t len; } EngF32SliceMut;
 // lists; same { data, len } marshaling, the shim never writes through
 // `data`).
 typedef struct { const uint32_t* data; int64_t len; } EngU32ConstSlice;
+
+// A Goose `const i32[:]` (read-only int32 slice — M9-T1's mesh triangle
+// lists + per-triangle material indices; same { data, len } marshaling,
+// the shim never writes through `data`).
+typedef struct { const int32_t* data; int64_t len; } EngI32Slice;
 
 // A Goose `const u64[:]` (read-only handle slice — M1-T7's per-draw
 // texture/sampler handle lists; same { data, len } marshaling).

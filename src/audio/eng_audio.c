@@ -158,14 +158,10 @@ static Slot* slot_get(uint64_t handle, int32_t type)
 
 // --- Lifecycle ---------------------------------------------------------------------
 
-uint64_t eng_audio_init(const EngAudioInit* params)
+uint64_t eng_audio_init(int32_t sampling_rate_in, int32_t frame_size_in)
 {
-    int32_t sampling_rate = 48000;
-    int32_t frame_size = 1024;
-    if (params) {
-        if (params->sampling_rate > 0) sampling_rate = params->sampling_rate;
-        if (params->frame_size > 0) frame_size = params->frame_size;
-    }
+    int32_t sampling_rate = sampling_rate_in > 0 ? sampling_rate_in : 48000;
+    int32_t frame_size = frame_size_in > 0 ? frame_size_in : 1024;
     const uint64_t handle = slot_alloc(ENG_AUDIO_T_CTX);
     if (handle == 0)
         return 0;
@@ -282,18 +278,22 @@ uint64_t eng_audio_scene_create(uint64_t ctx_handle)
 }
 
 uint64_t eng_audio_mesh_add(uint64_t scene_handle,
-                            const float* verts, int64_t num_verts,
-                            const int32_t* tris, int64_t num_tris,
-                            const float* materials, int64_t num_mats,
-                            const int32_t* mat_indices)
+                            EngF32Slice verts, EngI32Slice tris,
+                            EngF32Slice materials, EngI32Slice mat_indices)
 {
     Slot* scene_slot = slot_get(scene_handle, ENG_AUDIO_T_SCENE);
     if (!scene_slot) {
         set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
         return 0;
     }
-    if (num_verts <= 0 || num_tris <= 0 || num_mats <= 0
-        || !verts || !tris || !materials || !mat_indices) {
+    // Counts derive from the slice lengths (they can never disagree with
+    // the pointers); validate the shapes the phonon settings demand.
+    const int64_t num_verts = verts.len / 3;
+    const int64_t num_tris = tris.len / 3;
+    const int64_t num_mats = materials.len / 7;
+    if (verts.len % 3 != 0 || tris.len % 3 != 0 || materials.len % 7 != 0
+        || mat_indices.len != num_tris
+        || verts.len <= 0 || num_tris <= 0 || num_mats <= 0) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return 0;
     }
@@ -301,18 +301,19 @@ uint64_t eng_audio_mesh_add(uint64_t scene_handle,
     if (handle == 0)
         return 0;
 
-    // phonon copies the arrays at create time (the guide: "the
-    // vertices, triangles, materialIndices, and materials arrays can be
-    // freed if needed" right after iplStaticMeshCreate).
+    // phonon.h does not document whether iplStaticMeshCreate copies the
+    // arrays, so the conservative contract holds (the header says it too):
+    // they must stay valid until the mesh is destroyed. The Goose module
+    // copies into its own storage for exactly this reason (M9-T4).
     IPLStaticMeshSettings settings;
     memset(&settings, 0, sizeof(settings));
     settings.numVertices = (IPLint32)num_verts;
     settings.numTriangles = (IPLint32)num_tris;
     settings.numMaterials = (IPLint32)num_mats;
-    settings.vertices = (IPLVector3*)verts;
-    settings.triangles = (IPLTriangle*)tris;
-    settings.materialIndices = (IPLint32*)mat_indices;
-    settings.materials = (IPLMaterial*)materials;
+    settings.vertices = (IPLVector3*)verts.data;
+    settings.triangles = (IPLTriangle*)tris.data;
+    settings.materialIndices = (IPLint32*)mat_indices.data;
+    settings.materials = (IPLMaterial*)materials.data;
 
     IPLStaticMesh mesh = NULL;
     if (iplStaticMeshCreate(scene_slot->obj.scene, &settings, &mesh)
@@ -443,35 +444,35 @@ void eng_audio_source_destroy(uint64_t sim_handle, uint64_t src_handle)
 }
 
 void eng_audio_sim_set_listener(uint64_t sim_handle,
-                                const float right[3], const float up[3],
-                                const float ahead[3], const float pos[3])
+                                EngF32Slice right, EngF32Slice up,
+                                EngF32Slice ahead, EngF32Slice pos)
 {
     Slot* s = slot_get(sim_handle, ENG_AUDIO_T_SIM);
     if (!s)
         return;
-    if (!right || !up || !ahead || !pos) {
+    if (right.len != 3 || up.len != 3 || ahead.len != 3 || pos.len != 3) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return;
     }
-    memcpy(s->obj.sim.listener + 0, right, 3 * sizeof(float));
-    memcpy(s->obj.sim.listener + 3, up, 3 * sizeof(float));
-    memcpy(s->obj.sim.listener + 6, ahead, 3 * sizeof(float));
-    memcpy(s->obj.sim.listener + 9, pos, 3 * sizeof(float));
+    memcpy(s->obj.sim.listener + 0, right.data, 3 * sizeof(float));
+    memcpy(s->obj.sim.listener + 3, up.data, 3 * sizeof(float));
+    memcpy(s->obj.sim.listener + 6, ahead.data, 3 * sizeof(float));
+    memcpy(s->obj.sim.listener + 9, pos.data, 3 * sizeof(float));
     set_error(ENG_AUDIO_STATUS_OK);
 }
 
 void eng_audio_source_set(uint64_t sim_handle, uint64_t src_handle,
-                          const float pos[3])
+                          EngF32Slice pos)
 {
     (void)sim_handle;
     Slot* s = slot_get(src_handle, ENG_AUDIO_T_SOURCE);
     if (!s)
         return;
-    if (!pos) {
+    if (pos.len != 3) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return;
     }
-    memcpy(s->obj.source.pos, pos, 3 * sizeof(float));
+    memcpy(s->obj.source.pos, pos.data, 3 * sizeof(float));
     set_error(ENG_AUDIO_STATUS_OK);
 }
 
@@ -747,41 +748,44 @@ static void make_buffers(const float* in, int64_t num_samples,
 }
 
 uint64_t eng_audio_render_direct(uint64_t effects_handle,
-                                 const EngAudioDirectParams* params,
-                                 const float* in, int64_t num_samples,
-                                 float* out)
+                                 float distance_attenuation,
+                                 EngF32Slice air_absorption,
+                                 float directivity, float occlusion,
+                                 uint32_t flags,
+                                 EngF32Slice in, EngF32SliceMut out)
 {
     Slot* s = slot_get(effects_handle, ENG_AUDIO_T_EFFECTS);
     if (!s) {
         set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
         return ENG_AUDIO_STATUS_INVALID_HANDLE;
     }
-    if (!params || !in || !out || num_samples <= 0) {
+    const int64_t num_samples = in.len;
+    if (air_absorption.len != 3 || num_samples <= 0 || out.len != num_samples) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return ENG_AUDIO_STATUS_INVALID_ARG;
     }
     PlaneStore in_store, out_store;
     IPLAudioBuffer in_buf, out_buf;
-    make_buffers(in, num_samples, out, 1, &in_store, &out_store,
+    make_buffers(in.data, num_samples, out.data, 1, &in_store, &out_store,
                  &in_buf, &out_buf);
 
     IPLDirectEffectParams p;
     memset(&p, 0, sizeof(p));
     p.flags = 0;
-    if (params->flags & ENG_AUDIO_DIRECT_APPLY_DISTANCEATTENUATION)
+    if (flags & ENG_AUDIO_DIRECT_APPLY_DISTANCEATTENUATION)
         p.flags |= IPL_DIRECTEFFECTFLAGS_APPLYDISTANCEATTENUATION;
-    if (params->flags & ENG_AUDIO_DIRECT_APPLY_AIRABSORPTION)
+    if (flags & ENG_AUDIO_DIRECT_APPLY_AIRABSORPTION)
         p.flags |= IPL_DIRECTEFFECTFLAGS_APPLYAIRABSORPTION;
-    if (params->flags & ENG_AUDIO_DIRECT_APPLY_DIRECTIVITY)
+    if (flags & ENG_AUDIO_DIRECT_APPLY_DIRECTIVITY)
         p.flags |= IPL_DIRECTEFFECTFLAGS_APPLYDIRECTIVITY;
-    if (params->flags & ENG_AUDIO_DIRECT_APPLY_OCCLUSION)
+    if (flags & ENG_AUDIO_DIRECT_APPLY_OCCLUSION)
         p.flags |= IPL_DIRECTEFFECTFLAGS_APPLYOCCLUSION;
-    p.distanceAttenuation = params->distance_attenuation;
-    p.airAbsorption[0] = params->air_absorption[0];
-    p.airAbsorption[1] = params->air_absorption[1];
-    p.airAbsorption[2] = params->air_absorption[2];
-    p.directivity = params->directivity;
-    p.occlusion = params->occlusion;
+    p.distanceAttenuation = distance_attenuation;
+    p.airAbsorption[0] = air_absorption.data[0];
+    p.airAbsorption[1] = air_absorption.data[1];
+    p.airAbsorption[2] = air_absorption.data[2];
+    p.directivity = directivity;
+    p.occlusion = occlusion;
     p.transmissionType = IPL_TRANSMISSIONTYPE_FREQINDEPENDENT;
 
     // Apply never fails (only tail states — both are success); a null
@@ -792,22 +796,24 @@ uint64_t eng_audio_render_direct(uint64_t effects_handle,
 }
 
 uint64_t eng_audio_render_stereo(uint64_t effects_handle,
-                                 const EngAudioRenderParams* params,
-                                 const float* in, int64_t num_samples,
-                                 float* out)
+                                 EngF32Slice direction,
+                                 float spatial_blend,
+                                 EngF32Slice in, EngF32SliceMut out)
 {
+    (void)spatial_blend;  // the panning effect has no blend (header says)
     Slot* s = slot_get(effects_handle, ENG_AUDIO_T_EFFECTS);
     if (!s) {
         set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
         return ENG_AUDIO_STATUS_INVALID_HANDLE;
     }
-    if (!params || !in || !out || num_samples <= 0) {
+    const int64_t num_samples = in.len;
+    if (direction.len != 3 || num_samples <= 0 || out.len != 2 * num_samples) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return ENG_AUDIO_STATUS_INVALID_ARG;
     }
     PlaneStore in_store, out_store;
     IPLAudioBuffer in_buf, out_buf;
-    make_buffers(in, num_samples, out, 2, &in_store, &out_store,
+    make_buffers(in.data, num_samples, out.data, 2, &in_store, &out_store,
                  &in_buf, &out_buf);
 
     IPLPanningEffectParams p;
@@ -815,9 +821,9 @@ uint64_t eng_audio_render_stereo(uint64_t effects_handle,
     // phonon's convention: listener -> source, in the LISTENER's
     // coordinate system (the module does the conversion; the spike's
     // listener basis is identity).
-    p.direction.x = params->direction[0];
-    p.direction.y = params->direction[1];
-    p.direction.z = params->direction[2];
+    p.direction.x = direction.data[0];
+    p.direction.y = direction.data[1];
+    p.direction.z = direction.data[2];
 
     iplPanningEffectApply(s->obj.effects.panning, &p, &in_buf, &out_buf);
     set_error(ENG_AUDIO_STATUS_OK);
@@ -825,34 +831,35 @@ uint64_t eng_audio_render_stereo(uint64_t effects_handle,
 }
 
 uint64_t eng_audio_render_binaural(uint64_t effects_handle,
-                                   const EngAudioRenderParams* params,
-                                   const float* in, int64_t num_samples,
-                                   float* out)
+                                   EngF32Slice direction,
+                                   float spatial_blend,
+                                   EngF32Slice in, EngF32SliceMut out)
 {
     Slot* s = slot_get(effects_handle, ENG_AUDIO_T_EFFECTS);
     if (!s) {
         set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
         return ENG_AUDIO_STATUS_INVALID_HANDLE;
     }
-    if (!params || !in || !out || num_samples <= 0) {
+    const int64_t num_samples = in.len;
+    if (direction.len != 3 || num_samples <= 0 || out.len != 2 * num_samples) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return ENG_AUDIO_STATUS_INVALID_ARG;
     }
     PlaneStore in_store, out_store;
     IPLAudioBuffer in_buf, out_buf;
-    make_buffers(in, num_samples, out, 2, &in_store, &out_store,
+    make_buffers(in.data, num_samples, out.data, 2, &in_store, &out_store,
                  &in_buf, &out_buf);
 
     IPLBinauralEffectParams p;
     memset(&p, 0, sizeof(p));
-    p.direction.x = params->direction[0];
-    p.direction.y = params->direction[1];
-    p.direction.z = params->direction[2];
+    p.direction.x = direction.data[0];
+    p.direction.y = direction.data[1];
+    p.direction.z = direction.data[2];
     // BILINEAR for x86-64; the ARM64 HRTF caveat (#581: nearest-
     // neighbor + spatialBlend 1 — ADR-14) is a module-level concern
     // recorded in ADR-15, not here.
     p.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
-    p.spatialBlend = params->spatial_blend;
+    p.spatialBlend = spatial_blend;
     p.hrtf = s->obj.effects.hrtf;
     p.peakDelays = NULL;
 
@@ -959,8 +966,7 @@ void eng_audio_reverb_destroy(uint64_t reverb_handle)
 
 uint64_t eng_audio_reverb_render(uint64_t reverb_handle, uint64_t sim_handle,
                                  uint64_t src_handle,
-                                 const float* in, int64_t num_samples,
-                                 float* out)
+                                 EngF32Slice in, EngF32SliceMut out)
 {
     Slot* rev = slot_get(reverb_handle, ENG_AUDIO_T_REVERB);
     Slot* s = slot_get(src_handle, ENG_AUDIO_T_SOURCE);
@@ -968,13 +974,15 @@ uint64_t eng_audio_reverb_render(uint64_t reverb_handle, uint64_t sim_handle,
         set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
         return ENG_AUDIO_STATUS_INVALID_HANDLE;
     }
-    if (!in || !out || num_samples <= 0) {
+    const int64_t num_samples = in.len;
+    if (num_samples <= 0
+        || out.len != (int64_t)rev->obj.reverb.num_channels * num_samples) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return ENG_AUDIO_STATUS_INVALID_ARG;
     }
     PlaneStore in_store, out_store;
     IPLAudioBuffer in_buf, out_buf;
-    make_buffers(in, num_samples, out, rev->obj.reverb.num_channels,
+    make_buffers(in.data, num_samples, out.data, rev->obj.reverb.num_channels,
                  &in_store, &out_store, &in_buf, &out_buf);
 
     // The simulation's IR for this source, rendered through the effect
@@ -994,27 +1002,40 @@ uint64_t eng_audio_reverb_render(uint64_t reverb_handle, uint64_t sim_handle,
     return ENG_AUDIO_STATUS_OK;
 }
 
-uint64_t eng_audio_reverb_decode(uint64_t reverb_handle, const float* in_amb,
-                                 int64_t num_amb_ch, int64_t num_samples,
-                                 float* out)
+uint64_t eng_audio_reverb_decode(uint64_t reverb_handle,
+                                 EngF32Slice in_amb, EngF32SliceMut out)
 {
     Slot* rev = slot_get(reverb_handle, ENG_AUDIO_T_REVERB);
     if (!rev) {
         set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
         return ENG_AUDIO_STATUS_INVALID_HANDLE;
     }
-    if (!in_amb || !out || num_samples <= 0 || num_amb_ch <= 0
-        || num_amb_ch > 8) {
+    // Counts derive from the slice lengths: num_samples = out.len / 2
+    // (stereo), num_amb = in_amb.len / num_samples — both validated
+    // against the reverb handle's own configuration, so no count can
+    // disagree with the pointers.
+    if (out.len <= 0 || (out.len % 2) != 0) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return ENG_AUDIO_STATUS_INVALID_ARG;
+    }
+    const int64_t num_samples = out.len / 2;
+    if (in_amb.len % num_samples != 0) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return ENG_AUDIO_STATUS_INVALID_ARG;
+    }
+    const int64_t num_amb_ch = in_amb.len / num_samples;
+    if (num_samples <= 0 || num_amb_ch <= 0 || num_amb_ch > 8
+        || num_amb_ch != (int64_t)rev->obj.reverb.num_channels) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return ENG_AUDIO_STATUS_INVALID_ARG;
     }
     // Build the planar input store (num_amb_ch planes) + stereo output.
     IPLfloat32* in_planes[8];
     for (int64_t c = 0; c < num_amb_ch; c++)
-        in_planes[c] = (IPLfloat32*)(in_amb + (int64_t)c * num_samples);
+        in_planes[c] = (IPLfloat32*)(in_amb.data + c * num_samples);
     PlaneStore out_store;
     for (int32_t c = 0; c < 2; c++)
-        out_store.planes[c] = out + (int64_t)c * num_samples;
+        out_store.planes[c] = out.data + (int64_t)c * num_samples;
     IPLAudioBuffer in_buf = { (IPLint32)num_amb_ch, (IPLint32)num_samples,
                               in_planes };
     IPLAudioBuffer out_buf = { 2, (IPLint32)num_samples, out_store.planes };
@@ -1063,19 +1084,19 @@ uint64_t eng_audio_probe_batch_create(uint64_t ctx_handle)
 }
 
 void eng_audio_probe_batch_add_probe(uint64_t batch_handle,
-                                     const float center[3], float radius)
+                                     EngF32Slice center, float radius)
 {
     Slot* s = slot_get(batch_handle, ENG_AUDIO_T_BATCH);
     if (!s)
         return;
-    if (!center) {
+    if (center.len != 3) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return;
     }
     IPLSphere probe;
-    probe.center.x = center[0];
-    probe.center.y = center[1];
-    probe.center.z = center[2];
+    probe.center.x = center.data[0];
+    probe.center.y = center.data[1];
+    probe.center.z = center.data[2];
     probe.radius = radius;
     iplProbeBatchAddProbe(s->obj.batch.batch, probe);
     set_error(ENG_AUDIO_STATUS_OK);
@@ -1107,8 +1128,7 @@ void eng_audio_probe_batch_destroy(uint64_t batch_handle)
     memset(s, 0, sizeof(*s));
 }
 
-uint64_t eng_audio_bake_save(uint64_t batch_handle, uint8_t* buf,
-                             int64_t buf_len)
+uint64_t eng_audio_bake_save(uint64_t batch_handle, EngU8Slice out)
 {
     Slot* s = slot_get(batch_handle, ENG_AUDIO_T_BATCH);
     if (!s) {
@@ -1137,7 +1157,7 @@ uint64_t eng_audio_bake_save(uint64_t batch_handle, uint8_t* buf,
     const IPLsize payload = iplSerializedObjectGetSize(so);
     const IPLbyte* data = iplSerializedObjectGetData(so);
     const uint64_t total = (uint64_t)sizeof(EngAudioBakeHeader) + payload;
-    if (payload == 0 || data == NULL || buf_len < (int64_t)total) {
+    if (payload == 0 || data == NULL || out.len < (int64_t)total) {
         iplSerializedObjectRelease(&so);
         set_error(payload == 0 ? ENG_AUDIO_STATUS_INIT_FAILED
                                : ENG_AUDIO_STATUS_BUFFER_TOO_SMALL);
@@ -1149,21 +1169,22 @@ uint64_t eng_audio_bake_save(uint64_t batch_handle, uint8_t* buf,
     header.format_version = ENG_AUDIO_BAKE_VERSION;
     header.phonon_version = (uint32_t)STEAMAUDIO_VERSION;
     header.payload_size = payload;
-    memcpy(buf, &header, sizeof(header));
-    memcpy(buf + sizeof(header), data, payload);
+    memcpy(out.data, &header, sizeof(header));
+    memcpy(out.data + sizeof(header), data, payload);
     iplSerializedObjectRelease(&so);
     set_error(ENG_AUDIO_STATUS_OK);
     return total;
 }
 
-uint64_t eng_audio_bake_load(uint64_t ctx_handle, const uint8_t* buf,
-                             int64_t buf_len)
+uint64_t eng_audio_bake_load(uint64_t ctx_handle, EngU8ConstSlice data_in)
 {
     Slot* ctx_slot = slot_get(ctx_handle, ENG_AUDIO_T_CTX);
     if (!ctx_slot) {
         set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
         return 0;
     }
+    const uint8_t* buf = data_in.data;
+    const int64_t buf_len = data_in.len;
     if (!buf || buf_len < (int64_t)sizeof(EngAudioBakeHeader)) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return 0;
@@ -1240,9 +1261,9 @@ uint64_t eng_audio_version(void)
     return 0;
 }
 
-uint64_t eng_audio_init(const EngAudioInit* params)
+uint64_t eng_audio_init(int32_t sampling_rate, int32_t frame_size)
 {
-    (void)params;
+    (void)sampling_rate; (void)frame_size;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return 0;
 }
@@ -1256,13 +1277,11 @@ uint64_t eng_audio_scene_create(uint64_t ctx)
     return 0;
 }
 
-uint64_t eng_audio_mesh_add(uint64_t scene, const float* verts, int64_t nv,
-                            const int32_t* tris, int64_t nt,
-                            const float* materials, int64_t nm,
-                            const int32_t* mat_indices)
+uint64_t eng_audio_mesh_add(uint64_t scene, EngF32Slice verts,
+                            EngI32Slice tris, EngF32Slice materials,
+                            EngI32Slice mat_indices)
 {
-    (void)scene; (void)verts; (void)nv; (void)tris; (void)nt;
-    (void)materials; (void)nm; (void)mat_indices;
+    (void)scene; (void)verts; (void)tris; (void)materials; (void)mat_indices;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return 0;
 }
@@ -1290,14 +1309,14 @@ void eng_audio_source_destroy(uint64_t sim, uint64_t src)
     (void)sim; (void)src;
 }
 
-void eng_audio_sim_set_listener(uint64_t sim, const float right[3],
-                                const float up[3], const float ahead[3],
-                                const float pos[3])
+void eng_audio_sim_set_listener(uint64_t sim, EngF32Slice right,
+                                EngF32Slice up, EngF32Slice ahead,
+                                EngF32Slice pos)
 {
     (void)sim; (void)right; (void)up; (void)ahead; (void)pos;
 }
 
-void eng_audio_source_set(uint64_t sim, uint64_t src, const float pos[3])
+void eng_audio_source_set(uint64_t sim, uint64_t src, EngF32Slice pos)
 {
     (void)sim; (void)src; (void)pos;
 }
@@ -1336,31 +1355,32 @@ uint64_t eng_audio_effects_create(uint64_t ctx, int32_t sr, int32_t fs)
 void eng_audio_effects_destroy(uint64_t effects) { (void)effects; }
 
 uint64_t eng_audio_render_direct(uint64_t effects,
-                                 const EngAudioDirectParams* params,
-                                 const float* in, int64_t num_samples,
-                                 float* out)
+                                 float distance_attenuation,
+                                 EngF32Slice air_absorption,
+                                 float directivity, float occlusion,
+                                 uint32_t flags,
+                                 EngF32Slice in, EngF32SliceMut out)
 {
-    (void)effects; (void)params; (void)in; (void)num_samples; (void)out;
+    (void)effects; (void)distance_attenuation; (void)air_absorption;
+    (void)directivity; (void)occlusion; (void)flags; (void)in; (void)out;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return ENG_AUDIO_STATUS_NO_BACKEND;
 }
 
-uint64_t eng_audio_render_stereo(uint64_t effects,
-                                 const EngAudioRenderParams* params,
-                                 const float* in, int64_t num_samples,
-                                 float* out)
+uint64_t eng_audio_render_stereo(uint64_t effects, EngF32Slice direction,
+                                 float spatial_blend,
+                                 EngF32Slice in, EngF32SliceMut out)
 {
-    (void)effects; (void)params; (void)in; (void)num_samples; (void)out;
+    (void)effects; (void)direction; (void)spatial_blend; (void)in; (void)out;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return ENG_AUDIO_STATUS_NO_BACKEND;
 }
 
-uint64_t eng_audio_render_binaural(uint64_t effects,
-                                   const EngAudioRenderParams* params,
-                                   const float* in, int64_t num_samples,
-                                   float* out)
+uint64_t eng_audio_render_binaural(uint64_t effects, EngF32Slice direction,
+                                   float spatial_blend,
+                                   EngF32Slice in, EngF32SliceMut out)
 {
-    (void)effects; (void)params; (void)in; (void)num_samples; (void)out;
+    (void)effects; (void)direction; (void)spatial_blend; (void)in; (void)out;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return ENG_AUDIO_STATUS_NO_BACKEND;
 }
@@ -1376,19 +1396,17 @@ uint64_t eng_audio_reverb_create(uint64_t ctx, int32_t sr, int32_t fs,
 void eng_audio_reverb_destroy(uint64_t reverb) { (void)reverb; }
 
 uint64_t eng_audio_reverb_render(uint64_t reverb, uint64_t sim, uint64_t src,
-                                 const float* in, int64_t num_samples,
-                                 float* out)
+                                 EngF32Slice in, EngF32SliceMut out)
 {
-    (void)reverb; (void)sim; (void)src; (void)in; (void)num_samples; (void)out;
+    (void)reverb; (void)sim; (void)src; (void)in; (void)out;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return ENG_AUDIO_STATUS_NO_BACKEND;
 }
 
-uint64_t eng_audio_reverb_decode(uint64_t reverb, const float* in_amb,
-                                 int64_t num_amb_ch, int64_t num_samples,
-                                 float* out)
+uint64_t eng_audio_reverb_decode(uint64_t reverb, EngF32Slice in_amb,
+                                 EngF32SliceMut out)
 {
-    (void)reverb; (void)in_amb; (void)num_amb_ch; (void)num_samples; (void)out;
+    (void)reverb; (void)in_amb; (void)out;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return ENG_AUDIO_STATUS_NO_BACKEND;
 }
@@ -1400,7 +1418,7 @@ uint64_t eng_audio_probe_batch_create(uint64_t ctx)
     return 0;
 }
 
-void eng_audio_probe_batch_add_probe(uint64_t batch, const float center[3],
+void eng_audio_probe_batch_add_probe(uint64_t batch, EngF32Slice center,
                                      float radius)
 {
     (void)batch; (void)center; (void)radius;
@@ -1417,16 +1435,16 @@ uint64_t eng_audio_probe_batch_num_probes(uint64_t batch)
 
 void eng_audio_probe_batch_destroy(uint64_t batch) { (void)batch; }
 
-uint64_t eng_audio_bake_save(uint64_t batch, uint8_t* buf, int64_t buf_len)
+uint64_t eng_audio_bake_save(uint64_t batch, EngU8Slice out)
 {
-    (void)batch; (void)buf; (void)buf_len;
+    (void)batch; (void)out;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return 0;
 }
 
-uint64_t eng_audio_bake_load(uint64_t ctx, const uint8_t* buf, int64_t buf_len)
+uint64_t eng_audio_bake_load(uint64_t ctx, EngU8ConstSlice data)
 {
-    (void)ctx; (void)buf; (void)buf_len;
+    (void)ctx; (void)data;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return 0;
 }

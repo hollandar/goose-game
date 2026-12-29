@@ -33,23 +33,27 @@
 // so the Goose module owns that conversion.
 //
 // Example — the M9-T1 spike scenario (fixture room, wall between):
-//   uint64_t ctx = eng_audio_init(&(EngAudioInit){ 48000, 1024 });
+//   uint64_t ctx = eng_audio_init(48000, 1024);   // 0 = default
 //   uint64_t scene = eng_audio_scene_create(ctx);
-//   uint64_t wall = eng_audio_mesh_add(scene, verts, 8, tris, 2,
-//                                      mats, 1, mat_ids);   // flat arrays
+//   uint64_t wall = eng_audio_mesh_add(scene,
+//       (EngF32Slice){ verts, 24 }, (EngI32Slice){ tris, 18 },
+//       (EngF32Slice){ mats, 7 }, (EngI32Slice){ mat_ids, 6 });
 //   eng_audio_scene_commit(scene);
 //   uint64_t sim = eng_audio_sim_create(ctx, scene, 1);
 //   uint64_t src = eng_audio_source_create(sim);
-//   eng_audio_sim_set_listener(sim, right, up, ahead, listener_pos);
-//   eng_audio_source_set(sim, src, source_pos);
+//   eng_audio_sim_set_listener(sim,
+//       (EngF32Slice){ right, 3 }, (EngF32Slice){ up, 3 },
+//       (EngF32Slice){ ahead, 3 }, (EngF32Slice){ listener_pos, 3 });
+//   eng_audio_source_set(sim, src, (EngF32Slice){ source_pos, 3 });
 //   eng_audio_sim_commit(sim);
 //   eng_audio_sim_run_direct(sim);
 //   EngAudioDirectOutputs out;
 //   eng_audio_source_get_direct(sim, src, &out);   // out.occlusion etc.
 //   uint64_t fx = eng_audio_effects_create(ctx, 48000, 1024);
 //   float lr[2 * 1024];
-//   eng_audio_render_binaural(fx, &(EngAudioRenderParams){ .direction = {1,0,0} },
-//                             impulse, 1024, lr);  // HRTF path
+//   eng_audio_render_binaural(fx, (EngF32Slice){ direction, 3 }, 1.0f,
+//                             (EngF32Slice){ impulse, 1024 },
+//                             (EngF32SliceMut){ lr, 2 * 1024 });  // HRTF
 //   eng_audio_render_stereo(fx, ...);              // stereo fallback path
 //   eng_audio_effects_destroy(fx);
 //   eng_audio_shutdown(ctx);
@@ -57,6 +61,8 @@
 #define ENG_AUDIO_H
 
 #include <stdint.h>
+
+#include "eng_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -95,17 +101,13 @@ uint64_t eng_audio_last_error(void);
 
 // --- Lifecycle ----------------------------------------------------------------
 
-// Init parameters (all fields optional, 0 = default):
-//   sampling_rate  Hz (default 48000 — R-AUDIO-16's budget rate)
-//   frame_size     samples per processing block (default 1024)
-typedef struct {
-    int32_t sampling_rate;
-    int32_t frame_size;
-} EngAudioInit;
-
 // Create the backend context (the phonon version handshake happens
-// here). Returns a context handle, 0 on failure (see eng_audio_last_error).
-uint64_t eng_audio_init(const EngAudioInit* params);
+// here). sampling_rate Hz (default 48000 — R-AUDIO-16's budget rate) and
+// frame_size samples per processing block (default 1024); 0 = default
+// (scalars, not a params struct — the package's flat-ABI convention:
+// no shim takes an input struct). Returns a context handle, 0 on failure
+// (see eng_audio_last_error).
+uint64_t eng_audio_init(int32_t sampling_rate, int32_t frame_size);
 
 // Tear down the context and every object still alive in it. Safe to call
 // with 0 / after a failed init.
@@ -116,8 +118,10 @@ void eng_audio_shutdown(uint64_t ctx);
 // Create an empty static scene (phonon's built-in ray tracer).
 uint64_t eng_audio_scene_create(uint64_t ctx);
 
-// Add one triangle mesh. Flat arrays, no C++ types across the boundary:
-//   verts       num_verts * 3 floats  (x, y, z)
+// Add one triangle mesh. Slices (the package's { data, len } marshaling —
+// eng_types.h); the counts come from the lengths, so they can never
+// disagree with the pointers:
+//   verts       num_verts * 3 floats  (x, y, z; len % 3 == 0)
 //   tris        num_tris  * 3 int32   (vertex indices, CCW winding —
 //                                      phonon's convention, same as the
 //                                      engine's front faces)
@@ -130,10 +134,8 @@ uint64_t eng_audio_scene_create(uint64_t ctx);
 // until the mesh is destroyed (the Goose module copies into its own
 // storage — M9-T4).
 uint64_t eng_audio_mesh_add(uint64_t scene,
-                            const float* verts, int64_t num_verts,
-                            const int32_t* tris, int64_t num_tris,
-                            const float* materials, int64_t num_mats,
-                            const int32_t* mat_indices);
+                            EngF32Slice verts, EngI32Slice tris,
+                            EngF32Slice materials, EngI32Slice mat_indices);
 
 // Commit pending mesh changes (required after mesh_add before simulating).
 void eng_audio_scene_commit(uint64_t scene);
@@ -154,16 +156,16 @@ uint64_t eng_audio_sim_create(uint64_t ctx, uint64_t scene, int32_t num_threads)
 uint64_t eng_audio_source_create(uint64_t sim);
 void eng_audio_source_destroy(uint64_t sim, uint64_t src);
 
-// Listener coordinate space: right/up/ahead are unit triples, pos is
-// the origin. Identity basis = the engine's camera axes at yaw 0
-// (camera.goose: forward -z, up +y, right +x).
+// Listener coordinate space: right/up/ahead are unit triples (each a
+// 3-float slice), pos is the origin. Identity basis = the engine's
+// camera axes at yaw 0 (camera.goose: forward -z, up +y, right +x).
 void eng_audio_sim_set_listener(uint64_t sim,
-                                const float right[3], const float up[3],
-                                const float ahead[3], const float pos[3]);
+                                EngF32Slice right, EngF32Slice up,
+                                EngF32Slice ahead, EngF32Slice pos);
 
 // Source position (point source, identity orientation — cones/directivity
-// land with M9-T3's source component).
-void eng_audio_source_set(uint64_t sim, uint64_t src, const float pos[3]);
+// land with M9-T3's source component). pos: a 3-float slice.
+void eng_audio_source_set(uint64_t sim, uint64_t src, EngF32Slice pos);
 
 // Commit pending listener/source changes (required before running).
 void eng_audio_sim_commit(uint64_t sim);
@@ -210,18 +212,9 @@ void eng_audio_source_get_reflections(uint64_t sim, uint64_t src,
 
 // --- Effects: direct / stereo / HRTF (R-AUDIO-4/6) --------------------------------
 
-// Render parameters shared by the panning + binaural paths:
-//   direction      unit vector pointing from the LISTENER towards the
-//                  source (phonon's convention — the module converts
-//                  source - listener positions into it)
-//   spatial_blend  binaural only: 0 = dry input, 1 = fully spatialized
-typedef struct {
-    float direction[3];
-    float spatial_blend;
-} EngAudioRenderParams;
-
-// Direct-effect parameters (R-AUDIO-6): gains read off the simulation
-// (or set explicitly) + which of them to apply.
+// Direct-effect apply flags (R-AUDIO-6): which of the gains the direct
+// path applies (the gains themselves are the render_direct scalars below —
+// read off the simulation or set explicitly).
 #define ENG_AUDIO_DIRECT_APPLY_DISTANCEATTENUATION  1u
 #define ENG_AUDIO_DIRECT_APPLY_AIRABSORPTION        2u
 #define ENG_AUDIO_DIRECT_APPLY_DIRECTIVITY          4u
@@ -229,14 +222,6 @@ typedef struct {
 #define ENG_AUDIO_DIRECT_APPLY_ALL \
     (ENG_AUDIO_DIRECT_APPLY_DISTANCEATTENUATION | ENG_AUDIO_DIRECT_APPLY_AIRABSORPTION | \
      ENG_AUDIO_DIRECT_APPLY_DIRECTIVITY | ENG_AUDIO_DIRECT_APPLY_OCCLUSION)
-
-typedef struct {
-    float distance_attenuation;
-    float air_absorption[3];
-    float directivity;
-    float occlusion;
-    uint32_t flags;  // ENG_AUDIO_DIRECT_APPLY_* bitmask
-} EngAudioDirectParams;
 
 // Create the effect bundle: direct (1-channel) + panning (stereo) +
 // binaural (HRTF, phonon's built-in dataset). sampling_rate/frame_size
@@ -246,22 +231,37 @@ uint64_t eng_audio_effects_create(uint64_t ctx, int32_t sampling_rate,
                                   int32_t frame_size);
 void eng_audio_effects_destroy(uint64_t effects);
 
-// Render paths. Input: num_samples mono floats. Output: deinterleaved
-// planar f32 — stereo/binaural write 2 planes (L then R) of
-// num_samples floats; direct writes 1 plane. Returns ENG_AUDIO_STATUS_OK
-// or an error (buffers are the caller's; the shim never allocates).
+// Render paths. Input `in`: num_samples mono floats. Output `out`:
+// deinterleaved planar f32 — stereo/binaural write 2 planes (L then R) of
+// num_samples floats (out.len == 2 * in.len); direct writes 1 plane
+// (out.len == in.len). The counts come from the slice lengths, so they
+// can never disagree with the pointers. Returns ENG_AUDIO_STATUS_OK or an
+// error (buffers are the caller's; the shim never allocates).
+//
+// render_direct gains (R-AUDIO-6): distance_attenuation / directivity /
+// occlusion are linear gains in [0, 1]; air_absorption is a 3-float slice
+// (per-band [3], 500 Hz/1 kHz/2 kHz); flags selects which of them apply
+// (ENG_AUDIO_DIRECT_APPLY_*).
+//
+// direction (panning + binaural): a 3-float slice — the unit vector
+// pointing from the LISTENER towards the source (phonon's convention; the
+// module converts source - listener positions into it). spatial_blend:
+// binaural only, 0 = dry input, 1 = fully spatialized (panning ignores
+// it — the panning effect has no blend).
 uint64_t eng_audio_render_direct(uint64_t effects,
-                                 const EngAudioDirectParams* params,
-                                 const float* in, int64_t num_samples,
-                                 float* out);
+                                 float distance_attenuation,
+                                 EngF32Slice air_absorption,
+                                 float directivity, float occlusion,
+                                 uint32_t flags,
+                                 EngF32Slice in, EngF32SliceMut out);
 uint64_t eng_audio_render_stereo(uint64_t effects,
-                                 const EngAudioRenderParams* params,
-                                 const float* in, int64_t num_samples,
-                                 float* out);
+                                 EngF32Slice direction,
+                                 float spatial_blend,
+                                 EngF32Slice in, EngF32SliceMut out);
 uint64_t eng_audio_render_binaural(uint64_t effects,
-                                   const EngAudioRenderParams* params,
-                                   const float* in, int64_t num_samples,
-                                   float* out);
+                                   EngF32Slice direction,
+                                   float spatial_blend,
+                                   EngF32Slice in, EngF32SliceMut out);
 
 // --- Reflections -> reverb rendering (R-AUDIO-6/8) -------------------------------
 
@@ -275,16 +275,18 @@ uint64_t eng_audio_reverb_create(uint64_t ctx, int32_t sampling_rate,
 void eng_audio_reverb_destroy(uint64_t reverb);
 
 // Render one source's reflections output (the simulation IR) against a
-// mono input: out is (order+1)^2 Ambisonics planes of num_samples floats.
+// mono input: in is num_samples mono floats; out is (order+1)^2
+// Ambisonics planes of num_samples floats (the channel count is the
+// reverb handle's own — out.len must equal it times in.len).
 uint64_t eng_audio_reverb_render(uint64_t reverb, uint64_t sim, uint64_t src,
-                                 const float* in, int64_t num_samples,
-                                 float* out);
+                                 EngF32Slice in, EngF32SliceMut out);
 
 // Decode Ambisonics -> stereo (binaural decode through the HRTF).
-// in_amb is num_amb_ch planes; out is 2 planes (L then R).
-uint64_t eng_audio_reverb_decode(uint64_t reverb, const float* in_amb,
-                                 int64_t num_amb_ch, int64_t num_samples,
-                                 float* out);
+// in_amb is num_amb planes of num_samples floats (num_amb = the reverb
+// handle's (order+1)^2); out is 2 planes (L then R) of num_samples —
+// num_samples derives from out.len / 2, so no count can disagree.
+uint64_t eng_audio_reverb_decode(uint64_t reverb,
+                                 EngF32Slice in_amb, EngF32SliceMut out);
 
 // --- Versioned baked data (R-AUDIO-7) --------------------------------------------
 
@@ -308,20 +310,20 @@ typedef struct {
 // centers), commit, then save/load through the container above.
 uint64_t eng_audio_probe_batch_create(uint64_t ctx);
 void eng_audio_probe_batch_add_probe(uint64_t batch,
-                                     const float center[3], float radius);
+                                     EngF32Slice center, float radius);
 void eng_audio_probe_batch_commit(uint64_t batch);
 uint64_t eng_audio_probe_batch_num_probes(uint64_t batch);
 void eng_audio_probe_batch_destroy(uint64_t batch);
 
 // Serialize the batch into a versioned container. Writes the header +
-// payload into buf (at least 24 + payload bytes); returns bytes written
-// or 0 (ENG_AUDIO_STATUS_BUFFER_TOO_SMALL / INVALID_HANDLE / ...).
-uint64_t eng_audio_bake_save(uint64_t batch, uint8_t* buf, int64_t buf_len);
+// payload into out (out.len must be at least 24 + payload bytes, else
+// ENG_AUDIO_STATUS_BUFFER_TOO_SMALL); returns bytes written or 0.
+uint64_t eng_audio_bake_save(uint64_t batch, EngU8Slice out);
 
 // Load a version-matched bake: magic + format + phonon version must all
 // match, then the payload becomes a probe batch handle (0 on failure —
 // the status distinguishes VERSION_MISMATCH from a corrupt payload).
-uint64_t eng_audio_bake_load(uint64_t ctx, const uint8_t* buf, int64_t buf_len);
+uint64_t eng_audio_bake_load(uint64_t ctx, EngU8ConstSlice data);
 
 // Attach a loaded batch's baked layers to a simulator (reverb / static
 // source / pathing data — R-AUDIO-7's "runtime may combine baked results

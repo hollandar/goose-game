@@ -10,6 +10,7 @@ import engine.physics;
 import engine.input;
 import engine.camera;
 import engine.editor;
+import engine.audio;
 
 fn main() {
     // The M0-T8 lifecycle: init(cfg) opens a window (stub backend locally,
@@ -26,7 +27,8 @@ fn main() {
     // Every sibling module resolves and answers.
     print("modules ", render::name(), " ", scene::name(), " ",
           assets::name(), " ", anim::name(), " ", physics::name(), " ",
-          input::name(), " ", camera::name(), " ", editor::name());
+          input::name(), " ", camera::name(), " ", editor::name(), " ",
+          audio::name());
 
     engine::shutdown();
     print("smoke ok");
