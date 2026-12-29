@@ -32,6 +32,13 @@
 // weight ramp is what the state machine's blend transitions ride).
 // Layered upper/lower body masks and additive playback (bone offsets
 // on top of the skeleton) are v1.1 and deliberately stubbed out.
+// R-ANIM-8 (IK) is the same boundary: bone target constraints (two-bone
+// IK for feet/arms is the expected first step) would constrain the
+// evaluated pose, so the extension point is the existing pose/bone API —
+// pose_at's output and skeleton_palette's joint matrices, applied after
+// clip evaluation and before skinning. v1 ships neither the constraint
+// solver nor a dedicated API surface for it; this note + REQUIREMENTS
+// §18.16 are the documented stub (M8-T5: deferred v1.1, owner engine).
 //
 // M3-T5 (R-ANIM-5): the animation state machine — data-driven states
 // (named clip + loop + speed, each owning a playback) and ordered

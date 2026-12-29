@@ -751,6 +751,36 @@ Each milestone ends with a runnable demo scene and its tests green.
     handles), so they are not persisted — an intentional v1 limitation,
     not a gap. A future session-restore feature belongs to the app
     consuming the editor shell, not to the shell.
+13. **Sky reflection-blur consumption (R-SKY-2, recorded M8-T5)**:
+    `sky::Environment` exposes the parameter (rotation, intensity and
+    blur — the requirement's three controls). The per-surface blur
+    mechanism ships via the IBL chain: material roughness selects a mip
+    on the prefiltered environment cube (R-REN-5). The global
+    environment-level blur would consume as a render-side IBL mip-bias
+    uniform; exposing the parameter is the M8-T5 deliverable, the bias
+    consumption is the v1.1 follow-up (owner: render).
+14. **Interpreted logic layer (R-EXT-7, recorded M8-T5)**: explicitly
+    not planned — Goose whole-program compilation (ADR-01) rules out
+    runtime game-code loading; the v1 extension model is the C-shim +
+    Goose module boundary, not a scripting layer. Recorded as a
+    standing non-goal, not a deferral with a v1.1 date (owner: engine;
+    no follow-up task unless the language story changes).
+15. **Procedural sky (R-SKY-3, recorded M8-T5)**: stretch scope,
+    deferred to v1.1 (owner: render). The extension point is the
+    environment path itself — `sky::set_environment` is the single
+    consumer of sky parameters (the skybox pass draws it, the IBL
+    chain samples it), so a runtime-generated sky (Preetham/Hosek-style
+    or physically-based atmosphere) only needs to produce an
+    `Environment` (texture + rotation + intensity) and optionally drive
+    the directional light's sun direction. The day/night-cycle hook is
+    the same seam. No v1 code claims this.
+16. **IK (R-ANIM-8, recorded M8-T5)**: v1 out of scope; deferred to
+    v1.1 (owner: engine). The requirement allows a stub — the
+    documented stub is anim.goose's header note + this entry: the
+    extension point is the existing pose/bone API (`pose_at` output,
+    `skeleton_palette` joint matrices), applied after clip evaluation
+    and before skinning. Two-bone IK for feet/arms is the expected
+    first step; no constraint solver or dedicated API ships in v1.
 
 ---
 
