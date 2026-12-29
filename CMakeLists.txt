@@ -364,6 +364,19 @@ endif()
 add_library(eng_mix OBJECT src/audio/eng_mix.c)
 target_include_directories(eng_mix PUBLIC src/include)
 
+# Clip decode + asset streaming (M9-T2): the engine-owned decode layer
+# behind R-AUDIO-1/9 and ADR-15 §9 — preload clips (decode-to-memory for
+# short one-shots) + bounded on-demand streams (long-form, loop points,
+# progress/errors as data) — see eng_stream.h. Engine code, so it rides the
+# ENGINE_SHIM_OBJECTS gate below (-Wall -Wextra -Werror / MSVC /W4 /WX).
+# Includes only miniaudio.h's DECLARATIONS (the implementation is
+# miniaudio_impl, warnings-off); plus libc malloc for the clip buffers. No
+# device/thread/phonon dependency — headless-testable to the exact sample
+# (R-AUDIO-16). The c4 device shim drives this from the audio worker.
+add_library(eng_stream OBJECT src/audio/eng_stream.c)
+target_include_directories(eng_stream PUBLIC src/include)
+target_include_directories(eng_stream PRIVATE third_party/miniaudio)
+
 # miniaudio — the engine-owned device/decode layer (M9-T2, ADR-14/ADR-15
 # §9). Vendored VERBATIM as a single header (third_party/miniaudio/
 # miniaudio.h, v0.11.26, sha256 6b376c7fbb1352ba1e0e432ab66069b335ea9405e
@@ -424,7 +437,7 @@ endif()
 
 # --- Shim-wide compile flags ------------------------------------------------------
 set(ENGINE_SHIM_OBJECTS eng_core eng_detmath eng_window eng_vk eng_render
-    eng_assets eng_gltf eng_jolt eng_audio eng_mix eng_imgui)
+    eng_assets eng_gltf eng_jolt eng_audio eng_mix eng_stream eng_imgui)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   if(MSVC)
     # /Gy: function-level linking — MSVC's equivalent of
@@ -471,6 +484,7 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_jolt>
   $<TARGET_OBJECTS:eng_audio>
   $<TARGET_OBJECTS:eng_mix>
+  $<TARGET_OBJECTS:eng_stream>
   $<TARGET_OBJECTS:miniaudio_impl>
   $<TARGET_OBJECTS:eng_imgui>)
 # stb_image's HDR path calls pow() (M1-T2): libm on ELF platforms; MSVC's
@@ -773,6 +787,19 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_audio_mix test/native/test_audio_mix.c)
   target_link_libraries(test_audio_mix PRIVATE engine_native)
   add_test(NAME audio_mix COMMAND test_audio_mix)
+
+  # Stream/clip gate (M9-T2): the decode + streaming layer (eng_stream) —
+  # fixture clips preload AND stream to the same stable hashes as the c1
+  # decode goldens, loop boundaries wrap exactly (intro-once + region),
+  # reads stay bounded (exact counts, sentinel, partial EOF, AT_END), and
+  # preload/unload + the fixed pools fail clean. Pure CPU + the vendored
+  # miniaudio decoders — no device, no thread, no phonon, no display, so it
+  # runs under every preset (dev/ci/asan).
+  add_executable(test_audio_stream test/native/test_audio_stream.c)
+  target_link_libraries(test_audio_stream PRIVATE engine_native)
+  target_compile_definitions(test_audio_stream PRIVATE
+    ENG_AUDIO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/audio")
+  add_test(NAME audio_stream COMMAND test_audio_stream)
 
   # Shim core gate (M4-T3): gravity vs analytic, trimesh rest stability,
   # determinism state hash, params round-trips, layers/filters (R-PHY-8),
