@@ -490,7 +490,7 @@ CASES = [
     Case(
         name="determinism-04", tier="fast",
         summary="remove the box shove; the 04_physics outcome gate "
-                "must reject the stationary box",
+                "must reject the reduced box displacement",
         inject_note="examples/04_physics/game.goose: suppress box impulse",
         paths=["examples/04_physics/game.goose"],
         edits=[("examples/04_physics/game.goose",

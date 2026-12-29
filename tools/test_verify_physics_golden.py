@@ -11,7 +11,7 @@ from verify_physics_golden import verify_state
 class PhysicsStateTest(unittest.TestCase):
     def setUp(self):
         self.state = ("PHYS_STATE char=0 0 3.08 crates_y=0.4 1.2 2.0 "
-                      "box_y=0.5 box_move2=1.0 plank_move2=1.0")
+                      "box_y=0.5 box_move2=28.0 plank_move2=3.0")
 
     def rejected(self, state):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
@@ -37,10 +37,14 @@ class PhysicsStateTest(unittest.TestCase):
                 self.rejected(self.state.replace(before, after))
 
     def test_stationary_or_escaped_bodies(self):
-        for field in ("box_move2", "plank_move2"):
-            for value in ("0", "0.01", "inf"):
+        for field, initial, boundary in (("box_move2", "28.0", "16.0"),
+                                         ("plank_move2", "3.0", "0.25")):
+            for value in ("0", boundary, "inf"):
                 with self.subTest(field=field, value=value):
-                    self.rejected(self.state.replace(f"{field}=1.0", f"{field}={value}"))
+                    self.rejected(self.state.replace(f"{field}={initial}", f"{field}={value}"))
+
+    def test_box_without_scripted_shove(self):
+        self.rejected(self.state.replace("box_move2=28.0", "box_move2=12.86"))
 
 
 if __name__ == "__main__":

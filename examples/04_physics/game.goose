@@ -604,7 +604,9 @@ fn main() {
                 }
                 ci += 1;
             }
-            let h = state_hash(box_move2 > 0.01, plank_move2 > 0.01);
+            // Squared displacement: the scripted shove carries the box
+            // over 4 m; the pendulum moves at least 0.5 m from its start.
+            let h = state_hash(box_move2 > 16.0, plank_move2 > 0.25);
             print("PHYS_HASH ", hex16(h), " dyn=5 contacts=", nc,
                   " pts=", pts);
             let feet = physics::character_get_position(world, s.ch);

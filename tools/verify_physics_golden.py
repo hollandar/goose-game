@@ -139,7 +139,8 @@ def verify_state(log):
             and 1.4 <= c2 <= 2.3 and 0.3 <= box <= 0.8):
         fail(f"dynamic bodies outside expected rest heights: "
              f"crates=({c0}, {c1}, {c2}) box={box}")
-    if not (0.01 < box_move2 < 256.0 and 0.01 < plank_move2 < 16.0):
+    # Squared peak displacements: box > 4 m, plank > 0.5 m.
+    if not (16.0 < box_move2 < 256.0 and 0.25 < plank_move2 < 16.0):
         fail(f"box or plank movement outside expected bounds: "
              f"box_move2={box_move2} plank_move2={plank_move2}")
 
