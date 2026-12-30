@@ -377,6 +377,24 @@ add_library(eng_stream OBJECT src/audio/eng_stream.c)
 target_include_directories(eng_stream PUBLIC src/include)
 target_include_directories(eng_stream PRIVATE third_party/miniaudio)
 
+# Native audio device (M9-T2 c4): the engine-owned miniaudio playback device
+# + the single audio-worker boundary (R-AUDIO-13, ADR-15 §5) — the data
+# callback is the single caller of the internal eng_mix mixer; bounded
+# lock-free SPSC command/event rings carry flat PODs across the thread
+# boundary (no Goose callbacks on the audio thread); no-hardware degrades to
+# miniaudio's silent null backend with an explicit logged error, and
+# eng_audio_device_init_null() forces that backend for headless tests
+# (R-AUDIO-16) — see eng_audio_device.h. Engine code, so it rides the
+# ENGINE_SHIM_OBJECTS gate below (-Wall -Wextra -Werror / MSVC /W4 /WX).
+# Includes only miniaudio.h's DECLARATIONS (the implementation is
+# miniaudio_impl) + C11 atomics (VS2022/gcc/clang all support them; the
+# engine already rides C11 via _Thread_local in eng_audio.c). The device
+# creates its own threads via miniaudio — no direct link deps beyond what
+# miniaudio_impl already carries (libc + libm; backends dlopen at runtime).
+add_library(eng_audio_device OBJECT src/audio/eng_audio_device.c)
+target_include_directories(eng_audio_device PUBLIC src/include)
+target_include_directories(eng_audio_device PRIVATE third_party/miniaudio)
+
 # miniaudio — the engine-owned device/decode layer (M9-T2, ADR-14/ADR-15
 # §9). Vendored VERBATIM as a single header (third_party/miniaudio/
 # miniaudio.h, v0.11.26, sha256 6b376c7fbb1352ba1e0e432ab66069b335ea9405e
@@ -437,7 +455,8 @@ endif()
 
 # --- Shim-wide compile flags ------------------------------------------------------
 set(ENGINE_SHIM_OBJECTS eng_core eng_detmath eng_window eng_vk eng_render
-    eng_assets eng_gltf eng_jolt eng_audio eng_mix eng_stream eng_imgui)
+    eng_assets eng_gltf eng_jolt eng_audio eng_mix eng_stream eng_audio_device
+    eng_imgui)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   if(MSVC)
     # /Gy: function-level linking — MSVC's equivalent of
@@ -485,6 +504,7 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_audio>
   $<TARGET_OBJECTS:eng_mix>
   $<TARGET_OBJECTS:eng_stream>
+  $<TARGET_OBJECTS:eng_audio_device>
   $<TARGET_OBJECTS:miniaudio_impl>
   $<TARGET_OBJECTS:eng_imgui>)
 # stb_image's HDR path calls pow() (M1-T2): libm on ELF platforms; MSVC's
@@ -800,6 +820,18 @@ if(ENGINE_BUILD_TESTS)
   target_compile_definitions(test_audio_stream PRIVATE
     ENG_AUDIO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/audio")
   add_test(NAME audio_stream COMMAND test_audio_stream)
+
+  # Device gate (M9-T2 c4): the device shim + the flat-queue thread
+  # boundary — the M9-T2 "invalid device falls back to a silent/null backend
+  # with an explicit logged error" criterion (forced-null devices make it
+  # deterministic on hardware machines too), the command/event rings'
+  # bounded drop-never-block policy, and PLAY/underrun/stop events as data.
+  # Runs the miniaudio device on its own timer thread (the null backend
+  # headless, real hardware where present) — pure CPU otherwise, so it runs
+  # under every preset (dev/ci/asan).
+  add_executable(test_audio_device test/native/test_audio_device.c)
+  target_link_libraries(test_audio_device PRIVATE engine_native)
+  add_test(NAME audio_device COMMAND test_audio_device)
 
   # Shim core gate (M4-T3): gravity vs analytic, trimesh rest stability,
   # determinism state hash, params round-trips, layers/filters (R-PHY-8),
