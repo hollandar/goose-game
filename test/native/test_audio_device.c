@@ -32,9 +32,11 @@
 #include <string.h>
 #include <time.h>
 
+#include "eng_audio.h"
 #include "eng_audio_device.h"
 #include "eng_mix.h"
 #include "eng_spatial.h"
+#include "eng_spatial_phonon.h"
 #include "eng_stream.h"
 
 // --- bounded-wait helper (clock() spin; portable C, MSVC-clean) -------------------
@@ -632,6 +634,14 @@ static void test_spatial_attach(void)
     CHECK(eng_mix_get_spatializer(mixer, NULL, &bs) != NULL);
     CHECK(bs == 1024);
 
+    // M9-T3 c3: with the phonon backend the attach seam created the shared
+    // HRTF (eng_spatial_phonon); without it the engine-pan hook registered
+    // and the phonon module stays detached (R-AUDIO-4 — both paths valid).
+    if (eng_audio_backend() == ENG_AUDIO_BACKEND_PHONON)
+        CHECK(eng_spatial_phonon_attached() == 1);
+    else
+        CHECK(eng_spatial_phonon_attached() == 0);
+
     // --- PLAY with a spatial_id: the audio thread binds the voice ---
     enum { N = 2048 };  // two device periods
     static float pcm[N];
@@ -727,6 +737,11 @@ static void test_spatial_attach(void)
     eng_audio_device_uninit(dev);
     eng_audio_device_stop(dev2);
     eng_audio_device_uninit(dev2);
+    // M9-T3 c3: tear the phonon spatializer down after the workers joined
+    // (the attach created a phonon context + shared HRTF on the worker; the
+    // LSan gate would otherwise flag them at exit). Idempotent: a no-op on
+    // the engine-pan path.
+    eng_spatial_phonon_detach();
     eng_spatial_reset();  // after the threads joined: no concurrent update
 
     printf("  spatial attach + worker pass ok\n");

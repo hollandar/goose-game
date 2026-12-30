@@ -22,7 +22,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "eng_audio.h"
 #include "eng_spatial.h"
+#include "eng_spatial_phonon.h"
 #include "miniaudio.h"
 
 // --- Error reporting (thread-local, eng_mix/eng_stream precedent) ---------------
@@ -179,22 +181,34 @@ static void apply_command(DeviceSlot* d, const EngAudioDeviceCommand* c)
     case ENG_AUDIO_CMD_STOP:
         eng_mix_stop(d->mixer, c->source);
         break;
-    case ENG_AUDIO_CMD_ATTACH_SPATIAL:
-        // Register eng_spatial's engine-pan hook on the internal mixer (the
-        // c3 phonon HRTF hook replaces it at this same seam) and turn on the
-        // worker's spatial pass. The block size is the device's frame size —
-        // the device path always feeds full blocks (the frame size was
+    case ENG_AUDIO_CMD_ATTACH_SPATIAL: {
+        // Pick the spatializer hook at this seam (M9-T3 c3): the phonon HRTF
+        // hook when the backend is real (eng_spatial_phonon_attach creates
+        // the phonon context + the shared HRTF HERE, on the audio worker —
+        // iplHRTFCreate is expensive and not thread-safe, ADR-15 §5), and
+        // eng_spatial's engine-pan hook otherwise (R-AUDIO-4's degradation —
+        // a NO_BACKEND attach leaves the engine-pan path registered). Then
+        // register it on the internal mixer and turn on the worker's spatial
+        // pass. The block size is the device's frame size (== the HRTF block
+        // the device path always feeds full blocks; the frame size was
         // validated against the hook's ceiling at attach-post time).
         // EngSpatialRenderFn and EngMixSpatialHook are identical signatures
         // (assignment-compatible in C, no cast — eng_spatial.h pins it). The
         // flag is set only if the registration took (attach-post time already
         // validated the frame size; this is defense in depth for a directly
         // posted command — the flag never claims an attach that did not land).
-        if (eng_mix_set_spatializer(d->mixer, eng_spatial_render_hook(), NULL,
+        EngSpatialRenderFn hook = eng_spatial_render_hook();
+        if (eng_audio_backend() == ENG_AUDIO_BACKEND_PHONON &&
+            eng_spatial_phonon_attach(d->sample_rate, d->frame_size) ==
+                ENG_SPATIAL_PHONON_OK) {
+            hook = eng_spatial_phonon_render_hook();
+        }
+        if (eng_mix_set_spatializer(d->mixer, hook, NULL,
                                     (uint32_t)d->frame_size) == ENG_MIX_OK)
             atomic_store_explicit(&d->spatial_attached, 1,
                                   memory_order_release);
         break;
+    }
     default:
         break;  // unreachable: post_command validates the type
     }

@@ -379,6 +379,19 @@ target_include_directories(eng_mix PUBLIC src/include)
 add_library(eng_spatial OBJECT src/audio/eng_spatial.c)
 target_include_directories(eng_spatial PUBLIC src/include)
 
+# Phonon HRTF spatializer hook (M9-T3 c3): the binaural render path over the
+# eng_audio shim — shared HRTF + per-voice binaural effects, registered by
+# the device's ATTACH_SPATIAL seam when eng_audio_backend() is real (the
+# engine-pan hook otherwise — R-AUDIO-4). Engine code, so it rides the
+# ENGINE_SHIM_OBJECTS gate below (-Wall -Wextra -Werror / MSVC /W4 /WX).
+# NOTE: no ENGINE_HAS_PHONON here and no phonon include/link — every phonon
+# call goes through the eng_audio C ABI (whose fallback stubs exist), and
+# attach() checks eng_audio_backend() at runtime, so this TU compiles
+# identically in both builds. Pure C, worker-local state, no device/thread
+# ownership (the device seam drives it — ADR-15 §5).
+add_library(eng_spatial_phonon OBJECT src/audio/eng_spatial_phonon.c)
+target_include_directories(eng_spatial_phonon PUBLIC src/include)
+
 # Clip decode + asset streaming (M9-T2): the engine-owned decode layer
 # behind R-AUDIO-1/9 and ADR-15 §9 — preload clips (decode-to-memory for
 # short one-shots) + bounded on-demand streams (long-form, loop points,
@@ -470,8 +483,8 @@ endif()
 
 # --- Shim-wide compile flags ------------------------------------------------------
 set(ENGINE_SHIM_OBJECTS eng_core eng_detmath eng_window eng_vk eng_render
-    eng_assets eng_gltf eng_jolt eng_audio eng_mix eng_spatial eng_stream
-    eng_audio_device eng_imgui)
+    eng_assets eng_gltf eng_jolt eng_audio eng_mix eng_spatial
+    eng_spatial_phonon eng_stream eng_audio_device eng_imgui)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   if(MSVC)
     # /Gy: function-level linking — MSVC's equivalent of
@@ -519,6 +532,7 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_audio>
   $<TARGET_OBJECTS:eng_mix>
   $<TARGET_OBJECTS:eng_spatial>
+  $<TARGET_OBJECTS:eng_spatial_phonon>
   $<TARGET_OBJECTS:eng_stream>
   $<TARGET_OBJECTS:eng_audio_device>
   $<TARGET_OBJECTS:miniaudio_impl>

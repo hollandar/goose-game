@@ -1,27 +1,35 @@
 // M9-T3 spatial gate: the engine-owned spatial state (eng_spatial) + the
 // eng_mix block hook, verified headless to the exact sample on the engine-pan
-// fallback (R-AUDIO-4's graceful path — the EXACT-gamma the phonon HRTF path
-// in c3 will branch around). This is the M9-T3 c1 "headless spatialization
-// tests" criterion: listener/source pools + lifecycles, the seqlock-snapshotted
-// state, distance + cone attenuation, Doppler (applied to the voice pitch),
-// equal-power pan L/R ordering, 2D mode, bind/voice-end release, the two-phase
-// render (spatial + non-spatial voices together, chunked + partial blocks),
-// and the no-hook dry degradation. Pure CPU + the pure mixer/spatial cores:
-// no device, no thread, no phonon, no display (R-AUDIO-16 headless).
+// fallback (R-AUDIO-4's graceful path), plus (M9-T3 c3) the phonon HRTF path
+// asserted on L/R energy ORDERING only — the ADR-15 §3 golden convention
+// (phonon picks its SIMD per CPU, so its samples are not portable-exact;
+// R-AUDIO-15 keeps audio off the golden-hash path). The two paths branch on
+// eng_audio_backend() like test_audio_spike does. This is the M9-T3
+// "headless spatialization tests" criterion: listener/source pools +
+// lifecycles, the seqlock-snapshotted state, distance + cone attenuation,
+// Doppler (applied to the voice pitch), equal-power pan L/R ordering, 2D
+// mode, bind/voice-end release, the two-phase render (spatial + non-spatial
+// voices together, chunked + partial blocks), the no-hook dry degradation,
+// and the phonon HRTF hook (attach/idempotence, L/R ordering, voice-change
+// reset, partial tails, STEREO delegation, silence gates). Pure CPU + the
+// pure mixer/spatial cores + the fetched phonon backend: no device, no
+// thread, no display (R-AUDIO-16 headless).
 //
 // Sample buffers are deterministic synthetic patterns (pat(i)); every expected
 // output is computed in-test and compared with a small epsilon — the engine-pan
 // math is exact f32 (gain 1 / center is a near-exact copy), and the epsilon
 // only absorbs the transcendental rounding (acosf/cosf/sinf/atan2f) on the
-// pan/cone cases. The phonon path (c3) will assert L/R energy ORDERING only.
+// pan/cone cases.
 #include "check.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "eng_audio.h"
 #include "eng_mix.h"
 #include "eng_spatial.h"
+#include "eng_spatial_phonon.h"
 
 // --- helpers ---------------------------------------------------------------------
 
@@ -42,6 +50,21 @@ static void fill_mono(float* buf, int n)
 {
     for (int i = 0; i < n; i++)
         buf[i] = pat(i);
+}
+
+// Energy of ONE channel of an interleaved stereo buffer, frames
+// [start, start + count) (the phonon path's ordering metric — the spike's
+// plane_energy is for the shim's PLANAR renders; eng_mix's output is
+// interleaved). ADR-15 §3: ordering only.
+static double ch_energy(const float* interleaved, int64_t start,
+                        int64_t count, int ch)
+{
+    double e = 0.0;
+    for (int64_t i = 0; i < count; i++) {
+        const double s = interleaved[(start + i) * 2 + ch];
+        e += s * s;
+    }
+    return e;
 }
 
 // A listener at the origin looking down -z with +y up (camera.goose yaw-0
@@ -748,6 +771,212 @@ static void test_misc(void)
     eng_mix_shutdown(m);
 }
 
+// --- the phonon HRTF path (M9-T3 c3): L/R energy ORDERING only (ADR-15 §3) ------------
+
+static void test_phonon_binaural(void)
+{
+    if (eng_audio_backend() != ENG_AUDIO_BACKEND_PHONON) {
+        // The engine-pan sections above are the exact goldens of the
+        // degradation path (R-AUDIO-4); nothing phonon-shaped to assert.
+        printf("  phonon binaural: skipped (no backend — the exact "
+               "engine-pan goldens above cover the fallback)\n");
+        return;
+    }
+
+    // --- attach: idempotent, mismatched re-attach fails, then the mixer ---
+    CHECK(eng_spatial_phonon_attach(48000, 1024) == ENG_SPATIAL_PHONON_OK);
+    CHECK(eng_spatial_phonon_attach(48000, 1024) == ENG_SPATIAL_PHONON_OK);
+    CHECK(eng_spatial_phonon_attached() == 1);
+    CHECK(eng_spatial_phonon_attach(44100, 1024) == ENG_SPATIAL_PHONON_ERR);
+    CHECK(eng_spatial_phonon_attach(48000, 2049) == ENG_SPATIAL_PHONON_ERR);
+
+    eng_spatial_reset();
+    uint64_t m = eng_mix_init(48000, 2);
+    CHECK(eng_mix_set_spatializer(m, eng_spatial_phonon_render_hook(), NULL,
+                                  1024) == ENG_MIX_OK);
+
+    // A listener at the origin looking down -z with +y up (mk_listener):
+    // +x is the listener's right, -x the left, -z the front.
+    uint64_t lis = eng_spatial_listener_create();
+    EngSpatialListenerState ls;
+    mk_listener(&ls);
+    eng_spatial_listener_set(lis, &ls);
+    eng_spatial_set_active_listener(lis);
+
+    enum { N = 1024 };
+    static float pcm[N];
+    fill_mono(pcm, N);
+    EngSpatialSourceState st;
+
+    // --- a source to the LEFT (-5,0,0): left-ear dominance (HRTF ILD) ---
+    uint64_t src = eng_spatial_source_create();
+    mk_source(&st);
+    st.pos[0] = -5.0f;
+    eng_spatial_source_set(src, &st);
+    eng_mix_source_spec spec;
+    mk_spec(&spec, pcm, N, 1, 1.0f, src);
+    uint64_t v = eng_mix_play(m, &spec);
+    CHECK(v != 0);
+    CHECK(eng_spatial_bind_voice(src, m, v) == ENG_SPATIAL_OK);
+    CHECK(eng_spatial_update(m) == 1);  // one active binding
+    static float out[N * 2];
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    double e_l = ch_energy(out, 0, N, 0);
+    double e_r = ch_energy(out, 0, N, 1);
+    CHECK(e_l > 0.0);              // the voice rendered at all
+    CHECK(e_l > e_r);              // left-ear dominance (the ILD)
+    // The HRTF path is NOT bit-exact across renders of the same state? It
+    // is deterministic per instance state — but the ordering is the
+    // portable assertion (ADR-15 §3); no sample goldens here.
+
+    // --- the same source moved RIGHT: the ordering flips (direction sign) -
+    // A NEW voice on the same slot exercises the hook's voice-change reset
+    // (the previous voice's convolution state must not bleed through).
+    eng_mix_stop(m, v);
+    st.pos[0] = 5.0f;
+    eng_spatial_source_set(src, &st);
+    eng_mix_source_spec spec2;
+    mk_spec(&spec2, pcm, N, 1, 1.0f, src);
+    uint64_t v2 = eng_mix_play(m, &spec2);
+    CHECK(v2 != 0);
+    CHECK(eng_spatial_bind_voice(src, m, v2) == ENG_SPATIAL_OK);
+    eng_spatial_update(m);
+    memset(out, 0, sizeof(out));
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    e_l = ch_energy(out, 0, N, 0);
+    e_r = ch_energy(out, 0, N, 1);
+    CHECK(e_r > 0.0);
+    CHECK(e_r > e_l);              // right-ear dominance now
+
+    // --- a stereo dry block (L = pat, R = 0) downmixes to the HRTF path --
+    static float st_pcm[N * 2];
+    for (int f = 0; f < N; f++) {
+        st_pcm[f * 2] = pat(f);
+        st_pcm[f * 2 + 1] = 0.0f;
+    }
+    eng_mix_stop(m, v2);
+    st.pos[0] = -5.0f;  // back to the left
+    eng_spatial_source_set(src, &st);
+    eng_mix_source_spec spec3;
+    mk_spec(&spec3, st_pcm, N, 2, 1.0f, src);
+    uint64_t v3 = eng_mix_play(m, &spec3);
+    CHECK(v3 != 0);
+    CHECK(eng_spatial_bind_voice(src, m, v3) == ENG_SPATIAL_OK);
+    eng_spatial_update(m);
+    memset(out, 0, sizeof(out));
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    CHECK(ch_energy(out, 0, N, 0) > ch_energy(out, 0, N, 1));
+
+    // --- a PARTIAL tail: 1536 frames = one full block + a partial 512; the
+    // hook zero-pads the partial up to the block (phonon's exact-block
+    // requirement) and emits only the real frames — ordering survives.
+    eng_mix_stop(m, v3);
+    static float pcm2[N + 512];
+    fill_mono(pcm2, N + 512);
+    st.pos[0] = -5.0f;
+    eng_spatial_source_set(src, &st);
+    eng_mix_source_spec spec4;
+    mk_spec(&spec4, pcm2, N + 512, 1, 1.0f, src);
+    uint64_t v4 = eng_mix_play(m, &spec4);
+    CHECK(v4 != 0);
+    CHECK(eng_spatial_bind_voice(src, m, v4) == ENG_SPATIAL_OK);
+    eng_spatial_update(m);
+    static float out2[(N + 512) * 2];
+    memset(out2, 0, sizeof(out2));
+    CHECK(eng_mix_render(m, out2, N + 512, NULL) == ENG_MIX_OK);
+    CHECK(ch_energy(out2, 0, N + 512, 0) > ch_energy(out2, 0, N + 512, 1));
+    // The partial block's frames are real audio (not a dropped tail): the
+    // last 512 frames carry energy.
+    CHECK(ch_energy(out2, N, 512, 0) > 0.0);
+
+    // --- the silence gates: beyond max_distance (gain 0) and disabled ---
+    eng_mix_stop(m, v4);
+    st.pos[0] = -5.0f;
+    st.max_distance = 2.0f;  // 5m away: fully attenuated -> hook returns 0
+    eng_spatial_source_set(src, &st);
+    eng_mix_source_spec spec5;
+    mk_spec(&spec5, pcm, N, 1, 1.0f, src);
+    uint64_t v5 = eng_mix_play(m, &spec5);
+    CHECK(eng_spatial_bind_voice(src, m, v5) == ENG_SPATIAL_OK);
+    eng_spatial_update(m);
+    memset(out, 0, sizeof(out));
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    for (int i = 0; i < N * 2; i++)
+        CHECK(out[i] == 0.0f);    // silent: the hook returned 0
+
+    st.max_distance = 0.0f;       // attenuation off again
+    st.enabled = 0;               // disabled: silent
+    eng_spatial_source_set(src, &st);
+    eng_mix_source_spec spec6;
+    mk_spec(&spec6, pcm, N, 1, 1.0f, src);
+    uint64_t v6 = eng_mix_play(m, &spec6);
+    CHECK(eng_spatial_bind_voice(src, m, v6) == ENG_SPATIAL_OK);
+    eng_spatial_update(m);
+    memset(out, 0, sizeof(out));
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    for (int i = 0; i < N * 2; i++)
+        CHECK(out[i] == 0.0f);
+
+    // --- unbound: the centered passthrough is pure arithmetic (the same
+    // equal-power center as the engine-pan hook) — exact, not ordering ---
+    st.enabled = 1;
+    eng_spatial_source_set(src, &st);
+    uint64_t src_un = eng_spatial_source_create();  // never bound
+    eng_mix_source_spec spec7;
+    mk_spec(&spec7, pcm, N, 1, 1.0f, src_un);
+    uint64_t v7 = eng_mix_play(m, &spec7);
+    CHECK(v7 != 0);
+    eng_spatial_update(m);
+    memset(out, 0, sizeof(out));
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    for (int f = 0; f < N; f++) {
+        CHECK(feq(out[f * 2], pat(f) * CENTER));
+        CHECK(feq(out[f * 2 + 1], pat(f) * CENTER));
+    }
+
+    // --- a dead spatial_id: the hook bounds-checks like the engine-pan one
+    // (silence, no crash — the c2 result-swallowing convention) ---
+    uint64_t dead = ((uint64_t)9 << 32) | 999u;
+    eng_mix_source_spec spec8;
+    mk_spec(&spec8, pcm, N, 1, 1.0f, dead);
+    uint64_t v8 = eng_mix_play(m, &spec8);
+    CHECK(v8 != 0);
+    eng_spatial_update(m);
+    memset(out, 0, sizeof(out));
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    for (int i = 0; i < N * 2; i++)
+        CHECK(out[i] == 0.0f);
+
+    // --- STEREO output mode: the hook delegates to the engine-pan hook —
+    // the exact golden path even with phonon attached ---
+    eng_spatial_set_output_mode(ENG_SPATIAL_OUTPUT_STEREO);
+    eng_mix_stop(m, v7);
+    eng_mix_stop(m, v8);
+    st.pos[0] = 5.0f;  // right again
+    eng_spatial_source_set(src, &st);
+    eng_mix_source_spec spec9;
+    mk_spec(&spec9, pcm, N, 1, 1.0f, src);
+    uint64_t v9 = eng_mix_play(m, &spec9);
+    CHECK(eng_spatial_bind_voice(src, m, v9) == ENG_SPATIAL_OK);
+    eng_spatial_update(m);
+    memset(out, 0, sizeof(out));
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    for (int f = 0; f < N; f++) {
+        CHECK(feq(out[f * 2], 0.0f));        // right-panned: L ~ 0
+        CHECK(feq(out[f * 2 + 1], pat(f)));  // R ~ pat (full gain)
+    }
+    eng_spatial_set_output_mode(ENG_SPATIAL_OUTPUT_BINAURAL);
+
+    eng_mix_shutdown(m);
+    // Tear down after the last render: the phonon context + shared HRTF go
+    // away (the LSan gate would otherwise flag them at exit).
+    eng_spatial_phonon_detach();
+    CHECK(eng_spatial_phonon_attached() == 0);
+    eng_spatial_reset();
+
+    printf("  phonon binaural (L/R ordering + gates + delegation) ok\n");
+}
+
 int main(void)
 {
     test_lifecycle();
@@ -766,6 +995,7 @@ int main(void)
     printf("  disabled + unbound passthrough ok\n");
     test_misc();
     printf("  output mode + registration + invalid + reset ok\n");
+    test_phonon_binaural();  // prints its own line (skips without phonon)
     printf("PASS audio_spatial\n");
     return 0;
 }

@@ -58,6 +58,8 @@ _Static_assert(IPL_NUM_BANDS == 3,
 #define ENG_AUDIO_T_EFFECTS 6
 #define ENG_AUDIO_T_REVERB  7
 #define ENG_AUDIO_T_BATCH   8
+#define ENG_AUDIO_T_HRTF     9  // shared HRTF (M9-T3 c3)
+#define ENG_AUDIO_T_BINAURAL 10 // per-voice binaural effect (M9-T3 c3)
 
 typedef struct {
     IPLContext ctx;
@@ -98,6 +100,26 @@ typedef struct {
     uint64_t ctx;  // the context this batch belongs to (bake save/load)
 } BatchObj;
 
+// Shared HRTF (M9-T3 c3): created once, referenced by every per-voice
+// binaural effect. The rate/frame are kept for the create-time record
+// (binaural_create validates its own settings against them).
+typedef struct {
+    IPLHRTF hrtf;
+    int32_t sampling_rate;
+    int32_t frame_size;
+} HrtfObj;
+
+// Per-voice binaural effect (M9-T3 c3): one convolution instance per
+// voice; frame_size is the block size render enforces (phonon's
+// overlap-add hard requirement). The shared HRTF handle is kept for the
+// render params (the same p.hrtf shape render_binaural uses); the
+// destroy-before-hrtf contract (eng_audio.h) keeps it valid.
+typedef struct {
+    IPLBinauralEffect fx;
+    IPLHRTF hrtf;
+    int32_t frame_size;
+} BinauralObj;
+
 typedef union {
     CtxObj ctx;
     IPLScene scene;
@@ -107,6 +129,8 @@ typedef union {
     EffectsObj effects;
     ReverbObj reverb;
     BatchObj batch;
+    HrtfObj hrtf;
+    BinauralObj binaural;
 } ObjUnion;
 
 typedef struct {
@@ -208,7 +232,13 @@ void eng_audio_shutdown(uint64_t ctx_handle)
     IPLContext ctx = s->obj.ctx.ctx;
     // Drop every object still alive: effects/reverb/batches first (they
     // hold context-scoped resources), then meshes/scenes/sources/sims,
-    // then the context itself.
+    // then the context itself. The standalone HRTFs (M9-T3 c3) go LAST,
+    // in their own pass: a binaural effect may hold a reference to its
+    // shared HRTF, and that reference must be dropped (with the effect)
+    // before the caller's own reference is — the refcount never hits zero
+    // under a live referent. (The bundles' internal HRTFs — effects.hrtf
+    // / reverb.hrtf — are released within their own cases above: same
+    // slot, ordered.)
     for (int32_t i = 0; i < ENG_AUDIO_MAX_OBJECTS; i++) {
         Slot* o = &g_slots[i];
         if (!o->in_use)
@@ -219,6 +249,9 @@ void eng_audio_shutdown(uint64_t ctx_handle)
             iplPanningEffectRelease(&o->obj.effects.panning);
             iplDirectEffectRelease(&o->obj.effects.direct);
             iplHRTFRelease(&o->obj.effects.hrtf);
+            break;
+        case ENG_AUDIO_T_BINAURAL:
+            iplBinauralEffectRelease(&o->obj.binaural.fx);
             break;
         case ENG_AUDIO_T_REVERB:
             iplAmbisonicsDecodeEffectRelease(&o->obj.reverb.decode);
@@ -240,10 +273,18 @@ void eng_audio_shutdown(uint64_t ctx_handle)
         case ENG_AUDIO_T_SIM:
             iplSimulatorRelease(&o->obj.sim.sim);
             break;
-        default:
+        default:  // ENG_AUDIO_T_HRTF: deferred to the second pass below
             break;
         }
-        memset(o, 0, sizeof(*o));
+        if (o->type != ENG_AUDIO_T_HRTF)
+            memset(o, 0, sizeof(*o));  // the HRTF slot is cleared in pass 2
+    }
+    for (int32_t i = 0; i < ENG_AUDIO_MAX_OBJECTS; i++) {
+        Slot* o = &g_slots[i];
+        if (o->in_use && o->type == ENG_AUDIO_T_HRTF) {
+            iplHRTFRelease(&o->obj.hrtf.hrtf);
+            memset(o, 0, sizeof(*o));
+        }
     }
     iplContextRelease(&ctx);
     memset(s, 0, sizeof(*s));
@@ -868,6 +909,184 @@ uint64_t eng_audio_render_binaural(uint64_t effects_handle,
     return ENG_AUDIO_STATUS_OK;
 }
 
+// --- Per-source binaural: shared HRTF + per-voice effects (M9-T3 c3) --------------------
+
+uint64_t eng_audio_hrtf_create(uint64_t ctx_handle, int32_t sampling_rate,
+                               int32_t frame_size)
+{
+    Slot* ctx_slot = slot_get(ctx_handle, ENG_AUDIO_T_CTX);
+    if (!ctx_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return 0;
+    }
+    if (sampling_rate <= 0 || frame_size <= 0) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return 0;
+    }
+    const uint64_t handle = slot_alloc(ENG_AUDIO_T_HRTF);
+    if (handle == 0)
+        return 0;
+    Slot* s = slot_get(handle, ENG_AUDIO_T_HRTF);
+
+    IPLAudioSettings audio;
+    audio.samplingRate = sampling_rate;
+    audio.frameSize = frame_size;
+
+    // The same settings as the effects bundle above: built-in dataset, no
+    // normalization, volume 1.0 (the spike's goldens pin this
+    // configuration). iplHRTFCreate is ~6-20 ms and NOT thread-safe: this
+    // call belongs on the audio worker, once (ADR-15 §5) — which is exactly
+    // where the device shim's spatial attach runs it.
+    IPLHRTFSettings hrtf_settings;
+    memset(&hrtf_settings, 0, sizeof(hrtf_settings));
+    hrtf_settings.type = IPL_HRTFTYPE_DEFAULT;
+    hrtf_settings.volume = 1.0f;
+    hrtf_settings.normType = IPL_HRTFNORMTYPE_NONE;
+    IPLHRTF hrtf = NULL;
+    if (iplHRTFCreate(ctx_slot->obj.ctx.ctx, &audio, &hrtf_settings, &hrtf)
+            != IPL_STATUS_SUCCESS || hrtf == NULL) {
+        memset(s, 0, sizeof(*s));
+        set_error(ENG_AUDIO_STATUS_INIT_FAILED);
+        return 0;
+    }
+
+    s->obj.hrtf.hrtf = hrtf;
+    s->obj.hrtf.sampling_rate = sampling_rate;
+    s->obj.hrtf.frame_size = frame_size;
+    set_error(ENG_AUDIO_STATUS_OK);
+    return handle;
+}
+
+void eng_audio_hrtf_destroy(uint64_t hrtf_handle)
+{
+    Slot* s = slot_get(hrtf_handle, ENG_AUDIO_T_HRTF);
+    if (!s)
+        return;  // idempotent for dead handles, silent
+    iplHRTFRelease(&s->obj.hrtf.hrtf);
+    memset(s, 0, sizeof(*s));
+}
+
+uint64_t eng_audio_binaural_create(uint64_t ctx_handle, int32_t sampling_rate,
+                                   int32_t frame_size, uint64_t hrtf_handle)
+{
+    Slot* ctx_slot = slot_get(ctx_handle, ENG_AUDIO_T_CTX);
+    if (!ctx_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return 0;
+    }
+    Slot* hrtf_slot = slot_get(hrtf_handle, ENG_AUDIO_T_HRTF);
+    if (!hrtf_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return 0;
+    }
+    if (sampling_rate <= 0 || frame_size <= 0) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return 0;
+    }
+    // The effect's settings must match the shared HRTF's (eng_audio.h's
+    // contract): the HRTF was created at one rate/frame, and an effect
+    // rendered at another would desynchronize the convolution.
+    if (sampling_rate != hrtf_slot->obj.hrtf.sampling_rate ||
+        frame_size != hrtf_slot->obj.hrtf.frame_size) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return 0;
+    }
+    const uint64_t handle = slot_alloc(ENG_AUDIO_T_BINAURAL);
+    if (handle == 0)
+        return 0;
+    Slot* s = slot_get(handle, ENG_AUDIO_T_BINAURAL);
+
+    IPLAudioSettings audio;
+    audio.samplingRate = sampling_rate;
+    audio.frameSize = frame_size;
+
+    // ~11 us against the shared HRTF (vs. the HRTF's own ~6-20 ms): cheap
+    // enough for the spatial hook to create lazily on first use, on the
+    // worker — one instance per voice, as the per-voice-state contract
+    // requires.
+    IPLBinauralEffectSettings settings;
+    memset(&settings, 0, sizeof(settings));
+    settings.hrtf = hrtf_slot->obj.hrtf.hrtf;
+    IPLBinauralEffect fx = NULL;
+    if (iplBinauralEffectCreate(ctx_slot->obj.ctx.ctx, &audio, &settings, &fx)
+            != IPL_STATUS_SUCCESS || fx == NULL) {
+        memset(s, 0, sizeof(*s));
+        set_error(ENG_AUDIO_STATUS_INIT_FAILED);
+        return 0;
+    }
+
+    s->obj.binaural.fx = fx;
+    s->obj.binaural.hrtf = hrtf_slot->obj.hrtf.hrtf;
+    s->obj.binaural.frame_size = frame_size;
+    set_error(ENG_AUDIO_STATUS_OK);
+    return handle;
+}
+
+void eng_audio_binaural_destroy(uint64_t fx_handle)
+{
+    Slot* s = slot_get(fx_handle, ENG_AUDIO_T_BINAURAL);
+    if (!s)
+        return;  // idempotent for dead handles, silent
+    iplBinauralEffectRelease(&s->obj.binaural.fx);
+    memset(s, 0, sizeof(*s));
+}
+
+void eng_audio_binaural_reset(uint64_t fx_handle)
+{
+    Slot* s = slot_get(fx_handle, ENG_AUDIO_T_BINAURAL);
+    if (!s)
+        return;  // silent for dead handles (the hook's reuse path)
+    iplBinauralEffectReset(s->obj.binaural.fx);
+}
+
+uint64_t eng_audio_binaural_render(uint64_t fx_handle,
+                                   EngF32Slice direction,
+                                   float spatial_blend,
+                                   EngF32Slice in, EngF32SliceMut out)
+{
+    Slot* s = slot_get(fx_handle, ENG_AUDIO_T_BINAURAL);
+    if (!s) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return ENG_AUDIO_STATUS_INVALID_HANDLE;
+    }
+    // phonon's overlap-add convolution hard-requires numSamples ==
+    // frameSize: a partial block is a caller error here (the render hook
+    // buffers partial tails itself — that is its job, not the shim's).
+    const int64_t num_samples = in.len;
+    const int64_t frame = (int64_t)s->obj.binaural.frame_size;
+    if (direction.len != 3 || num_samples != frame
+        || out.len != 2 * frame) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return ENG_AUDIO_STATUS_INVALID_ARG;
+    }
+    PlaneStore in_store, out_store;
+    IPLAudioBuffer in_buf, out_buf;
+    make_buffers(in.data, num_samples, out.data, 2, &in_store, &out_store,
+                 &in_buf, &out_buf);
+
+    IPLBinauralEffectParams p;
+    memset(&p, 0, sizeof(p));
+    p.direction.x = direction.data[0];
+    p.direction.y = direction.data[1];
+    p.direction.z = direction.data[2];
+    // BILINEAR, the same choice as render_binaural above (the ARM64
+    // nearest-neighbor caveat #581 is a module-level concern recorded in
+    // ADR-15, not here).
+    p.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
+    // Clamped to phonon's documented [0, 1] range (a caller passing 2.0
+    // gets the fully-spatialized render, not undefined behavior).
+    p.spatialBlend = spatial_blend < 0.0f ? 0.0f
+                    : (spatial_blend > 1.0f ? 1.0f : spatial_blend);
+    p.hrtf = s->obj.binaural.hrtf;
+    p.peakDelays = NULL;
+
+    // Apply never fails (only tail states — both are success); a null
+    // effect returns TAILCOMPLETE without touching the buffers.
+    iplBinauralEffectApply(s->obj.binaural.fx, &p, &in_buf, &out_buf);
+    set_error(ENG_AUDIO_STATUS_OK);
+    return ENG_AUDIO_STATUS_OK;
+}
+
 // --- Reflections -> reverb rendering -------------------------------------------------------
 
 uint64_t eng_audio_reverb_create(uint64_t ctx_handle, int32_t sampling_rate,
@@ -1381,6 +1600,39 @@ uint64_t eng_audio_render_binaural(uint64_t effects, EngF32Slice direction,
                                    EngF32Slice in, EngF32SliceMut out)
 {
     (void)effects; (void)direction; (void)spatial_blend; (void)in; (void)out;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return ENG_AUDIO_STATUS_NO_BACKEND;
+}
+
+// M9-T3 c3: the per-source binaural surface also has no backend —
+// eng_audio_backend() == FALLBACK, so the device shim never attaches a
+// phonon spatializer and eng_spatial falls back to engine pan (R-AUDIO-4).
+uint64_t eng_audio_hrtf_create(uint64_t ctx, int32_t sr, int32_t fs)
+{
+    (void)ctx; (void)sr; (void)fs;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return 0;
+}
+
+void eng_audio_hrtf_destroy(uint64_t hrtf) { (void)hrtf; }
+
+uint64_t eng_audio_binaural_create(uint64_t ctx, int32_t sr, int32_t fs,
+                                   uint64_t hrtf)
+{
+    (void)ctx; (void)sr; (void)fs; (void)hrtf;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return 0;
+}
+
+void eng_audio_binaural_destroy(uint64_t fx) { (void)fx; }
+
+void eng_audio_binaural_reset(uint64_t fx) { (void)fx; }
+
+uint64_t eng_audio_binaural_render(uint64_t fx, EngF32Slice direction,
+                                   float spatial_blend,
+                                   EngF32Slice in, EngF32SliceMut out)
+{
+    (void)fx; (void)direction; (void)spatial_blend; (void)in; (void)out;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return ENG_AUDIO_STATUS_NO_BACKEND;
 }

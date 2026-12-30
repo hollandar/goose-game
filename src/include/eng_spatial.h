@@ -6,7 +6,8 @@
 // attenuation, cone, Doppler, equal-power stereo pan / HRTF binaural). Like
 // eng_mix, it is the body a device's audio worker drives; nothing here owns
 // a device, a thread, or a phonon handle directly (the phonon HRTF path
-// layers on eng_audio, M9-T3 c2).
+// layers on eng_audio through eng_spatial_phonon, M9-T3 c3 — this module
+// stays the pure, backend-free core either way).
 //
 // What it models:
 //   * LISTENERS (R-AUDIO-3) — a small pool of listener transforms
@@ -255,10 +256,14 @@ uint32_t eng_spatial_update(uint64_t mixer);
 // ONLY the worker-local snapshot (taken by eng_spatial_update), so it is
 // safe on the audio thread. frame_count is <= the registered block size;
 // the LAST block of a render whose frame_count is not a multiple of the
-// block size is partial — an engine-pan hook handles any frame_count (this
-// one does), an HRTF hook that requires exact blocks (phonon) must buffer
-// the partial tail itself. Register with eng_mix_set_spatializer together
-// with the block size (the phonon frame size when the HRTF path is active).
+// block size is partial (a voice that ends mid-block also produces one) —
+// an engine-pan hook handles any frame_count (this one does), an HRTF hook
+// whose convolution requires exact blocks (phonon) zero-pads the partial
+// tail up to a block, renders, and emits only the first frame_count frames
+// (the convolution tail past the block boundary is dropped — the voice is
+// ending, and the engine-pan path has no tail at all). Register with
+// eng_mix_set_spatializer together with the block size (the phonon frame
+// size when the HRTF path is active).
 typedef uint32_t (*EngSpatialRenderFn)(void* user, uint64_t spatial_id,
                                        const float* dry, uint32_t dry_channels,
                                        uint32_t frame_count, float* wet,
@@ -267,6 +272,33 @@ typedef uint32_t (*EngSpatialRenderFn)(void* user, uint64_t spatial_id,
 // The module's hook (user data unused — the hook reads the worker-local
 // snapshot). Register it with eng_mix_set_spatializer.
 EngSpatialRenderFn eng_spatial_render_hook(void);
+
+// --- The render view (the phonon HRTF hook's window on the snapshot) ----------------
+
+// One source's render state as eng_spatial_update computed it this pass —
+// the engine-pan hook reads it in-module; this is the read-only window the
+// phonon HRTF hook (eng_spatial_phonon, M9-T3 c3) takes through. AUDIO
+// THREAD ONLY, same thread as the render hook (g_render is worker-local;
+// there is no lock and none is needed — the hook runs inside the very
+// eng_mix_render call whose eng_spatial_update produced this state).
+typedef struct eng_spatial_render_view {
+    int32_t active;        // bound + voice live + enabled + gain > 0
+    int32_t unbound;       // source exists but holds no binding (passthrough)
+    float   gain;          // distance x cone (the voice carries gain/pitch)
+    float   pan_l, pan_r;  // equal-power stereo gains (engine-pan path)
+    float   direction[3];  // listener->source unit vector, listener space,
+                           // phonon convention (d.right, d.up, -d.forward):
+                           // z+ is behind the listener. Zero = coincident /
+                           // 2D (no meaningful direction).
+    uint64_t voice;        // the bound voice handle (0 = none) — the phonon
+                           // hook resets its per-voice effect on a change.
+} EngSpatialRenderView;
+
+// Copy the render view of source `source` (the handle eng_mix carries as
+// spatial_id). ENG_OK, or ENG_SPATIAL_ERR_BAD_ARG for a dead/foreign handle
+// (a dead source's slot is cleared by update, so a live-but-inactive source
+// reads active = 0 / unbound = 0 — the hook treats that as silence).
+int32_t eng_spatial_render_view(uint64_t source, EngSpatialRenderView* out);
 
 // --- Test / isolation --------------------------------------------------------------------
 

@@ -192,16 +192,10 @@ typedef struct {
 
 static EngSpatialSnapshot g_snap;  // worker-local (single audio thread)
 
-// Per-source render state the hook reads (computed by eng_spatial_update).
-typedef struct {
-    int32_t active;        // bound + voice live + enabled + gain > 0
-    int32_t unbound;       // source exists but holds no binding (passthrough)
-    float   gain;          // distance x cone (the voice carries gain/pitch)
-    float   pan_l, pan_r;  // equal-power stereo gains
-    float   direction[3];  // listener->source unit vector, listener space (phonon)
-} EngSpatialRenderState;
-
-static EngSpatialRenderState g_render[ENG_SPATIAL_MAX_SOURCES];
+// Per-source render state the hook reads (computed by eng_spatial_update;
+// EngSpatialRenderView in eng_spatial.h — the phonon HRTF hook reads it
+// through eng_spatial_render_view, M9-T3 c3).
+static EngSpatialRenderView g_render[ENG_SPATIAL_MAX_SOURCES];
 
 // --- Spatial math (pure, deterministic; the engine-pan goldens pin these) --------
 
@@ -568,9 +562,10 @@ uint32_t eng_spatial_update(uint64_t mixer)
     uint32_t active_binds = 0;
     for (int32_t i = 0; i < ENG_SPATIAL_MAX_SOURCES; i++) {
         SpatialSource* s = &g_sources[i];
-        EngSpatialRenderState* r = &g_render[i];
+        EngSpatialRenderView* r = &g_render[i];
         r->active = 0;
         r->unbound = 0;
+        r->voice = 0;
         if (!atomic_load_explicit(&s->in_use, memory_order_acquire))
             continue;
         SnapSource* snap = &g_snap.sources[i];
@@ -651,11 +646,15 @@ uint32_t eng_spatial_update(uint64_t mixer)
         // Doppler-shift the voice pitch from the source's base pitch.
         eng_mix_set_source_pitch(snap->mixer, snap->voice, st->pitch * factor);
         r->active = 1;
+        // The bound voice handle: the phonon HRTF hook resets its per-voice
+        // binaural effect when this changes (a new voice on the same source).
+        r->voice = snap->voice;
     }
     return active_binds;
 }
 
-// --- The render hook (engine-pan fallback; the phonon HRTF path lands in c3) ----
+// --- The render hook (engine-pan fallback; the phonon HRTF path layers on
+// eng_audio through eng_spatial_phonon, M9-T3 c3) ------------------------------------
 
 static uint32_t spatial_render_hook(void* user, uint64_t spatial_id,
                                     const float* dry, uint32_t dry_channels,
@@ -669,7 +668,7 @@ static uint32_t spatial_render_hook(void* user, uint64_t spatial_id,
     uint32_t slot = (uint32_t)(spatial_id & 0xFFFFFFFFu);
     if (slot == 0 || slot > (uint32_t)ENG_SPATIAL_MAX_SOURCES)
         return 0;
-    const EngSpatialRenderState* r = &g_render[slot - 1];
+    const EngSpatialRenderView* r = &g_render[slot - 1];
     float gl, gr;
     if (r->unbound) {
         // Source gone / never bound: graceful centered passthrough (the audio
@@ -700,6 +699,24 @@ static uint32_t spatial_render_hook(void* user, uint64_t spatial_id,
 EngSpatialRenderFn eng_spatial_render_hook(void)
 {
     return spatial_render_hook;
+}
+
+int32_t eng_spatial_render_view(uint64_t source, EngSpatialRenderView* out)
+{
+    if (!out) {
+        set_error("eng_spatial_render_view: null out pointer");
+        return ENG_SPATIAL_ERR_BAD_ARG;
+    }
+    SpatialSource* s = get_source(source);
+    if (!s) {
+        set_error("eng_spatial_render_view: invalid source handle");
+        return ENG_SPATIAL_ERR_BAD_ARG;
+    }
+    // Worker-local read (the phonon hook runs on the same thread as the
+    // update that filled g_render — no lock, no copy boundary).
+    uint32_t slot = (uint32_t)(source & 0xFFFFFFFFu);
+    *out = g_render[slot - 1];
+    return ENG_SPATIAL_OK;
 }
 
 // --- Reset ----------------------------------------------------------------------------

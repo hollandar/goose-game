@@ -263,6 +263,62 @@ uint64_t eng_audio_render_binaural(uint64_t effects,
                                    float spatial_blend,
                                    EngF32Slice in, EngF32SliceMut out);
 
+// --- Per-source binaural: shared HRTF + one effect per voice (M9-T3 c3) --------------
+
+// The effects bundle above owns ONE HRTF + ONE binaural effect — fine for
+// the spike's single-voice renders, wrong for the spatial path: every
+// voice needs its OWN binaural effect (the convolution state is
+// per-instance — "per-voice effect instances mandatory"), while the HRTF
+// itself (~6-20 ms to create, NOT thread-safe — ADR-15 §5) is created ONCE
+// and shared. This is that surface: the device shim's spatial attach
+// creates the shared HRTF on the audio worker (once), and eng_spatial_
+// phonon (the phonon HRTF render hook) creates one binaural effect per
+// eng_spatial source lazily (~11 us each against the shared HRTF).
+//
+// Handle tags: 9 = HRTF, 10 = BINAURAL (the eng_audio slice of the
+// engine's handle tag space — distinct from eng_spatial's 4/5 and the
+// device's 3, so a foreign handle never resolves here).
+
+// Create the shared HRTF: phonon's built-in dataset, no normalization,
+// volume 1.0 (the same settings as the effects bundle — the spike's
+// goldens pin this configuration). sampling_rate/frame_size match the
+// context's (IPLAudioSettings). Call on the audio worker, once (the
+// creation is expensive and not thread-safe). Returns the handle, 0 on
+// failure. Destroy with eng_audio_hrtf_destroy AFTER every binaural
+// effect created from it (the refcount order).
+uint64_t eng_audio_hrtf_create(uint64_t ctx, int32_t sampling_rate,
+                               int32_t frame_size);
+void eng_audio_hrtf_destroy(uint64_t hrtf);
+
+// Create ONE per-voice binaural effect against the shared HRTF (~11 us —
+// cheap enough to create lazily on first use, on the worker).
+// sampling_rate/frame_size must match the HRTF's; frame_size is the
+// render block size eng_audio_binaural_render enforces (phonon's
+// overlap-add convolution hard-requires numSamples == frameSize — a
+// partial block is INVALID_ARG, the caller buffers partial tails itself,
+// which is the render hook's job). Returns the handle, 0 on failure.
+uint64_t eng_audio_binaural_create(uint64_t ctx, int32_t sampling_rate,
+                                   int32_t frame_size, uint64_t hrtf);
+void eng_audio_binaural_destroy(uint64_t fx);
+
+// Clear the effect's internal convolution state (and any pending tail):
+// a voice's effect reused by the next voice must not bleed the previous
+// voice's state into it. The spatial hook calls this when it sees a new
+// voice on a source (the render state carries the voice handle).
+void eng_audio_binaural_reset(uint64_t fx);
+
+// Render ONE block: `in` is exactly frame_size mono samples (1 plane —
+// the spatial hook downmixes its dry block to mono before calling);
+// `out` is 2 planes of frame_size floats (L then R, the planar
+// convention above). direction: the unit vector pointing from the
+// LISTENER towards the source (phonon's convention — eng_spatial's
+// render state computes it in exactly this shape). spatial_blend is
+// clamped to [0, 1]. Returns ENG_AUDIO_STATUS_OK or an error (bad
+// handle / wrong buffer sizes / bad direction length).
+uint64_t eng_audio_binaural_render(uint64_t fx, EngF32Slice direction,
+                                   float spatial_blend, EngF32Slice in,
+                                   EngF32SliceMut out);
+
 // --- Reflections -> reverb rendering (R-AUDIO-6/8) -------------------------------
 
 // Create the reverb renderer: a convolution reflection effect + an
