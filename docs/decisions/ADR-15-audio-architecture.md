@@ -290,6 +290,90 @@ pattern). The extern bindings are the `eng_audio_*` C symbols
 directly — scalars/slices/mirror-struct& signatures only
 (check_boundary B3) — matching every other engine module's pattern.
 
+### 11. Spatialization pipeline (M9-T3 — landed 2026-12-31)
+
+The pipeline M9-T3 landed, recorded so T4-T9 build on decided ground.
+
+**Two-phase render + the block hook.** With a hook registered,
+`eng_mix_render` splits: phase 1 is the exact frame pass for
+non-spatial voices — the pre-T3 loop extracted statement for statement,
+so the hook==NULL path is bit-identical and every existing golden
+exercises exactly it; phase 2 is the spatial block pass, staging each
+spatial voice's dry frames into bounded static buffers
+(`ENG_MIX_SPATIAL_MAX_BLOCK` 2048 >= the default frame size 1024 — the
+device's attach validates the frame size against the ceiling at post
+time, so the ceiling is enforced where it matters, not in the hot
+path). The hook runs once per spatial voice per block: dry interleaved
+in, the hook writes `wet_ch` channels and returns the count (2 =
+stereo, 1 = mono, 0 or anything else = silence); the last block of a
+non-multiple render is partial. Gates (source/master/bus mute, solo)
+still RUN the hook — a muted voice's HRTF/resampler state keeps
+advancing ("mute is silence, not a freeze"); the send tap carries the
+wet signal pre-master, the routing the frame pass gives dry.
+
+**Ownership and threading.** Spatial state blocks are main-thread-
+written under a per-slot seqlock (integer `_Atomic` version only — the
+device rings' proven VS2022 shape; no `_Atomic float` anywhere), and
+the worker snapshots under an 8-retry bound. Bindings are worker-owned
+by construction (the command path and the update pass run on the
+worker; a main-thread bind is only safe while the worker is not
+running). The worker pass runs in the data callback between command
+drain and render — a PLAY may have bound a voice this very callback,
+and the block renders against the freshest state. Destroy concurrent
+with a pass is benign: the slot re-validates next pass (<=1 frame
+stale). For bound voices the SOURCE STATE owns gain and pitch — the
+worker pass syncs them every block (the spec's gain/pitch are
+overwritten; the voice carries the Doppler shift as pitch), so the
+control surface for T6-T9 is the source registry, not the PLAY spec.
+
+**Shared HRTF, per-voice effects.** One `iplHRTFCreate` (built-in
+dataset, ~6-20 ms, not thread-safe — built once on the audio worker per
+rate/frame, idempotent) is shared by every voice; each voice slot
+carries one binaural convolution effect (~11 us), created lazily and
+reset when the slot changes voice. Detach runs in refcount order
+(effects -> HRTF -> context), after the worker joined.
+`eng_spatial_phonon` is the only file in the spatial stack that may
+touch a phonon handle — it compiles in both builds (runtime backend
+check, the `eng_audio` C ABI only), and `EngSpatialRenderView` is the
+phonon-free read window the hook consumes.
+
+**The partial-block mechanism.** phonon's overlap-add hard-requires
+`numSamples == frameSize` (a partial block is a caller error), so the
+HRTF hook zero-pads the dry chunk to a block and drops the frames past
+`frame_count` — the voice is ending anyway; the engine-pan path has no
+tail at all.
+
+**Golden convention (paired with §3).** The engine-pan path is
+exact-golden territory (bit-identical with hook==NULL); the phonon path
+asserts L/R energy ORDERING only — convolution is not bit-reproducible
+across runs, so ordering is the contract and exactness belongs to the
+arithmetic around it.
+
+**The degradation ladder (R-AUDIO-4).** No phonon backend -> the
+engine-pan hook stays registered (the exact-golden path); a spatial
+voice on a mixer with no spatializer -> renders dry, centered; an
+unbound spatial voice -> graceful centered passthrough (the content is
+valid, only the spatial info is missing); a dead spatial_id -> dry, no
+crash; disabled or beyond `max_distance` -> silence. Every rung is
+tested.
+
+**c4's Goose surface, recorded for T6-T9.** `source_bind(entity,
+clip)` is 2-arg; the registry's `g_src_clip[32]` parallel array keeps
+the clip binding, and a re-bind refreshes the clip only when a non-zero
+one is given (0 = unspecified — a generic re-bind path can't silently
+forget it). `play_clip`/`stop_voice` resolve the clip POSTING-side (the
+worker never touches eng_stream; the spec rides the ring by value, so
+the samples pointer never crosses into Goose — the clip's buffer must
+outlive its voices, documented at `eng_clip_free`). Event polling is
+main-thread (the ring is SPSC: single-producer posts, single-consumer
+poll); `spatial_attached` reflects APPLIED state, so tests never assert
+it against a post. `trigger_marker` plays the registry entry's clip as
+a one-shot spatialized to that entry's source; the marker DRAIN stays
+in game code (the 03_anim pattern — anim stays pure). One language fact
+future mirror structs inherit: `type` is a Goose reserved word — the C
+event struct's field is renamed `kind` in the mirror (FFI marshals by
+ABI/position, not name; the engine.goose `EngEventRaw` precedent).
+
 ## Consequences
 
 - Programs link everywhere: the fallback keeps the fresh-clone job,

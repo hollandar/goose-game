@@ -2161,7 +2161,7 @@ dependency — the requirements-definition tasks can interleave.
 
 ---
 
-## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29 · T2 DONE 2026-12-30
+## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29 · T2 DONE 2026-12-30 · T3 DONE 2026-12-31
 
 M9 adds a first-class engine audio subsystem. The public API is Goose and
 backend-neutral; Steam Audio is the initial propagation/spatialization
@@ -2319,6 +2319,83 @@ mixing, threading, and editor workflows remain engine-owned.
   distance/cone attenuation, Doppler direction, listener switching,
   camera-relative updates, one-shot cleanup, and animation-marker
   triggering; stale entity/source handles fail safely.
+- **State (2026-12-31 — done):** Landed as five commits. **c1** —
+  eng_spatial core: the 32-source / 8-listener fixed pools (R-AUDIO-16's
+  budget — bounded, never grows), type-tagged handles (source=4,
+  listener=5), per-slot seqlock state blocks (integer `_Atomic` version,
+  8-retry bounded snapshot — the device rings' proven VS2022 integer-
+  atomic shape; no `_Atomic float` anywhere), bindings worker-owned by
+  construction (not seqlock-protected — a main-thread bind is only safe
+  while the worker is not running), the engine-owned OpenAL-shaped math
+  (distance inverse-clamped with max<=0 disabling, cone smoothstep
+  inner→outer→outer_gain, 2D/no-listener centered equal-power, 3D pan
+  atan2 clamped ±pi/2 with L=cos/R=sin, Doppler (c−v_l·u)/(c−v_s·u) at
+  c=343 clamped [0.25, 4] — applied through eng_mix_set_source_pitch,
+  so bound voices have the source state owning gain+pitch), the
+  EngSpatialRenderFn hook contract, the BINAURAL/STEREO/MONO output
+  modes, and the eng_spatial_update worker pass. eng_mix's half:
+  spatial_id in the spec, ENG_MIX_SPATIAL_MAX_BLOCK 2048, and the
+  two-phase render — the pre-T3 frame loop extracted statement for
+  statement (the hook==NULL path bit-identical, every existing golden
+  rides it), the spatial block pass staging dry frames into bounded
+  static buffers (never mallocs), gates still RUNNING the hook ("mute
+  is silence, not freeze" — the HRTF/resampler state keeps advancing),
+  wet added via mix_frame, the send tap carrying wet pre-master.
+  test_audio_spatial: eight sections of exact engine-pan goldens.
+  **c2** — device integration: ENG_AUDIO_CMD_ATTACH_SPATIAL (8),
+  attach_spatial (idempotent; applies even while stopped — the command
+  waits in the ring; the frame-size ceiling checked at post time),
+  spatial_attached (reflects the APPLIED state, not the post), PLAY
+  carrying a spatial_id bound on the audio thread (dead/foreign id ->
+  silent dry, never a crash), and the data callback's worker pass
+  between drain and render (snapshot -> gain/pitch sync -> finished-
+  binding release -> render state). test_audio_device's ninth section.
+  **c3** — the phonon binaural spatializer: a shared HRTF (one
+  iplHRTFCreate, built-in dataset, ~6-20 ms, not thread-safe — audio
+  worker, once per rate/frame, idempotent) + per-voice binaural effects
+  (one per slot, ~11 us, lazy, reset on voice change; eng_audio tags
+  9/10; the shutdown sweep releases in refcount order — effects before
+  HRTF); eng_spatial_phonon the only file touching a phonon handle
+  (runtime backend check, eng_audio ABI only — compiles in both
+  builds); EngSpatialRenderView the phonon-free read window; the
+  device's ATTACH_SPATIAL picks the hook by backend (phonon when real,
+  engine-pan otherwise — NO_BACKEND leaves the exact-golden path
+  registered). **c4** — the device playback surface (Goose):
+  source_bind becomes 2-arg (entity, clip) with the registry's
+  g_src_clip[32] (a re-bind refreshes the clip only when a non-zero one
+  is given); the device section — DEVICE_BACKEND_NULL/REAL, the
+  DeviceEvent enum, device lifecycle + backend + spatial attach/poll,
+  clip_load/clip_free, play_clip (request tokens, 0 never issued),
+  stop_voice, poll_event, trigger_marker (registry scan -> one-shot
+  clip spatialized to the entry's source; the marker DRAIN stays in
+  game code — the 03_anim pattern, anim stays pure). Native:
+  eng_clip_load_str (a transient NUL copy of the EngStr path) +
+  play_clip/stop_voice resolving the clip POSTING-side (the spec rides
+  the ring by value — the samples pointer never crosses into Goose;
+  dead device/clip -> ERR_BAD_ARG). The event mirror renames C's `type`
+  field `kind` (a Goose reserved word; FFI marshals by ABI, not name —
+  the engine.goose EngEventRaw precedent). Test 225's E-G sections
+  (post-side/query-side anchors only — no sleeps, no event-content
+  races; the clip frees AFTER uninit — the worker joined).
+  **fix** — the nightly review #16 findings on the pushed M9-T2 code:
+  voice handles carry an 8-bit slot generation (bits 24..31;
+  g_source_gen outside the memset'd slot, bumped at acquisition,
+  checked in get_source — a stale handle is refused instead of killing
+  the recycled voice), the playback cursor is a double (a float stalls
+  past 2^24 frames — ~349 s at 48 kHz — and the voice never exhausts),
+  and eng_clip_free documents the buffer-outlives-the-voice contract.
+  Two regression tests pin both P2s; goldens unchanged (the test
+  pitches are binary-exact). **c5** — this closure + the ADR-15 §11
+  addendum. Traceability rows stay `planned` until each R-ID's full
+  task set lands (the M9-T1 precedent — R-AUDIO-2/3/4/10/11 all ride
+  M9-T6/T7/T9 as well). Gates: doc_lint --compile 893/893 (the c4
+  public fns +14, examples compile); gen_api --check 16 pages (audio.md
+  regenerated); check_boundary + check_traceability clean; ctest dev
+  27/27 (audio_spatial new at c1); ASan+LSan (detect_leaks=1) clean on
+  all 6 audio tests (the render tests' headless Vulkan-loader leaks are
+  pre-existing, not engine code); run_tests.py 85/85 (test 225); goose
+  check clean on all 7 examples; ENGINE_WERROR=ON rebuild zero warnings
+  (the MSVC /W4 /WX shape: integer atomics only, explicit casts).
 
 #### M9-T4 · Geometry, materials & runtime propagation
 - **Deps:** M9-T1, M9-T3, M1-T5, M5-T1, M8-T2 · **Covers:** R-AUDIO-5,
