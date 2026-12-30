@@ -10,6 +10,12 @@
 // Handle convention mirrors eng_audio.c: opaque u64s, (type << 32) |
 // (slot + 1), 0 invalid. Mixers and voices are separate fixed tables; the
 // type tag keeps a voice handle from ever resolving as a mixer.
+// VOICE handles additionally carry an 8-bit slot generation in bits
+// 24..31 (the slot keeps the low 24 bits — ENG_MIX_MAX_SOURCES is far
+// below 2^24): a recycled slot issues a fresh generation, so a stale
+// handle never resolves to the new voice that now occupies the slot (a
+// stale eng_mix_stop is refused instead of killing the new voice — the
+// nightly review's P2-1). Mixer handles keep the plain shape (gen 0).
 #include "eng_mix.h"
 
 #include <math.h>
@@ -64,7 +70,11 @@ typedef struct {
     uint32_t frames;
     uint32_t channels;
     // Playback state.
-    float    pos;            // cursor, in source frames (fractional under pitch)
+    double   pos;            // cursor, in source frames (fractional under
+                             // pitch; DOUBLE so the cursor never stalls on a
+                             // long clip — a float loses integer precision
+                             // past 2^24 frames (~349 s at 48 kHz), the
+                             // nightly review's P2-2)
     float    gain;
     float    pitch;
     uint8_t  bus;
@@ -81,9 +91,27 @@ typedef struct {
 static MixMixer g_mixers[ENG_MIX_MAX_MIXERS];
 static MixSource g_sources[ENG_MIX_MAX_SOURCES];
 
+// Per-slot voice generations (handle validation — see the header
+// comment). Kept OUTSIDE MixSource because eng_mix_play memsets the
+// slot on acquisition; bumped (8-bit wrap) at every acquisition, so
+// the generation changes exactly when the slot's occupant changes.
+// The 8-bit wrap is a documented heuristic: a stale handle would have
+// to be held across 256 reuses of the SAME slot to alias — a
+// pathological window (the handle dies with the voice in every normal
+// flow).
+static uint32_t g_source_gen[ENG_MIX_MAX_SOURCES];
+
 static uint64_t make_handle(int32_t type, uint32_t slot)
 {
     return ((uint64_t)type << 32) | (uint64_t)(slot + 1);
+}
+
+// Voice handle: (MIX_T_SOURCE << 32) | (gen8 << 24) | (slot + 1).
+static uint64_t make_source_handle(int32_t slot, uint32_t gen)
+{
+    return ((uint64_t)MIX_T_SOURCE << 32) |
+           ((uint64_t)(gen & 0xFFu) << 24) |
+           (uint64_t)(slot + 1);
 }
 
 // Resolve a handle to its slot, validating type + liveness (eng_audio's
@@ -101,10 +129,15 @@ static MixMixer* get_mixer(uint64_t handle)
 
 static MixSource* get_source(uint64_t handle)
 {
-    uint32_t slot = (uint32_t)(handle & 0xFFFFFFFFu);
+    uint32_t slot = (uint32_t)(handle & 0xFFFFFFu);  // gen owns bits 24..31
     if (slot == 0 || slot > (uint32_t)ENG_MIX_MAX_SOURCES)
         return NULL;
     if ((int32_t)(handle >> 32) != MIX_T_SOURCE)
+        return NULL;
+    // Generation check: a handle from a previous life of this slot
+    // (recycled after stop/shutdown/full-pool reclamation) never
+    // resolves — the slot now belongs to a different voice.
+    if ((uint32_t)((handle >> 24) & 0xFFu) != g_source_gen[slot - 1])
         return NULL;
     MixSource* s = &g_sources[slot - 1];
     return s->in_use ? s : NULL;
@@ -259,6 +292,10 @@ uint64_t eng_mix_play(uint64_t mixer, const eng_mix_source_spec* spec)
         return 0;
     }
 
+    // Fresh generation for this slot: every handle from a previous
+    // life of it stops resolving (get_source's gen check).
+    g_source_gen[slot] = (g_source_gen[slot] + 1u) & 0xFFu;
+
     MixSource* s = &g_sources[slot];
     memset(s, 0, sizeof(*s));
     s->in_use = 1;
@@ -266,7 +303,7 @@ uint64_t eng_mix_play(uint64_t mixer, const eng_mix_source_spec* spec)
     s->samples = spec->samples;
     s->frames = spec->frames;
     s->channels = spec->channels;
-    s->pos = loop ? (float)loop_start : 0.0f;
+    s->pos = loop ? (double)loop_start : 0.0;
     s->gain = gain;
     s->pitch = pitch;
     s->bus = (uint8_t)spec->bus;
@@ -275,7 +312,7 @@ uint64_t eng_mix_play(uint64_t mixer, const eng_mix_source_spec* spec)
     s->loop_end = loop ? loop_end : spec->frames;
     s->send = send;
     s->spatial_id = spec->spatial_id;  // carried opaquely to the spatial hook
-    return make_handle(MIX_T_SOURCE, (uint32_t)slot);
+    return make_source_handle(slot, g_source_gen[slot]);
 }
 
 int32_t eng_mix_stop(uint64_t mixer, uint64_t source)
@@ -367,25 +404,25 @@ static void mix_frame(float* acc, uint32_t c_out, const float* src,
 // looping voice, pos is wrapped into [loop_start, loop_end) and the
 // interpolation straddles the loop boundary.
 static int32_t read_frame(const float* samples, uint32_t frames,
-                          uint32_t channels, float pos, int32_t loop,
+                          uint32_t channels, double pos, int32_t loop,
                           uint32_t loop_start, uint32_t loop_end, float* out)
 {
     if (loop) {
-        const float span = (float)(loop_end - loop_start);
-        if (span <= 0.0f)
+        const double span = (double)(loop_end - loop_start);
+        if (span <= 0.0)
             return 0;
-        if (pos < (float)loop_start)
-            pos = (float)loop_start;
-        if (pos >= (float)loop_end)
-            pos = (float)loop_start + fmodf(pos - (float)loop_start, span);
+        if (pos < (double)loop_start)
+            pos = (double)loop_start;
+        if (pos >= (double)loop_end)
+            pos = (double)loop_start + fmod(pos - (double)loop_start, span);
     } else {
-        if (pos < 0.0f)
-            pos = 0.0f;
-        if (pos >= (float)frames)
+        if (pos < 0.0)
+            pos = 0.0;
+        if (pos >= (double)frames)
             return 0;  // exhausted -> underrun
     }
     uint32_t i0 = (uint32_t)pos;
-    const float frac = pos - (float)i0;
+    const float frac = (float)(pos - (double)i0);
     uint32_t i1 = i0 + 1;
     if (loop) {
         if (i0 >= loop_end)
@@ -456,10 +493,10 @@ static void render_frame_pass(MixMixer* m, int32_t mslot, float* out,
             // freezes). Wrap a looping cursor so it stays bounded.
             s->pos += s->pitch;
             if (s->loop) {
-                const float span = (float)(s->loop_end - s->loop_start);
-                if (span > 0.0f && s->pos >= (float)s->loop_end)
-                    s->pos = (float)s->loop_start +
-                              fmodf(s->pos - (float)s->loop_start, span);
+                const double span = (double)(s->loop_end - s->loop_start);
+                if (span > 0.0 && s->pos >= (double)s->loop_end)
+                    s->pos = (double)s->loop_start +
+                              fmod(s->pos - (double)s->loop_start, span);
             }
 
             // Gate: source mute, master mute, bus mute, solo.
@@ -548,10 +585,10 @@ static void render_spatial_pass(MixMixer* m, int32_t mslot, float* out,
                 }
                 s->pos += s->pitch;
                 if (s->loop) {
-                    const float span = (float)(s->loop_end - s->loop_start);
-                    if (span > 0.0f && s->pos >= (float)s->loop_end)
-                        s->pos = (float)s->loop_start +
-                                  fmodf(s->pos - (float)s->loop_start, span);
+                    const double span = (double)(s->loop_end - s->loop_start);
+                    if (span > 0.0 && s->pos >= (double)s->loop_end)
+                        s->pos = (double)s->loop_start +
+                                  fmod(s->pos - (double)s->loop_start, span);
                 }
                 float* dst = g_spatial_dry + (size_t)valid * s->channels;
                 for (uint32_t c = 0; c < s->channels; c++)
@@ -818,8 +855,8 @@ int32_t eng_mix_set_source_loop(uint64_t mixer, uint64_t source, int32_t loop,
         s->loop_start = loop_start;
         s->loop_end = loop_end;
         // Keep the cursor inside the new loop region.
-        if (s->pos < (float)loop_start || s->pos >= (float)loop_end)
-            s->pos = (float)loop_start;
+        if (s->pos < (double)loop_start || s->pos >= (double)loop_end)
+            s->pos = (double)loop_start;
     } else {
         s->loop = 0;
         s->loop_start = 0;

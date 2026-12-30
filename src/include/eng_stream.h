@@ -112,6 +112,15 @@ uint64_t eng_clip_load_str(EngStr path, uint32_t channels, uint32_t sample_rate)
 // Unload a clip and free its sample buffer. ENG_STREAM_OK, or
 // ENG_STREAM_ERR_BAD_ARG for a dead handle (or a stream handle — the type
 // tags keep the families apart).
+//
+// LIFETIME (the eng_mix contract — a voice references the raw sample
+// buffer; the mixer never copies it): the buffer must outlive every
+// voice referencing it. eng_audio_device_play_clip resolves the buffer
+// on the POSTING side, but the worker reads it later, on the audio
+// thread — so free a clip only once the voices that reference it have
+// finished or been stopped and drained, or once the device is stopped /
+// uninitialized. Freeing right after posting a PLAY is a use-after-free
+// on the worker (the nightly review's P3).
 int32_t eng_clip_free(uint64_t clip);
 
 // The clip's interleaved-f32 samples (frames * channels floats) — pass

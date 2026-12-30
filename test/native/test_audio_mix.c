@@ -489,6 +489,76 @@ static void test_state_roundtrip(void)
     eng_mix_shutdown(m);
 }
 
+// --- stale voice handles never resolve to a recycled slot (nightly review P2-1) ---------
+
+static void test_stale_voice_handle(void)
+{
+    uint64_t m = eng_mix_init(48000, 2);
+    enum { N = 4 };
+    static float src[N];
+    fill_mono(src, N);
+    static float out[16];
+
+    uint64_t v1 = play(m, mk_spec(src, N, 1, 1.0f, 0));
+    CHECK(v1 != 0);
+    // v1 runs past its 4-frame buffer and finishes (the slot is kept).
+    CHECK(eng_mix_render(m, out, 8, NULL) == ENG_MIX_OK);
+    CHECK(eng_mix_source_active(m, v1) == 0);
+
+    // Stop v1: the slot frees. The next play reuses it (the first free
+    // slot of a fresh mixer is deterministic: slot 0).
+    CHECK(eng_mix_stop(m, v1) == ENG_MIX_OK);
+    uint64_t v2 = play(m, mk_spec(src, N, 1, 1.0f, 0));
+    CHECK(v2 != 0);
+    CHECK(v2 != v1);  // same slot, fresh generation -> a distinct handle
+
+    // The stale v1 handle must be REFUSED — it must never resolve to
+    // v2 (before the generation counter, stop(v1) killed v2: the
+    // slot-reuse window the nightly review flagged).
+    CHECK(eng_mix_stop(m, v1) == ENG_MIX_ERR_BAD_ARG);
+    CHECK(eng_mix_source_active(m, v2) == 1);  // v2 untouched
+    CHECK(eng_mix_stop(m, v2) == ENG_MIX_OK);
+    eng_mix_shutdown(m);
+}
+
+// --- a long-clip cursor never stalls (nightly review P2-2) ------------------------------
+// A float cursor loses integer precision past 2^24 frames (~349 s at
+// 48 kHz): pos + 1.0f stops advancing and the voice never exhausts. The
+// double cursor exhausts exactly. Pinned with a clip just past the
+// 2^24 threshold — 16777217 frames, calloc'd (zero-filled; the CONTENT
+// is irrelevant, only the cursor arithmetic is under test).
+
+static void test_long_clip_cursor(void)
+{
+    const uint32_t FRAMES = (1u << 24) + 1u;  // one past the stall point
+    float* src = (float*)calloc(FRAMES, sizeof(float));
+    CHECK(src != NULL);
+    if (src == NULL) return;
+
+    uint64_t m = eng_mix_init(48000, 2);
+    CHECK(m != 0);
+    uint64_t v = play(m, mk_spec(src, FRAMES, 1, 1.0f, 0));
+    CHECK(v != 0);
+
+    // Render the whole clip in bounded chunks (the cursor crosses 2^24 —
+    // the old float cursor stalled HERE and the voice never finished).
+    static float out[4096 * 2];
+    const uint64_t TOTAL = (uint64_t)FRAMES + 8u;
+    uint64_t done = 0;
+    int finished = 0;
+    while (done < TOTAL) {
+        uint64_t left = TOTAL - done;
+        uint32_t chunk = left < 4096u ? (uint32_t)left : 4096u;
+        if (eng_mix_render(m, out, chunk, NULL) != ENG_MIX_OK) break;
+        done += chunk;
+        if (eng_mix_source_active(m, v) == 0) { finished = 1; break; }
+    }
+    CHECK(finished);                    // exhaustion reached, not stalled
+    CHECK(eng_mix_underruns(m) == 1);   // exactly one exhaustion report
+    eng_mix_shutdown(m);
+    free(src);
+}
+
 // --- invalid handles / args fail safely ---------------------------------------------------
 
 static void test_invalid(void)
@@ -551,6 +621,10 @@ int main(void)
     printf("  channel mapping ok\n");
     test_state_roundtrip();
     printf("  config state round-trip ok\n");
+    test_stale_voice_handle();
+    printf("  stale voice handles ok\n");
+    test_long_clip_cursor();
+    printf("  long-clip cursor ok\n");
     test_invalid();
     printf("  invalid handles ok\n");
     printf("PASS audio_mix\n");

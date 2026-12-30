@@ -55,7 +55,10 @@
 // convention. A voice handle is valid until it is stopped, the mixer is
 // shut down, or the (full) pool recycles it — a finished one-shot keeps its
 // slot (queryable via eng_mix_source_active) until stopped, and the pool
-// recycles finished slots lazily when a new play finds it full.
+// recycles finished slots lazily when a new play finds it full. A voice
+// handle carries an 8-bit slot generation: a recycled slot issues a fresh
+// one, so a stale handle is refused (BAD_ARG) instead of resolving to the
+// new voice that now occupies the slot.
 //
 // Threading: synchronous and single-caller, exactly like eng_audio.h — the
 // engine's audio module owns the worker thread and the flat queues
