@@ -65,6 +65,8 @@
 
 #include <stdint.h>
 
+#include "eng_types.h"  // EngStr — eng_clip_load_str's Goose path slice
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -96,6 +98,16 @@ const char* eng_stream_last_error(void);
 // that channel count / rate. The returned buffer stays valid and unchanged
 // until eng_clip_free().
 uint64_t eng_clip_load(const char* path, uint32_t channels, uint32_t sample_rate);
+
+// eng_clip_load for a Goose `const u8[:]` path: EngStr is { data, len }
+// (NOT NUL-terminated), while ma_decoder_init_file takes a char* path —
+// this copies the slice into a bounded NUL-terminated buffer and delegates.
+// Identical semantics otherwise (channels/sample_rate 0 = the file's own);
+// 0 on failure (null/empty path, allocation failure, or whatever
+// eng_clip_load reports — see eng_stream_last_error). The copy is
+// transient (main-thread asset loading; the clip pool's bounded-allocation
+// contract is about the decoded buffers, which eng_clip_load owns).
+uint64_t eng_clip_load_str(EngStr path, uint32_t channels, uint32_t sample_rate);
 
 // Unload a clip and free its sample buffer. ENG_STREAM_OK, or
 // ENG_STREAM_ERR_BAD_ARG for a dead handle (or a stream handle — the type

@@ -278,6 +278,34 @@ int32_t eng_audio_device_attach_spatial(uint64_t dev);
 // data callback).
 int32_t eng_audio_device_spatial_attached(uint64_t dev);
 
+// --- Playback convenience (M9-T3 c4) ---------------------------------------------
+
+// Post a PLAY for a PRELOADED clip (eng_clip_load): the clip's samples /
+// frames / channels are resolved HERE (main thread — the clip table is
+// main-thread state; the worker never touches eng_stream) and the spec is
+// copied by value into the command ring, so the samples pointer never
+// crosses into Goose. The worker plays from the engine-owned clip PCM —
+// eng_mix's contract applies: the clip's buffer must outlive the voice
+// (hold the clip until the voice ends or is stopped, then eng_clip_free).
+// loop != 0 loops the whole clip; spatial_id is an eng_spatial source
+// handle (0 = a plain non-spatial voice — the worker binds it on the audio
+// thread when the spatial pass is attached, M9-T3 c2). request_id is the
+// caller's tag, echoed in the VOICE_PLAYED event (a = request_id,
+// b = voice handle). gain/pitch pass through to the mixer's sanitization
+// (gain < 0 -> 0, pitch <= 0 -> 1.0). ENG_AUDIO_DEVICE_OK, ERR_BAD_ARG
+// (dead device, or a dead/empty clip handle), or ERR_FULL (the ring is
+// full — the caller retries or drops; this never blocks).
+int32_t eng_audio_device_play_clip(uint64_t dev, uint64_t request_id,
+                                   uint64_t clip, float gain, float pitch,
+                                   int32_t loop, uint64_t spatial_id);
+
+// Post a STOP for a voice handle (the VOICE_PLAYED event's `b`), stopping
+// that voice on the audio thread — its spatial binding releases with it
+// (the worker's one-shot cleanup). Same statuses as
+// eng_audio_device_post_command. Named stop_voice to keep it apart from
+// eng_audio_device_stop(), which stops the whole device's DELIVERY.
+int32_t eng_audio_device_stop_voice(uint64_t dev, uint64_t voice);
+
 // --- Flat queues ---------------------------------------------------------------------
 
 // Post one command for the audio thread to apply on its next data callback

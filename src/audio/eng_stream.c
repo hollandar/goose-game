@@ -197,6 +197,29 @@ uint64_t eng_clip_load(const char* path, uint32_t channels, uint32_t sample_rate
     return make_handle(STREAM_T_CLIP, (uint32_t)slot);
 }
 
+uint64_t eng_clip_load_str(EngStr path, uint32_t channels, uint32_t sample_rate)
+{
+    // Goose's `const u8[:]` marshals to { data, len } — no NUL terminator
+    // (DESIGN §6.2), while ma_decoder_init_file needs a char* path. Copy
+    // into a transient NUL-terminated buffer (no length cap: the allocation
+    // is bounded by the caller's own slice and freed before returning;
+    // eng_clip_load's malloc'd decode buffer is the pool's real allocation).
+    if (path.data == NULL || path.len <= 0) {
+        set_error("eng_clip_load_str: null or empty path");
+        return 0;
+    }
+    char* buf = (char*)malloc((size_t)path.len + 1);
+    if (buf == NULL) {
+        set_error("eng_clip_load_str: out of memory");
+        return 0;
+    }
+    memcpy(buf, path.data, (size_t)path.len);
+    buf[path.len] = '\0';
+    uint64_t clip = eng_clip_load(buf, channels, sample_rate);
+    free(buf);
+    return clip;
+}
+
 int32_t eng_clip_free(uint64_t clip)
 {
     ClipSlot* c = get_clip(clip);

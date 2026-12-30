@@ -25,6 +25,7 @@
 #include "eng_audio.h"
 #include "eng_spatial.h"
 #include "eng_spatial_phonon.h"
+#include "eng_stream.h"
 #include "miniaudio.h"
 
 // --- Error reporting (thread-local, eng_mix/eng_stream precedent) ---------------
@@ -582,6 +583,59 @@ int32_t eng_audio_device_spatial_attached(uint64_t dev)
     return atomic_load_explicit(&d->spatial_attached, memory_order_acquire)
                ? 1
                : 0;
+}
+
+// --- Playback convenience (M9-T3 c4) ---------------------------------------------
+
+int32_t eng_audio_device_play_clip(uint64_t dev, uint64_t request_id,
+                                   uint64_t clip, float gain, float pitch,
+                                   int32_t loop, uint64_t spatial_id)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL) {
+        set_error("eng_audio_device_play_clip: invalid device handle");
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    // Resolve the clip HERE (main thread): the clip table is main-thread
+    // state (the worker never touches eng_stream — this is the first
+    // eng_stream wiring in this module, and it stays on the posting side),
+    // and the samples pointer must never cross into Goose. The spec rides
+    // the ring BY VALUE; the worker plays from the engine-owned clip PCM
+    // (eng_mix's contract: the buffer outlives the voice — the clip owns
+    // it until eng_clip_free).
+    const float* samples = eng_clip_samples(clip);
+    uint64_t frames = eng_clip_frames(clip);
+    uint32_t channels = eng_clip_channels(clip);
+    if (samples == NULL || frames == 0 || channels == 0) {
+        set_error("eng_audio_device_play_clip: dead or empty clip handle");
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    EngAudioDeviceCommand c;
+    memset(&c, 0, sizeof(c));
+    c.type = ENG_AUDIO_CMD_PLAY;
+    c.request_id = request_id;
+    c.spec.samples = samples;
+    c.spec.frames = (uint32_t)frames;
+    c.spec.channels = channels;
+    c.spec.gain = gain;
+    c.spec.pitch = pitch;
+    c.spec.loop = (uint8_t)(loop != 0);  // any non-zero loops the whole clip
+    c.spec.spatial_id = spatial_id;
+    return eng_audio_device_post_command(dev, &c);
+}
+
+int32_t eng_audio_device_stop_voice(uint64_t dev, uint64_t voice)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL) {
+        set_error("eng_audio_device_stop_voice: invalid device handle");
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    EngAudioDeviceCommand c;
+    memset(&c, 0, sizeof(c));
+    c.type = ENG_AUDIO_CMD_STOP;
+    c.source = voice;
+    return eng_audio_device_post_command(dev, &c);
 }
 
 // --- Flat queues ---------------------------------------------------------------------

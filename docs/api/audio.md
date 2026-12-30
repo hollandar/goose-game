@@ -44,7 +44,22 @@ every create returns 0 and every render reports Status.NoBackend —
 programs build and run everywhere, they just get no spatialization.
 test/unit/224_audio asserts both backend shapes.
 
-Public API: 39 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+What M9-T3 adds (the spatial core surface, R-AUDIO-2/3/4, ADR-15):
+* the source registry — source_bind/for/release over scene entities
+(the registry owns the entity/generation validation the native
+handles don't carry; a dead entity's source is swept, so cached
+handles die with their entity);
+* the AudioSourceState descriptor + source_set/source_get (the
+private mirror pads the 68-byte native struct's u8 tail — Goose
+structs are PACKED, DESIGN §6.2);
+* the listener surface — listener_create/destroy, the active-listener
+selection, listener_set/get_transform, and listener_bind_camera
+(the camera's yaw/pitch axes become the listener basis, the
+listener's velocity is preserved);
+* the output-mode enum — Binaural (phonon HRTF with the engine-pan
+fallback) or Stereo (always the engine pan).
+
+Public API: 67 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -349,6 +364,38 @@ var scene = audio::scene_create(ctx);
 var sim = audio::sim_create(ctx, scene, 1);
 var src = audio::source_create(sim);
 audio::source_set(sim, src, vec3<f32> { 2.0, 1.5, 0.0 });
+```
+
+Full-replace a bound source's state (the native contract: every
+
+field is written; the native side sanitizes out-of-domain values —
+
+pitch <= 0 -> 1.0, gain < 0 -> 0, cone angles clamped, distance
+
+range ordered). For a voice bound to this source the state IS the
+
+control surface (the worker syncs the voice's gain + Doppler pitch
+
+from it every pass). false = the handle is not in the registry (dead
+
+entity, foreign handle, or 0). Overload of the sim-surface
+
+source_set(sim, src, pos) — arity-separated, engine.goose's log()
+
+pattern.
+
+```goose
+var e = scene::entity_new();
+let h = audio::source_bind(e);
+var s = audio::AudioSourceState { .. };
+s.pos = vec3<f32> { 0.0, 1.0, -2.0 };
+audio::source_set(h, s);
+```
+
+Overloads:
+
+```goose
+fn source_set(h: u64, s: AudioSourceState) -> bool
 ```
 
 ## `sim_commit`
@@ -786,4 +833,555 @@ var blob: u8[4096] = [0; 4096];
 audio::bake_save(batch, blob);
 var batch2 = audio::bake_load(ctx, blob);
 audio::sim_add_baked(sim, batch2);
+```
+
+## `listener_create`
+
+```goose
+fn listener_create() -> u64
+```
+
+Create a listener handle (the native pool is 8; 0 = pool full). A
+
+listener only affects spatialization once it is the active listener
+
+(listener_set_active). A fresh listener sits at the origin looking
+
+down -z with +y up — the camera's yaw-0 axes.
+
+```goose
+let l = audio::listener_create();
+audio::listener_set_active(l);
+```
+
+## `listener_destroy`
+
+```goose
+fn listener_destroy(l: u64)
+```
+
+Destroy a listener (idempotent). If it was the active listener, the
+
+active selection clears — sources then render centered/silent (there
+
+is no reference point).
+
+```goose
+audio::listener_destroy(l);
+```
+
+## `listener_set_active`
+
+```goose
+fn listener_set_active(l: u64) -> bool
+```
+
+Point the active listener at `l` — every source is spatialized
+
+against it from now on. false = dead handle.
+
+```goose
+audio::listener_set_active(l);
+```
+
+## `listener_clear_active`
+
+```goose
+fn listener_clear_active()
+```
+
+Clear the active-listener selection (sources render centered and
+
+silent). Always succeeds.
+
+```goose
+audio::listener_clear_active();
+```
+
+## `active_listener`
+
+```goose
+fn active_listener() -> u64
+```
+
+The active listener handle (0 = none selected).
+
+```goose
+let l = audio::active_listener();
+```
+
+## `listener_set_transform`
+
+```goose
+fn listener_set_transform(l: u64, pos: vec3<f32>, fwd: vec3<f32>, up: vec3<f32>, vel: vec3<f32>) -> bool
+```
+
+Set a listener's transform: world position, orientation basis
+
+(forward + up, orthonormal — the camera's axes are the defaults;
+
+listener_bind_camera derives them from yaw/pitch), and velocity
+
+(m/s, for listener Doppler). false = dead listener.
+
+```goose
+audio::listener_set_transform(l,
+    vec3<f32> { 0.0, 1.6, 0.0 },
+    vec3<f32> { 0.0, 0.0, -1.0 },
+    vec3<f32> { 0.0, 1.0, 0.0 },
+    vec3<f32> { 0.0, 0.0, 0.0 });
+```
+
+## `listener_get_transform`
+
+```goose
+fn listener_get_transform(l: u64) -> vec3<f32>[4]
+```
+
+Read a listener's transform: { pos, forward, up, vel } (the native
+
+struct's field order). A dead listener reads zero-filled.
+
+```goose
+let t = audio::listener_get_transform(l);
+// t[0] = pos, t[1] = forward, t[2] = up, t[3] = vel
+```
+
+## `listener_bind_camera`
+
+```goose
+fn listener_bind_camera(l: u64, cam: camera::Camera) -> bool
+```
+
+Bind the listener to a camera: pos/forward/up are patched from the
+
+camera's transform (forward from yaw/pitch, up = right x forward —
+
+the camera's right-handed axes, ADR-15 §4); the listener's velocity
+
+is PRESERVED (patch semantics — a moving camera keeps its motion,
+
+the game sets velocity through listener_set_transform). f64 camera
+
+space converts to the f32 spatial core here. false = dead listener.
+
+```goose
+var cam = camera::camera_new();
+audio::listener_bind_camera(l, cam);
+```
+
+## `source_bind`
+
+```goose
+fn source_bind(entity: u32, clip: u64) -> u64
+```
+
+Bind `entity` to a spatial source, returning its handle (0 = invalid
+
+entity, or the 32-source pool is full — ENG_SPATIAL_MAX_SOURCES).
+
+`clip` is the entry's default clip for trigger_marker (0 = none):
+
+a fresh bind stores it as-is; re-binding a live entity returns the
+
+same handle and refreshes the clip ONLY when a non-zero one is
+
+given (0 = unspecified — the existing clip survives, so a generic
+
+re-bind path can't silently forget it). The registry owns the
+
+entity/generation validation the native handles don't carry
+
+(eng_spatial.h): a source lives exactly as long as its entity —
+
+when the entity dies, every registry entry point sweeps the source
+
+away, so a cached handle dies with it. Handle VALUES are opaque and
+
+may be re-issued after slot recycling (the native handles carry no
+
+generation) — never cache a handle across an entity's lifetime;
+
+re-resolve with source_for(entity).
+
+```goose
+var e = scene::entity_new();
+let h = audio::source_bind(e, clip);
+```
+
+## `source_for`
+
+```goose
+fn source_for(entity: u32) -> u64
+```
+
+The source handle bound to `entity` (0 = none, unbound, or the
+
+entity died — fails safe: a dead entity's source is destroyed, so a
+
+stale handle can never resolve to a live source).
+
+```goose
+let h = audio::source_for(entity);
+```
+
+## `source_release`
+
+```goose
+fn source_release(entity: u32) -> bool
+```
+
+Release `entity`'s source — destroys the native source and the
+
+registry entry (any voice binding goes with it). false = nothing to
+
+release (never bound, already released, or the entity died — death
+
+already swept the entry).
+
+```goose
+audio::source_release(entity);
+```
+
+## `source_get`
+
+```goose
+fn source_get(h: u64) -> AudioSourceState
+```
+
+Read a source's state. A handle not in the registry reads
+
+zero-filled — the safe readout (gain 0, disabled: silent).
+
+```goose
+let s = audio::source_get(h);
+```
+
+## `set_output_mode`
+
+```goose
+fn set_output_mode(m: OutputMode)
+```
+
+Set the spatializer output mode (global; the render path reads it
+
+per voice). See OutputMode.
+
+```goose
+audio::set_output_mode(audio::OutputMode.Stereo);
+```
+
+## `output_mode`
+
+```goose
+fn output_mode() -> OutputMode
+```
+
+The current output mode (the default is Binaural — phonon's HRTF
+
+when present, the engine pan otherwise).
+
+```goose
+if audio::output_mode() == audio::OutputMode.Stereo { print("pan only"); }
+```
+
+## `device_init`
+
+```goose
+fn device_init(sample_rate: i32, frame_size: i32) -> u64
+```
+
+Create the playback device: an internal stereo f32 mixer plus a
+
+miniaudio device over it. sample_rate 0 = 48000, frame_size 0 =
+
+1024; a negative value is refused (handle 0). With no audio
+
+hardware the device degrades to the silent null backend rather than
+
+failing (R-AUDIO-13) — check device_backend() to tell which. The
+
+worker thread starts on device_start, not here.
+
+```goose
+let dev = audio::device_init(0, 0);
+```
+
+## `device_init_silent`
+
+```goose
+fn device_init_silent(sample_rate: i32, frame_size: i32) -> u64
+```
+
+Create a device forced onto the silent null backend: deterministic,
+
+no hardware, no audible output (the R-AUDIO-13 degradation path as
+
+an explicit choice — tests and headless CI use this). Same
+
+rate/frame_size conventions as device_init.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+```
+
+## `device_start`
+
+```goose
+fn device_start(dev: u64) -> bool
+```
+
+Start delivery (idempotent — starting a running device is OK).
+
+false = dead handle or the backend refused to start.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_start(dev);
+```
+
+## `device_stop`
+
+```goose
+fn device_stop(dev: u64) -> bool
+```
+
+Stop delivery (idempotent). Commands posted while stopped queue in
+
+the ring; the worker applies them on the next callback after a
+
+start. false = dead handle or the backend refused to stop.
+
+```goose
+audio::device_stop(dev);
+```
+
+## `device_uninit`
+
+```goose
+fn device_uninit(dev: u64)
+```
+
+Destroy the device: joins the audio worker (after it returns, no
+
+callback runs again), then shuts the mixer down — every voice and
+
+spatial binding dies with it. Idempotent for dead handles. Clips
+
+stay valid (they are engine state, not device state) — free them
+
+once no voice can reference them any more.
+
+```goose
+audio::device_uninit(dev);
+```
+
+## `device_backend`
+
+```goose
+fn device_backend(dev: u64) -> i32
+```
+
+The device's backend: DEVICE_BACKEND_REAL or DEVICE_BACKEND_NULL
+
+(0 = dead handle — neither).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+if audio::device_backend(dev) == audio::DEVICE_BACKEND_NULL { print("silent"); }
+```
+
+## `device_spatial_attach`
+
+```goose
+fn device_spatial_attach(dev: u64) -> bool
+```
+
+Attach the spatializer hook to the device's worker (M9-T3 c2): from
+
+the next callback on, PLAYs carrying a spatial_id bind to that
+
+eng_spatial source, and each bound source's state drives its
+
+voice's gain + Doppler pitch (the control surface). false = dead
+
+handle, or the device's period exceeds the hook's block limit
+
+(ENG_MIX_SPATIAL_MAX_BLOCK — the attach fails at the source rather
+
+than posting a command the worker would swallow).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_spatial_attach(dev);
+```
+
+## `device_spatial_attached`
+
+```goose
+fn device_spatial_attached(dev: u64) -> bool
+```
+
+Whether the worker has APPLIED the spatial attach (a posted but
+
+not-yet-applied attach reads false until the next callback — poll
+
+from the main thread; it's atomic).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+if audio::device_spatial_attached(dev) { print("hooked"); }
+```
+
+## `clip_load`
+
+```goose
+fn clip_load(path: const u8[:], channels: u32, sample_rate: u32) -> u64
+```
+
+Preload a clip: decode the whole file to interleaved f32 and return
+
+a clip handle (0 = bad/empty path, undecodable file, empty file, or
+
+the clip pool is full). channels/sample_rate are the OUTPUT format:
+
+0 = the file's own, non-zero = convert to that channel count /
+
+rate. The decoded buffer is engine-owned and stays valid until
+
+clip_free — hold it longer than any voice playing it (play_clip
+
+resolves the buffer on the posting side; the worker reads it on the
+
+audio thread).
+
+```goose
+let clip = audio::clip_load("assets/hit.wav", 0, 0);
+```
+
+## `clip_free`
+
+```goose
+fn clip_free(clip: u64) -> bool
+```
+
+Free a preloaded clip's decoded buffer (false = dead/foreign
+
+handle). The eng_mix contract: the buffer must outlive every voice
+
+playing it — stop those voices (or device_uninit) first.
+
+```goose
+let clip = audio::clip_load("assets/hit.wav", 0, 0);
+audio::clip_free(clip);
+```
+
+## `play_clip`
+
+```goose
+fn play_clip(dev: u64, clip: u64, gain: f32, pitch: f32, looping: bool, spatial_id: u64) -> u64
+```
+
+Post a PLAY for a preloaded clip; returns a request TOKEN (0 = the
+
+post failed — dead device, dead/empty clip, or the command ring is
+
+full; the token is never 0). The VOICE_PLAYED event echoes the
+
+token in `request` and the started voice handle in `voice`, so the
+
+game learns which voice began without shared memory. `looping`
+
+loops the whole clip; `spatial_id` is a source_bind handle (0 = a
+
+plain non-spatial voice; the worker binds it when the spatial pass
+
+is attached). gain/pitch pass through the mixer's sanitization
+
+(gain < 0 -> 0, pitch <= 0 -> 1.0) — for a spatial voice the
+
+SOURCE's state is the control surface: the worker syncs the bound
+
+voice's gain + Doppler pitch from it every pass.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let clip = audio::clip_load("assets/hit.wav", 0, 0);
+let tok = audio::play_clip(dev, clip, 1.0, 1.0, false, 0);
+```
+
+## `stop_voice`
+
+```goose
+fn stop_voice(dev: u64, voice: u64) -> bool
+```
+
+Post a STOP for a voice handle (a DeviceEvent.VoicePlayed's
+
+`voice`): the worker stops it on the audio thread, and its spatial
+
+binding releases with it (the worker's one-shot cleanup). A
+
+foreign/dead voice is swallowed there (the result-swallowing
+
+convention) — the post itself is what this reports. false = dead
+
+device or the ring is full.
+
+```goose
+audio::stop_voice(dev, voice);
+```
+
+## `poll_event`
+
+```goose
+fn poll_event(dev: u64) -> DeviceEvent
+```
+
+Poll ONE event from the worker (main thread only — the event ring's
+
+single consumer): DeviceEvent.None when the queue is empty or the
+
+handle is dead. Never waits, never blocks — call it once per frame
+
+after the game's pump; the ring drops newest under overflow, so a
+
+slow drainer loses events by design (bounded queues, R-AUDIO-13).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let ev = audio::poll_event(dev);   // None until the worker pushes
+audio::device_uninit(dev);
+```
+
+## `trigger_marker`
+
+```goose
+fn trigger_marker(dev: u64, entity: u32) -> bool
+```
+
+Fire an entity's animation marker on the audio side: play the
+
+registry entry's clip as a one-shot through `dev`, spatialized to
+
+that entry's source (the source's state is the bound voice's
+
+control surface). The marker DRAIN stays in game code — the
+
+03_anim pattern: scene::event_drain_kind(EV_ANIM_MARKER) ->
+
+audio::trigger_marker per event (anim stays pure; audio never
+
+reads the scene event queue). false = no registry entry for the
+
+entity, the entry has no clip, the entity or device is dead, or
+
+the post failed.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let clip = audio::clip_load("assets/hit.wav", 0, 0);
+var e = scene::entity_new();
+audio::source_bind(e, clip);
+audio::trigger_marker(dev, e);
 ```
