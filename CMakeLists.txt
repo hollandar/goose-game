@@ -364,6 +364,21 @@ endif()
 add_library(eng_mix OBJECT src/audio/eng_mix.c)
 target_include_directories(eng_mix PUBLIC src/include)
 
+# Sources, listener & 3D spatialization (M9-T3): the engine-owned spatial
+# state + deterministic spatialization math behind R-AUDIO-2/3/4 and ADR-15
+# — listener pool + active-listener selection, 32-source pool (R-AUDIO-16's
+# budget), seqlock snapshots at the thread boundary, OpenAL-style distance +
+# cone attenuation, Doppler, equal-power pan (the engine-pan fallback R-AUDIO-4
+# names), and the block-based render hook eng_mix routes spatial voices
+# through. Engine code, so it rides the ENGINE_SHIM_OBJECTS gate below
+# (-Wall -Wextra -Werror / MSVC /W4 /WX). Pure C + libm (sqrtf/atan2f/cosf/
+# sinf/acosf/fmodf) + C11 atomics (the VS2022-proven integer-atomic shape the
+# device rings use) — no device/thread/phonon dependency, headless-testable to
+# the exact sample (R-AUDIO-16). The c2 device shim drives it from the audio
+# worker; the phonon HRTF path layers on eng_audio (c3).
+add_library(eng_spatial OBJECT src/audio/eng_spatial.c)
+target_include_directories(eng_spatial PUBLIC src/include)
+
 # Clip decode + asset streaming (M9-T2): the engine-owned decode layer
 # behind R-AUDIO-1/9 and ADR-15 §9 — preload clips (decode-to-memory for
 # short one-shots) + bounded on-demand streams (long-form, loop points,
@@ -455,8 +470,8 @@ endif()
 
 # --- Shim-wide compile flags ------------------------------------------------------
 set(ENGINE_SHIM_OBJECTS eng_core eng_detmath eng_window eng_vk eng_render
-    eng_assets eng_gltf eng_jolt eng_audio eng_mix eng_stream eng_audio_device
-    eng_imgui)
+    eng_assets eng_gltf eng_jolt eng_audio eng_mix eng_spatial eng_stream
+    eng_audio_device eng_imgui)
 foreach(tgt IN LISTS ENGINE_SHIM_OBJECTS)
   if(MSVC)
     # /Gy: function-level linking — MSVC's equivalent of
@@ -503,6 +518,7 @@ add_library(engine_native STATIC
   $<TARGET_OBJECTS:eng_jolt>
   $<TARGET_OBJECTS:eng_audio>
   $<TARGET_OBJECTS:eng_mix>
+  $<TARGET_OBJECTS:eng_spatial>
   $<TARGET_OBJECTS:eng_stream>
   $<TARGET_OBJECTS:eng_audio_device>
   $<TARGET_OBJECTS:miniaudio_impl>
@@ -834,6 +850,19 @@ if(ENGINE_BUILD_TESTS)
   target_compile_definitions(test_audio_device PRIVATE
     ENG_AUDIO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/audio")
   add_test(NAME audio_device COMMAND test_audio_device)
+
+  # Spatial gate (M9-T3 c1): the engine-owned spatial state + the
+  # deterministic spatialization math (eng_spatial) and the eng_mix block
+  # hook, verified headless to the exact sample on the engine-pan fallback —
+  # listener/source pools + lifecycles, seqlock snapshot state, distance +
+  # cone attenuation, Doppler (pitch on the voice), equal-power pan L/R,
+  # 2D mode, bind/voice-end release, the two-phase render (spatial + non-
+  # spatial voices together), and the no-hook dry degradation (R-AUDIO-2/3/4,
+  # R-AUDIO-16). Pure CPU + the pure mixer/spatial cores — no device, no
+  # thread, no phonon, no display, so it runs under every preset (dev/ci/asan).
+  add_executable(test_audio_spatial test/native/test_audio_spatial.c)
+  target_link_libraries(test_audio_spatial PRIVATE engine_native)
+  add_test(NAME audio_spatial COMMAND test_audio_spatial)
 
   # Shim core gate (M4-T3): gravity vs analytic, trimesh rest stability,
   # determinism state hash, params round-trips, layers/filters (R-PHY-8),

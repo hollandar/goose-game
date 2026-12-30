@@ -49,6 +49,11 @@ typedef struct {
     uint8_t  master_mute;
     MixBus   buses[ENG_MIX_MAX_BUSES];  // [0] = master
     uint32_t underruns;
+    // Spatializer (M9-T3): NULL hook = the plain frame path (spatial voices
+    // render dry); set = the two-phase render (frame pass + block pass).
+    EngMixSpatialHook spatial_hook;
+    void*    spatial_user;
+    uint32_t spatial_block;  // hook block granularity (frames)
 } MixMixer;
 
 typedef struct {
@@ -70,6 +75,7 @@ typedef struct {
     uint32_t loop_start;
     uint32_t loop_end;
     float    send;           // effect-send level 0..1
+    uint64_t spatial_id;     // opaque spatializer id (0 = non-spatial voice)
 } MixSource;
 
 static MixMixer g_mixers[ENG_MIX_MAX_MIXERS];
@@ -268,6 +274,7 @@ uint64_t eng_mix_play(uint64_t mixer, const eng_mix_source_spec* spec)
     s->loop_start = loop ? loop_start : 0;
     s->loop_end = loop ? loop_end : spec->frames;
     s->send = send;
+    s->spatial_id = spec->spatial_id;  // carried opaquely to the spatial hook
     return make_handle(MIX_T_SOURCE, (uint32_t)slot);
 }
 
@@ -402,34 +409,23 @@ static int32_t read_frame(const float* samples, uint32_t frames,
 
 // --- Render ------------------------------------------------------------------------
 
-int32_t eng_mix_render(uint64_t mixer, float* out, uint32_t frame_count,
-                       float* send_out)
+// Static staging for the spatial block pass (M9-T3): bounded by the
+// registered block size (<= ENG_MIX_SPATIAL_MAX_BLOCK) — never grows, never
+// mallocs (R-AUDIO-16). The dry block is staged per voice per block; the wet
+// block is the hook's stereo (or mono) output.
+static float g_spatial_dry[ENG_MIX_SPATIAL_MAX_BLOCK * ENG_MIX_MAX_CHANNELS];
+static float g_spatial_wet[ENG_MIX_SPATIAL_MAX_BLOCK * 2];
+
+// Phase 1 of a render: the exact frame path (the pre-M9-T3 loop, statement
+// for statement). With skip_spatial, voices carrying a spatial_id are left
+// to the block pass (their cursors are owned there); otherwise they render
+// dry like any voice — the no-hook degradation, and the path every pre-M9-T3
+// golden exercises (skip_spatial = 0 changes nothing: bit-identical).
+static void render_frame_pass(MixMixer* m, int32_t mslot, float* out,
+                              uint32_t frame_count, float* send_out,
+                              uint32_t ch, int32_t any_solo,
+                              int32_t skip_spatial)
 {
-    MixMixer* m = get_mixer(mixer);
-    if (!m) {
-        set_error("eng_mix_render: bad mixer handle");
-        return ENG_MIX_ERR_BAD_ARG;
-    }
-    if (frame_count > 0 && !out) {
-        set_error("eng_mix_render: null output buffer");
-        return ENG_MIX_ERR_BAD_ARG;
-    }
-    if (frame_count == 0)
-        return ENG_MIX_OK;
-
-    const int32_t mslot = (int32_t)((uint32_t)(mixer & 0xFFFFFFFFu) - 1);
-    const uint32_t ch = (uint32_t)m->channels;
-
-    // Solo is constant across a render (state changes are serialized by the
-    // caller, never made mid-render): precompute whether any sub-bus is soloed.
-    int32_t any_solo = 0;
-    for (uint32_t b = 1; b < ENG_MIX_MAX_BUSES; b++) {
-        if (m->buses[b].solo) {
-            any_solo = 1;
-            break;
-        }
-    }
-
     for (uint32_t f = 0; f < frame_count; f++) {
         float acc[ENG_MIX_MAX_CHANNELS];
         float send_acc[ENG_MIX_MAX_CHANNELS];
@@ -441,6 +437,8 @@ int32_t eng_mix_render(uint64_t mixer, float* out, uint32_t frame_count,
             MixSource* s = &g_sources[i];
             if (!s->in_use || s->mixer_slot != mslot || s->finished)
                 continue;
+            if (skip_spatial && s->spatial_id != 0)
+                continue;  // spatial voice: the block pass owns its cursor
             if (s->pause)
                 continue;  // paused: cursor frozen, contributes nothing
 
@@ -501,7 +499,190 @@ int32_t eng_mix_render(uint64_t mixer, float* out, uint32_t frame_count,
                 sdst[c] = send_acc[c];
         }
     }
+}
+
+// Phase 2 of a render (spatializer registered): the BLOCK pass. Each spatial
+// voice is advanced in chunks of the registered block size, its dry frames
+// staged, and the hook called once per chunk; the wet contribution is added
+// on top of phase 1's output (which fully wrote `out`). Master gain applies
+// per contribution; the send tap carries the wet signal (the spatialized
+// contribution, pre-master, scaled by the send level — the same routing the
+// frame pass gives the dry signal).
+//
+// Gating: the hook runs for every live, non-paused spatial voice (its HRTF /
+// resampler state keeps advancing — "mute is silence, not a freeze", the
+// same promise the frame pass makes for cursors); mute / master mute / bus
+// mute / solo gate the CONTRIBUTION, exactly as in the frame pass. A voice
+// exhausted mid-chunk contributes silence for the rest of it (tail-cut,
+// reported once) — the chunk is simply shorter, which the hook contract
+// allows (the last block of a render may be partial).
+static void render_spatial_pass(MixMixer* m, int32_t mslot, float* out,
+                                uint32_t frame_count, float* send_out,
+                                uint32_t ch, int32_t any_solo)
+{
+    const uint32_t block = m->spatial_block;
+
+    for (uint32_t cs = 0; cs < frame_count; cs += block) {
+        const uint32_t clen =
+            frame_count - cs < block ? frame_count - cs : block;
+        for (int32_t i = 0; i < ENG_MIX_MAX_SOURCES; i++) {
+            MixSource* s = &g_sources[i];
+            if (!s->in_use || s->mixer_slot != mslot || s->finished)
+                continue;
+            if (s->spatial_id == 0)
+                continue;  // non-spatial: phase 1 owns it
+            if (s->pause)
+                continue;  // paused: cursor frozen, hook state frozen
+
+            // Stage this chunk's dry frames, advancing the cursor per frame
+            // (identical math to the frame pass, including the loop wrap).
+            uint32_t valid = 0;
+            for (uint32_t k = 0; k < clen; k++) {
+                float fb[ENG_MIX_MAX_CHANNELS];
+                if (!read_frame(s->samples, s->frames, s->channels, s->pos,
+                                (int32_t)s->loop, s->loop_start, s->loop_end,
+                                fb)) {
+                    s->finished = 1;
+                    m->underruns++;
+                    break;
+                }
+                s->pos += s->pitch;
+                if (s->loop) {
+                    const float span = (float)(s->loop_end - s->loop_start);
+                    if (span > 0.0f && s->pos >= (float)s->loop_end)
+                        s->pos = (float)s->loop_start +
+                                  fmodf(s->pos - (float)s->loop_start, span);
+                }
+                float* dst = g_spatial_dry + (size_t)valid * s->channels;
+                for (uint32_t c = 0; c < s->channels; c++)
+                    dst[c] = fb[c];
+                valid++;
+            }
+            if (valid == 0)
+                continue;  // exhausted at the chunk start
+
+            // Gate (same order + meaning as the frame pass): the hook still
+            // runs (its state keeps advancing), but a gated voice contributes
+            // nothing to the output or the send.
+            int32_t audible = 1;
+            float bus_gain = 1.0f;
+            if (s->mute || m->master_mute) {
+                audible = 0;
+            } else {
+                const uint32_t b = s->bus;
+                if (b != 0) {
+                    if (m->buses[b].mute || (any_solo && !m->buses[b].solo))
+                        audible = 0;
+                    else
+                        bus_gain = m->buses[b].gain;
+                }
+            }
+
+            const uint32_t wet_ch =
+                m->spatial_hook(m->spatial_user, s->spatial_id, g_spatial_dry,
+                                s->channels, valid, g_spatial_wet, valid * 2);
+            if (!audible || wet_ch == 0 || wet_ch > 2)
+                continue;  // silence (or a hook contract violation)
+
+            // Add the wet block on top of phase 1's output (master gain per
+            // contribution), and the send tap (the wet signal, pre-master).
+            const float g = s->gain * bus_gain * m->master_gain;
+            if (g != 0.0f) {
+                for (uint32_t k = 0; k < valid; k++)
+                    mix_frame(out + (size_t)(cs + k) * ch, ch,
+                              g_spatial_wet + (size_t)k * wet_ch, wet_ch, g);
+            }
+            if (send_out && s->send > 0.0f) {
+                const float gs = s->gain * bus_gain * s->send;
+                for (uint32_t k = 0; k < valid; k++)
+                    mix_frame(send_out + (size_t)(cs + k) * ch, ch,
+                              g_spatial_wet + (size_t)k * wet_ch, wet_ch, gs);
+            }
+        }
+    }
+}
+
+int32_t eng_mix_render(uint64_t mixer, float* out, uint32_t frame_count,
+                       float* send_out)
+{
+    MixMixer* m = get_mixer(mixer);
+    if (!m) {
+        set_error("eng_mix_render: bad mixer handle");
+        return ENG_MIX_ERR_BAD_ARG;
+    }
+    if (frame_count > 0 && !out) {
+        set_error("eng_mix_render: null output buffer");
+        return ENG_MIX_ERR_BAD_ARG;
+    }
+    if (frame_count == 0)
+        return ENG_MIX_OK;
+
+    const int32_t mslot = (int32_t)((uint32_t)(mixer & 0xFFFFFFFFu) - 1);
+    const uint32_t ch = (uint32_t)m->channels;
+
+    // Solo is constant across a render (state changes are serialized by the
+    // caller, never made mid-render): precompute whether any sub-bus is soloed.
+    int32_t any_solo = 0;
+    for (uint32_t b = 1; b < ENG_MIX_MAX_BUSES; b++) {
+        if (m->buses[b].solo) {
+            any_solo = 1;
+            break;
+        }
+    }
+
+    if (m->spatial_hook) {
+        // Two-phase spatial render: the exact frame pass for non-spatial
+        // voices, then the block pass for spatial ones.
+        render_frame_pass(m, mslot, out, frame_count, send_out, ch, any_solo,
+                          1);
+        render_spatial_pass(m, mslot, out, frame_count, send_out, ch,
+                            any_solo);
+        return ENG_MIX_OK;
+    }
+    // No spatializer: the plain frame pass — spatial voices render dry (the
+    // explicit degradation R-AUDIO-4 names).
+    render_frame_pass(m, mslot, out, frame_count, send_out, ch, any_solo, 0);
     return ENG_MIX_OK;
+}
+
+// --- Spatializer registration -----------------------------------------------------------
+
+int32_t eng_mix_set_spatializer(uint64_t mixer, EngMixSpatialHook hook,
+                                void* user, uint32_t block_size)
+{
+    MixMixer* m = get_mixer(mixer);
+    if (!m) {
+        set_error("eng_mix_set_spatializer: bad mixer handle");
+        return ENG_MIX_ERR_BAD_ARG;
+    }
+    if (hook) {
+        if (block_size == 0 || block_size > ENG_MIX_SPATIAL_MAX_BLOCK) {
+            set_error("eng_mix_set_spatializer: block size out of range "
+                      "(1..ENG_MIX_SPATIAL_MAX_BLOCK)");
+            return ENG_MIX_ERR_BAD_ARG;
+        }
+        m->spatial_hook = hook;
+        m->spatial_user = user;
+        m->spatial_block = block_size;
+    } else {
+        m->spatial_hook = NULL;
+        m->spatial_user = NULL;
+        m->spatial_block = 0;
+    }
+    return ENG_MIX_OK;
+}
+
+EngMixSpatialHook eng_mix_get_spatializer(uint64_t mixer, void** user_out,
+                                          uint32_t* block_size_out)
+{
+    MixMixer* m = get_mixer(mixer);
+    if (!m)
+        return NULL;
+    if (user_out)
+        *user_out = m->spatial_user;
+    if (block_size_out)
+        *block_size_out = m->spatial_block;
+    return m->spatial_hook;
 }
 
 // --- Per-source control -------------------------------------------------------------

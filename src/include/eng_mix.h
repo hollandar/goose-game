@@ -120,6 +120,11 @@ typedef struct eng_mix_source_spec {
     uint32_t     loop_start; // loop start frame (0 when not looping)
     uint32_t     loop_end;   // loop end frame (0 = `frames` when not looping)
     float        send;       // effect-send level 0..1 (0 = no send)
+    uint64_t     spatial_id; // opaque spatializer id (an eng_spatial source
+                             // handle); 0 = a plain non-spatial voice. The
+                             // mixer carries it opaquely and hands it to the
+                             // registered spatial hook (eng_mix_set_spatializer);
+                             // with no hook registered the voice renders dry.
 } eng_mix_source_spec;
 
 // --- Lifecycle ----------------------------------------------------------------
@@ -159,6 +164,53 @@ int32_t eng_mix_channels(uint64_t mixer);
 // block) — a voice that cannot keep up is simply silent, never a stall.
 int32_t eng_mix_render(uint64_t mixer, float* out, uint32_t frame_count,
                        float* send_out);
+
+// --- Spatializer hook (M9-T3) --------------------------------------------------------
+//
+// A spatializer turns the voices a game tagged with `spatial_id` (see
+// eng_mix_source_spec) into positioned audio. eng_spatial (M9-T3) provides
+// the engine-owned one; the hook signature here is what the mixer calls, so
+// any backend (the engine pan, a phonon HRTF, a game's own) can plug in.
+//
+// Hook contract — BLOCK-BASED, called once per spatial voice per render
+// block (NOT per frame; phonon's binaural convolution hard-requires whole
+// blocks — see ADR-15's M9-T3 addendum):
+//   * `dry` is frame_count * dry_channels interleaved f32 (the voice's own
+//     channel count); `wet` receives frame_count * wet_ch interleaved floats
+//     (capacity wet_capacity = frame_count * 2). Return wet_ch: 2 = stereo,
+//     1 = mono, 0 = silence (anything else is treated as silence).
+//   * `frame_count` is <= the registered block size; the LAST block of a
+//     render whose frame_count is not a multiple of the block size is
+//     partial. An engine-pan hook handles any frame_count; an HRTF hook that
+//     requires exact blocks must buffer the partial tail itself.
+//   * The hook runs on the audio worker, inside eng_mix_render: never block,
+//     never allocate, never call back into the mixer.
+//
+// Rendering with a hook registered is TWO-PHASE: non-spatial voices take the
+// exact frame path above (bit-identical to no-hook renders), and spatial
+// voices are staged into blocks and routed through the hook, their wet
+// contribution added on top (master/bus gain applied per contribution; the
+// send tap carries the wet signal). With NO hook registered, spatial voices
+// render dry like any other voice — the explicit degradation R-AUDIO-4 names.
+
+#define ENG_MIX_SPATIAL_MAX_BLOCK 2048  // staging bound (blocks never grow)
+
+typedef uint32_t (*EngMixSpatialHook)(void* user, uint64_t spatial_id,
+                                      const float* dry, uint32_t dry_channels,
+                                      uint32_t frame_count, float* wet,
+                                      uint32_t wet_capacity);
+
+// Register (or, with hook = NULL, clear) the spatializer for `mixer`.
+// block_size is the hook's block granularity: 1..ENG_MIX_SPATIAL_MAX_BLOCK
+// (the phonon frame size when the HRTF path is active). ENG_OK, or
+// ENG_ERR_BAD_ARG for a dead mixer / out-of-range block size with a hook.
+int32_t eng_mix_set_spatializer(uint64_t mixer, EngMixSpatialHook hook,
+                                void* user, uint32_t block_size);
+
+// The registered hook (NULL if none); optionally reports its user data and
+// block size. 0/NULL for a dead mixer.
+EngMixSpatialHook eng_mix_get_spatializer(uint64_t mixer, void** user_out,
+                                          uint32_t* block_size_out);
 
 // --- Voices -------------------------------------------------------------------
 
