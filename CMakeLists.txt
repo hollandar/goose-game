@@ -837,11 +837,15 @@ if(ENGINE_BUILD_TESTS)
     ENG_AUDIO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/audio")
   add_test(NAME audio_stream COMMAND test_audio_stream)
 
-  # Device gate (M9-T2 c4): the device shim + the flat-queue thread
-  # boundary — the M9-T2 "invalid device falls back to a silent/null backend
-  # with an explicit logged error" criterion (forced-null devices make it
-  # deterministic on hardware machines too), the command/event rings'
-  # bounded drop-never-block policy, and PLAY/underrun/stop events as data.
+  # Device gate (M9-T2 c4 + M9-T3 c2): the device shim + the flat-queue
+  # thread boundary — the M9-T2 "invalid device falls back to a silent/null
+  # backend with an explicit logged error" criterion (forced-null devices
+  # make it deterministic on hardware machines too), the command/event rings'
+  # bounded drop-never-block policy, PLAY/underrun/stop events as data, and
+  # the M9-T3 c2 spatial attach: the eng_spatial hook registers through the
+  # command ring, the worker's spatial pass runs (PLAY's spatial_id binds,
+  # the control surface syncs the voice gain, the voice-end releases), and a
+  # dead spatial_id degrades to a dry voice — all on the forced null backend.
   # Runs the miniaudio device on its own timer thread (the null backend
   # headless, real hardware where present) — pure CPU otherwise, so it runs
   # under every preset (dev/ci/asan).

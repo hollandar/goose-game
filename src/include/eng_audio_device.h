@@ -19,6 +19,16 @@
 //     carry POD structs — no pointers into Goose state, no callbacks into
 //     Goose on the audio thread, ever (ADR-15 §5). Progress and errors are
 //     DATA the main thread polls, not signals.
+//   * SPATIALIZATION (M9-T3 c2): eng_audio_device_attach_spatial() posts the
+//     command that registers eng_spatial's engine-pan hook on the internal
+//     mixer (block = the device's frame size) and turns on the worker's
+//     spatial pass — eng_spatial_update runs on the audio thread before each
+//     render (the seqlock snapshot of the main-thread-written spatial state,
+//     the gain/pitch control-surface sync, the voice-end release). A PLAY
+//     whose spec carries a spatial_id binds its voice to that source on the
+//     audio thread. Without the attach, spatial voices render dry (R-AUDIO-4's
+//     explicit degradation); the phonon HRTF hook (c3) replaces the engine-pan
+//     hook at this same seam.
 //   * The DEGRADATION (R-AUDIO-13): eng_audio_device_init() tries the
 //     platform backends in miniaudio's priority order; when no playback
 //     device exists (headless CI, a machine with no sound card, an invalid
@@ -131,6 +141,10 @@ const char* eng_audio_device_last_error(void);
 #define ENG_AUDIO_CMD_SET_BUS_SOLO    5  // bus, flag
 #define ENG_AUDIO_CMD_PLAY            6  // spec (by value), request_id echoed
 #define ENG_AUDIO_CMD_STOP            7  // source (voice handle)
+#define ENG_AUDIO_CMD_ATTACH_SPATIAL  8  // register eng_spatial's hook on the
+                                         // internal mixer (block = frame size)
+                                         // + enable the worker's spatial pass
+                                         // (eng_audio_device_attach_spatial)
 
 typedef struct eng_audio_device_command {
     uint32_t type;            // ENG_AUDIO_CMD_*
@@ -235,6 +249,34 @@ uint64_t eng_audio_device_events_dropped(uint64_t dev);
 // string owned by the device, valid until uninit. This is the "explicit
 // error" R-AUDIO-13 requires of a device-init failure.
 const char* eng_audio_device_fallback_reason(uint64_t dev);
+
+// --- Spatialization (M9-T3 c2) ----------------------------------------------------------
+
+// Attach eng_spatial to this device: posts ENG_AUDIO_CMD_ATTACH_SPATIAL, which
+// the audio thread applies on its next data callback — eng_spatial's
+// engine-pan hook registers on the internal mixer (block size = the device's
+// frame size; the device frame size is the hook's block size, so the device
+// path always feeds full blocks) and the worker's spatial pass turns on:
+// eng_spatial_update runs before each render (snapshot + control-surface
+// sync + voice-end release), and PLAY commands whose spec carries a
+// spatial_id bind their voice to that source. Idempotent; applies even while
+// the device is stopped (the command waits in the ring for the first
+// callback). ERR_BAD_ARG for a dead handle, or when the device's frame size
+// exceeds the hook's block limit (ENG_MIX_SPATIAL_MAX_BLOCK — init accepts
+// any positive frame size; the attach is where the hook's ceiling applies).
+//
+// The attach is the device-level switch for spatialization (R-AUDIO-4): a
+// device that never attached renders spatial voices DRY (centered, like any
+// voice) — the explicit degradation. The phonon HRTF path (c3) replaces the
+// hook at this same seam; everything above it (the command, the worker pass,
+// the bindings) is unchanged.
+int32_t eng_audio_device_attach_spatial(uint64_t dev);
+
+// 1 once the audio thread has APPLIED the attach (0 before, or for a dead
+// handle). Atomic — safe to poll from the main thread; reflects the applied
+// state, not the post (a posted-but-unapplied attach reads 0 until the next
+// data callback).
+int32_t eng_audio_device_spatial_attached(uint64_t dev);
 
 // --- Flat queues ---------------------------------------------------------------------
 

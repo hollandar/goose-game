@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "eng_spatial.h"
 #include "miniaudio.h"
 
 // --- Error reporting (thread-local, eng_mix/eng_stream precedent) ---------------
@@ -78,6 +79,13 @@ typedef struct {
 
     uint32_t underrun_seen;  // last cumulative underrun count observed
                              // (audio-thread-only — no atomic needed)
+
+    // Spatial attach state (M9-T3 c2): the audio thread sets it when it
+    // applies ENG_AUDIO_CMD_ATTACH_SPATIAL and reads it every data callback
+    // (the worker's spatial pass gate); the main thread may poll it via
+    // eng_audio_device_spatial_attached — hence the atomic (the same
+    // single-word-read shape the counters above use).
+    _Atomic int32_t spatial_attached;
 } DeviceSlot;
 
 static DeviceSlot g_devices[ENG_AUDIO_DEVICE_MAX];
@@ -155,6 +163,14 @@ static void apply_command(DeviceSlot* d, const EngAudioDeviceCommand* c)
     case ENG_AUDIO_CMD_PLAY: {
         uint64_t voice = eng_mix_play(d->mixer, &c->spec);
         if (voice != 0) {
+            // Spatial binding (M9-T3 c2): a spec carrying a spatial_id wires
+            // the voice to that eng_spatial source. This runs on the audio
+            // thread, so the binding write is worker-owned (eng_spatial's
+            // threading model). A dead/foreign spatial_id fails the bind
+            // silently (the result-swallowing convention above): the voice
+            // plays DRY — the R-AUDIO-4 degradation — and never crashes.
+            if (c->spec.spatial_id != 0)
+                eng_spatial_bind_voice(c->spec.spatial_id, d->mixer, voice);
             push_event(d, ENG_AUDIO_DEVICE_EVENT_VOICE_PLAYED, 0,
                        c->request_id, voice);
         }
@@ -162,6 +178,22 @@ static void apply_command(DeviceSlot* d, const EngAudioDeviceCommand* c)
     }
     case ENG_AUDIO_CMD_STOP:
         eng_mix_stop(d->mixer, c->source);
+        break;
+    case ENG_AUDIO_CMD_ATTACH_SPATIAL:
+        // Register eng_spatial's engine-pan hook on the internal mixer (the
+        // c3 phonon HRTF hook replaces it at this same seam) and turn on the
+        // worker's spatial pass. The block size is the device's frame size —
+        // the device path always feeds full blocks (the frame size was
+        // validated against the hook's ceiling at attach-post time).
+        // EngSpatialRenderFn and EngMixSpatialHook are identical signatures
+        // (assignment-compatible in C, no cast — eng_spatial.h pins it). The
+        // flag is set only if the registration took (attach-post time already
+        // validated the frame size; this is defense in depth for a directly
+        // posted command — the flag never claims an attach that did not land).
+        if (eng_mix_set_spatializer(d->mixer, eng_spatial_render_hook(), NULL,
+                                    (uint32_t)d->frame_size) == ENG_MIX_OK)
+            atomic_store_explicit(&d->spatial_attached, 1,
+                                  memory_order_release);
         break;
     default:
         break;  // unreachable: post_command validates the type
@@ -199,6 +231,17 @@ static void eng_audio_device_data_cb(ma_device* pDevice, void* pOutput,
         return;
 
     drain_commands(d);
+
+    // The worker's spatial pass (M9-T3 c2): after the commands drained (a
+    // PLAY may have bound a voice this very callback), before the render —
+    // so this block renders against the freshest spatial state. eng_spatial_
+    // update snapshots the main-thread-written state under the seqlock, syncs
+    // each bound voice's gain/pitch from its source state (the control
+    // surface), releases bindings whose voice has finished (one-shot
+    // cleanup), and computes the hook's render state. The hook itself is
+    // called per spatial voice inside eng_mix_render's two-phase render.
+    if (atomic_load_explicit(&d->spatial_attached, memory_order_acquire))
+        eng_spatial_update(d->mixer);
 
     // Render the internal mixer into the device buffer (interleaved f32,
     // frameCount * DEVICE_CHANNELS floats). send_out stays NULL until the
@@ -264,6 +307,7 @@ static void reset_slot(DeviceSlot* d)
     d->frame_size = 0;
     d->fallback_reason = NULL;
     d->underrun_seen = 0;
+    atomic_store_explicit(&d->spatial_attached, 0, memory_order_relaxed);
     atomic_store_explicit(&d->frames_rendered, 0, memory_order_relaxed);
     atomic_store_explicit(&d->commands_applied, 0, memory_order_relaxed);
     atomic_store_explicit(&d->events_dropped, 0, memory_order_relaxed);
@@ -490,6 +534,42 @@ const char* eng_audio_device_fallback_reason(uint64_t dev)
     return (d && d->fallback_reason) ? d->fallback_reason : "";
 }
 
+// --- Spatialization (M9-T3 c2) ---------------------------------------------------------
+
+int32_t eng_audio_device_attach_spatial(uint64_t dev)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL) {
+        set_error("eng_audio_device_attach_spatial: invalid device handle");
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    // The hook's block ceiling applies HERE (init accepts any positive frame
+    // size): a device period larger than the block limit could never feed the
+    // hook, so the attach fails clean at the source rather than posting a
+    // command the audio thread would have to reject (and swallow).
+    if (d->frame_size > ENG_MIX_SPATIAL_MAX_BLOCK) {
+        snprintf(g_device_last_error, sizeof(g_device_last_error),
+                 "eng_audio_device_attach_spatial: device frame size %d "
+                 "exceeds the spatial hook block limit (%d)",
+                 d->frame_size, ENG_MIX_SPATIAL_MAX_BLOCK);
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    EngAudioDeviceCommand c;
+    memset(&c, 0, sizeof(c));
+    c.type = ENG_AUDIO_CMD_ATTACH_SPATIAL;
+    return eng_audio_device_post_command(dev, &c);
+}
+
+int32_t eng_audio_device_spatial_attached(uint64_t dev)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL)
+        return 0;
+    return atomic_load_explicit(&d->spatial_attached, memory_order_acquire)
+               ? 1
+               : 0;
+}
+
 // --- Flat queues ---------------------------------------------------------------------
 
 int32_t eng_audio_device_post_command(uint64_t dev,
@@ -512,6 +592,7 @@ int32_t eng_audio_device_post_command(uint64_t dev,
     case ENG_AUDIO_CMD_SET_MASTER_MUTE:
     case ENG_AUDIO_CMD_PLAY:
     case ENG_AUDIO_CMD_STOP:
+    case ENG_AUDIO_CMD_ATTACH_SPATIAL:
         break;
     case ENG_AUDIO_CMD_SET_BUS_GAIN:
     case ENG_AUDIO_CMD_SET_BUS_MUTE:

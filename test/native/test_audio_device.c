@@ -10,9 +10,14 @@
 // CI. The one machine-dependent path — the default init's automatic
 // fallback — is covered by test_default_init, which asserts the contract
 // both ways (REAL: no reason; NULL: explicit reason) and passes either way.
-// The last section wires the FULL M9-T2 stack together: a fixture clip
-// (c1/c3) played through the command ring on the device (c4), rendered by
-// the internal mixer (c2), reported back through the event ring.
+// The last two sections wire the integration paths: section 8 the FULL M9-T2
+// stack (a fixture clip played through the command ring on the device,
+// rendered by the internal mixer, reported back through the event ring);
+// section 9 the M9-T3 c2 spatial attach (the eng_spatial hook registers on
+// the internal mixer through the command ring, the worker's spatial pass
+// runs, a PLAY with a spatial_id binds its voice, the control surface syncs
+// the voice gain, the voice-end releases the binding — all on the forced
+// null backend, all observed through the flat queues and read-only queries).
 //
 // Waits are clock()-deadline bounded spins (no platform headers: the
 // Windows job builds every native test under MSVC /W4 /WX even though it
@@ -22,12 +27,14 @@
 // never fires.
 #include "check.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
 #include "eng_audio_device.h"
 #include "eng_mix.h"
+#include "eng_spatial.h"
 #include "eng_stream.h"
 
 // --- bounded-wait helper (clock() spin; portable C, MSVC-clean) -------------------
@@ -502,6 +509,229 @@ static void test_clip_through_device(void)
     printf("  clip -> device end-to-end ok\n");
 }
 
+// --- 9. spatial attach + the worker's spatial pass (M9-T3 c2) ---------------------------
+
+typedef struct {
+    uint64_t dev;
+} AttachedWait;
+
+static int attached_done(void* arg)
+{
+    AttachedWait* w = (AttachedWait*)arg;
+    return eng_audio_device_spatial_attached(w->dev) == 1;
+}
+
+typedef struct {
+    uint64_t src;
+} BoundWait;
+
+static int bound_done(void* arg)
+{
+    BoundWait* w = (BoundWait*)arg;
+    return eng_spatial_source_bound(w->src) == 1;
+}
+
+typedef struct {
+    uint64_t mixer;
+    uint64_t voice;
+    float target;
+} GainWait;
+
+// The control-surface proof: the worker's eng_spatial_update syncs the voice
+// gain from the source state every pass. A single-word read of a float the
+// worker may be writing — the device header's sanctioned read-only-inspection
+// shape (converges; no tearing on any target platform).
+static int gain_done(void* arg)
+{
+    GainWait* w = (GainWait*)arg;
+    float g = 0.0f;
+    return eng_mix_get_source_gain(w->mixer, w->voice, &g) == ENG_MIX_OK &&
+           fabsf(g - w->target) < 1e-4f;
+}
+
+typedef struct {
+    uint64_t mixer;
+    uint64_t voice;
+} ActiveWait;
+
+static int active_done(void* arg)
+{
+    ActiveWait* w = (ActiveWait*)arg;
+    return eng_mix_source_active(w->mixer, w->voice) == 0;
+}
+
+typedef struct {
+    uint64_t src;
+} UnboundWait;
+
+static int unbound_done(void* arg)
+{
+    UnboundWait* w = (UnboundWait*)arg;
+    return eng_spatial_source_bound(w->src) == 0;
+}
+
+static void test_spatial_attach(void)
+{
+    // --- validation (no worker involved) ---
+    CHECK(eng_audio_device_attach_spatial(0) == ENG_AUDIO_DEVICE_ERR_BAD_ARG);
+    CHECK(eng_audio_device_spatial_attached(0) == 0);
+
+    // A frame size past the hook's ceiling: init accepts it (any positive
+    // frame size), the attach rejects it clean with a message.
+    uint64_t big =
+        eng_audio_device_init_null(48000, ENG_MIX_SPATIAL_MAX_BLOCK + 1);
+    CHECK(big != 0);
+    CHECK(eng_audio_device_attach_spatial(big) == ENG_AUDIO_DEVICE_ERR_BAD_ARG);
+    CHECK(strlen(eng_audio_device_last_error()) > 0);
+    CHECK(eng_audio_device_spatial_attached(big) == 0);
+    eng_audio_device_uninit(big);
+
+    // --- the main device: attach BEFORE start (the command waits in the
+    // ring), then start; the first callback applies it ---
+    uint64_t dev = eng_audio_device_init_null(48000, 1024);
+    CHECK(dev != 0);
+    CHECK(eng_audio_device_attach_spatial(dev) == ENG_AUDIO_DEVICE_OK);
+    CHECK(eng_audio_device_attach_spatial(dev) == ENG_AUDIO_DEVICE_OK);  // idempotent
+    CHECK(eng_audio_device_spatial_attached(dev) == 0);  // posted, not applied
+
+    // The spatial state: a listener at the origin facing -z with +y up, and
+    // a 3D source to its right (the pan/direction math is pinned exactly in
+    // test_audio_spatial; here it only has to EXIST for the binding).
+    eng_spatial_reset();
+    uint64_t lis = eng_spatial_listener_create();
+    CHECK(lis != 0);
+    EngSpatialListenerState ls;
+    memset(&ls, 0, sizeof(ls));
+    ls.forward[2] = -1.0f;
+    ls.up[1] = 1.0f;
+    CHECK(eng_spatial_listener_set(lis, &ls) == ENG_SPATIAL_OK);
+    CHECK(eng_spatial_set_active_listener(lis) == ENG_SPATIAL_OK);
+
+    uint64_t src = eng_spatial_source_create();
+    CHECK(src != 0);
+    EngSpatialSourceState st;
+    memset(&st, 0, sizeof(st));
+    st.gain = 1.0f;
+    st.pitch = 1.0f;
+    st.mode = ENG_SPATIAL_MODE_3D;
+    st.enabled = 1;
+    st.pos[0] = 5.0f;  // the listener's right
+    CHECK(eng_spatial_source_set(src, &st) == ENG_SPATIAL_OK);
+
+    CHECK(eng_audio_device_start(dev) == ENG_AUDIO_DEVICE_OK);
+
+    clock_t t0 = clock();
+    AttachedWait aw = { dev };
+    CHECK(wait_until(attached_done, &aw, &t0) == 1);
+
+    // The hook registered on the internal mixer, block = the frame size (the
+    // device path always feeds full blocks). Read-only query from the main
+    // thread — the device header's inspection contract.
+    uint64_t mixer = eng_audio_device_mixer(dev);
+    uint32_t bs = 0;
+    CHECK(eng_mix_get_spatializer(mixer, NULL, &bs) != NULL);
+    CHECK(bs == 1024);
+
+    // --- PLAY with a spatial_id: the audio thread binds the voice ---
+    enum { N = 2048 };  // two device periods
+    static float pcm[N];
+    for (int i = 0; i < N; i++)
+        pcm[i] = (float)(i % 32) / 32.0f - 0.5f;
+
+    EngAudioDeviceCommand c;
+    memset(&c, 0, sizeof(c));
+    c.type = ENG_AUDIO_CMD_PLAY;
+    c.request_id = 100;
+    c.spec.samples = pcm;
+    c.spec.frames = N;
+    c.spec.channels = 1;
+    c.spec.gain = 0.5f;  // the spec gain — the first update overwrites it
+    c.spec.pitch = 1.0f; // with the source state's (1.0): the proof below
+    c.spec.spatial_id = src;
+    CHECK(eng_audio_device_post_command(dev, &c) == ENG_AUDIO_DEVICE_OK);
+
+    // VOICE_PLAYED -> the voice handle (through the flat queue, as always).
+    EngAudioDeviceEvent e;
+    uint64_t voice = 0;
+    int saw_played = 0;
+    clock_t t1 = clock();
+    while (wait_elapsed(&t1) < WAIT_TIMEOUT_S && !saw_played) {
+        if (eng_audio_device_poll_event(dev, &e) == 1 &&
+            e.type == ENG_AUDIO_DEVICE_EVENT_VOICE_PLAYED && e.a == 100) {
+            voice = e.b;
+            saw_played = 1;
+        }
+    }
+    CHECK(saw_played == 1);
+    CHECK(voice != 0);
+
+    // The worker bound the voice to the source (PLAY's spatial_id wiring).
+    clock_t t2 = clock();
+    BoundWait bw = { src };
+    CHECK(wait_until(bound_done, &bw, &t2) == 1);
+    CHECK(eng_spatial_source_bound(src) == 1);
+
+    // --- the control surface: the worker's update overwrote the spec gain
+    // (0.5) with the source state's gain (1.0) — proof the spatial pass ran
+    // on the audio thread ---
+    clock_t t3 = clock();
+    GainWait gw = { mixer, voice, 1.0f };
+    CHECK(wait_until(gain_done, &gw, &t3) == 1);
+    float g = 0.0f;
+    CHECK(eng_mix_get_source_gain(mixer, voice, &g) == ENG_MIX_OK);
+    CHECK(fabsf(g - 1.0f) < 1e-4f);
+
+    // --- voice-end release (one-shot cleanup): the voice consumes its 2048
+    // frames (two periods), goes finished, and the worker's next update
+    // releases the binding ---
+    clock_t t4 = clock();
+    ActiveWait xw = { mixer, voice };
+    CHECK(wait_until(active_done, &xw, &t4) == 1);
+    clock_t t5 = clock();
+    UnboundWait uw = { src };
+    CHECK(wait_until(unbound_done, &uw, &t5) == 1);
+    CHECK(eng_spatial_source_bound(src) == 0);
+
+    // --- a dead spatial_id: the voice plays DRY (the result-swallowing
+    // convention), no crash, no binding ---
+    uint64_t dead = ((uint64_t)9 << 32) | 999u;  // an eng_spatial slot that
+                                                 // never resolves (tag 9)
+    c.request_id = 101;
+    c.spec.frames = 1024;
+    c.spec.gain = 1.0f;
+    c.spec.spatial_id = dead;
+    CHECK(eng_audio_device_post_command(dev, &c) == ENG_AUDIO_DEVICE_OK);
+    saw_played = 0;
+    clock_t t6 = clock();
+    while (wait_elapsed(&t6) < WAIT_TIMEOUT_S && !saw_played) {
+        if (eng_audio_device_poll_event(dev, &e) == 1 &&
+            e.type == ENG_AUDIO_DEVICE_EVENT_VOICE_PLAYED && e.a == 101)
+            saw_played = 1;
+    }
+    CHECK(saw_played == 1);  // the voice played despite the dead spatial_id
+
+    // --- attach WHILE RUNNING: a second device, started first; the attach
+    // lands on a later callback (command ordering through the ring) ---
+    uint64_t dev2 = eng_audio_device_init_null(48000, 1024);
+    CHECK(dev2 != 0);
+    CHECK(eng_audio_device_start(dev2) == ENG_AUDIO_DEVICE_OK);
+    FramesWait fw = { dev2, 1 };
+    clock_t t7 = clock();
+    CHECK(wait_until(frames_done, &fw, &t7) == 1);  // the worker is running
+    CHECK(eng_audio_device_attach_spatial(dev2) == ENG_AUDIO_DEVICE_OK);
+    clock_t t8 = clock();
+    AttachedWait aw2 = { dev2 };
+    CHECK(wait_until(attached_done, &aw2, &t8) == 1);
+
+    eng_audio_device_stop(dev);
+    eng_audio_device_uninit(dev);
+    eng_audio_device_stop(dev2);
+    eng_audio_device_uninit(dev2);
+    eng_spatial_reset();  // after the threads joined: no concurrent update
+
+    printf("  spatial attach + worker pass ok\n");
+}
+
 int main(void)
 {
     printf("audio_device\n");
@@ -513,6 +743,7 @@ int main(void)
     test_event_ring_overflow();
     test_mixer_control_commands();
     test_clip_through_device();
+    test_spatial_attach();
     printf("PASS audio_device\n");
     return 0;
 }
