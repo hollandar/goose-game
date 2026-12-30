@@ -211,6 +211,53 @@ matrix is the decision it implements. Headless test path: miniaudio's
 null backend (the mixer unit tests never need a real device —
 R-AUDIO-16's headless testability).
 
+**Addendum (M9-T2 — landed 2026-12-30): the vendoring decision.**
+
+miniaudio **0.11.26** (sha256 `6b376c7f…c3e0e`, public domain / MIT-0)
+is vendored verbatim as `third_party/miniaudio/miniaudio.h` — the
+stb/cgltf single-header pattern: bare header, provenance + pin in the
+CMakeLists comment, one `MINIAUDIO_IMPLEMENTATION` TU compiled
+warnings-off (`src/audio/miniaudio_impl.c`); declarations-only includes
+are warning-clean under `-Wall -Wextra -Werror` / MSVC `/W4 /WX`
+(verified — the Windows job builds every shim this way).
+
+Two deviations from the matrix's original framing, both recorded:
+
+1. **One header, no separate dr_libs.** The matrix above assumed the
+   dr_libs backends are included *before* `miniaudio.h`. Upstream
+   v0.11.x instead **embeds** dr_wav/dr_flac/dr_mp3 (the `MA_HAS_*`
+   switches default on), so this ONE vendored header is the whole
+   decode matrix — WAV short clips + FLAC/MP3 long-form — with nothing
+   to include alongside it. The table's decoder column stays accurate
+   (miniaudio/dr_flac/dr_mp3 do the decoding); only the mechanism
+   changed. Spike-verified before vendoring: the c1 decode goldens
+   (`test_audio_decode`, FNV-1a over decoded f32) pin both a stereo WAV
+   and its lossless FLAC twin to the same hash through the single
+   header.
+
+2. **Vendored, not fetched.** phonon is a fetched prebuilt with an
+   explicit fallback (ADR-14) because it is optional spatialization;
+   the device/mixer is core — every game needs output — so miniaudio is
+   committed: always present, fresh-clone and Windows included, no
+   fetch step, no fallback shape. The cost is zero link-time weight:
+   miniaudio dlopens every platform backend at runtime (WASAPI via
+   mmdevapi.dll, ALSA via libasound, CoreAudio via its framework path),
+   so the impl TU's undefined-symbol set is libc + libm only (nm-
+   verified), and `--gc-sections` drops it from games that never call
+   an `ma_*` symbol.
+
+Vorbis stays skipped per the matrix's own rule ("only if a fixture
+demands it") — no fixture does; the stb_vorbis custom-decoder hook
+remains the documented path if one ever arrives.
+
+The null backend is confirmed as the headless path, twice over: the
+mixer/decode/stream gates never create a device at all, and the device
+gate (`test_audio_device`) runs on the FORCED null backend
+(`eng_audio_device_init_null`, the R-AUDIO-16 hook) so it behaves
+identically with and without sound hardware — while the default init's
+automatic fall-through to the null backend (silent, explicit logged
+error, R-AUDIO-13) is verified on the machine it happens on.
+
 ### 10. Module surface (Goose side — landed in c3)
 
 `audio.goose` (namespace `audio`) is a thin, typed shell over the

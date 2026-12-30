@@ -831,6 +831,8 @@ if(ENGINE_BUILD_TESTS)
   # under every preset (dev/ci/asan).
   add_executable(test_audio_device test/native/test_audio_device.c)
   target_link_libraries(test_audio_device PRIVATE engine_native)
+  target_compile_definitions(test_audio_device PRIVATE
+    ENG_AUDIO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/audio")
   add_test(NAME audio_device COMMAND test_audio_device)
 
   # Shim core gate (M4-T3): gravity vs analytic, trimesh rest stability,

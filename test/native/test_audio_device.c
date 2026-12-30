@@ -10,6 +10,9 @@
 // CI. The one machine-dependent path — the default init's automatic
 // fallback — is covered by test_default_init, which asserts the contract
 // both ways (REAL: no reason; NULL: explicit reason) and passes either way.
+// The last section wires the FULL M9-T2 stack together: a fixture clip
+// (c1/c3) played through the command ring on the device (c4), rendered by
+// the internal mixer (c2), reported back through the event ring.
 //
 // Waits are clock()-deadline bounded spins (no platform headers: the
 // Windows job builds every native test under MSVC /W4 /WX even though it
@@ -25,6 +28,7 @@
 
 #include "eng_audio_device.h"
 #include "eng_mix.h"
+#include "eng_stream.h"
 
 // --- bounded-wait helper (clock() spin; portable C, MSVC-clean) -------------------
 
@@ -422,6 +426,82 @@ static void test_mixer_control_commands(void)
     printf("  master/bus control commands ok\n");
 }
 
+// --- 8. integration: a fixture clip through the device, end to end ----------------------
+
+static void test_clip_through_device(void)
+{
+    // The whole M9-T2 stack in one path: file on disk -> eng_clip_load's
+    // decode (c1/c3) -> PLAY through the command ring (c4) -> the device's
+    // audio thread renders the voice (the c2 mixer, on the c4 device) ->
+    // the voice consumes its whole 12000-frame buffer and the underrun
+    // event reports it. Sample-level correctness is pinned by the decode/
+    // stream goldens (test_audio_stream); what this section proves is the
+    // WIRING: a clip handle's samples reach a real device-rendered voice.
+    uint64_t dev = eng_audio_device_init_null(0, 0);
+    CHECK(dev != 0);
+
+    const char* path = ENG_AUDIO_FIXTURE_DIR "/click.wav";
+    uint64_t clip = eng_clip_load(path, 0, 0);  // 0/0 = the file's own format
+    if (clip == 0) {
+        printf("  clip load failed: %s\n", eng_stream_last_error());
+    }
+    CHECK(clip != 0);
+
+    // click.wav: mono 0.25 s @ 48 kHz (the c1 fixture recipe).
+    CHECK(eng_clip_frames(clip) == 12000);
+    CHECK(eng_clip_channels(clip) == 1);
+    CHECK(eng_clip_sample_rate(clip) == 48000);
+    const float* smp = eng_clip_samples(clip);
+    CHECK(smp != NULL);
+
+    // A bad path fails clean with a message (c3 covers this to the letter;
+    // here it is the wiring's error path).
+    CHECK(eng_clip_load(ENG_AUDIO_FIXTURE_DIR "/no_such_file.wav", 0, 0) == 0);
+    CHECK(strlen(eng_stream_last_error()) > 0);
+
+    EngAudioDeviceCommand c;
+    memset(&c, 0, sizeof(c));
+    c.type = ENG_AUDIO_CMD_PLAY;
+    c.request_id = 7;
+    c.spec.samples = smp;  // the clip owns the buffer until eng_clip_free
+    c.spec.frames = (uint32_t)eng_clip_frames(clip);
+    c.spec.channels = eng_clip_channels(clip);
+    c.spec.gain = 1.0f;
+    c.spec.pitch = 1.0f;
+    CHECK(eng_audio_device_post_command(dev, &c) == ENG_AUDIO_DEVICE_OK);
+
+    CHECK(eng_audio_device_start(dev) == ENG_AUDIO_DEVICE_OK);
+
+    // VOICE_PLAYED, then — after the voice has consumed all 12000 frames
+    // (~250 ms of real time on the null backend's timer thread) —
+    // UNDERRUN: the clip's samples flowed through the mixer to the device
+    // and ran out. Both events arrive through the flat queue; no callback
+    // into the test's "game" code on the audio thread.
+    EngAudioDeviceEvent e;
+    int saw_played = 0, saw_underrun = 0;
+    clock_t t0 = clock();
+    while (wait_elapsed(&t0) < WAIT_TIMEOUT_S && !(saw_played && saw_underrun)) {
+        if (eng_audio_device_poll_event(dev, &e) == 1) {
+            if (e.type == ENG_AUDIO_DEVICE_EVENT_VOICE_PLAYED) {
+                CHECK(e.a == 7);  // the request tag, echoed
+                CHECK(e.b != 0);
+                saw_played = 1;
+            } else if (e.type == ENG_AUDIO_DEVICE_EVENT_UNDERRUN) {
+                CHECK(e.value == 1);  // the first (and only) voice ran out
+                saw_underrun = 1;
+            }
+        }
+    }
+    CHECK(saw_played == 1);
+    CHECK(saw_underrun == 1);
+
+    CHECK(eng_audio_device_stop(dev) == ENG_AUDIO_DEVICE_OK);
+    CHECK(eng_clip_free(clip) == ENG_STREAM_OK);  // the clip's one malloc, freed
+    eng_audio_device_uninit(dev);
+
+    printf("  clip -> device end-to-end ok\n");
+}
+
 int main(void)
 {
     printf("audio_device\n");
@@ -432,6 +512,7 @@ int main(void)
     test_events_play_underrun_stop();
     test_event_ring_overflow();
     test_mixer_control_commands();
+    test_clip_through_device();
     printf("PASS audio_device\n");
     return 0;
 }

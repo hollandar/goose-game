@@ -2161,7 +2161,7 @@ dependency — the requirements-definition tasks can interleave.
 
 ---
 
-## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29
+## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29 · T2 DONE 2026-12-30
 
 M9 adds a first-class engine audio subsystem. The public API is Goose and
 backend-neutral; Steam Audio is the initial propagation/spatialization
@@ -2250,6 +2250,62 @@ mixing, threading, and editor workflows remain engine-owned.
   bounded allocation; fixture clips decode and stream with a stable hash;
   an invalid device falls back to a silent/null backend with an explicit
   logged error.
+- **State (2026-12-30 — done):** Landed as six commits. **c1** — vendor
+  miniaudio 0.11.26 verbatim as one header (sha256-pinned, public domain /
+  MIT-0; dr_wav/dr_flac/dr_mp3 embedded, so this ONE file is the whole
+  ADR-15 §9 decode matrix — the addendum records the deviation from the
+  matrix's "separate dr_libs included before" framing and the
+  vendored-not-fetched rationale: the device/mixer is core, unlike
+  optional phonon) + src/audio/miniaudio_impl.c (the single
+  MINIAUDIO_IMPLEMENTATION TU, warnings-off; declarations-only includes
+  verified warning-clean under -Werror / MSVC /W4 /WX) +
+  tools/gen_audio_fixtures.py + test/fixtures/audio/ (clip stereo 2 s +
+  click mono 0.25 s @ 48 kHz, bit-perfect WAV/FLAC lossless pairs) +
+  test_audio_decode (FNV-1a goldens over decoded f32; nm-verified: the
+  impl TU's undefined symbols are libc + libm only — backends dlopen at
+  runtime, no new link deps). **c2** — eng_mix: the fixed-size,
+  allocation-free, headless-testable mixer core (master/bus/source gain
+  chain, mute/solo/pause, loop points, pitch resampling, effect-send tap,
+  underrun tail-cut + counter; interleaved f32; fixed pools, u64 handles
+  (type<<32)|(slot+1), thread-local errors) + the 14-section gate.
+  **fix** — the c1 stereo golden pinned only the clip's first half (a
+  frame count passed where hash_f32 takes a float count); re-pinned to
+  the full buffer (the mono click was unaffected). **c3** — eng_stream:
+  clip preload (bounded 4096-frame chunk decode into one malloc'd buffer,
+  feeding eng_mix_play directly) + bounded on-demand streams (decoder
+  only, zero audio data held; loop points via ma_decoder_seek_to_pcm_frame
+  — intro-once then region repeat; loop_end 0 = end of file), progress and
+  errors as DATA (cursor/length/progress queries + thread-local error —
+  never a Goose callback, the flat-exposure rule), fixed pools (16
+  streams / 64 clips, FULL never grows) + the 11-section gate reproducing
+  the decode goldens bit-for-bit on both paths. **c4** — eng_audio_device:
+  the miniaudio playback device (stereo f32) whose data callback is the
+  SINGLE caller of the internal mixer (drain commands → render → report);
+  the R-AUDIO-13 degradation (no hardware → the silent null backend on a
+  real-time timer thread — the mixer still advances — with a queryable
+  fallback reason AND a logged "[audio]" error; eng_audio_device_init_null
+  forces that backend, the R-AUDIO-16 headless hook); bounded lock-free
+  SPSC command/event rings (C11 atomics, monotonic indices; commands =
+  master/bus gain/mute/solo + PLAY (spec by value, request_id echoed in
+  the VOICE_PLAYED event) / STOP; events = UNDERRUN / VOICE_PLAYED /
+  NOTIFICATION; post-full → ERR_FULL, push-full → drop-newest + counter —
+  never block, never grow); notifications latched on the backend thread
+  and delivered by the data callback (the ring's single producer) +
+  test_audio_device. **c5** — the integration section (a fixture clip
+  played through the ring, rendered by the device, reported back through
+  the event ring — the full stack in one path) + this closure + the
+  ADR-15 §9 addendum. Config persistence (R-AUDIO-10's last clause): the
+  native side is the mixer's full get/set surface (c2); persistence
+  through the engine config system (M0-T10, Goose-side) lands with the
+  module-surface task, as decided at design time. Traceability rows stay
+  `planned` until each R-ID's full task set lands (the M9-T1 precedent —
+  R-AUDIO-1/9/10/13 also ride M9-T3..T9). Gates: ctest 26/26;
+  ASan+UBSan+LSan clean on every audio gate (detect_leaks=1 — the clip
+  mallocs and miniaudio's context allocations all free);
+  -Wall -Wextra -Werror clean on eng_mix/eng_stream/eng_audio_device;
+  doc_lint --compile 865/865; gen_api --check 16 pages; check_boundary +
+  check_traceability clean; run_tests.py 84/84 (the Goose sidecar builds
+  engine_native with all three modules bundled).
 
 #### M9-T3 · Sources, listener & 3D spatialization
 - **Deps:** M9-T2, M5-T1, M5-T4, M1-T8 · **Covers:** R-AUDIO-2,
