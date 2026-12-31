@@ -531,6 +531,82 @@ static void run_phonon_suite(void)
                "occlude (blocked=0.0, clear=1.0)\n");
     }
 
+    // --- mesh release (M9-T4 c4): release detaches + frees -----------------------
+    // The per-mesh release API: the mesh stops propagating (the
+    // Remove-before-Release detach — a Release alone would leave the
+    // scene's reference propagating), the slot-owned copies are freed
+    // (LSan is the pin: a leak here fails the ASan gate), the handle
+    // dies, and the slot is reusable. The move-geometry pattern is
+    // release + re-add + commit (phonon's static meshes are immutable).
+    {
+        const uint64_t scene3 = eng_audio_scene_create(ctx);
+        CHECK(scene3 != 0);
+
+        int32_t wall_ids[4];  // one material index per triangle
+        for (int i = 0; i < 4; i++)
+            wall_ids[i] = 0;
+        const uint64_t wall = eng_audio_mesh_add(scene3,
+                                                 (EngF32Slice){ kWallVerts, 12 },
+                                                 (EngI32Slice){ kWallTris, 12 },
+                                                 (EngF32Slice){ kMat, 7 },
+                                                 (EngI32Slice){ wall_ids, 4 });
+        CHECK(wall != 0);
+        eng_audio_scene_commit(scene3);
+
+        const uint64_t sim3 = eng_audio_sim_create(ctx, scene3, 1);
+        CHECK(sim3 != 0);
+        const uint64_t src3 = eng_audio_source_create(sim3);
+        CHECK(src3 != 0);
+        eng_audio_sim_set_listener(sim3, (EngF32Slice){ kListenerRight, 3 },
+                                   (EngF32Slice){ kListenerUp, 3 },
+                                   (EngF32Slice){ kListenerAhead, 3 },
+                                   (EngF32Slice){ kListenerPos, 3 });
+        eng_audio_source_set(sim3, src3, (EngF32Slice){ kSourceBlocked, 3 });
+        eng_audio_sim_commit(sim3);
+        eng_audio_sim_run_direct(sim3);
+        EngAudioDirectOutputs r3;
+        eng_audio_source_get_direct(sim3, src3, &r3);
+        CHECK(r3.occlusion == 0.0f);  // the wall occludes
+
+        // Release + commit: the mesh stops occluding.
+        eng_audio_mesh_release(wall);
+        eng_audio_scene_commit(scene3);
+        eng_audio_sim_commit(sim3);
+        eng_audio_sim_run_direct(sim3);
+        eng_audio_source_get_direct(sim3, src3, &r3);
+        CHECK(r3.occlusion == 1.0f);
+
+        // Double release: the handle is dead — a silent no-op (the
+        // destroy-family convention), never a double free.
+        eng_audio_mesh_release(wall);
+        eng_audio_mesh_release(wall);
+
+        // Slot reuse: re-add the wall at the same position — the freed
+        // slot is reusable and the new mesh occludes again (the move
+        // pattern's second half: release + mesh_add + commit).
+        const uint64_t wall2 = eng_audio_mesh_add(scene3,
+                                                  (EngF32Slice){ kWallVerts, 12 },
+                                                  (EngI32Slice){ kWallTris, 12 },
+                                                  (EngF32Slice){ kMat, 7 },
+                                                  (EngI32Slice){ wall_ids, 4 });
+        CHECK(wall2 != 0);
+        eng_audio_scene_commit(scene3);
+        eng_audio_sim_commit(sim3);
+        eng_audio_sim_run_direct(sim3);
+        eng_audio_source_get_direct(sim3, src3, &r3);
+        CHECK(r3.occlusion == 0.0f);
+
+        eng_audio_source_destroy(sim3, src3);
+        // scene_destroy sweeps the scene's meshes (c4): wall2's slot
+        // dies with the scene; a release on the swept handle is a
+        // silent no-op (and the scene slot can never be reused under
+        // a live mesh slot — the detach would target the wrong scene).
+        eng_audio_scene_destroy(scene3);
+        eng_audio_mesh_release(wall2);
+        printf("[phonon] mesh release: release stops occlusion (0.0 -> 1.0), "
+               "double/post-destroy release are no-ops, slot reusable\n");
+    }
+
     // --- Sim params (M9-T4 c2) ------------------------------------------------
     // Defaults reproduce the pre-parameterization simulator's goldens
     // end-to-end (create_ex with the defaults is sim_create's exact
@@ -689,6 +765,7 @@ static void run_fallback_suite(void)
     // Teardown + no-op paths never crash.
     eng_audio_shutdown(0);
     eng_audio_scene_destroy(0);
+    eng_audio_mesh_release(0);  // no-op: meshes never exist without a backend
     eng_audio_sim_commit(0);
     eng_audio_source_destroy(0, 0);
     eng_audio_effects_destroy(0);

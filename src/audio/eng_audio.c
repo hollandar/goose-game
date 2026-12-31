@@ -128,10 +128,15 @@ typedef struct {
 // backend behavior (R-AUDIO-1) — so the conservative contract (ADR-15
 // §2) becomes the shim's own guarantee: the caller may free its arrays
 // as soon as mesh_add returns, and the copies live until the slot is
-// released (the shutdown sweep; a per-mesh release API lands with
-// M9-T4 c4).
+// released (mesh_release / scene_destroy / the shutdown sweep — c4).
+// `scene` is the creating scene's SLOT handle (not the raw IPLScene):
+// mesh_release resolves it to detach the mesh from the scene before
+// the phonon release (the documented Remove-before-Release order),
+// and scene_destroy sweeps the meshes that reference it — so a mesh
+// slot can never outlive its scene's slot under a reused handle.
 typedef struct {
     IPLStaticMesh mesh;
+    uint64_t  scene;    // creating scene's slot handle (mesh_release)
     float*    verts;    // num_verts * 3 floats   (owned)
     int32_t*  tris;     // num_tris  * 3 indices  (owned)
     float*    mats;     // num_mats  * 7 floats   (owned)
@@ -183,6 +188,10 @@ static uint64_t slot_alloc(int32_t type)
     set_error(ENG_AUDIO_STATUS_INIT_FAILED);
     return 0;
 }
+
+// Free one mesh slot (defined with the mesh API below; the shutdown
+// sweep and scene_destroy share it).
+static void mesh_slot_free(Slot* ms);
 
 // Resolve a handle to its slot, validating type + liveness.
 static Slot* slot_get(uint64_t handle, int32_t type)
@@ -280,11 +289,12 @@ void eng_audio_shutdown(uint64_t ctx_handle)
             iplProbeBatchRelease(&o->obj.batch.batch);
             break;
         case ENG_AUDIO_T_MESH:
-            iplStaticMeshRelease(&o->obj.mesh.mesh);
-            free(o->obj.mesh.verts);
-            free(o->obj.mesh.tris);
-            free(o->obj.mesh.mats);
-            free(o->obj.mesh.mat_ids);
+            // Detach-then-release + free the copies (c4's helper —
+            // the scene slot may already be cleared by an earlier
+            // sweep entry: the detach is skipped, the historical
+            // Release-only path). The helper clears the slot; the
+            // post-switch memset below is then a no-op.
+            mesh_slot_free(o);
             break;
         case ENG_AUDIO_T_SCENE:
             iplSceneRelease(&o->obj.scene);
@@ -420,12 +430,42 @@ uint64_t eng_audio_mesh_add(uint64_t scene_handle,
     iplStaticMeshAdd(mesh, scene_slot->obj.scene);
     Slot* ms = slot_get(handle, ENG_AUDIO_T_MESH);
     ms->obj.mesh.mesh = mesh;
+    ms->obj.mesh.scene = scene_handle;  // for mesh_release's detach
     ms->obj.mesh.verts = c_verts;
     ms->obj.mesh.tris = c_tris;
     ms->obj.mesh.mats = c_mats;
     ms->obj.mesh.mat_ids = c_ids;
     set_error(ENG_AUDIO_STATUS_OK);
     return handle;
+}
+
+// Free one mesh slot: detach from the scene (the documented
+// Remove-before-Release order — without the detach the scene's own
+// reference keeps the mesh propagating AND alive), release the phonon
+// mesh, free the owned copies, and clear the slot (the handle dies).
+// The scene slot may already be gone (meshes whose scene was destroyed
+// are swept by scene_destroy itself, so this is the shutdown-sweep
+// path only): then the detach is skipped — the sweep's historical
+// Release-without-detach shape, ASan-verified.
+static void mesh_slot_free(Slot* ms)
+{
+    Slot* ss = slot_get(ms->obj.mesh.scene, ENG_AUDIO_T_SCENE);
+    if (ss)
+        iplStaticMeshRemove(ms->obj.mesh.mesh, ss->obj.scene);
+    iplStaticMeshRelease(&ms->obj.mesh.mesh);
+    free(ms->obj.mesh.verts);
+    free(ms->obj.mesh.tris);
+    free(ms->obj.mesh.mats);
+    free(ms->obj.mesh.mat_ids);
+    memset(ms, 0, sizeof(*ms));
+}
+
+void eng_audio_mesh_release(uint64_t mesh_handle)
+{
+    Slot* ms = slot_get(mesh_handle, ENG_AUDIO_T_MESH);
+    if (!ms)
+        return;  // dead handle: the destroy-family convention (silent)
+    mesh_slot_free(ms);
 }
 
 void eng_audio_scene_commit(uint64_t scene_handle)
@@ -440,6 +480,18 @@ void eng_audio_scene_destroy(uint64_t scene_handle)
     Slot* s = slot_get(scene_handle, ENG_AUDIO_T_SCENE);
     if (!s)
         return;
+    // The scene owns its meshes (M9-T4 c4): free every mesh slot that
+    // references this scene BEFORE the scene goes away — their handles
+    // die with it (a later mesh_release is a silent no-op), and the
+    // scene's slot handle can never be reused under a live mesh slot
+    // (mesh_release's detach would then target the wrong scene). Live
+    // handles are unique among slots, so the numeric match is exact.
+    for (int32_t i = 0; i < ENG_AUDIO_MAX_OBJECTS; i++) {
+        Slot* o = &g_slots[i];
+        if (o->in_use && o->type == ENG_AUDIO_T_MESH
+            && o->obj.mesh.scene == scene_handle)
+            mesh_slot_free(o);
+    }
     iplSceneRelease(&s->obj.scene);
     memset(s, 0, sizeof(*s));
 }
@@ -1614,6 +1666,10 @@ uint64_t eng_audio_mesh_add(uint64_t scene, EngF32Slice verts,
 void eng_audio_scene_commit(uint64_t scene) { (void)scene; }
 
 void eng_audio_scene_destroy(uint64_t scene) { (void)scene; }
+
+// M9-T4 c4: meshes never exist without a backend (mesh_add refuses),
+// so the release has nothing to do — the destroy-family no-op.
+void eng_audio_mesh_release(uint64_t mesh) { (void)mesh; }
 
 uint64_t eng_audio_sim_create(uint64_t ctx, uint64_t scene, int32_t num_threads)
 {

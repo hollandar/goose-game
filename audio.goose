@@ -224,7 +224,8 @@ fn scene_create(ctx: u64) -> u64 {
 ///   mat_indices num_tris  * 1 int32   (material index per triangle)
 /// Returns a mesh handle, 0 on failure. The shim copies the arrays
 /// into slot-owned storage (M9-T4): the caller may free its arrays as
-/// soon as mesh_add returns.
+/// soon as mesh_add returns; the copies live until the mesh is
+/// released (mesh_release, scene_destroy, or shutdown).
 /// Example:
 ///     var ctx = audio::init(0, 0);
 ///     var scene = audio::scene_create(ctx);
@@ -233,11 +234,42 @@ fn scene_create(ctx: u64) -> u64 {
 ///     var mats: f32[7] = audio::material_data(audio::Material { .. });
 ///     var ids: i32[6] = [0, 0, 0, 0, 0, 0];
 ///     var mesh = audio::mesh_add(scene, verts, tris, mats, ids);
+///     audio::mesh_release(mesh);
 ///     audio::scene_destroy(scene);
 ///     audio::shutdown(ctx);
 fn mesh_add(scene: u64, verts: const f32[:], tris: const i32[:],
             materials: const f32[:], mat_indices: const i32[:]) -> u64 {
     return eng_audio_mesh_add(scene, verts, tris, materials, mat_indices);
+}
+
+/// Release one mesh: it stops affecting propagation, and the shim's
+/// copy of its arrays is freed (M9-T4 c4). The handle is dead
+/// afterwards — a second release is a silent no-op (the destroy-
+/// family convention). Phonon's static meshes are immutable, so
+/// MOVING geometry is release + mesh_add at the new position +
+/// scene_commit: only the released mesh's data is invalidated — the
+/// scene's other meshes keep their handles, their copies, and their
+/// propagation contribution (test 229 pins the bit-identical
+/// readouts of an untouched mesh across another mesh's move).
+/// Meshes die with their scene too (scene_destroy sweeps them);
+/// releasing a swept handle is a silent no-op. Commit after
+/// releasing, like after mesh_add.
+/// Example:
+///     var ctx = audio::init(0, 0);
+///     var scene = audio::scene_create(ctx);
+///     var verts: f32[12] = [-1, 0, -1,  1, 0, -1,  1, 0, 1,  -1, 0, 1];
+///     var tris: i32[6] = [0, 1, 2,  0, 2, 3];
+///     var mats: f32[7] = audio::material_data(audio::Material { .. });
+///     var ids: i32[6] = [0, 0, 0, 0, 0, 0];
+///     var mesh = audio::mesh_add(scene, verts, tris, mats, ids);
+///     // ... the door slides: replace the mesh ...
+///     audio::mesh_release(mesh);
+///     mesh = audio::mesh_add(scene, verts, tris, mats, ids);
+///     audio::scene_commit(scene);
+///     audio::scene_destroy(scene);
+///     audio::shutdown(ctx);
+fn mesh_release(mesh: u64) {
+    eng_audio_mesh_release(mesh);
 }
 
 /// Floats per interleaved vertex of the engine's GPU mesh layout
@@ -1375,6 +1407,7 @@ extern fn eng_audio_mesh_add(scene: u64, verts: const f32[:],
                              tris: const i32[:], materials: const f32[:],
                              mat_indices: const i32[:]) -> u64
     = "eng_audio_mesh_add";
+extern fn eng_audio_mesh_release(mesh: u64) = "eng_audio_mesh_release";
 extern fn eng_audio_scene_commit(scene: u64) = "eng_audio_scene_commit";
 extern fn eng_audio_scene_destroy(scene: u64) = "eng_audio_scene_destroy";
 extern fn eng_audio_sim_create(ctx: u64, scene: u64, num_threads: i32) -> u64

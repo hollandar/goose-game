@@ -100,10 +100,11 @@ picks the best the CPU has" (the guide's default behavior).
 The Geometry row above deferred the copy to M9-T4 ("the Goose module
 copies into its own storage"); it landed one layer DOWN — the shim
 itself. `eng_audio_mesh_add` now mallocs and copies the four arrays
-into slot-owned storage (the mesh slot frees them at the shutdown
-sweep; a per-mesh release API follows with M9-T4 c4), so the
-conservative contract is the SHIM's own guarantee and callers may free
-their arrays as soon as mesh_add returns. The empirical note that
+into slot-owned storage (the mesh slot frees them when the mesh is
+released — `eng_audio_mesh_release`, `scene_destroy`'s sweep, or the
+shutdown sweep; the per-mesh release API landed with c4, below), so
+the conservative contract is the SHIM's own guarantee and callers may
+free their arrays as soon as mesh_add returns. The empirical note that
 motivated the conservatism is now recorded too: phonon 4.8.1's
 `iplStaticMeshCreate` was observed to copy its inputs internally —
 test_audio_spike's freed-before-commit lifetime section passes under
@@ -116,6 +117,29 @@ conversion primitives landed with it (`mesh_verts_of` / `mesh_tris_of`
 u32 index layout assets.goose produces, deinterleaved + converted +
 assembled into mesh_add's layout), gated on both shapes by
 test/unit/226_audio_mesh.
+
+**Addendum (M9-T4 c4 — landed 2026-12-31): per-mesh release + the
+dynamic-update pattern.** `eng_audio_mesh_release(mesh)` frees one
+mesh: it detaches the mesh from its scene (phonon's documented
+Remove-before-Release order — a Release alone would leave the scene's
+own reference propagating), releases the phonon mesh, frees the
+slot-owned copies, and clears the slot (the handle dies; a second
+release is a silent no-op — the destroy-family convention). The mesh
+slot stores its creating scene's SLOT handle (not the raw IPLScene),
+and `scene_destroy` now sweeps every mesh slot that references the
+scene BEFORE releasing it — so a mesh slot can never outlive its
+scene's slot under a reused handle (the detach would otherwise target
+the wrong scene). Phonon's static meshes are immutable ("a triangle
+mesh that does not change after it is created"), so the engine's
+answer to MOVING geometry is release + `mesh_add` at the new position
++ `scene_commit`: only the released mesh's data is invalidated — the
+scene's other meshes keep their handles, their copies, and their
+propagation contribution. Test 229 pins the claim on the
+deterministic surface: an untouched mesh's occlusion/attenuation/air/
+directivity readouts are BIT-IDENTICAL across another mesh's move
+(the moved mesh's old ray path clears; the freed slot is reusable;
+the reverb energies are stochastic — 228's methodology — so the
+invalidation claim is measured on the direct readouts only).
 
 ### 3. Occlusion semantics (phonon's convention, verified against source)
 

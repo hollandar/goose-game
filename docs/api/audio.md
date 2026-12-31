@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 71 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 72 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -233,7 +233,9 @@ Returns a mesh handle, 0 on failure. The shim copies the arrays
 
 into slot-owned storage (M9-T4): the caller may free its arrays as
 
-soon as mesh_add returns.
+soon as mesh_add returns; the copies live until the mesh is
+
+released (mesh_release, scene_destroy, or shutdown).
 
 ```goose
 var ctx = audio::init(0, 0);
@@ -243,6 +245,53 @@ var tris: i32[6] = [0, 1, 2,  0, 2, 3];
 var mats: f32[7] = audio::material_data(audio::Material { .. });
 var ids: i32[6] = [0, 0, 0, 0, 0, 0];
 var mesh = audio::mesh_add(scene, verts, tris, mats, ids);
+audio::mesh_release(mesh);
+audio::scene_destroy(scene);
+audio::shutdown(ctx);
+```
+
+## `mesh_release`
+
+```goose
+fn mesh_release(mesh: u64)
+```
+
+Release one mesh: it stops affecting propagation, and the shim's
+
+copy of its arrays is freed (M9-T4 c4). The handle is dead
+
+afterwards — a second release is a silent no-op (the destroy-
+
+family convention). Phonon's static meshes are immutable, so
+
+MOVING geometry is release + mesh_add at the new position +
+
+scene_commit: only the released mesh's data is invalidated — the
+
+scene's other meshes keep their handles, their copies, and their
+
+propagation contribution (test 229 pins the bit-identical
+
+readouts of an untouched mesh across another mesh's move).
+
+Meshes die with their scene too (scene_destroy sweeps them);
+
+releasing a swept handle is a silent no-op. Commit after
+
+releasing, like after mesh_add.
+
+```goose
+var ctx = audio::init(0, 0);
+var scene = audio::scene_create(ctx);
+var verts: f32[12] = [-1, 0, -1,  1, 0, -1,  1, 0, 1,  -1, 0, 1];
+var tris: i32[6] = [0, 1, 2,  0, 2, 3];
+var mats: f32[7] = audio::material_data(audio::Material { .. });
+var ids: i32[6] = [0, 0, 0, 0, 0, 0];
+var mesh = audio::mesh_add(scene, verts, tris, mats, ids);
+// ... the door slides: replace the mesh ...
+audio::mesh_release(mesh);
+mesh = audio::mesh_add(scene, verts, tris, mats, ids);
+audio::scene_commit(scene);
 audio::scene_destroy(scene);
 audio::shutdown(ctx);
 ```

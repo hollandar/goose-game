@@ -129,18 +129,36 @@ uint64_t eng_audio_scene_create(uint64_t ctx);
 //                                      transmission[3] — IPLMaterial's
 //                                      layout, 500 Hz/1 kHz/2 kHz bands)
 //   mat_indices num_tris  * 1 int32   (material index per triangle)
-// Returns a mesh handle (kept alive by the scene), 0 on failure.
-// The shim copies the arrays into slot-owned storage (M9-T4): the
-// caller may free its arrays as soon as mesh_add returns; the copies
-// live until the mesh's slot is released (the shutdown sweep — a
-// per-mesh release API lands with M9-T4 c4).
+// Returns a mesh handle, 0 on failure. The shim copies the arrays
+// into slot-owned storage (M9-T4): the caller may free its arrays as
+// soon as mesh_add returns; the copies live until the mesh is
+// released (eng_audio_mesh_release, scene_destroy, or the shutdown
+// sweep).
 uint64_t eng_audio_mesh_add(uint64_t scene,
                             EngF32Slice verts, EngI32Slice tris,
                             EngF32Slice materials, EngI32Slice mat_indices);
 
-// Commit pending mesh changes (required after mesh_add before simulating).
+// Release one mesh (M9-T4 c4): it stops affecting propagation, and
+// its slot-owned array copies are freed. The handle is dead afterwards
+// (a second release is a silent no-op — the destroy-family
+// convention). Phonon's static meshes are immutable, so MOVING
+// geometry is release + mesh_add at the new position + scene_commit:
+// only the released mesh's data is invalidated — the scene's other
+// meshes keep their handles, their copies, and their propagation
+// contribution (test 229 pins the bit-identical readouts of an
+// untouched mesh across another mesh's move). A mesh whose scene was
+// already destroyed is swept by scene_destroy itself, so this is only
+// ever called on meshes of a live scene (a dead handle is a no-op
+// either way). Commit after releasing, like after mesh_add.
+void eng_audio_mesh_release(uint64_t mesh);
+
+// Commit pending mesh changes (required after mesh_add or
+// mesh_release before simulating).
 void eng_audio_scene_commit(uint64_t scene);
 
+// Destroy the scene and every mesh in it (their slots are freed —
+// handles die with the scene; a later mesh_release on them is a
+// silent no-op).
 void eng_audio_scene_destroy(uint64_t scene);
 
 // --- Simulation (R-AUDIO-5/6/15) ------------------------------------------------
