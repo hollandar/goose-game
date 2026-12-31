@@ -59,6 +59,52 @@ void eng_audio_sim_params_init(eng_audio_sim_params *p)
     p->num_bounces = 8;
 }
 
+// Bake-params defaults (M9-T5 c3): same shape of function — backend-
+// agnostic pure data, both build shapes define it. The reflections
+// starting point matches the sim's default budget (2 s windows — baked
+// IRs must fit the runtime reverb window, order 1); the pathing
+// defaults suit a small interior (the editor bakes tune per project).
+// Both structs are padding-free like eng_audio_sim_params (the Goose
+// mirror lands with the bake commands — M9-T5 c4).
+_Static_assert(sizeof(eng_audio_reflections_bake_params) == 64,
+               "eng_audio_reflections_bake_params must stay padding-free (Goose mirror)");
+_Static_assert(sizeof(eng_audio_path_bake_params) == 24,
+               "eng_audio_path_bake_params must stay padding-free (Goose mirror)");
+
+void eng_audio_reflections_bake_params_init(eng_audio_reflections_bake_params *p)
+{
+    if (!p)
+        return;
+    p->simulated_duration = 2.0f;
+    p->saved_duration = 2.0f;
+    p->irradiance_min_distance = 1.0f;
+    p->endpoint[0] = 0.0f;
+    p->endpoint[1] = 0.0f;
+    p->endpoint[2] = 0.0f;
+    p->endpoint[3] = 0.0f;
+    p->order = 1;
+    p->num_rays = 32;
+    p->num_diffuse_samples = 4;
+    p->num_bounces = 4;
+    p->ray_batch_size = 32;
+    p->bake_batch_size = 4;
+    p->num_threads = 1;
+    p->variation = ENG_AUDIO_BAKE_VARIATION_REVERB;
+    p->bake_flags = ENG_AUDIO_BAKE_FLAGS_CONVOLUTION;
+}
+
+void eng_audio_path_bake_params_init(eng_audio_path_bake_params *p)
+{
+    if (!p)
+        return;
+    p->radius = 0.5f;
+    p->threshold = 0.5f;
+    p->vis_range = 10.0f;
+    p->path_range = 10.0f;
+    p->num_samples = 2;
+    p->num_threads = 1;
+}
+
 // Layout pin (the eng_jolt_character_params precedent): the Goose
 // mirror structs are layout-identical to this — 9 plain values,
 // f32s first, no padding anywhere.
@@ -132,6 +178,12 @@ typedef struct {
 typedef struct {
     IPLProbeBatch batch;
     uint64_t ctx;  // the context this batch belongs to (bake save/load)
+    float bake_progress;  // last value phonon's progress callback reported
+                          // (M9-T5 c3; written during a bake, read by the
+                          // poller — the single-caller contract covers it)
+    uint64_t hashes[3];   // container hash block [scene, material, settings]
+                          // (M9-T5 c4's stale detection; loaded batches
+                          // only — created batches carry zeros)
 } BatchObj;
 
 // Shared HRTF (M9-T3 c3): created once, referenced by every per-voice
@@ -1669,7 +1721,269 @@ void eng_audio_probe_batch_destroy(uint64_t batch_handle)
     memset(s, 0, sizeof(*s));
 }
 
+uint64_t eng_audio_probe_batch_generate(uint64_t batch_handle,
+                                        uint64_t scene_handle,
+                                        EngF32Slice bounds_min,
+                                        EngF32Slice bounds_max,
+                                        float spacing, float height)
+{
+    Slot* s = slot_get(batch_handle, ENG_AUDIO_T_BATCH);
+    Slot* scene_slot = slot_get(scene_handle, ENG_AUDIO_T_SCENE);
+    if (!s || !scene_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return 0;
+    }
+    // Refuse-not-clamp (the sim_create_ex shape): per-axis min <= max,
+    // spacing > 0, height >= 0. The !(x > y) form rejects NaN too.
+    if (bounds_min.len != 3 || bounds_max.len != 3
+            || !(bounds_min.data[0] <= bounds_max.data[0])
+            || !(bounds_min.data[1] <= bounds_max.data[1])
+            || !(bounds_min.data[2] <= bounds_max.data[2])
+            || !(spacing > 0.0f) || !(height >= 0.0f)) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return 0;
+    }
+    Slot* ctx_slot = slot_get(s->obj.batch.ctx, ENG_AUDIO_T_CTX);
+    if (!ctx_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return 0;
+    }
+    IPLProbeArray array = NULL;
+    if (iplProbeArrayCreate(ctx_slot->obj.ctx.ctx, &array)
+            != IPL_STATUS_SUCCESS || array == NULL) {
+        set_error(ENG_AUDIO_STATUS_INIT_FAILED);
+        return 0;
+    }
+    // Uniform-floor grid over the AABB: phonon's generation params map
+    // the unit cube [0,1]^3 through a row-major transform (phonon.h:
+    // "elements, in row-major order") — per-axis scale (max - min),
+    // translate min. The probe radius is phonon's internal rule (the
+    // grid spacing), not ours.
+    IPLProbeGenerationParams gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.type = IPL_PROBEGENERATIONTYPE_UNIFORMFLOOR;
+    gp.spacing = spacing;
+    gp.height = height;
+    for (int32_t axis = 0; axis < 3; axis++) {
+        gp.transform.elements[axis][axis] =
+            bounds_max.data[axis] - bounds_min.data[axis];
+        gp.transform.elements[axis][3] = bounds_min.data[axis];
+    }
+    gp.transform.elements[3][3] = 1.0f;
+    iplProbeArrayGenerateProbes(array, scene_slot->obj.scene, &gp);
+    const int32_t num = iplProbeArrayGetNumProbes(array);
+    if (num <= 0) {
+        // A valid AABB with spacing > 0 should always yield a grid; an
+        // empty one leaves nothing to bake — refuse rather than hand
+        // back a batch that can't bake.
+        iplProbeArrayRelease(&array);
+        set_error(ENG_AUDIO_STATUS_INIT_FAILED);
+        return 0;
+    }
+    iplProbeBatchAddProbeArray(s->obj.batch.batch, array);
+    iplProbeArrayRelease(&array);
+    set_error(ENG_AUDIO_STATUS_OK);
+    return (uint64_t)num;
+}
+
+// --- Bake orchestration (M9-T5 c3) ------------------------------------------------
+
+// The engine's variation constants mirror phonon's enum order
+// (REVERB/STATICSOURCE/STATICLISTENER/DYNAMIC); the table keeps the
+// mapping explicit rather than relying on the match.
+static const IPLBakedDataVariation kBakeVariation[4] = {
+    IPL_BAKEDDATAVARIATION_REVERB,
+    IPL_BAKEDDATAVARIATION_STATICSOURCE,
+    IPL_BAKEDDATAVARIATION_STATICLISTENER,
+    IPL_BAKEDDATAVARIATION_DYNAMIC,
+};
+
+// Progress sink (M9-T5 c3): phonon's baker callback writes the batch's
+// progress field. 4.8.1's bakers block the caller's thread, so the
+// poller is normally another thread or a post-return read; the plain
+// float write is the engine's single-caller contract's territory
+// (ADR-15 §2). IPLCALL matches the callback typedef's calling
+// convention (empty on this platform's ABI, __stdcall on x86 Windows).
+static void IPLCALL eng_audio_bake_progress_sink(IPLfloat32 progress,
+                                                 void* userData)
+{
+    ((BatchObj*)userData)->bake_progress = progress;
+}
+
+// Bake one reflections layer (synchronous; see the header for the
+// refuse-not-clamp ranges). Shared body for both bakers' post-call
+// verification: phonon's bake calls return void, so a phonon-side
+// rejection surfaces only through the log sink — the layer's data size
+// is the shim's evidence that something came out.
+static uint64_t bake_verify(uint64_t batch_handle,
+                            const IPLBakedDataIdentifier* identifier)
+{
+    Slot* s = slot_get(batch_handle, ENG_AUDIO_T_BATCH);
+    if (iplProbeBatchGetDataSize(s->obj.batch.batch,
+                                 (IPLBakedDataIdentifier*)identifier) <= 0) {
+        s->obj.batch.bake_progress = 0.0f;
+        set_error(ENG_AUDIO_STATUS_INIT_FAILED);
+        return ENG_AUDIO_STATUS_INIT_FAILED;
+    }
+    s->obj.batch.bake_progress = 1.0f;  // pin the finish (the callback's
+                                        // last value is 1.0 in 4.8.1; the
+                                        // pin keeps the contract ours)
+    set_error(ENG_AUDIO_STATUS_OK);
+    return ENG_AUDIO_STATUS_OK;
+}
+
+uint64_t eng_audio_bake_reflections(uint64_t batch_handle, uint64_t scene_handle,
+                                    const eng_audio_reflections_bake_params *params)
+{
+    Slot* s = slot_get(batch_handle, ENG_AUDIO_T_BATCH);
+    Slot* scene_slot = slot_get(scene_handle, ENG_AUDIO_T_SCENE);
+    if (!s || !scene_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return ENG_AUDIO_STATUS_INVALID_HANDLE;
+    }
+    eng_audio_reflections_bake_params p;
+    if (params != NULL) {
+        p = *params;
+    } else {
+        eng_audio_reflections_bake_params_init(&p);
+    }
+    // Refuse-not-clamp (the sim_create_ex shape; the !(x > y) form
+    // rejects NaN too). variation: REVERB/STATICSOURCE/STATICLISTENER —
+    // DYNAMIC is probe-pair data, meaningless for reflections.
+    if (!(p.simulated_duration > 0.0f) || !(p.saved_duration > 0.0f)
+            || p.saved_duration > p.simulated_duration
+            || !(p.irradiance_min_distance >= 0.0f)
+            || p.order < 0 || p.order > 4
+            || p.num_rays < 1 || p.num_diffuse_samples < 0
+            || p.num_bounces < 0 || p.ray_batch_size < 1
+            || p.bake_batch_size < 1 || p.num_threads < 0
+            || p.variation < ENG_AUDIO_BAKE_VARIATION_REVERB
+            || p.variation > ENG_AUDIO_BAKE_VARIATION_STATICLISTENER
+            || p.bake_flags == 0 || (p.bake_flags & ~ENG_AUDIO_BAKE_FLAGS_ALL)
+            || (p.variation != ENG_AUDIO_BAKE_VARIATION_REVERB
+                && !(p.endpoint[3] > 0.0f))) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return ENG_AUDIO_STATUS_INVALID_ARG;
+    }
+    Slot* ctx_slot = slot_get(s->obj.batch.ctx, ENG_AUDIO_T_CTX);
+    if (!ctx_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return ENG_AUDIO_STATUS_INVALID_HANDLE;
+    }
+    IPLReflectionsBakeParams rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.scene = scene_slot->obj.scene;
+    rp.probeBatch = s->obj.batch.batch;
+    rp.sceneType = IPL_SCENETYPE_DEFAULT;  // the shim's scenes are all DEFAULT
+    rp.identifier.type = IPL_BAKEDDATATYPE_REFLECTIONS;
+    rp.identifier.variation = kBakeVariation[p.variation];
+    if (p.variation != ENG_AUDIO_BAKE_VARIATION_REVERB) {
+        rp.identifier.endpointInfluence.center.x = p.endpoint[0];
+        rp.identifier.endpointInfluence.center.y = p.endpoint[1];
+        rp.identifier.endpointInfluence.center.z = p.endpoint[2];
+        rp.identifier.endpointInfluence.radius = p.endpoint[3];
+    }
+    rp.bakeFlags = (IPLReflectionsBakeFlags)p.bake_flags;
+    rp.numRays = p.num_rays;
+    rp.numDiffuseSamples = p.num_diffuse_samples;
+    rp.numBounces = p.num_bounces;
+    rp.simulatedDuration = p.simulated_duration;
+    rp.savedDuration = p.saved_duration;
+    rp.order = p.order;
+    rp.numThreads = p.num_threads > 0 ? p.num_threads : 1;  // 0 = deterministic default
+    rp.irradianceMinDistance = p.irradiance_min_distance;
+    rp.bakeBatchSize = p.bake_batch_size;
+    rp.rayBatchSize = p.ray_batch_size;
+    s->obj.batch.bake_progress = 0.0f;
+    iplReflectionsBakerBake(ctx_slot->obj.ctx.ctx, &rp,
+                            eng_audio_bake_progress_sink, &s->obj.batch);
+    return bake_verify(batch_handle, &rp.identifier);
+}
+
+uint64_t eng_audio_bake_pathing(uint64_t batch_handle, uint64_t scene_handle,
+                                const eng_audio_path_bake_params *params)
+{
+    Slot* s = slot_get(batch_handle, ENG_AUDIO_T_BATCH);
+    Slot* scene_slot = slot_get(scene_handle, ENG_AUDIO_T_SCENE);
+    if (!s || !scene_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return ENG_AUDIO_STATUS_INVALID_HANDLE;
+    }
+    eng_audio_path_bake_params p;
+    if (params != NULL) {
+        p = *params;
+    } else {
+        eng_audio_path_bake_params_init(&p);
+    }
+    // Refuse-not-clamp: radius > 0, threshold in [0, 1], ranges > 0,
+    // samples >= 1, threads >= 0. The variation is fixed (DYNAMIC —
+    // probe pairs), not a param.
+    if (!(p.radius > 0.0f) || !(p.threshold >= 0.0f) || !(p.threshold <= 1.0f)
+            || !(p.vis_range > 0.0f) || !(p.path_range > 0.0f)
+            || p.num_samples < 1 || p.num_threads < 0) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return ENG_AUDIO_STATUS_INVALID_ARG;
+    }
+    Slot* ctx_slot = slot_get(s->obj.batch.ctx, ENG_AUDIO_T_CTX);
+    if (!ctx_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return ENG_AUDIO_STATUS_INVALID_HANDLE;
+    }
+    IPLPathBakeParams pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.scene = scene_slot->obj.scene;
+    pp.probeBatch = s->obj.batch.batch;
+    pp.identifier.type = IPL_BAKEDDATATYPE_PATHING;
+    pp.identifier.variation = IPL_BAKEDDATAVARIATION_DYNAMIC;
+    pp.numSamples = p.num_samples;
+    pp.radius = p.radius;
+    pp.threshold = p.threshold;
+    pp.visRange = p.vis_range;
+    pp.pathRange = p.path_range;
+    pp.numThreads = p.num_threads > 0 ? p.num_threads : 1;
+    s->obj.batch.bake_progress = 0.0f;
+    iplPathBakerBake(ctx_slot->obj.ctx.ctx, &pp,
+                     eng_audio_bake_progress_sink, &s->obj.batch);
+    return bake_verify(batch_handle, &pp.identifier);
+}
+
+float eng_audio_bake_progress(uint64_t batch_handle)
+{
+    Slot* s = slot_get(batch_handle, ENG_AUDIO_T_BATCH);
+    if (!s) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return 0.0f;
+    }
+    set_error(ENG_AUDIO_STATUS_OK);
+    return s->obj.batch.bake_progress;
+}
+
+uint64_t eng_audio_bake_cancel(uint64_t ctx_handle)
+{
+    Slot* ctx_slot = slot_get(ctx_handle, ENG_AUDIO_T_CTX);
+    if (!ctx_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return ENG_AUDIO_STATUS_INVALID_HANDLE;
+    }
+    // Both data types: the engine bakes one layer at a time per context,
+    // so whichever bake is running is the one that responds. An idle
+    // context is a benign no-op (verified headlessly — M9-T5 c3 probe).
+    iplReflectionsBakerCancelBake(ctx_slot->obj.ctx.ctx);
+    iplPathBakerCancelBake(ctx_slot->obj.ctx.ctx);
+    set_error(ENG_AUDIO_STATUS_OK);
+    return ENG_AUDIO_STATUS_OK;
+}
+
 uint64_t eng_audio_bake_save(uint64_t batch_handle, EngU8Slice out)
+{
+    // The zero-hash convenience (the sim_create/_ex shape): no stale-
+    // detection hashes — c4's bake commands use the _ex form.
+    return eng_audio_bake_save_ex(batch_handle, 0, 0, 0, out);
+}
+
+uint64_t eng_audio_bake_save_ex(uint64_t batch_handle, uint64_t hash_scene,
+                                uint64_t hash_material, uint64_t hash_settings,
+                                EngU8Slice out)
 {
     Slot* s = slot_get(batch_handle, ENG_AUDIO_T_BATCH);
     if (!s) {
@@ -1683,7 +1997,7 @@ uint64_t eng_audio_bake_save(uint64_t batch_handle, EngU8Slice out)
     }
     // Serialize into an empty serialized object (phonon allocates — the
     // guide's scene-serialization pattern), then wrap in the engine's
-    // versioned container.
+    // versioned container: header + hash block + phonon payload.
     IPLSerializedObjectSettings so_settings;
     memset(&so_settings, 0, sizeof(so_settings));
     so_settings.data = NULL;
@@ -1697,21 +2011,26 @@ uint64_t eng_audio_bake_save(uint64_t batch_handle, EngU8Slice out)
     iplProbeBatchSave(s->obj.batch.batch, so);
     const IPLsize payload = iplSerializedObjectGetSize(so);
     const IPLbyte* data = iplSerializedObjectGetData(so);
-    const uint64_t total = (uint64_t)sizeof(EngAudioBakeHeader) + payload;
+    const uint64_t total = (uint64_t)sizeof(EngAudioBakeHeader)
+                         + ENG_AUDIO_BAKE_HASH_BLOCK_SIZE + payload;
     if (payload == 0 || data == NULL || out.len < (int64_t)total) {
         iplSerializedObjectRelease(&so);
         set_error(payload == 0 ? ENG_AUDIO_STATUS_INIT_FAILED
                                : ENG_AUDIO_STATUS_BUFFER_TOO_SMALL);
         return 0;
     }
+    const uint64_t hashes[3] = { hash_scene, hash_material, hash_settings };
     EngAudioBakeHeader header;
     memset(&header, 0, sizeof(header));
     header.magic = ENG_AUDIO_BAKE_MAGIC;
     header.format_version = ENG_AUDIO_BAKE_VERSION;
     header.phonon_version = (uint32_t)STEAMAUDIO_VERSION;
-    header.payload_size = payload;
+    header.has_hash_block = 1;
+    header.payload_size = ENG_AUDIO_BAKE_HASH_BLOCK_SIZE + payload;
     memcpy(out.data, &header, sizeof(header));
-    memcpy(out.data + sizeof(header), data, payload);
+    memcpy(out.data + sizeof(header), hashes, sizeof(hashes));
+    memcpy(out.data + sizeof(header) + ENG_AUDIO_BAKE_HASH_BLOCK_SIZE,
+           data, payload);
     iplSerializedObjectRelease(&so);
     set_error(ENG_AUDIO_STATUS_OK);
     return total;
@@ -1734,7 +2053,8 @@ uint64_t eng_audio_bake_load(uint64_t ctx_handle, EngU8ConstSlice data_in)
     memcpy(&header, buf, sizeof(header));
     // The version gate (R-AUDIO-7's "versioned, relocatable data"):
     // magic, container format, and phonon version must ALL match, or the
-    // blob is rejected — never misread.
+    // blob is rejected — never misread. v1 blobs (no hash block) fall to
+    // the format gate: VERSION_MISMATCH forces the re-bake, by design.
     if (header.magic != ENG_AUDIO_BAKE_MAGIC) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return 0;
@@ -1744,15 +2064,31 @@ uint64_t eng_audio_bake_load(uint64_t ctx_handle, EngU8ConstSlice data_in)
         set_error(ENG_AUDIO_STATUS_VERSION_MISMATCH);
         return 0;
     }
-    if (header.payload_size == 0
-        || header.payload_size > (uint64_t)(buf_len - (int64_t)sizeof(EngAudioBakeHeader))) {
+    if (header.has_hash_block != 1) {
+        // A v2 header claiming no block is malformed (v1's reserved
+        // field sits here — v1 never reaches this check).
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return 0;
     }
+    // payload_size counts the hash block + the phonon payload; the block
+    // must fit, and so must a non-empty phonon payload (save refuses
+    // empty payloads, so a valid blob always has one).
+    if (header.payload_size <= ENG_AUDIO_BAKE_HASH_BLOCK_SIZE
+        || header.payload_size
+               > (uint64_t)(buf_len - (int64_t)sizeof(EngAudioBakeHeader))) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return 0;
+    }
+    const uint8_t* payload = buf + sizeof(EngAudioBakeHeader)
+                                   + ENG_AUDIO_BAKE_HASH_BLOCK_SIZE;
+    const uint64_t payload_len =
+        header.payload_size - ENG_AUDIO_BAKE_HASH_BLOCK_SIZE;
+    uint64_t hashes[3];
+    memcpy(hashes, buf + sizeof(EngAudioBakeHeader), sizeof(hashes));
     IPLSerializedObjectSettings so_settings;
     memset(&so_settings, 0, sizeof(so_settings));
-    so_settings.data = (IPLbyte*)(buf + sizeof(EngAudioBakeHeader));
-    so_settings.size = (IPLsize)header.payload_size;
+    so_settings.data = (IPLbyte*)payload;
+    so_settings.size = (IPLsize)payload_len;
     IPLSerializedObject so = NULL;
     if (iplSerializedObjectCreate(ctx_slot->obj.ctx.ctx, &so_settings, &so)
             != IPL_STATUS_SUCCESS || so == NULL) {
@@ -1775,8 +2111,29 @@ uint64_t eng_audio_bake_load(uint64_t ctx_handle, EngU8ConstSlice data_in)
     iplSerializedObjectRelease(&so);
     slot_get(handle, ENG_AUDIO_T_BATCH)->obj.batch.batch = batch;
     slot_get(handle, ENG_AUDIO_T_BATCH)->obj.batch.ctx = ctx_handle;
+    memcpy(slot_get(handle, ENG_AUDIO_T_BATCH)->obj.batch.hashes, hashes,
+           sizeof(hashes));
     set_error(ENG_AUDIO_STATUS_OK);
     return handle;
+}
+
+void eng_audio_bake_get_hashes(uint64_t batch_handle, uint64_t* out_scene,
+                               uint64_t* out_material, uint64_t* out_settings)
+{
+    Slot* s = slot_get(batch_handle, ENG_AUDIO_T_BATCH);
+    // Zero-fill when the batch was not loaded from a container (created
+    // batches carry zeros — slot_alloc memsets), or a hash was not
+    // provided (FNV-1a never yields 0 over real data).
+    uint64_t hashes[3] = { 0, 0, 0 };
+    if (s)
+        memcpy(hashes, s->obj.batch.hashes, sizeof(hashes));
+    if (out_scene)
+        *out_scene = hashes[0];
+    if (out_material)
+        *out_material = hashes[1];
+    if (out_settings)
+        *out_settings = hashes[2];
+    set_error(s ? ENG_AUDIO_STATUS_OK : ENG_AUDIO_STATUS_INVALID_HANDLE);
 }
 
 void eng_audio_sim_add_baked(uint64_t sim_handle, uint64_t batch_handle)
@@ -2047,11 +2404,76 @@ uint64_t eng_audio_bake_save(uint64_t batch, EngU8Slice out)
     return 0;
 }
 
+uint64_t eng_audio_bake_save_ex(uint64_t batch, uint64_t hash_scene,
+                                uint64_t hash_material, uint64_t hash_settings,
+                                EngU8Slice out)
+{
+    (void)batch; (void)hash_scene; (void)hash_material; (void)hash_settings;
+    (void)out;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return 0;
+}
+
 uint64_t eng_audio_bake_load(uint64_t ctx, EngU8ConstSlice data)
 {
     (void)ctx; (void)data;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return 0;
+}
+
+// Bake orchestration degrades explicitly too (M9-T5 c3).
+uint64_t eng_audio_probe_batch_generate(uint64_t batch, uint64_t scene,
+                                        EngF32Slice bounds_min,
+                                        EngF32Slice bounds_max,
+                                        float spacing, float height)
+{
+    (void)batch; (void)scene; (void)bounds_min; (void)bounds_max;
+    (void)spacing; (void)height;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return 0;
+}
+
+uint64_t eng_audio_bake_reflections(uint64_t batch, uint64_t scene,
+                                    const eng_audio_reflections_bake_params *params)
+{
+    (void)batch; (void)scene; (void)params;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return ENG_AUDIO_STATUS_NO_BACKEND;
+}
+
+uint64_t eng_audio_bake_pathing(uint64_t batch, uint64_t scene,
+                                const eng_audio_path_bake_params *params)
+{
+    (void)batch; (void)scene; (void)params;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return ENG_AUDIO_STATUS_NO_BACKEND;
+}
+
+float eng_audio_bake_progress(uint64_t batch)
+{
+    (void)batch;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return 0.0f;
+}
+
+uint64_t eng_audio_bake_cancel(uint64_t ctx)
+{
+    (void)ctx;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return ENG_AUDIO_STATUS_NO_BACKEND;
+}
+
+void eng_audio_bake_get_hashes(uint64_t batch, uint64_t* out_scene,
+                               uint64_t* out_material, uint64_t* out_settings)
+{
+    (void)batch;
+    if (out_scene)
+        *out_scene = 0;
+    if (out_material)
+        *out_material = 0;
+    if (out_settings)
+        *out_settings = 0;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
 }
 
 void eng_audio_sim_add_baked(uint64_t sim, uint64_t batch)

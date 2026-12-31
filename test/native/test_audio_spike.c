@@ -58,6 +58,53 @@ _Static_assert(offsetof(eng_audio_sim_params, ray_batch_size) == 28,
 _Static_assert(offsetof(eng_audio_sim_params, num_bounces) == 32,
                "offset 32");
 
+// Layout pin (M9-T5 c3): the bake-params structs are mirrored by Goose
+// structs when the bake commands land (M9-T5 c4) — same padding-free
+// contract as eng_audio_sim_params (f32s first, then i32s, no padding).
+_Static_assert(sizeof(eng_audio_reflections_bake_params) == 64,
+               "reflections bake params must stay 64 bytes");
+_Static_assert(offsetof(eng_audio_reflections_bake_params,
+                        simulated_duration) == 0, "offset 0");
+_Static_assert(offsetof(eng_audio_reflections_bake_params,
+                        saved_duration) == 4, "offset 4");
+_Static_assert(offsetof(eng_audio_reflections_bake_params,
+                        irradiance_min_distance) == 8, "offset 8");
+_Static_assert(offsetof(eng_audio_reflections_bake_params, endpoint) == 12,
+               "offset 12");
+_Static_assert(offsetof(eng_audio_reflections_bake_params, order) == 28,
+               "offset 28");
+_Static_assert(offsetof(eng_audio_reflections_bake_params, num_rays) == 32,
+               "offset 32");
+_Static_assert(offsetof(eng_audio_reflections_bake_params,
+                        num_diffuse_samples) == 36, "offset 36");
+_Static_assert(offsetof(eng_audio_reflections_bake_params, num_bounces) == 40,
+               "offset 40");
+_Static_assert(offsetof(eng_audio_reflections_bake_params,
+                        ray_batch_size) == 44, "offset 44");
+_Static_assert(offsetof(eng_audio_reflections_bake_params,
+                        bake_batch_size) == 48, "offset 48");
+_Static_assert(offsetof(eng_audio_reflections_bake_params,
+                        num_threads) == 52, "offset 52");
+_Static_assert(offsetof(eng_audio_reflections_bake_params, variation) == 56,
+               "offset 56");
+_Static_assert(offsetof(eng_audio_reflections_bake_params, bake_flags) == 60,
+               "offset 60");
+
+_Static_assert(sizeof(eng_audio_path_bake_params) == 24,
+               "path bake params must stay 24 bytes");
+_Static_assert(offsetof(eng_audio_path_bake_params, radius) == 0,
+               "offset 0");
+_Static_assert(offsetof(eng_audio_path_bake_params, threshold) == 4,
+               "offset 4");
+_Static_assert(offsetof(eng_audio_path_bake_params, vis_range) == 8,
+               "offset 8");
+_Static_assert(offsetof(eng_audio_path_bake_params, path_range) == 12,
+               "offset 12");
+_Static_assert(offsetof(eng_audio_path_bake_params, num_samples) == 16,
+               "offset 16");
+_Static_assert(offsetof(eng_audio_path_bake_params, num_threads) == 20,
+               "offset 20");
+
 // The pinned Steam Audio version (fetch_audio.py + ADR-14/15): the test
 // is the pin gate — bumping the fetch without bumping this fails here.
 #define EXPECTED_PHONON_VERSION ((4u << 16) | (8u << 8) | 1u)
@@ -642,6 +689,7 @@ static void run_phonon_suite(void)
     CHECK(header.magic == ENG_AUDIO_BAKE_MAGIC);
     CHECK(header.format_version == ENG_AUDIO_BAKE_VERSION);
     CHECK(header.phonon_version == (uint32_t)EXPECTED_PHONON_VERSION);
+    CHECK(header.has_hash_block == 1);  // v2: the block is always present
     CHECK(header.payload_size == blob_len - sizeof(EngAudioBakeHeader));
 
     // Version-matched load: round-trips the probes.
@@ -698,6 +746,224 @@ static void run_phonon_suite(void)
            "version gate rejects foreign format/phonon/magic\n",
            (unsigned long long)blob_len,
            (unsigned long long)eng_audio_probe_batch_num_probes(batch2));
+
+    // --- bake orchestration (M9-T5 c3): probe generation, both bakers,
+    // progress + cancel, container v2's hash block -----------------------
+    {
+        // Generation: uniform-floor grid over an AABB inside the fixture
+        // scene. Deterministic for a fixed scene + params (the probe
+        // count is the engine-visible surface; phonon's grid placement
+        // is exact — proven headlessly during M9-T5 c3's design probe).
+        const float gmin[3] = { -8.0f, 0.0f, -8.0f };
+        const float gmax[3] = { 8.0f, 4.0f, 8.0f };
+        const EngF32Slice gmin_s = { gmin, 3 };
+        const EngF32Slice gmax_s = { gmax, 3 };
+        const uint64_t gbatch = eng_audio_probe_batch_create(ctx);
+        CHECK(gbatch != 0);
+        const uint64_t generated = eng_audio_probe_batch_generate(
+            gbatch, scene, gmin_s, gmax_s, 4.0f, 1.5f);
+        CHECK(generated > 0);
+        CHECK(eng_audio_probe_batch_num_probes(gbatch) == generated);
+        const uint64_t gbatch2 = eng_audio_probe_batch_create(ctx);
+        CHECK(gbatch2 != 0);
+        CHECK(eng_audio_probe_batch_generate(gbatch2, scene, gmin_s, gmax_s,
+                                             4.0f, 1.5f) == generated);
+        // Refusals (refuse, never clamp): inverted axis, zero spacing,
+        // negative height, short slice, bad handle.
+        CHECK(eng_audio_probe_batch_generate(gbatch, scene, gmax_s, gmin_s,
+                                             4.0f, 1.5f) == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        CHECK(eng_audio_probe_batch_generate(gbatch, scene, gmin_s, gmax_s,
+                                             0.0f, 1.5f) == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        CHECK(eng_audio_probe_batch_generate(gbatch, scene, gmin_s, gmax_s,
+                                             4.0f, -1.0f) == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        const float gshort[2] = { 0.0f, 0.0f };
+        CHECK(eng_audio_probe_batch_generate(gbatch, scene,
+                                             (EngF32Slice){ gshort, 2 },
+                                             gmax_s, 4.0f, 1.5f) == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        CHECK(eng_audio_probe_batch_generate(0, scene, gmin_s, gmax_s,
+                                             4.0f, 1.5f) == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_HANDLE);
+        // height 0 is the contract's floor (probes on the floor plane);
+        // generation appends, so gbatch2 grows by one grid.
+        CHECK(eng_audio_probe_batch_generate(gbatch2, scene, gmin_s, gmax_s,
+                                             4.0f, 0.0f) > 0);
+
+        // Progress before any bake: 0.
+        CHECK(eng_audio_bake_progress(gbatch) == 0.0f);
+
+        // Reflections bake: small budget (the init defaults' field values
+        // are pinned in main(); the bake itself stays cheap — the spike
+        // runs under every preset).
+        eng_audio_reflections_bake_params bp;
+        eng_audio_reflections_bake_params_init(&bp);
+        bp.simulated_duration = 0.5f;
+        bp.saved_duration = 0.25f;
+        bp.num_rays = 16;
+        bp.num_diffuse_samples = 0;
+        bp.num_bounces = 1;
+        bp.bake_batch_size = 2;
+        CHECK(eng_audio_bake_reflections(gbatch, scene, &bp)
+              == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_bake_progress(gbatch) == 1.0f);
+        // Refusals: every range in the header's list (the shim verifies
+        // the layer's size after phonon's void bake — a silent no-data
+        // bake surfaces as INIT_FAILED).
+        bp.order = 5;
+        CHECK(eng_audio_bake_reflections(gbatch, scene, &bp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        bp.order = 1;
+        bp.num_rays = 0;
+        CHECK(eng_audio_bake_reflections(gbatch, scene, &bp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        bp.num_rays = 16;
+        bp.variation = ENG_AUDIO_BAKE_VARIATION_DYNAMIC;
+        CHECK(eng_audio_bake_reflections(gbatch, scene, &bp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        bp.variation = ENG_AUDIO_BAKE_VARIATION_REVERB;
+        bp.bake_flags = 0;
+        CHECK(eng_audio_bake_reflections(gbatch, scene, &bp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        bp.bake_flags = ENG_AUDIO_BAKE_FLAGS_CONVOLUTION;
+        bp.saved_duration = 1.0f;  // > simulated (0.5)
+        CHECK(eng_audio_bake_reflections(gbatch, scene, &bp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        bp.saved_duration = 0.25f;
+        bp.irradiance_min_distance = -1.0f;
+        CHECK(eng_audio_bake_reflections(gbatch, scene, &bp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        bp.irradiance_min_distance = 1.0f;
+        // STATICSOURCE without an endpoint sphere: refused (the layer
+        // needs the fixed endpoint to mean anything).
+        bp.variation = ENG_AUDIO_BAKE_VARIATION_STATICSOURCE;
+        CHECK(eng_audio_bake_reflections(gbatch, scene, &bp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        bp.variation = ENG_AUDIO_BAKE_VARIATION_REVERB;
+        CHECK(eng_audio_bake_reflections(0, scene, &bp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_HANDLE);
+
+        // Pathing bake (DYNAMIC probe pairs; the variation is fixed).
+        eng_audio_path_bake_params pp;
+        eng_audio_path_bake_params_init(&pp);
+        CHECK(eng_audio_bake_pathing(gbatch, scene, &pp)
+              == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_bake_progress(gbatch) == 1.0f);
+        pp.radius = 0.0f;
+        CHECK(eng_audio_bake_pathing(gbatch, scene, &pp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        pp.radius = 0.5f;
+        pp.threshold = 1.5f;
+        CHECK(eng_audio_bake_pathing(gbatch, scene, &pp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        pp.threshold = 0.5f;
+        pp.num_samples = 0;
+        CHECK(eng_audio_bake_pathing(gbatch, scene, &pp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        pp.num_samples = 2;
+        CHECK(eng_audio_bake_pathing(0, scene, &pp)
+              != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_HANDLE);
+
+        // Idle cancel: a benign no-op; a bad handle: INVALID_HANDLE.
+        CHECK(eng_audio_bake_cancel(ctx) == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_bake_cancel(0) != ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_HANDLE);
+
+        // Container v2: the hash block round-trips (the stale-detection
+        // payload c4's bake commands consume).
+        eng_audio_probe_batch_commit(gbatch);
+        uint8_t hblob[65536];
+        const uint64_t hlen = eng_audio_bake_save_ex(
+            gbatch, 0x0123456789abcdefULL, 0xfedcba9876543210ULL,
+            0x7777777777777777ULL,
+            (EngU8Slice){ hblob, (int64_t)sizeof(hblob) });
+        CHECK(hlen > sizeof(EngAudioBakeHeader)
+                    + ENG_AUDIO_BAKE_HASH_BLOCK_SIZE);
+        EngAudioBakeHeader hheader;
+        memcpy(&hheader, hblob, sizeof(hheader));
+        CHECK(hheader.magic == ENG_AUDIO_BAKE_MAGIC);
+        CHECK(hheader.format_version == ENG_AUDIO_BAKE_VERSION);
+        CHECK(hheader.has_hash_block == 1);
+        CHECK(hheader.payload_size
+              == hlen - sizeof(EngAudioBakeHeader));
+        const uint64_t hbatch = eng_audio_bake_load(
+            ctx, (EngU8ConstSlice){ hblob, (int64_t)hlen });
+        CHECK(hbatch != 0);
+        uint64_t hs = 99, hm = 99, ht = 99;
+        eng_audio_bake_get_hashes(hbatch, &hs, &hm, &ht);
+        CHECK(hs == 0x0123456789abcdefULL);
+        CHECK(hm == 0xfedcba9876543210ULL);
+        CHECK(ht == 0x7777777777777777ULL);
+        // The baked layers survive the round-trip (sizes proven during
+        // the design probe; the handle path rides on the section above).
+        CHECK(eng_audio_probe_batch_num_probes(hbatch)
+              == eng_audio_probe_batch_num_probes(gbatch));
+        // The zero-hash convenience: not-provided sentinels round-trip
+        // as zeros, and a created (never-loaded) batch reads zeros too.
+        const uint64_t zlen = eng_audio_bake_save(
+            gbatch, (EngU8Slice){ hblob, (int64_t)sizeof(hblob) });
+        CHECK(zlen > 0);
+        const uint64_t zbatch = eng_audio_bake_load(
+            ctx, (EngU8ConstSlice){ hblob, (int64_t)zlen });
+        CHECK(zbatch != 0);
+        hs = 99; hm = 99; ht = 99;
+        eng_audio_bake_get_hashes(zbatch, &hs, &hm, &ht);
+        CHECK(hs == 0 && hm == 0 && ht == 0);
+        hs = 99; hm = 99; ht = 99;
+        eng_audio_bake_get_hashes(gbatch, &hs, &hm, &ht);
+        CHECK(hs == 0 && hm == 0 && ht == 0);
+        // v2 gate battery: a v1-shaped blob (format 1, no block) is
+        // VERSION_MISMATCH — the gate forces the re-bake, by design; a
+        // v2 header without the block is corrupt; a block-only
+        // payload_size is corrupt too.
+        uint8_t v1[65536];
+        memcpy(v1, hblob, (size_t)hlen);
+        EngAudioBakeHeader* vh = (EngAudioBakeHeader*)(void*)v1;
+        vh->format_version = 1;
+        vh->has_hash_block = 0;
+        CHECK(eng_audio_bake_load(ctx, (EngU8ConstSlice){ v1,
+                                                           (int64_t)hlen })
+              == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_VERSION_MISMATCH);
+        vh->format_version = ENG_AUDIO_BAKE_VERSION;
+        vh->has_hash_block = 0;
+        CHECK(eng_audio_bake_load(ctx, (EngU8ConstSlice){ v1,
+                                                           (int64_t)hlen })
+              == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        vh->has_hash_block = 1;
+        vh->payload_size = ENG_AUDIO_BAKE_HASH_BLOCK_SIZE;
+        CHECK(eng_audio_bake_load(ctx, (EngU8ConstSlice){ v1,
+                                                           (int64_t)hlen })
+              == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+
+        printf("[phonon] bake orchestration: %llu probes generated "
+               "(deterministic), reflections+pathing baked, progress "
+               "pinned, v2 hash block round-trips\n",
+               (unsigned long long)generated);
+
+        eng_audio_probe_batch_destroy(gbatch);
+        eng_audio_probe_batch_destroy(gbatch2);
+        eng_audio_probe_batch_destroy(hbatch);
+        eng_audio_probe_batch_destroy(zbatch);
+    }
 
     // --- mesh array lifetime (M9-T4 c1): the caller may free the input
     // arrays as soon as mesh_add returns -------------------------------
@@ -1337,6 +1603,33 @@ static void run_fallback_suite(void)
           == 0);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
 
+    // Bake orchestration degrades explicitly too (M9-T5 c3).
+    static const float kGmin[3] = { -1.0f, 0.0f, -1.0f };
+    static const float kGmax[3] = { 1.0f, 4.0f, 1.0f };
+    CHECK(eng_audio_probe_batch_generate(1, 1, (EngF32Slice){ kGmin, 3 },
+                                         (EngF32Slice){ kGmax, 3 },
+                                         4.0f, 1.5f) == 0);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
+    eng_audio_reflections_bake_params bp;
+    eng_audio_path_bake_params pp;
+    CHECK(eng_audio_bake_reflections(1, 1, &bp)
+          == ENG_AUDIO_STATUS_NO_BACKEND);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
+    CHECK(eng_audio_bake_pathing(1, 1, &pp) == ENG_AUDIO_STATUS_NO_BACKEND);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
+    CHECK(eng_audio_bake_progress(1) == 0.0f);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
+    CHECK(eng_audio_bake_cancel(1) == ENG_AUDIO_STATUS_NO_BACKEND);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
+    CHECK(eng_audio_bake_save_ex(1, 1, 2, 3, (EngU8Slice){ blob,
+                                                      (int64_t)sizeof(blob) })
+          == 0);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
+    uint64_t hs = 99, hm = 99, ht = 99;
+    eng_audio_bake_get_hashes(1, &hs, &hm, &ht);
+    CHECK(hs == 0 && hm == 0 && ht == 0);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
+
     // Ambisonic conversion degrades explicitly too (R-AUDIO-8).
     float amb[16], aout[16];
     CHECK(eng_audio_ambisonic_convert(1, ENG_AUDIO_AMBISONIC_N3D,
@@ -1376,6 +1669,35 @@ int main(void)
     CHECK(p.ray_batch_size == 32);
     CHECK(p.num_bounces == 8);
     printf("[params] defaults pinned (ADR-15 spike constants)\n");
+
+    // Bake-params defaults pin (M9-T5 c3): backend-independent pure
+    // data — both build shapes define the inits (the eng_audio_sim_params
+    // precedent).
+    eng_audio_reflections_bake_params bp;
+    eng_audio_reflections_bake_params_init(&bp);
+    CHECK(bp.simulated_duration == 2.0f);
+    CHECK(bp.saved_duration == 2.0f);
+    CHECK(bp.irradiance_min_distance == 1.0f);
+    CHECK(bp.endpoint[0] == 0.0f && bp.endpoint[1] == 0.0f
+          && bp.endpoint[2] == 0.0f && bp.endpoint[3] == 0.0f);
+    CHECK(bp.order == 1);
+    CHECK(bp.num_rays == 32);
+    CHECK(bp.num_diffuse_samples == 4);
+    CHECK(bp.num_bounces == 4);
+    CHECK(bp.ray_batch_size == 32);
+    CHECK(bp.bake_batch_size == 4);
+    CHECK(bp.num_threads == 1);
+    CHECK(bp.variation == ENG_AUDIO_BAKE_VARIATION_REVERB);
+    CHECK(bp.bake_flags == ENG_AUDIO_BAKE_FLAGS_CONVOLUTION);
+    eng_audio_path_bake_params pp;
+    eng_audio_path_bake_params_init(&pp);
+    CHECK(pp.radius == 0.5f);
+    CHECK(pp.threshold == 0.5f);
+    CHECK(pp.vis_range == 10.0f);
+    CHECK(pp.path_range == 10.0f);
+    CHECK(pp.num_samples == 2);
+    CHECK(pp.num_threads == 1);
+    printf("[params] bake defaults pinned (M9-T5 c3)\n");
 
     if (eng_audio_backend() == ENG_AUDIO_BACKEND_PHONON)
         run_phonon_suite();

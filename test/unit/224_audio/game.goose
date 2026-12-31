@@ -217,12 +217,13 @@ fn phonon_checks() {
     check("bake round-trip", audio::probe_count(batch2) == 3);
     audio::sim_add_baked(sim, batch2);
     // Foreign container revision -> VERSION_MISMATCH, never misread
-    // (little-endian: format_version is the u32 at offset 4).
-    blob[4] = 2;
+    // (little-endian: format_version is the u32 at offset 4; the
+    // engine's current revision is 2 — M9-T5 c3's hash-block container).
+    blob[4] = 3;
     check("bake_load foreign format", audio::bake_load(ctx, blob) == 0);
     check("bake status mismatch",
           audio::last_status() == audio::Status.VersionMismatch);
-    blob[4] = 1;
+    blob[4] = 2;
     check("bake_load restored", audio::bake_load(ctx, blob) != 0);
     audio::probe_destroy(batch);
     audio::probe_destroy(batch2);

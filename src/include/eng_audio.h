@@ -488,24 +488,35 @@ int32_t eng_audio_ambisonic_convert(uint64_t ctx, int32_t format_in,
 
 // --- Versioned baked data (R-AUDIO-7) --------------------------------------------
 
-// The engine's bake container (ADR-15): a 24-byte header in front of
-// phonon's serialized-object payload. The version gate is the point —
-// a blob baked by a different phonon or a different container revision
-// is rejected with ENG_AUDIO_STATUS_VERSION_MISMATCH instead of being
-// misread.
+// The engine's bake container (ADR-15): a 24-byte header in front of a
+// hash block + phonon's serialized-object payload. The version gate is
+// the point — a blob baked by a different phonon or a different
+// container revision is rejected with ENG_AUDIO_STATUS_VERSION_MISMATCH
+// instead of being misread.
+//
+// Container v2 (M9-T5 c3) adds the hash block: three FNV-1a 64 hashes
+// (the engine's established hash — assets' file_hash/image_hash parity)
+// in fixed order [scene, material, settings], 24 bytes, no padding,
+// between the header and the phonon payload. Stale-bake detection
+// (M9-T5 c4) compares the current scene/material/settings hashes to
+// the loaded block; a stored 0 means "not provided" (FNV-1a never
+// yields 0 over real data). v1 blobs (no block) are rejected with
+// VERSION_MISMATCH — the gate forces the re-bake, by design.
 #define ENG_AUDIO_BAKE_MAGIC   0x45414D42u  // 'EAMB'
-#define ENG_AUDIO_BAKE_VERSION 1u
+#define ENG_AUDIO_BAKE_VERSION 2u
+#define ENG_AUDIO_BAKE_HASH_BLOCK_SIZE 24u  // 3 x u64, fixed order
 
 typedef struct {
     uint32_t magic;           // ENG_AUDIO_BAKE_MAGIC
     uint32_t format_version;  // ENG_AUDIO_BAKE_VERSION
     uint32_t phonon_version;  // STEAMAUDIO_VERSION at bake time
-    uint32_t reserved;        // 0
-    uint64_t payload_size;    // bytes following the header
+    uint32_t has_hash_block;  // v2: always 1 (load refuses anything else)
+    uint64_t payload_size;    // bytes following the header (block + payload)
 } EngAudioBakeHeader;         // 24 bytes, no padding on any target ABI
 
 // Probe-batch lifecycle (the bake unit): create, add probes (sphere
-// centers), commit, then save/load through the container above.
+// centers) or generate them from the scene, commit, then save/load
+// through the container above.
 uint64_t eng_audio_probe_batch_create(uint64_t ctx);
 void eng_audio_probe_batch_add_probe(uint64_t batch,
                                      EngF32Slice center, float radius);
@@ -513,15 +524,160 @@ void eng_audio_probe_batch_commit(uint64_t batch);
 uint64_t eng_audio_probe_batch_num_probes(uint64_t batch);
 void eng_audio_probe_batch_destroy(uint64_t batch);
 
-// Serialize the batch into a versioned container. Writes the header +
-// payload into out (out.len must be at least 24 + payload bytes, else
-// ENG_AUDIO_STATUS_BUFFER_TOO_SMALL); returns bytes written or 0.
+// Generate probes from the scene into the batch (M9-T5 c3): phonon's
+// uniform-floor grid over the [bounds_min, bounds_max] volume (each a
+// 3-float slice; per-axis min <= max is required — an inverted axis is
+// INVALID_ARG), spacing meters between neighbors, height meters above
+// the floor. Generation APPENDS to the batch's probes; commit still
+// required before baking/saving. spacing <= 0 or height < 0: INVALID_ARG
+// (refuse, never clamp). Returns the generated probe count (the grid is
+// deterministic for a fixed scene + params), 0 on failure — the status
+// mirrors via eng_audio_last_error (INVALID_HANDLE / INVALID_ARG /
+// INIT_FAILED when the grid comes out empty).
+uint64_t eng_audio_probe_batch_generate(uint64_t batch, uint64_t scene,
+                                        EngF32Slice bounds_min,
+                                        EngF32Slice bounds_max,
+                                        float spacing, float height);
+
+// --- Bake orchestration (R-AUDIO-7, M9-T5) ---------------------------------------
+
+// The baked-data layer variation: how source/listener positions depend
+// on the probe position (mirrors phonon's IPLBakedDataVariation).
+// REVERB: listener-position-dependent reverb — the runtime bake for
+// static scene propagation. STATICSOURCE / STATICLISTENER: a fixed
+// endpoint sphere (the params' endpoint field). DYNAMIC: probe pairs —
+// pathing only (the pathing bake bakes DYNAMIC; the reflections bake
+// refuses it).
+#define ENG_AUDIO_BAKE_VARIATION_REVERB         0
+#define ENG_AUDIO_BAKE_VARIATION_STATICSOURCE   1
+#define ENG_AUDIO_BAKE_VARIATION_STATICLISTENER 2
+#define ENG_AUDIO_BAKE_VARIATION_DYNAMIC        3
+
+// Reflections bake flags (mirror phonon's IPLReflectionsBakeFlags):
+// bake convolution IRs / parametric reverb. The engine's render path
+// consumes convolution (the reverb renderer); parametric is available
+// for future hybrid rendering.
+#define ENG_AUDIO_BAKE_FLAGS_CONVOLUTION (1u << 0)
+#define ENG_AUDIO_BAKE_FLAGS_PARAMETRIC  (1u << 1)
+#define ENG_AUDIO_BAKE_FLAGS_ALL         0x3u
+
+// Reflections bake params (M9-T5 c3): the fixed layout of phonon's
+// IPLReflectionsBakeParams the engine bakes with — padding-free like
+// eng_audio_sim_params (pinned by static_assert; the Goose mirror lands
+// with the bake commands). eng_audio_reflections_bake_params_init
+// writes the engine's starting point (the editor bakes tune per
+// project); the bake REFUSES anything out of range (no clamping):
+//
+//   simulated_duration > 0; saved_duration > 0 and <= simulated;
+//   irradiance_min_distance >= 0; order 0..4; num_rays >= 1;
+//   num_diffuse_samples >= 0; num_bounces >= 0; ray_batch_size >= 1;
+//   bake_batch_size >= 1; num_threads >= 0 (0 = 1 — the deterministic
+//   default; R-AUDIO-15's reproducibility); variation REVERB/
+//   STATICSOURCE/STATICLISTENER (DYNAMIC refused — probe-pair
+//   reflections are meaningless); endpoint radius > 0 for
+//   STATICSOURCE/STATICLISTENER (ignored otherwise); bake_flags a
+//   nonzero subset of ENG_AUDIO_BAKE_FLAGS_ALL.
+typedef struct eng_audio_reflections_bake_params {
+    float   simulated_duration;      // 0:  simulated IR window length (s, > 0)
+    float   saved_duration;          // 4:  saved IR window length (s, > 0, <= simulated)
+    float   irradiance_min_distance; // 8:  irradiance probe min distance (m, >= 0)
+    float   endpoint[4];             // 12: endpoint sphere center(3) + radius(1) —
+                                     //     STATICSOURCE/STATICLISTENER only
+    int32_t order;                   // 28: IR Ambisonics order (0..4)
+    int32_t num_rays;                // 32: rays per probe (>= 1)
+    int32_t num_diffuse_samples;     // 36: diffuse samples (>= 0)
+    int32_t num_bounces;             // 40: bounces (>= 0)
+    int32_t ray_batch_size;          // 44: rays per trace batch (>= 1)
+    int32_t bake_batch_size;         // 48: probes baked simultaneously (>= 1)
+    int32_t num_threads;             // 52: bake threads (>= 0; 0 = 1)
+    int32_t variation;               // 56: layer variation (ENG_AUDIO_BAKE_VARIATION_*)
+    uint32_t bake_flags;             // 60: ENG_AUDIO_BAKE_FLAGS_* (nonzero subset)
+} eng_audio_reflections_bake_params; // size 64, no padding anywhere
+
+// Fill `p` with the engine's bake starting point: 2 s simulated/saved
+// window (matching the sim's default max_duration — baked IRs must fit
+// the runtime reverb window), order 1, 32 rays, 4 diffuse samples, 4
+// bounces, 32-ray batches, 4-probe bake batches, 1 thread, REVERB
+// variation, convolution flags, 1 m irradiance distance, zero endpoint.
+void eng_audio_reflections_bake_params_init(eng_audio_reflections_bake_params *p);
+
+// Pathing bake params (M9-T5 c3): phonon's IPLPathBakeParams subset the
+// engine bakes with (the variation is DYNAMIC — fixed, not a param).
+// Padding-free like the above. Refuse-not-clamp: radius > 0, threshold
+// in [0, 1], vis_range > 0, path_range > 0, num_samples >= 1,
+// num_threads >= 0 (0 = 1). vis_range/path_range bound the bake at the
+// scene's scale (phonon: pairs beyond vis_range are not mutually
+// visible; paths beyond path_range do not exist) — the editor sets them
+// per project; the defaults suit a small interior.
+typedef struct eng_audio_path_bake_params {
+    float   radius;        // 0:  probe sphere radius (m, > 0)
+    float   threshold;     // 4:  unoccluded-ray fraction threshold ([0, 1])
+    float   vis_range;     // 8:  max pair distance for visibility (m, > 0)
+    float   path_range;    // 12: max path length (m, > 0)
+    int32_t num_samples;   // 16: point samples per probe (>= 1)
+    int32_t num_threads;   // 20: bake threads (>= 0; 0 = 1)
+} eng_audio_path_bake_params; // size 24, no padding anywhere
+
+void eng_audio_path_bake_params_init(eng_audio_path_bake_params *p);
+
+// Bake one layer into a committed batch (M9-T5 c3). Synchronous: the
+// bake runs on the caller's thread (phonon's bakers block; "only one
+// bake in progress at a time"). phonon's bake calls return void — a
+// phonon-side rejection surfaces through the [steam-audio] log sink —
+// so the shim verifies the layer's data size after the call and reports
+// INIT_FAILED when no data came out. params NULL = the init defaults.
+// Progress: phonon's callback sinks into the batch slot; read the last
+// reported value with eng_audio_bake_progress (1.0 when the bake
+// finished). Cancel from another thread: eng_audio_bake_cancel.
+// Returns ENG_AUDIO_STATUS_OK, or an error status: INVALID_HANDLE /
+// INVALID_ARG (the refusals above) / INIT_FAILED (phonon produced no
+// layer data — its bake calls return void, so the shim verifies the
+// layer's size after the call; phonon's own message lands in the
+// [steam-audio] log sink).
+uint64_t eng_audio_bake_reflections(uint64_t batch, uint64_t scene,
+                                    const eng_audio_reflections_bake_params *params);
+uint64_t eng_audio_bake_pathing(uint64_t batch, uint64_t scene,
+                                const eng_audio_path_bake_params *params);
+
+// The last progress value (0..1) phonon's callback reported for this
+// batch's most recent bake (0 before any bake; a bad handle reports
+// INVALID_HANDLE and 0.0). Best-effort under a concurrent bake: the
+// callback writes on phonon's thread, the read is the poller's (the
+// engine's single-caller contract covers the ordering).
+float eng_audio_bake_progress(uint64_t batch);
+
+// Cancel a running bake on this context (both data types; phonon's
+// per-context cancel — the engine bakes one layer at a time per
+// context). Cancelling an idle context is a benign no-op (OK), never
+// an error. Returns ENG_AUDIO_STATUS_OK, or INVALID_HANDLE on a bad
+// handle.
+uint64_t eng_audio_bake_cancel(uint64_t ctx);
+
+// Serialize the batch into a versioned container (no hash block — the
+// zero-hash convenience, eng_audio_bake_save_ex's shape). Writes the
+// header + hash block + payload into out (out.len must be at least the
+// total, else ENG_AUDIO_STATUS_BUFFER_TOO_SMALL); returns bytes written
+// or 0.
 uint64_t eng_audio_bake_save(uint64_t batch, EngU8Slice out);
 
+// Serialize with the stale-detection hash block (M9-T5 c4): the three
+// FNV-1a 64 hashes in fixed order [scene, material, settings] (0 = not
+// provided). Otherwise identical to eng_audio_bake_save.
+uint64_t eng_audio_bake_save_ex(uint64_t batch, uint64_t hash_scene,
+                                uint64_t hash_material,
+                                uint64_t hash_settings, EngU8Slice out);
+
 // Load a version-matched bake: magic + format + phonon version must all
-// match, then the payload becomes a probe batch handle (0 on failure —
-// the status distinguishes VERSION_MISMATCH from a corrupt payload).
+// match (and v2's hash block must be present + fit), then the payload
+// becomes a probe batch handle (0 on failure — the status distinguishes
+// VERSION_MISMATCH from a corrupt payload).
 uint64_t eng_audio_bake_load(uint64_t ctx, EngU8ConstSlice data);
+
+// A loaded batch's hash block (zero-filled when the batch was not
+// loaded from a container, or a hash was not provided). Fixed order:
+// scene, material, settings. Bad handle: INVALID_HANDLE, zeros.
+void eng_audio_bake_get_hashes(uint64_t batch, uint64_t *out_scene,
+                               uint64_t *out_material, uint64_t *out_settings);
 
 // Attach a loaded batch's baked layers to a simulator (reverb / static
 // source / pathing data — R-AUDIO-7's "runtime may combine baked results
