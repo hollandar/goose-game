@@ -294,6 +294,250 @@ static void run_phonon_suite(void)
     printf("[phonon] reflections: IR valid (4ch x %d) | reverb amb RMS=%.6f "
            "-> stereo RMS=%.6f\n",
            refl.ir_size, sqrt(amb_energy / 4.0), sqrt(rev_lr / 2.0));
+
+    // --- decode rotation (M9-T5 c2, R-AUDIO-8/9) --------------------------------
+    // The world-fixed decode: the listener's basis rotates the decoded
+    // stereo. Fixtures: the real order-1 reverb amb above, plus a W-only
+    // (omnidirectional) order-1 signal and synthetic higher-order ones.
+    {
+        // 90-degree yaw about up: identity right (1,0,0) -> (0,0,-1),
+        // ahead (0,0,-1) -> (-1,0,0) (right x up = -ahead, the identity
+        // basis's convention).
+        static const float kYaw90[9] = {
+            0.0f, 0.0f, -1.0f,   // right
+            0.0f, 1.0f,  0.0f,   // up
+            -1.0f, 0.0f,  0.0f,  // ahead
+        };
+        float stereo_id[2 * FRAME_SIZE], stereo_rot[2 * FRAME_SIZE];
+
+        // The sensitivity fixture is a synthetic DIRECTIONAL order-1
+        // field (first-order channels carry deterministic energy; the
+        // real reverb amb above is W-dominated — a diffuse field barely
+        // moves under rotation). Any first-order energy is directional:
+        // rotating the listener MUST change the binaural decode.
+        float dir_amb[4 * FRAME_SIZE];
+        memset(dir_amb, 0, sizeof(dir_amb));
+        for (int32_t c = 1; c < 4; c++) {
+            for (int64_t i = 0; i < FRAME_SIZE; i++)
+                dir_amb[c * FRAME_SIZE + i] =
+                    (float)((c * 31 + i * 17) % 100) / 100.0f - 0.5f;
+        }
+
+        // Fresh instance per decode: the decode effect carries
+        // convolution state, so every compared decode runs with clean
+        // single-Apply semantics (the established cross-instance
+        // reproducibility pattern).
+        const uint64_t rev_id = eng_audio_reverb_create(ctx, SAMPLE_RATE,
+                                                        FRAME_SIZE, 2.0f, 1);
+        const uint64_t rev_rot = eng_audio_reverb_create(ctx, SAMPLE_RATE,
+                                                         FRAME_SIZE, 2.0f, 1);
+        CHECK(rev_id != 0 && rev_rot != 0);
+        CHECK(eng_audio_reverb_decode(rev_id,
+                                      (EngF32Slice){ dir_amb, 4 * FRAME_SIZE },
+                                      (EngF32SliceMut){ stereo_id,
+                                                        2 * FRAME_SIZE })
+              == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_reverb_decode_ex(rev_rot,
+                                         (EngF32Slice){ dir_amb,
+                                                        4 * FRAME_SIZE },
+                                         (EngF32SliceMut){ stereo_rot,
+                                                           2 * FRAME_SIZE },
+                                         (EngF32Slice){ kYaw90, 9 })
+              == ENG_AUDIO_STATUS_OK);
+        // The orientation is APPLIED: the rotated decode differs from
+        // the identity decode (the fixture's field is directional — a
+        // real reverb render, not a synthetic W-only one).
+        double rot_diff = 0.0;
+        for (int64_t i = 0; i < 2 * FRAME_SIZE; i++) {
+            double d = fabs((double)stereo_rot[i] - (double)stereo_id[i]);
+            if (d > rot_diff)
+                rot_diff = d;
+        }
+        CHECK(rot_diff > 1e-4);
+
+        // Cross-instance reproducibility (R-AUDIO-15's pattern: the
+        // decode effect carries convolution state, so bit-identity is
+        // proven across FRESH instances — same params, same input,
+        // same orientation).
+        const uint64_t rev2 = eng_audio_reverb_create(ctx, SAMPLE_RATE,
+                                                      FRAME_SIZE, 2.0f, 1);
+        CHECK(rev2 != 0);
+        float stereo_rot2[2 * FRAME_SIZE];
+        CHECK(eng_audio_reverb_decode_ex(rev2,
+                                         (EngF32Slice){ dir_amb,
+                                                        4 * FRAME_SIZE },
+                                         (EngF32SliceMut){ stereo_rot2,
+                                                           2 * FRAME_SIZE },
+                                         (EngF32Slice){ kYaw90, 9 })
+              == ENG_AUDIO_STATUS_OK);
+        CHECK(memcmp(stereo_rot, stereo_rot2, sizeof(stereo_rot)) == 0);
+        eng_audio_reverb_destroy(rev2);
+
+        // W-only (omnidirectional) order-1 field: the L/R balance is
+        // rotation-invariant (a pure-W field has no direction to
+        // rotate). Tolerance band — the binaural HRTF is not perfectly
+        // symmetric.
+        float w_amb[4 * FRAME_SIZE];
+        memset(w_amb, 0, sizeof(w_amb));
+        for (int64_t i = 0; i < FRAME_SIZE; i++)
+            w_amb[i] = (float)i / (float)FRAME_SIZE;  // deterministic ramp
+        float w_id[2 * FRAME_SIZE], w_rot[2 * FRAME_SIZE];
+        const uint64_t rev_w_id = eng_audio_reverb_create(ctx, SAMPLE_RATE,
+                                                          FRAME_SIZE, 2.0f, 1);
+        const uint64_t rev_w_rot = eng_audio_reverb_create(ctx, SAMPLE_RATE,
+                                                           FRAME_SIZE, 2.0f, 1);
+        CHECK(rev_w_id != 0 && rev_w_rot != 0);
+        CHECK(eng_audio_reverb_decode(rev_w_id,
+                                      (EngF32Slice){ w_amb, 4 * FRAME_SIZE },
+                                      (EngF32SliceMut){ w_id,
+                                                        2 * FRAME_SIZE })
+              == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_reverb_decode_ex(rev_w_rot,
+                                         (EngF32Slice){ w_amb,
+                                                        4 * FRAME_SIZE },
+                                         (EngF32SliceMut){ w_rot,
+                                                           2 * FRAME_SIZE },
+                                         (EngF32Slice){ kYaw90, 9 })
+              == ENG_AUDIO_STATUS_OK);
+        for (int k = 0; k < 2; k++) {
+            const float* buf = (k == 0) ? w_id : w_rot;
+            double el = plane_energy(buf, FRAME_SIZE);
+            double er = plane_energy(buf + FRAME_SIZE, FRAME_SIZE);
+            CHECK(el > 0.0 && er > 0.0);
+            double imbalance = fabs(el - er) / (el + er);
+            CHECK(imbalance < 0.15);  // omnidirectional: L ~ R
+        }
+
+        // Higher orders through the raised ceiling: order 2 (9 planes)
+        // and order 3 (16 planes) decode synthetic fields. (The old
+        // 8-channel cap refused order 2 — M9-T5 c2 raised it to the
+        // binaural-decode ceiling.) Order 4 is REFUSED: phonon 4.8.1's
+        // decode effect crashes at order 4 (infinite recursion -> stack
+        // overflow, verified; the reflection/render path is fine there),
+        // so the shim refuses the buffer instead of crashing into it.
+        const uint64_t rev_o2 = eng_audio_reverb_create(ctx, SAMPLE_RATE,
+                                                        FRAME_SIZE, 2.0f, 2);
+        const uint64_t rev_o3 = eng_audio_reverb_create(ctx, SAMPLE_RATE,
+                                                        FRAME_SIZE, 2.0f, 3);
+        const uint64_t rev_o4 = eng_audio_reverb_create(ctx, SAMPLE_RATE,
+                                                        FRAME_SIZE, 2.0f, 4);
+        CHECK(rev_o2 != 0 && rev_o3 != 0 && rev_o4 != 0);
+        float amb9[9 * FRAME_SIZE], amb16[16 * FRAME_SIZE];
+        float amb25[25 * FRAME_SIZE];
+        float st9[2 * FRAME_SIZE], st16[2 * FRAME_SIZE], st25[2 * FRAME_SIZE];
+        for (int i = 0; i < 9 * FRAME_SIZE; i++)
+            amb9[i] = (float)((i * 37) % 100) / 100.0f - 0.5f;
+        for (int i = 0; i < 16 * FRAME_SIZE; i++)
+            amb16[i] = (float)((i * 41) % 100) / 100.0f - 0.5f;
+        for (int i = 0; i < 25 * FRAME_SIZE; i++)
+            amb25[i] = (float)((i * 53) % 100) / 100.0f - 0.5f;
+        CHECK(eng_audio_reverb_decode_ex(rev_o2,
+                                         (EngF32Slice){ amb9, 9 * FRAME_SIZE },
+                                         (EngF32SliceMut){ st9,
+                                                           2 * FRAME_SIZE },
+                                         (EngF32Slice){ kYaw90, 9 })
+              == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_reverb_decode_ex(rev_o3,
+                                         (EngF32Slice){ amb16,
+                                                        16 * FRAME_SIZE },
+                                         (EngF32SliceMut){ st16,
+                                                           2 * FRAME_SIZE },
+                                         (EngF32Slice){ kYaw90, 9 })
+              == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_reverb_decode_ex(rev_o4,
+                                         (EngF32Slice){ amb25,
+                                                        25 * FRAME_SIZE },
+                                         (EngF32SliceMut){ st25,
+                                                           2 * FRAME_SIZE },
+                                         (EngF32Slice){ kYaw90, 9 })
+              == ENG_AUDIO_STATUS_INVALID_ARG);
+        double e9 = plane_energy(st9, FRAME_SIZE)
+                    + plane_energy(st9 + FRAME_SIZE, FRAME_SIZE);
+        double e16 = plane_energy(st16, FRAME_SIZE)
+                     + plane_energy(st16 + FRAME_SIZE, FRAME_SIZE);
+        CHECK(isfinite(e9) && e9 > 0.0);
+        CHECK(isfinite(e16) && e16 > 0.0);
+        // The channel count must still match the handle: 9 planes into
+        // the order-1 reverb is a mismatch, refused.
+        CHECK(eng_audio_reverb_decode_ex(rev,
+                                         (EngF32Slice){ amb9, 9 * FRAME_SIZE },
+                                         (EngF32SliceMut){ st9,
+                                                           2 * FRAME_SIZE },
+                                         (EngF32Slice){ kYaw90, 9 })
+              == ENG_AUDIO_STATUS_INVALID_ARG);
+        // Orientation validation: wrong length / NULL data refused.
+        float short_orient[8] = { 0 };
+        CHECK(eng_audio_reverb_decode_ex(rev,
+                                         (EngF32Slice){ amb, 4 * FRAME_SIZE },
+                                         (EngF32SliceMut){ stereo_id,
+                                                           2 * FRAME_SIZE },
+                                         (EngF32Slice){ short_orient, 8 })
+              == ENG_AUDIO_STATUS_INVALID_ARG);
+        CHECK(eng_audio_reverb_decode_ex(rev,
+                                         (EngF32Slice){ amb, 4 * FRAME_SIZE },
+                                         (EngF32SliceMut){ stereo_id,
+                                                           2 * FRAME_SIZE },
+                                         (EngF32Slice){ NULL, 0 })
+              == ENG_AUDIO_STATUS_INVALID_ARG);
+        eng_audio_reverb_destroy(rev_id);
+        eng_audio_reverb_destroy(rev_rot);
+        eng_audio_reverb_destroy(rev_w_id);
+        eng_audio_reverb_destroy(rev_w_rot);
+        eng_audio_reverb_destroy(rev_o2);
+        eng_audio_reverb_destroy(rev_o3);
+        eng_audio_reverb_destroy(rev_o4);
+        printf("[phonon] decode rotation: orientation applied (rotated != "
+               "identity), cross-instance bit-identical, W-only L~R under "
+               "rotation, order 2/3 decode + order 4 refused (phonon "
+               "order-4 decode bug)\n");
+    }
+
+    // --- frame-size guards (M9-T5 c2, phonon 4.8.1 overrun classes) ------------
+    // Three shapes refuse instead of corrupting memory (verified with
+    // ASan canary probes during c2's bring-up): (1) creation below the
+    // engine's 1024-sample frame — phonon's convolution reflection
+    // SEGVs at <= 512 (and under); (2) render applied with numSamples <
+    // the frame — phonon over-reads the input; (3) decode applied with
+    // numSamples < the frame — phonon writes frameSize + numSamples
+    // floats into the output, smashing whatever follows the buffer.
+    CHECK(eng_audio_reverb_create(ctx, SAMPLE_RATE, FRAME_SIZE / 2, 2.0f,
+                                  1) == 0);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+    CHECK(eng_audio_reverb_create(ctx, SAMPLE_RATE, FRAME_SIZE - 1, 2.0f,
+                                  1) == 0);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+    float short_in[FRAME_SIZE / 2], short_amb[4 * (FRAME_SIZE / 2)];
+    float short_st[2 * (FRAME_SIZE / 2)];
+    memset(short_in, 0, sizeof(short_in));
+    memset(short_amb, 0, sizeof(short_amb));
+    memset(short_st, 0, sizeof(short_st));
+    CHECK(eng_audio_reverb_render(rev, sim, src,
+                                  (EngF32Slice){ short_in, FRAME_SIZE / 2 },
+                                  (EngF32SliceMut){ short_amb,
+                                                    4 * (FRAME_SIZE / 2) })
+          == ENG_AUDIO_STATUS_INVALID_ARG);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+    CHECK(eng_audio_reverb_decode(rev,
+                                  (EngF32Slice){ short_amb,
+                                                 4 * (FRAME_SIZE / 2) },
+                                  (EngF32SliceMut){ short_st,
+                                                    2 * (FRAME_SIZE / 2) })
+          == ENG_AUDIO_STATUS_INVALID_ARG);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+    static const float kIdent9[9] = { 1.0f,  0.0f,  0.0f,   // right
+                                      0.0f,  1.0f,  0.0f,   // up
+                                      0.0f,  0.0f, -1.0f };  // ahead
+    CHECK(eng_audio_reverb_decode_ex(rev,
+                                     (EngF32Slice){ short_amb,
+                                                    4 * (FRAME_SIZE / 2) },
+                                     (EngF32SliceMut){ short_st,
+                                                       2 * (FRAME_SIZE / 2) },
+                                     (EngF32Slice){ kIdent9, 9 })
+          == ENG_AUDIO_STATUS_INVALID_ARG);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+    printf("[phonon] frame guards: create <1024 refused, render/decode "
+           "short blocks refused (phonon overrun classes)\n");
+
     eng_audio_reverb_destroy(rev);
 
     // --- deterministic impulse renders: HRTF + stereo ------------------------------
@@ -1069,6 +1313,15 @@ static void run_fallback_suite(void)
                                     (EngF32Slice){ impulse, 16 },
                                     (EngF32SliceMut){ out, 32 })
           == ENG_AUDIO_STATUS_NO_BACKEND);
+    // The oriented decode refuses too (M9-T5 c2).
+    static const float kOrient9[9] = { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,
+                                       0.0f, 0.0f, -1.0f };
+    float amb16[16], dout16[16];
+    CHECK(eng_audio_reverb_decode_ex(1, (EngF32Slice){ amb16, 16 },
+                                     (EngF32SliceMut){ dout16, 16 },
+                                     (EngF32Slice){ kOrient9, 9 })
+          == ENG_AUDIO_STATUS_NO_BACKEND);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
     EngAudioDirectOutputs dout;
     eng_audio_source_get_direct(1, 1, &dout);
     CHECK(dout.occlusion == 0.0f);

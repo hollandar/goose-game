@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 74 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 75 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -807,7 +807,13 @@ binaural through the same HRTF convention as render_binaural).
 
 duration/order MUST match the simulator's (the spike's constants:
 
-2.0 s / order 1 — ADR-15).
+2.0 s / order 1 — ADR-15). frame_size MUST be >= 1024 (the engine's
+
+standard processing frame — phonon 4.8.1's convolution reflection
+
+crashes below it; reverb_render/reverb_decode then enforce it:
+
+num_samples >= frame_size, InvalidArg otherwise).
 
 ```goose
 var ctx = audio::init(0, 0);
@@ -842,7 +848,11 @@ a mono input: input is num_samples mono floats; output is
 
 (order+1)^2 Ambisonics planes of num_samples floats (planar — feed
 
-it to reverb_decode).
+it to reverb_decode). num_samples must be >= the reverb's frame_size
+
+(phonon 4.8.1's reflection effect over-reads smaller buffers —
+
+InvalidArg otherwise).
 
 ```goose
 var ctx = audio::init(0, 0);
@@ -867,12 +877,55 @@ input_amb is num_amb planes of num_samples floats (the reverb
 
 handle's (order+1)^2); output is 2 * num_samples planar floats.
 
+num_samples must be >= the reverb's frame_size (phonon 4.8.1's
+
+decode effect over-writes smaller buffers — InvalidArg otherwise).
+
 ```goose
 var ctx = audio::init(0, 0);
 var rev = audio::reverb_create(ctx, 48000, 1024, 2.0, 1);
 var amb: f32[4096] = [0.0; 4096];
 var out: f32[2048] = [0.0; 2048];
 var st = audio::reverb_decode(rev, amb, out);
+```
+
+## `reverb_decode_ex`
+
+```goose
+fn reverb_decode_ex(rev: u64, input_amb: const f32[:], output: f32[:], orientation: const f32[:]) -> Status
+```
+
+Decode Ambisonics -> stereo with the listener's reference orientation
+
+(M9-T5 c2, R-AUDIO-8/9): orientation is 9 floats laid out
+
+[right(3), up(3), ahead(3)] — the listener's basis as unit vectors
+
+(the same contract set_listener documents; the caller owns
+
+normalization). The sound field is WORLD-fixed: rotating the basis
+
+rotates the decoded stereo with it (reverb_decode is the identity /
+
+head-fixed case). in_amb is the reverb handle's (order+1)^2 planes,
+
+up to the binaural-decode ceiling of 16 (order 3 — phonon 4.8.1's
+
+decode effect crashes at order 4, so order-4 buffers are refused
+
+with InvalidArg rather than crashing). num_samples must be >= the
+
+reverb's frame_size (InvalidArg otherwise — the same phonon
+
+over-write class reverb_decode documents).
+
+```goose
+var ctx = audio::init(0, 0);
+var rev = audio::reverb_create(ctx, 48000, 1024, 2.0, 1);
+var amb: f32[4096] = [0.0; 4096];
+var out: f32[2048] = [0.0; 2048];
+var orient: f32[9] = [1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, -1.0];
+var st = audio::reverb_decode_ex(rev, amb, out, orient);
 ```
 
 ## `ambisonic_channels`

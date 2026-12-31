@@ -399,7 +399,12 @@ uint64_t eng_audio_binaural_render(uint64_t fx, EngF32Slice direction,
 // Ambisonics decode effect (order-1 IR -> 4 channels -> stereo, binaural
 // via the same HRTF convention as the binaural path). duration/order MUST
 // match the simulator's max_duration/max_order params (M9-T4 c2 — the
-// defaults are 2 s / order 1, ADR-15).
+// defaults are 2 s / order 1, ADR-15). frame_size MUST be >= 1024, the
+// engine's standard processing frame (M9-T5 c2): phonon 4.8.1's
+// convolution reflection effect SEGVs below ~640 (verified: it crashes
+// at 512 and under), and render/decode enforce the frame they were
+// created with (num_samples >= frame_size — partial blocks are
+// INVALID_ARG, the same shape as the binaural path's).
 uint64_t eng_audio_reverb_create(uint64_t ctx, int32_t sampling_rate,
                                  int32_t frame_size,
                                  float duration, int32_t order);
@@ -409,15 +414,38 @@ void eng_audio_reverb_destroy(uint64_t reverb);
 // mono input: in is num_samples mono floats; out is (order+1)^2
 // Ambisonics planes of num_samples floats (the channel count is the
 // reverb handle's own — out.len must equal it times in.len).
+// num_samples MUST be >= the reverb's frame_size (M9-T5 c2: phonon
+// 4.8.1's reflection effect over-reads smaller buffers — INVALID_ARG
+// otherwise).
 uint64_t eng_audio_reverb_render(uint64_t reverb, uint64_t sim, uint64_t src,
                                  EngF32Slice in, EngF32SliceMut out);
 
 // Decode Ambisonics -> stereo (binaural decode through the HRTF).
 // in_amb is num_amb planes of num_samples floats (num_amb = the reverb
-// handle's (order+1)^2); out is 2 planes (L then R) of num_samples —
-// num_samples derives from out.len / 2, so no count can disagree.
+// handle's (order+1)^2; the DECODE ceiling is ENG_AUDIO_DECODE_MAX_ORDER
+// = 3 / 16 planes — phonon 4.8.1 crashes at order 4, refused with
+// INVALID_ARG; M9-T5 c2 raised the old 8-channel cap that contradicted
+// reverb_create's order range); out is 2 planes (L then R) of
+// num_samples — num_samples derives from out.len / 2, so no count can
+// disagree. num_samples MUST be >= the reverb's frame_size (M9-T5 c2:
+// phonon 4.8.1's decode effect over-writes smaller buffers — INVALID_ARG
+// otherwise).
+//
+// The identity-orientation decode: the sound field stays fixed around
+// the head. reverb_decode_ex takes the listener's reference orientation
+// (world-fixed field) — the engine's render path uses that one.
 uint64_t eng_audio_reverb_decode(uint64_t reverb,
                                  EngF32Slice in_amb, EngF32SliceMut out);
+
+// Decode with the listener's reference orientation (M9-T5 c2, R-AUDIO-8/9):
+// orientation is 9 floats laid out [right(3), up(3), ahead(3)] — the
+// listener's basis as unit vectors (the same contract set_listener
+// documents; the caller owns normalization). The sound field is
+// WORLD-fixed: rotating the basis rotates the decoded stereo with it.
+// Everything else matches reverb_decode.
+uint64_t eng_audio_reverb_decode_ex(uint64_t reverb,
+                                    EngF32Slice in_amb, EngF32SliceMut out,
+                                    EngF32Slice orientation);
 
 // --- Ambisonic formats (R-AUDIO-8, M9-T5) -----------------------------------------
 
@@ -435,6 +463,17 @@ uint64_t eng_audio_reverb_decode(uint64_t reverb,
 // The supported Ambisonic order ceiling: order 4 -> (4+1)^2 = 25 planes
 // (the same range reverb_create and sim_create_ex validate).
 #define ENG_AUDIO_AMBISONIC_MAX_ORDER 4
+
+// The BINAURAL DECODE ceiling: order 3 (16 planes). phonon 4.8.1's
+// AmbisonicsDecodeEffect crashes at order 4 (infinite recursion ->
+// stack overflow inside libphonon, verified with order 1/2/3 decodes
+// clean and order 4 crashing regardless of orientation), while the
+// reflection/render path handles order 4 fine. The shim REFUSES
+// order-4 decode buffers (INVALID_ARG) instead of crashing;
+// reverb_create keeps its 0..4 range (the IR/render path is proven at
+// order 4 — M9-T8's ambisonic output will need it).
+#define ENG_AUDIO_DECODE_MAX_ORDER 3
+#define ENG_AUDIO_DECODE_MAX_PLANES 16
 
 // Convert one Ambisonic buffer between formats (R-AUDIO-8: "channel
 // order and normalization conversion"). in/out are planar with the SAME

@@ -124,6 +124,9 @@ typedef struct {
     int32_t order;
     int32_t num_channels;  // (order+1)^2
     int32_t ir_size;       // ceil(duration * sampling_rate)
+    int32_t frame_size;    // the create-time processing frame (M9-T5 c2:
+                           // render/decode enforce it — phonon's effects
+                           // overrun smaller buffers, see below)
 } ReverbObj;
 
 typedef struct {
@@ -564,7 +567,9 @@ uint64_t eng_audio_sim_create_ex(uint64_t ctx_handle, uint64_t scene_handle,
     }
     // Range validation (the eng_jolt_character_create shape: refuse,
     // never clamp). max_order <= 4 matches reverb_create's supported
-    // range (the decode path tops out at order-4 IRs; it also keeps the
+    // range (the simulation IR + render path are proven at order 4;
+    // the binaural DECODE tops out at order 3 — phonon 4.8.1 crashes
+    // at order 4, ENG_AUDIO_DECODE_MAX_ORDER; it also keeps the
     // readout's (order+1)^2 channel math overflow-free).
     if (p.max_duration <= 0.0f || p.irradiance_min_distance < 0.0f
             || p.max_order < 0 || p.max_order > 4
@@ -1288,6 +1293,16 @@ uint64_t eng_audio_reverb_create(uint64_t ctx_handle, int32_t sampling_rate,
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return 0;
     }
+    // The engine's standard processing frame is the floor (M9-T5 c2):
+    // phonon 4.8.1's convolution reflection effect SEGVs when created
+    // with a frame size <= 512 (verified under ASan; 640..2048 are
+    // clean on the tested combos, but the exact failure threshold in
+    // (512, 640] is unverified), and ADR-15 §6 pins the context's frame
+    // as the shared one (spike: 48 kHz / 1024). Refuse, never crash.
+    if (frame_size < 1024) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return 0;
+    }
     const uint64_t handle = slot_alloc(ENG_AUDIO_T_REVERB);
     if (handle == 0)
         return 0;
@@ -1353,6 +1368,7 @@ uint64_t eng_audio_reverb_create(uint64_t ctx_handle, int32_t sampling_rate,
     s->obj.reverb.order = order;
     s->obj.reverb.num_channels = (order + 1) * (order + 1);
     s->obj.reverb.ir_size = (IPLint32)ceilf(duration * (float)sampling_rate);
+    s->obj.reverb.frame_size = frame_size;
     set_error(ENG_AUDIO_STATUS_OK);
     return handle;
 }
@@ -1379,7 +1395,14 @@ uint64_t eng_audio_reverb_render(uint64_t reverb_handle, uint64_t sim_handle,
         return ENG_AUDIO_STATUS_INVALID_HANDLE;
     }
     const int64_t num_samples = in.len;
+    // Partial blocks refuse (M9-T5 c2): phonon 4.8.1's reflection effect
+    // over-reads the input when applied with numSamples < the creation
+    // frame (verified under ASan); at or above the frame it writes
+    // exactly num_channels x numSamples. The same frame-enforcement
+    // shape as the binaural path's (eng_audio.h: "a partial block is a
+    // caller error").
     if (num_samples <= 0
+        || num_samples < (int64_t)rev->obj.reverb.frame_size
         || out.len != (int64_t)rev->obj.reverb.num_channels * num_samples) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return ENG_AUDIO_STATUS_INVALID_ARG;
@@ -1406,14 +1429,13 @@ uint64_t eng_audio_reverb_render(uint64_t reverb_handle, uint64_t sim_handle,
     return ENG_AUDIO_STATUS_OK;
 }
 
-uint64_t eng_audio_reverb_decode(uint64_t reverb_handle,
-                                 EngF32Slice in_amb, EngF32SliceMut out)
+// The shared decode body (M9-T5 c2): orientation is a 9-float
+// [right, up, ahead] basis or NULL for the identity (head-fixed) case.
+// The caller has validated the handle + slice shapes.
+static uint64_t reverb_decode_impl(Slot* rev, EngF32Slice in_amb,
+                                   EngF32SliceMut out,
+                                   const float* orientation)
 {
-    Slot* rev = slot_get(reverb_handle, ENG_AUDIO_T_REVERB);
-    if (!rev) {
-        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
-        return ENG_AUDIO_STATUS_INVALID_HANDLE;
-    }
     // Counts derive from the slice lengths: num_samples = out.len / 2
     // (stereo), num_amb = in_amb.len / num_samples — both validated
     // against the reverb handle's own configuration, so no count can
@@ -1428,13 +1450,28 @@ uint64_t eng_audio_reverb_decode(uint64_t reverb_handle,
         return ENG_AUDIO_STATUS_INVALID_ARG;
     }
     const int64_t num_amb_ch = in_amb.len / num_samples;
-    if (num_samples <= 0 || num_amb_ch <= 0 || num_amb_ch > 8
+    // The ceiling is the binaural-decode range: ENG_AUDIO_DECODE_MAX_ORDER
+    // = 3 / 16 planes. (M9-T5 c2 raised the old 8-channel cap — but NOT
+    // to reverb_create's full order-4 range: phonon 4.8.1's decode
+    // effect crashes at order 4 (infinite recursion -> stack overflow,
+    // verified), so order-4 buffers are refused, not crashed into.)
+    //
+    // The frame floor (M9-T5 c2): phonon 4.8.1's decode effect writes
+    // frameSize + numSamples floats into the output when applied with
+    // numSamples < the creation frame — the overrun region is additive
+    // garbage that smashes whatever follows the buffer (verified with
+    // canary probes; this is what corrupted the test VM's stack during
+    // c2's bring-up). At or above the frame it writes exactly
+    // 2 x numSamples. Partial blocks refuse, like the binaural path.
+    if (num_samples <= 0 || num_amb_ch <= 0
+        || num_samples < (int64_t)rev->obj.reverb.frame_size
+        || num_amb_ch > ENG_AUDIO_DECODE_MAX_PLANES
         || num_amb_ch != (int64_t)rev->obj.reverb.num_channels) {
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return ENG_AUDIO_STATUS_INVALID_ARG;
     }
     // Build the planar input store (num_amb_ch planes) + stereo output.
-    IPLfloat32* in_planes[8];
+    IPLfloat32* in_planes[ENG_AUDIO_DECODE_MAX_PLANES];
     for (int64_t c = 0; c < num_amb_ch; c++)
         in_planes[c] = (IPLfloat32*)(in_amb.data + c * num_samples);
     PlaneStore out_store;
@@ -1448,18 +1485,59 @@ uint64_t eng_audio_reverb_decode(uint64_t reverb_handle,
     memset(&p, 0, sizeof(p));
     p.order = rev->obj.reverb.order;
     p.hrtf = rev->obj.reverb.hrtf;
-    // Identity orientation: the sound field stays fixed around the head
-    // (the guide's head-fixed case). World-fixed rotation is M9-T3's
-    // listener concern.
-    p.orientation.right.x = 1.0f;
-    p.orientation.up.y = 1.0f;
-    p.orientation.ahead.z = -1.0f;
+    if (orientation != NULL) {
+        // World-fixed field: the listener's basis rotates the decoded
+        // stereo (M9-T5 c2). The caller owns unit-ness (set_listener's
+        // contract).
+        p.orientation.right.x = orientation[0];
+        p.orientation.right.y = orientation[1];
+        p.orientation.right.z = orientation[2];
+        p.orientation.up.x = orientation[3];
+        p.orientation.up.y = orientation[4];
+        p.orientation.up.z = orientation[5];
+        p.orientation.ahead.x = orientation[6];
+        p.orientation.ahead.y = orientation[7];
+        p.orientation.ahead.z = orientation[8];
+    } else {
+        // Identity orientation: the sound field stays fixed around the
+        // head (the guide's head-fixed case).
+        p.orientation.right.x = 1.0f;
+        p.orientation.up.y = 1.0f;
+        p.orientation.ahead.z = -1.0f;
+    }
     p.binaural = IPL_TRUE;
 
     iplAmbisonicsDecodeEffectApply(rev->obj.reverb.decode, &p, &in_buf,
                                    &out_buf);
     set_error(ENG_AUDIO_STATUS_OK);
     return ENG_AUDIO_STATUS_OK;
+}
+
+uint64_t eng_audio_reverb_decode(uint64_t reverb_handle,
+                                 EngF32Slice in_amb, EngF32SliceMut out)
+{
+    Slot* rev = slot_get(reverb_handle, ENG_AUDIO_T_REVERB);
+    if (!rev) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return ENG_AUDIO_STATUS_INVALID_HANDLE;
+    }
+    return reverb_decode_impl(rev, in_amb, out, NULL);
+}
+
+uint64_t eng_audio_reverb_decode_ex(uint64_t reverb_handle,
+                                    EngF32Slice in_amb, EngF32SliceMut out,
+                                    EngF32Slice orientation)
+{
+    Slot* rev = slot_get(reverb_handle, ENG_AUDIO_T_REVERB);
+    if (!rev) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return ENG_AUDIO_STATUS_INVALID_HANDLE;
+    }
+    if (orientation.data == NULL || orientation.len != 9) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return ENG_AUDIO_STATUS_INVALID_ARG;
+    }
+    return reverb_decode_impl(rev, in_amb, out, orientation.data);
 }
 
 // --- Ambisonic formats (R-AUDIO-8, M9-T5) -------------------------------------------
@@ -1916,6 +1994,14 @@ uint64_t eng_audio_reverb_decode(uint64_t reverb, EngF32Slice in_amb,
                                  EngF32SliceMut out)
 {
     (void)reverb; (void)in_amb; (void)out;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return ENG_AUDIO_STATUS_NO_BACKEND;
+}
+
+uint64_t eng_audio_reverb_decode_ex(uint64_t reverb, EngF32Slice in_amb,
+                                    EngF32SliceMut out, EngF32Slice orientation)
+{
+    (void)reverb; (void)in_amb; (void)out; (void)orientation;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return ENG_AUDIO_STATUS_NO_BACKEND;
 }
