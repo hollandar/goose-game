@@ -107,6 +107,15 @@ uint64_t eng_audio_last_error(void);
 // (scalars, not a params struct — the package's flat-ABI convention:
 // no shim takes an input struct). Returns a context handle, 0 on failure
 // (see eng_audio_last_error).
+//
+// The lifecycle IS the runtime reinit path (M9-T4 c5): eng_audio_shutdown
+// + eng_audio_init recreates the backend with NO state surviving (a
+// sample-rate change is a reinit). It is SEQUENTIAL — phonon keeps
+// process-global state that leaks if a second context is created while
+// one is alive (verified under LSan), so run ONE context at a time
+// (shutdown the old before init'ing the new). Backend WARNING/ERROR
+// messages reach stderr via a filtered log sink (R-AUDIO-13's "explicit
+// error", the human half); eng_audio_last_error is the programmatic half.
 uint64_t eng_audio_init(int32_t sampling_rate, int32_t frame_size);
 
 // Tear down the context and every object still alive in it. Safe to call

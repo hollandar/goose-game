@@ -697,12 +697,162 @@ static void run_phonon_suite(void)
                "budgets honored, refusals bounded\n");
     }
 
+    // --- budgets (M9-T4 c5): the minimum budget -----------------------------
+    // The T4 spec's "quality/path/update budgets ... remain bounded":
+    // the MINIMUM budget (every count at its validation floor) still
+    // occludes and reports its dimensions — bounded work, valid output.
+    // (The runtime-reinit half of c5 — the lifecycle as the reinit
+    // path — runs AFTER the main ctx's teardown below: phonon leaks
+    // process-global state if a second context is created while one is
+    // alive, so the engine's reinit is sequential, one context at a
+    // time, and so is the test.)
+    {
+        // Minimum budget: duration 0.5 s, order 0, 1 ray, 0 diffuse
+        // samples, 1 occlusion sample, 1 source, batch 1, 0 bounces —
+        // every field at its validation floor. The binary raycast
+        // occlusion is budget-independent; the readout reports the
+        // floor dimensions ((0+1)^2 = 1 channel, ceil(0.5 s * rate)).
+        eng_audio_sim_params mb;
+        eng_audio_sim_params_init(&mb);
+        mb.max_duration = 0.5f;
+        mb.irradiance_min_distance = 0.0f;
+        mb.max_order = 0;
+        mb.max_num_sources = 1;
+        mb.max_num_rays = 1;
+        mb.num_diffuse_samples = 0;
+        mb.max_num_occlusion_samples = 1;
+        mb.ray_batch_size = 1;
+        mb.num_bounces = 0;
+        const uint64_t sim_m = eng_audio_sim_create_ex(ctx, scene, 1, &mb);
+        CHECK(sim_m != 0);
+        const uint64_t src_m = eng_audio_source_create(sim_m);
+        CHECK(src_m != 0);
+        eng_audio_sim_set_listener(sim_m, (EngF32Slice){ kListenerRight, 3 },
+                                   (EngF32Slice){ kListenerUp, 3 },
+                                   (EngF32Slice){ kListenerAhead, 3 },
+                                   (EngF32Slice){ kListenerPos, 3 });
+        eng_audio_source_set(sim_m, src_m,
+                             (EngF32Slice){ kSourceBlocked, 3 });
+        eng_audio_sim_commit(sim_m);
+        eng_audio_sim_run_direct(sim_m);
+        EngAudioDirectOutputs om;
+        eng_audio_source_get_direct(sim_m, src_m, &om);
+        CHECK(om.occlusion == 0.0f);
+        eng_audio_source_set(sim_m, src_m, (EngF32Slice){ kSourceClear, 3 });
+        eng_audio_sim_commit(sim_m);
+        eng_audio_sim_run_direct(sim_m);
+        eng_audio_source_get_direct(sim_m, src_m, &om);
+        CHECK(om.occlusion == 1.0f);
+        EngAudioReflectionOutputs rm;
+        eng_audio_source_get_reflections(sim_m, src_m, &rm);
+        CHECK(rm.num_channels == 1);
+        CHECK(rm.ir_size == (int)ceilf(0.5f * (float)SAMPLE_RATE));
+        eng_audio_source_destroy(sim_m, src_m);
+        printf("[phonon] budgets: minimum budget occludes and reports the "
+               "floor dimensions\n");
+    }
+
     eng_audio_probe_batch_destroy(batch);
     eng_audio_probe_batch_destroy(batch2);
     eng_audio_source_destroy(sim, src);
     eng_audio_sim_commit(sim);  // no crash after source removal
     eng_audio_scene_destroy(scene);
-    eng_audio_shutdown(ctx);
+    eng_audio_shutdown(ctx);  // the main ctx is gone — from here on, ONE
+                              // context at a time (the reinit below)
+
+    // --- runtime backend reinit (M9-T4 c5) --------------------------------
+    // The lifecycle IS the runtime reinit path (shutdown + init, no
+    // hidden state surviving). phonon keeps process-global state that
+    // leaks when a second context is created while one is alive
+    // (verified under LSan: concurrent init leaks 72 B, sequential is
+    // clean) — so the engine's reinit is SEQUENTIAL, one context at a
+    // time, and so is this test. Eight sequential cycles each rebuild
+    // the fixture and reproduce the occlusion goldens; under ASan+LSan
+    // a cycle that leaves anything behind fails the gate. Then a
+    // reinit at a different rate feeds the NEW rate to the sim.
+    for (int cycle = 0; cycle < 8; cycle++) {
+        const uint64_t rctx = eng_audio_init(SAMPLE_RATE, FRAME_SIZE);
+        CHECK(rctx != 0);
+        const uint64_t rscene = eng_audio_scene_create(rctx);
+        CHECK(rscene != 0);
+        float rverts[24];
+        int32_t rtris[18];
+        int32_t rids[6];
+        memcpy(rverts, kFloorVerts, sizeof(kFloorVerts));
+        memcpy(rverts + 12, kWallVerts, sizeof(kWallVerts));
+        memcpy(rtris, kFloorTris, sizeof(kFloorTris));
+        rtris[6] = 4; rtris[7] = 5; rtris[8] = 6;
+        rtris[9] = 4; rtris[10] = 6; rtris[11] = 7;
+        rtris[12] = 6; rtris[13] = 5; rtris[14] = 4;
+        rtris[15] = 7; rtris[16] = 6; rtris[17] = 4;
+        for (int i = 0; i < 6; i++)
+            rids[i] = 0;
+        const uint64_t rmesh = eng_audio_mesh_add(rscene,
+                                                  (EngF32Slice){ rverts, 24 },
+                                                  (EngI32Slice){ rtris, 18 },
+                                                  (EngF32Slice){ kMat, 7 },
+                                                  (EngI32Slice){ rids, 6 });
+        CHECK(rmesh != 0);
+        eng_audio_scene_commit(rscene);
+        const uint64_t rsim = eng_audio_sim_create(rctx, rscene, 1);
+        CHECK(rsim != 0);
+        const uint64_t rsrc = eng_audio_source_create(rsim);
+        CHECK(rsrc != 0);
+        eng_audio_sim_set_listener(rsim, (EngF32Slice){ kListenerRight, 3 },
+                                   (EngF32Slice){ kListenerUp, 3 },
+                                   (EngF32Slice){ kListenerAhead, 3 },
+                                   (EngF32Slice){ kListenerPos, 3 });
+        eng_audio_source_set(rsim, rsrc, (EngF32Slice){ kSourceBlocked, 3 });
+        eng_audio_sim_commit(rsim);
+        eng_audio_sim_run_direct(rsim);
+        EngAudioDirectOutputs ro;
+        eng_audio_source_get_direct(rsim, rsrc, &ro);
+        CHECK(ro.occlusion == 0.0f);  // every cycle, the same golden
+        eng_audio_source_destroy(rsim, rsrc);
+        eng_audio_scene_destroy(rscene);  // sweeps rmesh (c4)
+        eng_audio_shutdown(rctx);         // the reinit boundary
+    }
+
+    // Rate-change reinit: a new context at 44100 feeds 44100 to the
+    // sim — the readout's ir_size follows the NEW rate.
+    {
+        const uint64_t rctx2 = eng_audio_init(44100, 1024);
+        CHECK(rctx2 != 0);
+        const uint64_t rscene2 = eng_audio_scene_create(rctx2);
+        CHECK(rscene2 != 0);
+        int32_t rid4[4];
+        for (int i = 0; i < 4; i++)
+            rid4[i] = 0;
+        const uint64_t rmesh2 = eng_audio_mesh_add(rscene2,
+                                                   (EngF32Slice){ kWallVerts, 12 },
+                                                   (EngI32Slice){ kWallTris, 12 },
+                                                   (EngF32Slice){ kMat, 7 },
+                                                   (EngI32Slice){ rid4, 4 });
+        CHECK(rmesh2 != 0);
+        eng_audio_scene_commit(rscene2);
+        const uint64_t rsim2 = eng_audio_sim_create(rctx2, rscene2, 1);
+        CHECK(rsim2 != 0);
+        const uint64_t rsrc2 = eng_audio_source_create(rsim2);
+        CHECK(rsrc2 != 0);
+        eng_audio_sim_set_listener(rsim2, (EngF32Slice){ kListenerRight, 3 },
+                                   (EngF32Slice){ kListenerUp, 3 },
+                                   (EngF32Slice){ kListenerAhead, 3 },
+                                   (EngF32Slice){ kListenerPos, 3 });
+        eng_audio_source_set(rsim2, rsrc2,
+                             (EngF32Slice){ kSourceBlocked, 3 });
+        eng_audio_sim_commit(rsim2);
+        eng_audio_sim_run_direct(rsim2);
+        eng_audio_sim_run_reflections(rsim2);
+        EngAudioReflectionOutputs ro2;
+        eng_audio_source_get_reflections(rsim2, rsrc2, &ro2);
+        CHECK(ro2.num_channels == 4);  // the default order 1
+        CHECK(ro2.ir_size == (int)ceilf(2.0f * 44100.0f));  // the NEW rate
+        eng_audio_source_destroy(rsim2, rsrc2);
+        eng_audio_scene_destroy(rscene2);
+        eng_audio_shutdown(rctx2);
+    }
+    printf("[phonon] reinit: 8 sequential cycles reproduce the goldens, "
+           "rate-change reinit feeds the new rate\n");
     printf("[phonon] suite PASS\n");
 }
 

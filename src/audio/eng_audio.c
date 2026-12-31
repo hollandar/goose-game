@@ -19,6 +19,7 @@
 #include "eng_audio.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -209,6 +210,24 @@ static Slot* slot_get(uint64_t handle, int32_t type)
 
 // --- Lifecycle ---------------------------------------------------------------------
 
+// phonon's log sink (M9-T4 c5 — R-AUDIO-13's "explicit error" / the T4
+// spec's "log actionable errors"): WARNING and ERROR go to stderr with a
+// prefix; INFO/DEBUG are dropped (noise). The device layer logs its own
+// degradation to stderr (eng_audio_device.h); this is the backend's
+// half — phonon's operational messages (a failed ipl* call, a refused
+// setting) become visible instead of silent status codes. phonon calls
+// this on its own thread; fprintf to stderr is thread-safe (POSIX) and
+// the callback carries no state. The status channel (eng_audio_last_
+// error) stays the programmatic surface — this is the human one.
+static void eng_audio_phonon_log(IPLLogLevel level, const char* message)
+{
+    if (level != IPL_LOGLEVEL_WARNING && level != IPL_LOGLEVEL_ERROR)
+        return;
+    if (!message)
+        return;
+    fprintf(stderr, "[steam-audio] %s\n", message);
+}
+
 uint64_t eng_audio_init(int32_t sampling_rate_in, int32_t frame_size_in)
 {
     int32_t sampling_rate = sampling_rate_in > 0 ? sampling_rate_in : 48000;
@@ -221,10 +240,11 @@ uint64_t eng_audio_init(int32_t sampling_rate_in, int32_t frame_size_in)
     IPLContextSettings settings;
     memset(&settings, 0, sizeof(settings));
     settings.version = STEAMAUDIO_VERSION;  // the version handshake
-    // Log routing (ADR-15): NULL for the spike — phonon stays silent and
-    // the shim reports failures through status codes. M9-T2 wires the
-    // engine log here once the device layer owns log plumbing.
-    settings.logCallback = NULL;
+    // Log routing (ADR-15): the filtered stderr sink above (c5). The
+    // spike ran silent (NULL) while the shim's status codes carried the
+    // failures; the device layer owns the engine-log plumbing now, and
+    // the backend's actionable messages land here.
+    settings.logCallback = eng_audio_phonon_log;
     settings.allocateCallback = NULL;
     settings.freeCallback = NULL;
     // No AUTO enumerator exists: the max level means "phonon picks the

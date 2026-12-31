@@ -141,6 +141,36 @@ directivity readouts are BIT-IDENTICAL across another mesh's move
 the reverb energies are stochastic — 228's methodology — so the
 invalidation claim is measured on the direct readouts only).
 
+**Addendum (M9-T4 c5 — landed 2026-12-31): budgets, the runtime reinit
+path, and the one-context constraint.** The T4 spec's "quality/path/
+update budgets, and runtime backend reinitialization" + "update budgets
+and backend failure remain bounded and log actionable errors" land as:
+*Budgets* — c2's sim params ARE the quality/path/update budgets, and
+the MINIMUM budget (every count at its validation floor: 0.5 s window,
+order 0, 1 ray, 0 diffuse samples, 1 occlusion sample, 1 source, batch
+1, 0 bounces) still occludes (the binary raycast is budget-independent)
+and reports the floor dimensions — bounded work, valid output (pinned
+in test_audio_spike + test 230). *Reinit* — the lifecycle IS the
+runtime reinit path: `shutdown` + `init` recreates the backend with NO
+state surviving (every scene/mesh/sim/source died with the old
+context); a sample-rate change is a reinit (the new rate feeds the
+sim — the readout's `ir_size` follows it). It is SEQUENTIAL, and this
+is a phonon CONSTRAINT, not a style choice: phonon keeps
+process-global state that LEAKS when a second context is created while
+one is alive (verified under LSan — concurrent init leaks 72 B,
+sequential is clean), so the engine runs ONE context at a time. Test
+230 + the spike's stress section pin the sequential reinit (8 cycles
+reproduce the goldens; LSan is the no-carry-over pin). *Actionable
+errors* — R-AUDIO-13's "explicit error" has two halves: the status
+channel (`last_status()`, programmatic, since M9-T1) and now a log
+sink (human): `eng_audio_init` wires phonon's `logCallback` to a
+filtered stderr sink (WARNING/ERROR forwarded with a `[steam-audio]`
+prefix; INFO/DEBUG dropped — noise). Normal operations stay silent
+(the spike's stderr is empty), so the sink is purely for failures.
+The c1 deferral ("M9-T2 wires the engine log here") is closed: the
+device layer owns the engine-log plumbing, the backend's actionable
+messages land here.
+
 ### 3. Occlusion semantics (phonon's convention, verified against source)
 
 phonon's header says "factor between 0 and 1" without direction; the

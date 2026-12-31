@@ -170,6 +170,24 @@ here). sampling_rate Hz and frame_size samples per processing block;
 
 a context handle, 0 on failure (last_status() says why).
 
+The lifecycle IS the runtime reinit path (M9-T4 c5): shutdown + init
+
+recreates the backend with NO state surviving (every scene/mesh/sim/
+
+source died with the old context) — a sample-rate change is a reinit.
+
+It is SEQUENTIAL: phonon keeps process-global state that leaks if a
+
+second context is created while one is alive, so the engine runs ONE
+
+context at a time (shutdown the old one before init'ing the new).
+
+Backend WARNING/ERROR messages reach stderr (the shim's log sink —
+
+R-AUDIO-13's "explicit error", the human half; the status channel
+
+last_status() is the programmatic half).
+
 ```goose
 var ctx = audio::init(0, 0);      // 48 kHz / 1024 defaults
 audio::shutdown(ctx);
@@ -183,7 +201,11 @@ fn shutdown(ctx: u64)
 
 Tear down the context and every object still alive in it. Safe with
 
-0 / after a failed init.
+0 / after a failed init. The reinit path's first half (M9-T4 c5):
+
+after this, init() recreates the backend clean (see init's note —
+
+sequential, one context at a time).
 
 ```goose
 var ctx = audio::init(0, 0);

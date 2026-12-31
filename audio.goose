@@ -102,7 +102,7 @@ struct Listener {
 /// The defaults are the spike fixture's drywall-ish values.
 struct Material {
     absorption:   vec3<f32> = vec3<f32> { 0.05, 0.03, 0.02 },
-    scattering:   f32 = 0.5,
+    scattering:   f32       = 0.5,
     transmission: vec3<f32> = vec3<f32> { 0.3, 0.2, 0.1 },
 }
 
@@ -123,10 +123,10 @@ fn material_data(m: Material) -> f32[7] {
 /// air_absorption: per-band [3]; directivity: the pattern gain at the
 /// listener.
 struct DirectOutputs {
-    occlusion:            f32 = 0.0,
-    distance_attenuation: f32 = 0.0,
+    occlusion:            f32       = 0.0,
+    distance_attenuation: f32       = 0.0,
     air_absorption:       vec3<f32> = vec3<f32> { 0.0, 0.0, 0.0 },
-    directivity:          f32 = 0.0,
+    directivity:          f32       = 0.0,
 }
 
 /// One source's reflections readout: valid when the simulation produced
@@ -134,8 +134,8 @@ struct DirectOutputs {
 /// duration * sampling_rate samples.
 struct ReflectionOutputs {
     valid:        bool = false,
-    num_channels: i32 = 0,
-    ir_size:      i32 = 0,
+    num_channels: i32  = 0,
+    ir_size:      i32  = 0,
 }
 
 // --- Coordinate helpers -----------------------------------------------------------
@@ -186,6 +186,16 @@ fn last_status() -> Status {
 /// here). sampling_rate Hz and frame_size samples per processing block;
 /// 0 = the defaults (48000 / 1024 — R-AUDIO-16's budget rate). Returns
 /// a context handle, 0 on failure (last_status() says why).
+///
+/// The lifecycle IS the runtime reinit path (M9-T4 c5): shutdown + init
+/// recreates the backend with NO state surviving (every scene/mesh/sim/
+/// source died with the old context) — a sample-rate change is a reinit.
+/// It is SEQUENTIAL: phonon keeps process-global state that leaks if a
+/// second context is created while one is alive, so the engine runs ONE
+/// context at a time (shutdown the old one before init'ing the new).
+/// Backend WARNING/ERROR messages reach stderr (the shim's log sink —
+/// R-AUDIO-13's "explicit error", the human half; the status channel
+/// last_status() is the programmatic half).
 /// Example:
 ///     var ctx = audio::init(0, 0);      // 48 kHz / 1024 defaults
 ///     audio::shutdown(ctx);
@@ -194,7 +204,9 @@ fn init(sampling_rate: i32, frame_size: i32) -> u64 {
 }
 
 /// Tear down the context and every object still alive in it. Safe with
-/// 0 / after a failed init.
+/// 0 / after a failed init. The reinit path's first half (M9-T4 c5):
+/// after this, init() recreates the backend clean (see init's note —
+/// sequential, one context at a time).
 /// Example:
 ///     var ctx = audio::init(0, 0);
 ///     audio::shutdown(ctx);
@@ -369,7 +381,7 @@ fn mesh_add_prim(scene: u64, verts: const f32[:], idx: const u32[:],
         return 0;
     }
     var ids: i32[>..] = [];
-    var i: i64 = 0;
+    var i:   i64      = 0;
     let ntri = tris.len / 3;  // one material index PER TRIANGLE
     while i < ntri {
         ids.push(0);
@@ -601,7 +613,7 @@ const DIRECT_APPLY_DISTANCEATTENUATION: u32 = 1;
 const DIRECT_APPLY_AIRABSORPTION:       u32 = 2;
 const DIRECT_APPLY_DIRECTIVITY:         u32 = 4;
 const DIRECT_APPLY_OCCLUSION:           u32 = 8;
-const DIRECT_APPLY_ALL: u32 = DIRECT_APPLY_DISTANCEATTENUATION |
+const DIRECT_APPLY_ALL:                 u32 = DIRECT_APPLY_DISTANCEATTENUATION |
                               DIRECT_APPLY_AIRABSORPTION |
                               DIRECT_APPLY_DIRECTIVITY |
                               DIRECT_APPLY_OCCLUSION;
@@ -647,7 +659,7 @@ fn effects_destroy(fx: u64) {
 ///     audio::shutdown(ctx);
 fn render_direct(fx: u64, distance_attenuation: f32,
                  air_absorption: vec3<f32>, directivity: f32,
-                 occlusion: f32, flags: u32,
+                 occlusion:      f32, flags: u32,
                  input: const f32[:], output: f32[:]) -> Status {
     var air: f32[3] = [air_absorption.x, air_absorption.y,
                        air_absorption.z];
@@ -892,15 +904,15 @@ struct AudioSourceState {
     pos:          vec3<f32> = vec3<f32> { 0.0, 0.0, 0.0 },  // world position
     vel:          vec3<f32> = vec3<f32> { 0.0, 0.0, 0.0 },  // velocity (m/s, source Doppler)
     fwd:          vec3<f32> = vec3<f32> { 0.0, 0.0, 0.0 },  // cone axis; zero-length = omni
-    gain:         f32 = 1.0,    // playback gain (< 0 sanitizes to 0)
-    pitch:        f32 = 1.0,    // base pitch (<= 0 sanitizes to 1.0; Doppler scales it)
-    inner_angle:  f32 = 0.0,    // cone: <= this angle from fwd = full gain
-    outer_angle:  f32 = 0.0,    // cone: >= this angle = outer_gain (clamped >= inner)
-    outer_gain:   f32 = 0.0,    // cone gain beyond outer_angle (clamped 0..1)
-    min_distance: f32 = 1.0,    // <= this: full gain (no attenuation)
-    max_distance: f32 = 0.0,    // >= this: silence; 0 = attenuation off
-    mode:         i32 = MODE_3D,  // MODE_3D / MODE_2D (other values sanitize to 3D)
-    enabled:      bool = true,   // false = silent (contributes nothing)
+    gain:         f32       = 1.0, // playback gain (< 0 sanitizes to 0)
+    pitch:        f32       = 1.0, // base pitch (<= 0 sanitizes to 1.0; Doppler scales it)
+    inner_angle:  f32       = 0.0, // cone: <= this angle from fwd = full gain
+    outer_angle:  f32       = 0.0, // cone: >= this angle = outer_gain (clamped >= inner)
+    outer_gain:   f32       = 0.0, // cone gain beyond outer_angle (clamped 0..1)
+    min_distance: f32       = 1.0, // <= this: full gain (no attenuation)
+    max_distance: f32       = 0.0, // >= this: silence; 0 = attenuation off
+    mode:         i32       = MODE_3D, // MODE_3D / MODE_2D (other values sanitize to 3D)
+    enabled:      bool      = true, // false = silent (contributes nothing)
 }
 
 /// Create a listener handle (the native pool is 8; 0 = pool full). A
@@ -1151,12 +1163,12 @@ const DEVICE_BACKEND_REAL: i32 = 1;  // a real platform output device
 enum DeviceEvent {
     None,                                     // the queue is empty
     VoicePlayed { request: u64, voice: u64 }, // a PLAY applied: the
-                                              // request token + the voice
+    // request token + the voice
     Underrun { count: u32 },                  // a voice ran past its buffer
-                                              // (cumulative count)
+    // (cumulative count)
     Notification { code: u32 },               // a device notification
-                                              // (started/stopped/... — the
-                                              // miniaudio types, renumbered)
+    // (started/stopped/... — the
+    // miniaudio types, renumbered)
 }
 
 /// Create the playback device: an internal stereo f32 mixer plus a
@@ -1354,10 +1366,10 @@ fn trigger_marker(dev: u64, entity: u32) -> bool {
 // Mirrors C's EngAudioDirectOutputs field-for-field, padding-free
 // (6 floats, 24 bytes — all f32).
 struct EngAudioDirectRaw {
-    occlusion:            f32     = 0.0,
-    distance_attenuation: f32     = 0.0,
+    occlusion:            f32    = 0.0,
+    distance_attenuation: f32    = 0.0,
     air_absorption:       f32[3] = [0.0; 3],
-    directivity:          f32     = 0.0,
+    directivity:          f32    = 0.0,
 }
 
 // Mirrors C's EngAudioReflectionOutputs (3 ints, 12 bytes).
@@ -1440,8 +1452,8 @@ extern fn eng_audio_effects_create(ctx: u64, sampling_rate: i32,
 extern fn eng_audio_effects_destroy(fx: u64) = "eng_audio_effects_destroy";
 extern fn eng_audio_render_direct(fx: u64, distance_attenuation: f32,
                                   air_absorption: const f32[:],
-                                  directivity: f32, occlusion: f32,
-                                  flags: u32, input: const f32[:],
+                                  directivity:    f32, occlusion: f32,
+                                  flags:          u32, input: const f32[:],
                                   output: f32[:]) -> u64
     = "eng_audio_render_direct";
 extern fn eng_audio_render_stereo(fx: u64, direction: const f32[:],
@@ -1503,17 +1515,17 @@ struct EngSpatialSourceRaw {
     pos:          f32[3] = [0.0; 3],
     vel:          f32[3] = [0.0; 3],
     fwd:          f32[3] = [0.0; 3],
-    gain:         f32 = 0.0,
-    pitch:        f32 = 0.0,
-    inner_angle:  f32 = 0.0,
-    outer_angle:  f32 = 0.0,
-    outer_gain:   f32 = 0.0,
-    min_distance: f32 = 0.0,
-    max_distance: f32 = 0.0,
-    mode:         u8 = 0,
-    enabled:      u8 = 0,
-    pad0:         u8 = 0,  // C trailing pad — the mirror must be 68 bytes
-    pad1:         u8 = 0,
+    gain:         f32    = 0.0,
+    pitch:        f32    = 0.0,
+    inner_angle:  f32    = 0.0,
+    outer_angle:  f32    = 0.0,
+    outer_gain:   f32    = 0.0,
+    min_distance: f32    = 0.0,
+    max_distance: f32    = 0.0,
+    mode:         u8     = 0,
+    enabled:      u8     = 0,
+    pad0:         u8     = 0, // C trailing pad — the mirror must be 68 bytes
+    pad1:         u8     = 0,
 }
 
 // The registry: parallel fixed arrays (the scene arena's shape, DESIGN
@@ -1527,7 +1539,7 @@ struct EngSpatialSourceRaw {
 // R-AUDIO-2").
 var g_src_entity: u32[32] = [0; 32];
 var g_src_handle: u64[32] = [0; 32];
-var g_src_clip: u64[32] = [0; 32];
+var g_src_clip:   u64[32] = [0; 32];
 
 // private: destroy + clear every entry whose entity died. After it,
 // every entry's entity is live and every dead entity's source is gone —
@@ -1659,7 +1671,7 @@ struct EngDeviceEventRaw {
 
 // private: ENG_AUDIO_DEVICE_EVENT_* (eng_audio_device.h) — the decoded
 // DeviceEvent hides these from the game.
-const EVT_UNDERRUN: u32 = 1;
+const EVT_UNDERRUN:     u32 = 1;
 const EVT_VOICE_PLAYED: u32 = 2;
 const EVT_NOTIFICATION: u32 = 3;
 
