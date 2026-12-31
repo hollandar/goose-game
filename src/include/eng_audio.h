@@ -419,6 +419,34 @@ uint64_t eng_audio_reverb_render(uint64_t reverb, uint64_t sim, uint64_t src,
 uint64_t eng_audio_reverb_decode(uint64_t reverb,
                                  EngF32Slice in_amb, EngF32SliceMut out);
 
+// --- Ambisonic formats (R-AUDIO-8, M9-T5) -----------------------------------------
+
+// Channel ordering + normalization schemes for Ambisonic buffers. The
+// values mirror phonon's IPLAmbisonicsType (the shim range-checks
+// anyway; identical numerics keep the mapping trivial). N3D is
+// phonon's native format (ACN + orthonormal SH) — keep anything that
+// stays inside the engine in N3D (phonon.h's performance note);
+// SN3D is AmbiX, the usual interchange format for baked Ambisonic
+// assets; FUMA is B-format.
+#define ENG_AUDIO_AMBISONIC_N3D  0
+#define ENG_AUDIO_AMBISONIC_SN3D 1
+#define ENG_AUDIO_AMBISONIC_FUMA 2
+
+// The supported Ambisonic order ceiling: order 4 -> (4+1)^2 = 25 planes
+// (the same range reverb_create and sim_create_ex validate).
+#define ENG_AUDIO_AMBISONIC_MAX_ORDER 4
+
+// Convert one Ambisonic buffer between formats (R-AUDIO-8: "channel
+// order and normalization conversion"). in/out are planar with the SAME
+// channel count — all three schemes use (order+1)^2 channels at a given
+// order — and num_channels must be a perfect square in [1, 25] (order
+// 0..4). num_samples = in.len / num_channels; in.len must equal out.len.
+// ctx: the backend context (phonon's conversion needs one). Returns
+// ENG_AUDIO_STATUS_OK or an error status.
+int32_t eng_audio_ambisonic_convert(uint64_t ctx, int32_t format_in,
+                                    int32_t format_out, int32_t num_channels,
+                                    EngF32Slice in, EngF32SliceMut out);
+
 // --- Versioned baked data (R-AUDIO-7) --------------------------------------------
 
 // The engine's bake container (ADR-15): a 24-byte header in front of

@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 72 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 74 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -873,6 +873,47 @@ var rev = audio::reverb_create(ctx, 48000, 1024, 2.0, 1);
 var amb: f32[4096] = [0.0; 4096];
 var out: f32[2048] = [0.0; 2048];
 var st = audio::reverb_decode(rev, amb, out);
+```
+
+## `ambisonic_channels`
+
+```goose
+fn ambisonic_channels(order: i32) -> i32
+```
+
+The channel count of an order-N Ambisonic buffer: (N+1)^2. Returns 0
+
+for orders outside the supported [0, 4] range (the shim's ceiling —
+
+the same range reverb_create / sim_create_ex validate).
+
+```goose
+let n = audio::ambisonic_channels(1);   // 4
+```
+
+## `ambisonic_convert`
+
+```goose
+fn ambisonic_convert(ctx: u64, format_in: AmbisonicFormat, format_out: AmbisonicFormat, num_channels: i32, input: const f32[:], output: f32[:]) -> Status
+```
+
+Convert one Ambisonic buffer between formats (R-AUDIO-8: channel
+
+order and normalization conversion). input/output are planar with
+
+the SAME channel count — num_channels must be a perfect square in
+
+[1, 25] (order 0..4) and output must be input's length. NoBackend
+
+in the fallback build.
+
+```goose
+var ctx = audio::init(0, 0);
+var amb: f32[4096] = [0.0; 4096];   // order 1: 4 ch * 1024 samples
+var out: f32[4096] = [0.0; 4096];
+var st = audio::ambisonic_convert(ctx, audio::AmbisonicFormat.SN3D,
+                                  audio::AmbisonicFormat.N3D, 4,
+                                  amb, out);
 ```
 
 ## `probe_batch_create`

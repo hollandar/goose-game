@@ -853,6 +853,178 @@ static void run_phonon_suite(void)
     }
     printf("[phonon] reinit: 8 sequential cycles reproduce the goldens, "
            "rate-change reinit feeds the new rate\n");
+
+    // --- Ambisonic format conversion (R-AUDIO-8, M9-T5 c1) -------------------
+    {
+        const uint64_t actx = eng_audio_init(SAMPLE_RATE, FRAME_SIZE);
+        CHECK(actx != 0);
+
+        // Deterministic order-1 fixture: 4 channels x 256 samples,
+        // channel c / sample i = ((c*31 + i*17) % 100) / 100 - 0.5.
+        const int64_t n1 = 256;
+        const int32_t c1 = 4;   // order 1 -> (1+1)^2 channels
+        float amb1[1024], rt1[1024], rt1b[1024];
+        for (int32_t c = 0; c < c1; c++) {
+            for (int64_t i = 0; i < n1; i++) {
+                amb1[c * n1 + i] =
+                    (float)((int)(c * 31 + i * 17) % 100) / 100.0f - 0.5f;
+            }
+        }
+
+        // N3D -> N3D: the identity conversion stays identity.
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_N3D,
+                                          ENG_AUDIO_AMBISONIC_N3D, c1,
+                                          (EngF32Slice){ amb1, 1024 },
+                                          (EngF32SliceMut){ rt1, 1024 })
+              == ENG_AUDIO_STATUS_OK);
+        double ident_err = 0.0;
+        for (int64_t i = 0; i < 1024; i++) {
+            double d = fabs((double)rt1[i] - (double)amb1[i]);
+            if (d > ident_err)
+                ident_err = d;
+        }
+        CHECK(ident_err < 1e-5);
+
+        // SN3D -> N3D -> SN3D: the one-way conversion is NOT the identity
+        // (the normalization schemes genuinely differ), and the round
+        // trip comes back within a tolerance band (the conversion is a
+        // fixed linear map; the float32 round-trip error is ulg-level).
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_SN3D,
+                                          ENG_AUDIO_AMBISONIC_N3D, c1,
+                                          (EngF32Slice){ amb1, 1024 },
+                                          (EngF32SliceMut){ rt1, 1024 })
+              == ENG_AUDIO_STATUS_OK);
+        double changed = 0.0;
+        for (int64_t i = 0; i < 1024; i++) {
+            double d = fabs((double)rt1[i] - (double)amb1[i]);
+            if (d > changed)
+                changed = d;
+        }
+        CHECK(changed > 1e-3);
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_N3D,
+                                          ENG_AUDIO_AMBISONIC_SN3D, c1,
+                                          (EngF32Slice){ rt1, 1024 },
+                                          (EngF32SliceMut){ rt1b, 1024 })
+              == ENG_AUDIO_STATUS_OK);
+        double rt_err = 0.0;
+        for (int64_t i = 0; i < 1024; i++) {
+            double d = fabs((double)rt1b[i] - (double)amb1[i]);
+            if (d > rt_err)
+                rt_err = d;
+        }
+        CHECK(rt_err < 1e-4);
+
+        // FUMA participates too: order-1 round trip through N3D.
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_FUMA,
+                                          ENG_AUDIO_AMBISONIC_N3D, c1,
+                                          (EngF32Slice){ amb1, 1024 },
+                                          (EngF32SliceMut){ rt1, 1024 })
+              == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_N3D,
+                                          ENG_AUDIO_AMBISONIC_FUMA, c1,
+                                          (EngF32Slice){ rt1, 1024 },
+                                          (EngF32SliceMut){ rt1b, 1024 })
+              == ENG_AUDIO_STATUS_OK);
+        double fuma_err = 0.0;
+        for (int64_t i = 0; i < 1024; i++) {
+            double d = fabs((double)rt1b[i] - (double)amb1[i]);
+            if (d > fuma_err)
+                fuma_err = d;
+        }
+        CHECK(fuma_err < 1e-4);
+
+        // Higher orders: order 2 (9 channels) and the order-4 ceiling
+        // (25 channels) round-trip the same way.
+        float amb9[9 * 64], rt9[9 * 64], rt9b[9 * 64];
+        for (int i = 0; i < 9 * 64; i++)
+            amb9[i] = (float)((i * 37) % 100) / 100.0f - 0.5f;
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_SN3D,
+                                          ENG_AUDIO_AMBISONIC_N3D, 9,
+                                          (EngF32Slice){ amb9, 9 * 64 },
+                                          (EngF32SliceMut){ rt9, 9 * 64 })
+              == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_N3D,
+                                          ENG_AUDIO_AMBISONIC_SN3D, 9,
+                                          (EngF32Slice){ rt9, 9 * 64 },
+                                          (EngF32SliceMut){ rt9b, 9 * 64 })
+              == ENG_AUDIO_STATUS_OK);
+        double err9 = 0.0;
+        for (int i = 0; i < 9 * 64; i++) {
+            double d = fabs((double)rt9b[i] - (double)amb9[i]);
+            if (d > err9)
+                err9 = d;
+        }
+        CHECK(err9 < 1e-4);
+
+        float amb25[25 * 16], rt25[25 * 16], rt25b[25 * 16];
+        for (int i = 0; i < 25 * 16; i++)
+            amb25[i] = (float)((i * 53) % 100) / 100.0f - 0.5f;
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_SN3D,
+                                          ENG_AUDIO_AMBISONIC_N3D, 25,
+                                          (EngF32Slice){ amb25, 25 * 16 },
+                                          (EngF32SliceMut){ rt25, 25 * 16 })
+              == ENG_AUDIO_STATUS_OK);
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_N3D,
+                                          ENG_AUDIO_AMBISONIC_SN3D, 25,
+                                          (EngF32Slice){ rt25, 25 * 16 },
+                                          (EngF32SliceMut){ rt25b, 25 * 16 })
+              == ENG_AUDIO_STATUS_OK);
+        double err25 = 0.0;
+        for (int i = 0; i < 25 * 16; i++) {
+            double d = fabs((double)rt25b[i] - (double)amb25[i]);
+            if (d > err25)
+                err25 = d;
+        }
+        CHECK(err25 < 1e-4);
+
+        // The validation battery: out-of-range formats, non-square or
+        // out-of-range channel counts, and length disagreements are all
+        // refused (the refuse-not-clamp shape), bad ctx is INVALID_HANDLE.
+        CHECK(eng_audio_ambisonic_convert(actx, 3, ENG_AUDIO_AMBISONIC_N3D,
+                                          c1, (EngF32Slice){ amb1, 1024 },
+                                          (EngF32SliceMut){ rt1, 1024 })
+              == ENG_AUDIO_STATUS_INVALID_ARG);
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_N3D, -1,
+                                          c1, (EngF32Slice){ amb1, 1024 },
+                                          (EngF32SliceMut){ rt1, 1024 })
+              == ENG_AUDIO_STATUS_INVALID_ARG);
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_N3D,
+                                          ENG_AUDIO_AMBISONIC_N3D, 3,
+                                          (EngF32Slice){ amb1, 12 },
+                                          (EngF32SliceMut){ rt1, 12 })
+              == ENG_AUDIO_STATUS_INVALID_ARG);  // 3 is not a square
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_N3D,
+                                          ENG_AUDIO_AMBISONIC_N3D, 36,
+                                          (EngF32Slice){ amb1, 1024 },
+                                          (EngF32SliceMut){ rt1, 1024 })
+              == ENG_AUDIO_STATUS_INVALID_ARG);  // order 5 > the ceiling
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_N3D,
+                                          ENG_AUDIO_AMBISONIC_N3D, c1,
+                                          (EngF32Slice){ amb1, 1024 },
+                                          (EngF32SliceMut){ rt1, 1023 })
+              == ENG_AUDIO_STATUS_INVALID_ARG);  // in.len != out.len
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_N3D,
+                                          ENG_AUDIO_AMBISONIC_N3D, c1,
+                                          (EngF32Slice){ amb1, 0 },
+                                          (EngF32SliceMut){ rt1, 0 })
+              == ENG_AUDIO_STATUS_INVALID_ARG);  // empty
+        CHECK(eng_audio_ambisonic_convert(0, ENG_AUDIO_AMBISONIC_N3D,
+                                          ENG_AUDIO_AMBISONIC_N3D, c1,
+                                          (EngF32Slice){ amb1, 1024 },
+                                          (EngF32SliceMut){ rt1, 1024 })
+              == ENG_AUDIO_STATUS_INVALID_HANDLE);
+        // Order 0 (1 channel — the W term only) converts.
+        CHECK(eng_audio_ambisonic_convert(actx, ENG_AUDIO_AMBISONIC_SN3D,
+                                          ENG_AUDIO_AMBISONIC_N3D, 1,
+                                          (EngF32Slice){ amb1, 256 },
+                                          (EngF32SliceMut){ rt1, 256 })
+              == ENG_AUDIO_STATUS_OK);
+
+        printf("[phonon] ambisonics: order 1/2/4 format conversions "
+               "round-trip (SN3D/FUMA <-> N3D), identity conversion "
+               "stable, validation battery refuses bad shapes\n");
+        eng_audio_shutdown(actx);
+    }
     printf("[phonon] suite PASS\n");
 }
 
@@ -910,6 +1082,15 @@ static void run_fallback_suite(void)
     CHECK(eng_audio_bake_load(1, (EngU8ConstSlice){ blob,
                                                     (int64_t)sizeof(blob) })
           == 0);
+    CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
+
+    // Ambisonic conversion degrades explicitly too (R-AUDIO-8).
+    float amb[16], aout[16];
+    CHECK(eng_audio_ambisonic_convert(1, ENG_AUDIO_AMBISONIC_N3D,
+                                      ENG_AUDIO_AMBISONIC_SN3D, 4,
+                                      (EngF32Slice){ amb, 16 },
+                                      (EngF32SliceMut){ aout, 16 })
+          == ENG_AUDIO_STATUS_NO_BACKEND);
     CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_NO_BACKEND);
 
     // Teardown + no-op paths never crash.

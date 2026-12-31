@@ -37,6 +37,34 @@ uint64_t eng_audio_last_error(void)
     return g_last_error;
 }
 
+// The ADR-15 spike defaults, byte-for-byte the pre-M9-T4 hardcoded
+// simulator (M9-T4 c2). The Goose mirror's field defaults (audio.goose's
+// SimParams / EngAudioSimParamsRaw) must match these. Backend-agnostic
+// (pure data init): both build shapes define it — the fallback shape
+// needs it too, because the test binaries reference it from their
+// phonon-suite sections (M9-T5 c1 found the phonon-only definition
+// broke the fallback link).
+void eng_audio_sim_params_init(eng_audio_sim_params *p)
+{
+    if (!p)
+        return;
+    p->max_duration = 2.0f;
+    p->irradiance_min_distance = 1.0f;
+    p->max_order = 1;
+    p->max_num_sources = 32;
+    p->max_num_rays = 100;
+    p->num_diffuse_samples = 8;
+    p->max_num_occlusion_samples = 16;
+    p->ray_batch_size = 32;
+    p->num_bounces = 8;
+}
+
+// Layout pin (the eng_jolt_character_params precedent): the Goose
+// mirror structs are layout-identical to this — 9 plain values,
+// f32s first, no padding anywhere.
+_Static_assert(sizeof(eng_audio_sim_params) == 36,
+               "eng_audio_sim_params must stay padding-free (Goose mirror)");
+
 #ifdef ENGINE_HAS_PHONON
 
 #include "phonon.h"
@@ -518,30 +546,6 @@ void eng_audio_scene_destroy(uint64_t scene_handle)
 
 // --- Simulation ------------------------------------------------------------------------
 
-// The ADR-15 spike defaults, byte-for-byte the pre-M9-T4 hardcoded
-// simulator (M9-T4 c2). The Goose mirror's field defaults (audio.goose's
-// SimParams / EngAudioSimParamsRaw) must match these.
-void eng_audio_sim_params_init(eng_audio_sim_params *p)
-{
-    if (!p)
-        return;
-    p->max_duration = 2.0f;
-    p->irradiance_min_distance = 1.0f;
-    p->max_order = 1;
-    p->max_num_sources = 32;
-    p->max_num_rays = 100;
-    p->num_diffuse_samples = 8;
-    p->max_num_occlusion_samples = 16;
-    p->ray_batch_size = 32;
-    p->num_bounces = 8;
-}
-
-// Layout pin (the eng_jolt_character_params precedent): the Goose
-// mirror structs are layout-identical to this — 9 plain values,
-// f32s first, no padding anywhere.
-_Static_assert(sizeof(eng_audio_sim_params) == 36,
-               "eng_audio_sim_params must stay padding-free (Goose mirror)");
-
 uint64_t eng_audio_sim_create_ex(uint64_t ctx_handle, uint64_t scene_handle,
                                  int32_t num_threads,
                                  const eng_audio_sim_params *params)
@@ -947,7 +951,10 @@ void eng_audio_effects_destroy(uint64_t effects_handle)
 // The plane-pointer arrays are function-locals (single-caller contract,
 // ADR-15 — no shared state, ASan-clean).
 typedef struct {
-    IPLfloat32* planes[8];
+    // 25 planes = (max order 4 + 1)^2 (M9-T5: the old 8-plane store
+    // overflowed for reverb renders at order >= 3 — reverb_create
+    // accepts order 0..4).
+    IPLfloat32* planes[25];
 } PlaneStore;
 
 static void make_buffers(const float* in, int64_t num_samples,
@@ -1455,6 +1462,65 @@ uint64_t eng_audio_reverb_decode(uint64_t reverb_handle,
     return ENG_AUDIO_STATUS_OK;
 }
 
+// --- Ambisonic formats (R-AUDIO-8, M9-T5) -------------------------------------------
+
+int32_t eng_audio_ambisonic_convert(uint64_t ctx_handle, int32_t format_in,
+                                    int32_t format_out, int32_t num_channels,
+                                    EngF32Slice in, EngF32SliceMut out)
+{
+    Slot* ctx_slot = slot_get(ctx_handle, ENG_AUDIO_T_CTX);
+    if (!ctx_slot) {
+        set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return ENG_AUDIO_STATUS_INVALID_HANDLE;
+    }
+    if ((uint32_t)format_in > ENG_AUDIO_AMBISONIC_FUMA
+            || (uint32_t)format_out > ENG_AUDIO_AMBISONIC_FUMA) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return ENG_AUDIO_STATUS_INVALID_ARG;
+    }
+    // num_channels must be a perfect square in [1, 25]: an order-N
+    // Ambisonic buffer has (N+1)^2 channels under every scheme
+    // (N3D/SN3D/FUMA all share the channel count at a given order).
+    if (num_channels < 1 || num_channels > 25) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return ENG_AUDIO_STATUS_INVALID_ARG;
+    }
+    int32_t order = 0;
+    while ((order + 1) * (order + 1) < num_channels)
+        order++;
+    if ((order + 1) * (order + 1) != num_channels) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return ENG_AUDIO_STATUS_INVALID_ARG;
+    }
+    if (in.data == NULL || out.data == NULL || in.len != out.len
+            || in.len <= 0 || (in.len % num_channels) != 0) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
+        return ENG_AUDIO_STATUS_INVALID_ARG;
+    }
+    const int64_t num_samples = in.len / num_channels;
+
+    PlaneStore in_store, out_store;
+    for (int32_t c = 0; c < num_channels; c++) {
+        in_store.planes[c] = (IPLfloat32*)(in.data
+                                           + (int64_t)c * num_samples);
+        out_store.planes[c] = out.data + (int64_t)c * num_samples;
+    }
+    IPLAudioBuffer in_buf = { num_channels, (IPLint32)num_samples,
+                              in_store.planes };
+    IPLAudioBuffer out_buf = { num_channels, (IPLint32)num_samples,
+                               out_store.planes };
+
+    // Void-returning pure computation on the caller's buffers (phonon's
+    // signature): no error channel to map — the validation above is the
+    // whole contract.
+    iplAudioBufferConvertAmbisonics(ctx_slot->obj.ctx.ctx,
+                                    (IPLAmbisonicsType)format_in,
+                                    (IPLAmbisonicsType)format_out,
+                                    &in_buf, &out_buf);
+    set_error(ENG_AUDIO_STATUS_OK);
+    return ENG_AUDIO_STATUS_OK;
+}
+
 // --- Versioned baked data --------------------------------------------------------------------
 
 uint64_t eng_audio_probe_batch_create(uint64_t ctx_handle)
@@ -1850,6 +1916,16 @@ uint64_t eng_audio_reverb_decode(uint64_t reverb, EngF32Slice in_amb,
                                  EngF32SliceMut out)
 {
     (void)reverb; (void)in_amb; (void)out;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return ENG_AUDIO_STATUS_NO_BACKEND;
+}
+
+int32_t eng_audio_ambisonic_convert(uint64_t ctx, int32_t format_in,
+                                    int32_t format_out, int32_t num_channels,
+                                    EngF32Slice in, EngF32SliceMut out)
+{
+    (void)ctx; (void)format_in; (void)format_out; (void)num_channels;
+    (void)in; (void)out;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return ENG_AUDIO_STATUS_NO_BACKEND;
 }

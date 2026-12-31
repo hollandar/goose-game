@@ -770,6 +770,56 @@ fn reverb_decode(rev: u64, input_amb: const f32[:],
     return status_of(eng_audio_reverb_decode(rev, input_amb, output));
 }
 
+// --- Ambisonic formats (R-AUDIO-8, M9-T5) ------------------------------------------------
+
+/// The channel ordering / normalization scheme of an Ambisonic buffer
+/// (mirrors the C side's ENG_AUDIO_AMBISONIC_* — phonon's
+/// IPLAmbisonicsType). N3D is phonon's native format (ACN + orthonormal
+/// spherical harmonics) — keep anything that stays inside the engine
+/// N3D; SN3D (AmbiX) is the usual interchange format for baked
+/// Ambisonic assets; FUMA is B-format. All three schemes use
+/// (order+1)^2 channels at a given order.
+enum AmbisonicFormat {
+    N3D,
+    SN3D,
+    FUMA,
+}
+
+/// The channel count of an order-N Ambisonic buffer: (N+1)^2. Returns 0
+/// for orders outside the supported [0, 4] range (the shim's ceiling —
+/// the same range reverb_create / sim_create_ex validate).
+/// Example:
+///     let n = audio::ambisonic_channels(1);   // 4
+fn ambisonic_channels(order: i32) -> i32 {
+    if order < 0 || order > 4 { return 0; }
+    return (order + 1) * (order + 1);
+}
+
+/// Convert one Ambisonic buffer between formats (R-AUDIO-8: channel
+/// order and normalization conversion). input/output are planar with
+/// the SAME channel count — num_channels must be a perfect square in
+/// [1, 25] (order 0..4) and output must be input's length. NoBackend
+/// in the fallback build.
+/// Example:
+///     var ctx = audio::init(0, 0);
+///     var amb: f32[4096] = [0.0; 4096];   // order 1: 4 ch * 1024 samples
+///     var out: f32[4096] = [0.0; 4096];
+///     var st = audio::ambisonic_convert(ctx, audio::AmbisonicFormat.SN3D,
+///                                       audio::AmbisonicFormat.N3D, 4,
+///                                       amb, out);
+fn ambisonic_convert(ctx: u64, format_in: AmbisonicFormat,
+                     format_out: AmbisonicFormat, num_channels: i32,
+                     input: const f32[:], output: f32[:]) -> Status {
+    var fi: i32 = 0;
+    if format_in == AmbisonicFormat.SN3D { fi = 1; }
+    if format_in == AmbisonicFormat.FUMA { fi = 2; }
+    var fo: i32 = 0;
+    if format_out == AmbisonicFormat.SN3D { fo = 1; }
+    if format_out == AmbisonicFormat.FUMA { fo = 2; }
+    return status_of(eng_audio_ambisonic_convert(ctx, fi, fo, num_channels,
+                                                 input, output) as u64);
+}
+
 // --- Versioned baked data (R-AUDIO-7) ---------------------------------------------------
 
 /// Create a probe batch (the bake unit): add spheres, commit, then
@@ -1476,6 +1526,10 @@ extern fn eng_audio_reverb_render(rev: u64, sim: u64, src: u64,
 extern fn eng_audio_reverb_decode(rev: u64, input_amb: const f32[:],
                                   output: f32[:]) -> u64
     = "eng_audio_reverb_decode";
+extern fn eng_audio_ambisonic_convert(ctx: u64, format_in: i32,
+                                      format_out: i32, num_channels: i32,
+                                      input: const f32[:], output: f32[:]) -> i32
+    = "eng_audio_ambisonic_convert";
 extern fn eng_audio_probe_batch_create(ctx: u64) -> u64
     = "eng_audio_probe_batch_create";
 extern fn eng_audio_probe_batch_add_probe(batch: u64, center: const f32[:],
