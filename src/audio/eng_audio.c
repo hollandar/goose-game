@@ -72,6 +72,7 @@ typedef struct {
     IPLSimulator sim;
     int32_t sampling_rate;
     float listener[12];  // right/up/ahead/origin, 3 floats each
+    eng_audio_sim_params params;  // the budgets this sim runs with (M9-T4 c2)
 } SimObj;
 
 typedef struct {
@@ -445,18 +446,56 @@ void eng_audio_scene_destroy(uint64_t scene_handle)
 
 // --- Simulation ------------------------------------------------------------------------
 
-// Spike constants (ADR-15): the reflection window and the Ambisonics
-// order. M9-T4 turns these into module parameters.
-#define ENG_AUDIO_SIM_MAX_DURATION 2.0f
-#define ENG_AUDIO_SIM_MAX_ORDER    1
+// The ADR-15 spike defaults, byte-for-byte the pre-M9-T4 hardcoded
+// simulator (M9-T4 c2). The Goose mirror's field defaults (audio.goose's
+// SimParams / EngAudioSimParamsRaw) must match these.
+void eng_audio_sim_params_init(eng_audio_sim_params *p)
+{
+    if (!p)
+        return;
+    p->max_duration = 2.0f;
+    p->irradiance_min_distance = 1.0f;
+    p->max_order = 1;
+    p->max_num_sources = 32;
+    p->max_num_rays = 100;
+    p->num_diffuse_samples = 8;
+    p->max_num_occlusion_samples = 16;
+    p->ray_batch_size = 32;
+    p->num_bounces = 8;
+}
 
-uint64_t eng_audio_sim_create(uint64_t ctx_handle, uint64_t scene_handle,
-                              int32_t num_threads)
+// Layout pin (the eng_jolt_character_params precedent): the Goose
+// mirror structs are layout-identical to this — 9 plain values,
+// f32s first, no padding anywhere.
+_Static_assert(sizeof(eng_audio_sim_params) == 36,
+               "eng_audio_sim_params must stay padding-free (Goose mirror)");
+
+uint64_t eng_audio_sim_create_ex(uint64_t ctx_handle, uint64_t scene_handle,
+                                 int32_t num_threads,
+                                 const eng_audio_sim_params *params)
 {
     Slot* ctx_slot = slot_get(ctx_handle, ENG_AUDIO_T_CTX);
     Slot* scene_slot = slot_get(scene_handle, ENG_AUDIO_T_SCENE);
     if (!ctx_slot || !scene_slot) {
         set_error(ENG_AUDIO_STATUS_INVALID_HANDLE);
+        return 0;
+    }
+    eng_audio_sim_params p;
+    if (params != NULL) {
+        p = *params;
+    } else {
+        eng_audio_sim_params_init(&p);
+    }
+    // Range validation (the eng_jolt_character_create shape: refuse,
+    // never clamp). max_order <= 4 matches reverb_create's supported
+    // range (the decode path tops out at order-4 IRs; it also keeps the
+    // readout's (order+1)^2 channel math overflow-free).
+    if (p.max_duration <= 0.0f || p.irradiance_min_distance < 0.0f
+            || p.max_order < 0 || p.max_order > 4
+            || p.max_num_sources < 1 || p.max_num_rays < 1
+            || p.num_diffuse_samples < 0 || p.max_num_occlusion_samples < 1
+            || p.ray_batch_size < 1 || p.num_bounces < 0) {
+        set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return 0;
     }
     const uint64_t handle = slot_alloc(ENG_AUDIO_T_SIM);
@@ -474,14 +513,14 @@ uint64_t eng_audio_sim_create(uint64_t ctx_handle, uint64_t scene_handle,
     // result (the reverb renderer consumes it directly — no parametric
     // estimation for the spike).
     settings.reflectionType = IPL_REFLECTIONEFFECTTYPE_CONVOLUTION;
-    settings.maxNumOcclusionSamples = 16;
-    settings.maxNumRays = 100;
-    settings.numDiffuseSamples = 8;
-    settings.maxDuration = ENG_AUDIO_SIM_MAX_DURATION;
-    settings.maxOrder = ENG_AUDIO_SIM_MAX_ORDER;
-    settings.maxNumSources = 32;  // R-AUDIO-16's active-source budget
+    settings.maxNumOcclusionSamples = p.max_num_occlusion_samples;
+    settings.maxNumRays = p.max_num_rays;
+    settings.numDiffuseSamples = p.num_diffuse_samples;
+    settings.maxDuration = p.max_duration;
+    settings.maxOrder = p.max_order;
+    settings.maxNumSources = p.max_num_sources;  // R-AUDIO-16's active-source budget
     settings.numThreads = num_threads > 0 ? num_threads : 1;
-    settings.rayBatchSize = 32;
+    settings.rayBatchSize = p.ray_batch_size;
     settings.samplingRate = ctx_slot->obj.ctx.sampling_rate;
     settings.frameSize = ctx_slot->obj.ctx.frame_size;
 
@@ -496,12 +535,19 @@ uint64_t eng_audio_sim_create(uint64_t ctx_handle, uint64_t scene_handle,
     Slot* s = slot_get(handle, ENG_AUDIO_T_SIM);
     s->obj.sim.sim = sim;
     s->obj.sim.sampling_rate = ctx_slot->obj.ctx.sampling_rate;
+    s->obj.sim.params = p;  // budgets drive every commit (sim_commit)
     // Default listener: identity basis at the origin (camera.goose's
     // yaw-0 axes). The module overwrites this every frame.
     const float identity[12] = { 1, 0, 0,  0, 1, 0,  0, 0, -1,  0, 0, 0 };
     memcpy(s->obj.sim.listener, identity, sizeof(identity));
     set_error(ENG_AUDIO_STATUS_OK);
     return handle;
+}
+
+uint64_t eng_audio_sim_create(uint64_t ctx_handle, uint64_t scene_handle,
+                              int32_t num_threads)
+{
+    return eng_audio_sim_create_ex(ctx_handle, scene_handle, num_threads, NULL);
 }
 
 uint64_t eng_audio_source_create(uint64_t sim_handle)
@@ -582,7 +628,9 @@ void eng_audio_sim_commit(uint64_t sim_handle)
         return;
 
     // Shared inputs: the listener + the reflection simulation's ray
-    // budget (the guide's defaults, scaled down for the fixture).
+    // budget — the sim's OWN params (M9-T4 c2): they are per-sim
+    // budgets, re-applied on every commit (the defaults are the guide's
+    // values, scaled down for the fixture).
     IPLSimulationSharedInputs shared;
     memset(&shared, 0, sizeof(shared));
     shared.listener.right.x = s->obj.sim.listener[0];
@@ -597,11 +645,11 @@ void eng_audio_sim_commit(uint64_t sim_handle)
     shared.listener.origin.x = s->obj.sim.listener[9];
     shared.listener.origin.y = s->obj.sim.listener[10];
     shared.listener.origin.z = s->obj.sim.listener[11];
-    shared.numRays = 100;
-    shared.numBounces = 8;
-    shared.duration = ENG_AUDIO_SIM_MAX_DURATION;
-    shared.order = ENG_AUDIO_SIM_MAX_ORDER;
-    shared.irradianceMinDistance = 1.0f;
+    shared.numRays = s->obj.sim.params.max_num_rays;
+    shared.numBounces = s->obj.sim.params.num_bounces;
+    shared.duration = s->obj.sim.params.max_duration;
+    shared.order = s->obj.sim.params.max_order;
+    shared.irradianceMinDistance = s->obj.sim.params.irradiance_min_distance;
     iplSimulatorSetSharedInputs(s->obj.sim.sim,
         IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS,
         &shared);
@@ -635,7 +683,7 @@ void eng_audio_sim_commit(uint64_t sim_handle)
         inputs.directivity.dipoleWeight = 0.0f;  // omnidirectional
         inputs.directivity.dipolePower = 1.0f;
         inputs.occlusionType = IPL_OCCLUSIONTYPE_RAYCAST;
-        inputs.numOcclusionSamples = 16;
+        inputs.numOcclusionSamples = s->obj.sim.params.max_num_occlusion_samples;
         inputs.reverbScale[0] = 1.0f;
         inputs.reverbScale[1] = 1.0f;
         inputs.reverbScale[2] = 1.0f;
@@ -710,11 +758,11 @@ void eng_audio_source_get_reflections(uint64_t sim_handle, uint64_t src_handle,
                         &outputs);
     // The IR itself is opaque (phonon manages it internally — no
     // accessors); validity is what callers can assert, and the
-    // dimensions are the simulator's fixed spike constants.
+    // dimensions are the simulator's params (M9-T4 c2).
     out->valid = outputs.reflections.ir != NULL ? 1 : 0;
-    out->num_channels = (ENG_AUDIO_SIM_MAX_ORDER + 1)
-                        * (ENG_AUDIO_SIM_MAX_ORDER + 1);
-    out->ir_size = (int)ceilf(ENG_AUDIO_SIM_MAX_DURATION
+    out->num_channels = (sim_slot->obj.sim.params.max_order + 1)
+                        * (sim_slot->obj.sim.params.max_order + 1);
+    out->ir_size = (int)ceilf(sim_slot->obj.sim.params.max_duration
                               * (float)sim_slot->obj.sim.sampling_rate);
     set_error(ENG_AUDIO_STATUS_OK);
 }
@@ -1570,6 +1618,15 @@ void eng_audio_scene_destroy(uint64_t scene) { (void)scene; }
 uint64_t eng_audio_sim_create(uint64_t ctx, uint64_t scene, int32_t num_threads)
 {
     (void)ctx; (void)scene; (void)num_threads;
+    set_error(ENG_AUDIO_STATUS_NO_BACKEND);
+    return 0;
+}
+
+uint64_t eng_audio_sim_create_ex(uint64_t ctx, uint64_t scene,
+                                 int32_t num_threads,
+                                 const eng_audio_sim_params *params)
+{
+    (void)ctx; (void)scene; (void)num_threads; (void)params;
     set_error(ENG_AUDIO_STATUS_NO_BACKEND);
     return 0;
 }

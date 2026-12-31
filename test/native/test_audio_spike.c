@@ -35,6 +35,29 @@
 #include <stdio.h>
 #include <string.h>
 
+// Layout pin (M9-T4 c2): eng_audio_sim_params is mirrored by Goose
+// structs (audio.goose's EngAudioSimParamsRaw / SimParams) — the mirror
+// must be layout-identical: nine plain values, f32s first, no padding
+// anywhere (the eng_jolt_character_params contract, pinned here).
+_Static_assert(sizeof(eng_audio_sim_params) == 36,
+               "eng_audio_sim_params must stay 36 bytes");
+_Static_assert(offsetof(eng_audio_sim_params, max_duration) == 0, "offset 0");
+_Static_assert(offsetof(eng_audio_sim_params, irradiance_min_distance) == 4,
+               "offset 4");
+_Static_assert(offsetof(eng_audio_sim_params, max_order) == 8, "offset 8");
+_Static_assert(offsetof(eng_audio_sim_params, max_num_sources) == 12,
+               "offset 12");
+_Static_assert(offsetof(eng_audio_sim_params, max_num_rays) == 16,
+               "offset 16");
+_Static_assert(offsetof(eng_audio_sim_params, num_diffuse_samples) == 20,
+               "offset 20");
+_Static_assert(offsetof(eng_audio_sim_params, max_num_occlusion_samples) == 24,
+               "offset 24");
+_Static_assert(offsetof(eng_audio_sim_params, ray_batch_size) == 28,
+               "offset 28");
+_Static_assert(offsetof(eng_audio_sim_params, num_bounces) == 32,
+               "offset 32");
+
 // The pinned Steam Audio version (fetch_audio.py + ADR-14/15): the test
 // is the pin gate — bumping the fetch without bumping this fails here.
 #define EXPECTED_PHONON_VERSION ((4u << 16) | (8u << 8) | 1u)
@@ -508,6 +531,96 @@ static void run_phonon_suite(void)
                "occlude (blocked=0.0, clear=1.0)\n");
     }
 
+    // --- Sim params (M9-T4 c2) ------------------------------------------------
+    // Defaults reproduce the pre-parameterization simulator's goldens
+    // end-to-end (create_ex with the defaults is sim_create's exact
+    // path), custom budgets are honored (the readout's dimensions
+    // follow them), and out-of-range params are refused, not clamped.
+    {
+        eng_audio_sim_params dp;
+        eng_audio_sim_params_init(&dp);
+        const uint64_t sim_d = eng_audio_sim_create_ex(ctx, scene, 1, &dp);
+        CHECK(sim_d != 0);
+        const uint64_t src_d = eng_audio_source_create(sim_d);
+        CHECK(src_d != 0);
+        eng_audio_sim_set_listener(sim_d, (EngF32Slice){ kListenerRight, 3 },
+                                   (EngF32Slice){ kListenerUp, 3 },
+                                   (EngF32Slice){ kListenerAhead, 3 },
+                                   (EngF32Slice){ kListenerPos, 3 });
+        eng_audio_source_set(sim_d, src_d, (EngF32Slice){ kSourceBlocked, 3 });
+        eng_audio_sim_commit(sim_d);
+        eng_audio_sim_run_direct(sim_d);
+        EngAudioDirectOutputs od;
+        eng_audio_source_get_direct(sim_d, src_d, &od);
+        CHECK(od.occlusion == 0.0f);
+        eng_audio_source_set(sim_d, src_d, (EngF32Slice){ kSourceClear, 3 });
+        eng_audio_sim_commit(sim_d);
+        eng_audio_sim_run_direct(sim_d);
+        eng_audio_source_get_direct(sim_d, src_d, &od);
+        CHECK(od.occlusion == 1.0f);
+
+        // Custom budgets: a 1 s window, order 0, fewer rays, 4 bounces.
+        // The binary raycast occlusion is IR-budget-independent, so the
+        // goldens still hold — and the reflections readout reports the
+        // CUSTOM dimensions ((0+1)^2 = 1 channel, ceil(1.0 s * rate)).
+        eng_audio_sim_params cp;
+        eng_audio_sim_params_init(&cp);
+        cp.max_duration = 1.0f;
+        cp.max_order = 0;
+        cp.max_num_rays = 32;
+        cp.num_bounces = 4;
+        const uint64_t sim_c = eng_audio_sim_create_ex(ctx, scene, 1, &cp);
+        CHECK(sim_c != 0);
+        const uint64_t src_c = eng_audio_source_create(sim_c);
+        CHECK(src_c != 0);
+        eng_audio_sim_set_listener(sim_c, (EngF32Slice){ kListenerRight, 3 },
+                                   (EngF32Slice){ kListenerUp, 3 },
+                                   (EngF32Slice){ kListenerAhead, 3 },
+                                   (EngF32Slice){ kListenerPos, 3 });
+        eng_audio_source_set(sim_c, src_c, (EngF32Slice){ kSourceBlocked, 3 });
+        eng_audio_sim_commit(sim_c);
+        eng_audio_sim_run_direct(sim_c);
+        eng_audio_source_get_direct(sim_c, src_c, &od);
+        CHECK(od.occlusion == 0.0f);
+        EngAudioReflectionOutputs ro;
+        eng_audio_source_get_reflections(sim_c, src_c, &ro);
+        CHECK(ro.num_channels == 1);
+        CHECK(ro.ir_size == (int)ceilf(1.0f * (float)SAMPLE_RATE));
+
+        // Refusals (never clamped): each out-of-range field -> 0 +
+        // INVALID_ARG. Validation runs before slot_alloc, so nothing
+        // leaks.
+        eng_audio_sim_params bad;
+        eng_audio_sim_params_init(&bad);
+        bad.max_duration = -1.0f;
+        CHECK(eng_audio_sim_create_ex(ctx, scene, 1, &bad) == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        eng_audio_sim_params_init(&bad);
+        bad.max_order = 5;
+        CHECK(eng_audio_sim_create_ex(ctx, scene, 1, &bad) == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        eng_audio_sim_params_init(&bad);
+        bad.max_num_sources = 0;
+        CHECK(eng_audio_sim_create_ex(ctx, scene, 1, &bad) == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        eng_audio_sim_params_init(&bad);
+        bad.ray_batch_size = 0;
+        CHECK(eng_audio_sim_create_ex(ctx, scene, 1, &bad) == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+        eng_audio_sim_params_init(&bad);
+        bad.num_bounces = -1;
+        CHECK(eng_audio_sim_create_ex(ctx, scene, 1, &bad) == 0);
+        CHECK(eng_audio_last_error() == ENG_AUDIO_STATUS_INVALID_ARG);
+
+        // NULL params = the defaults' path (sim_create's shape).
+        CHECK(eng_audio_sim_create_ex(ctx, scene, 1, NULL) != 0);
+
+        eng_audio_source_destroy(sim_d, src_d);
+        eng_audio_source_destroy(sim_c, src_c);
+        printf("[phonon] sim params: defaults reproduce the goldens, custom "
+               "budgets honored, refusals bounded\n");
+    }
+
     eng_audio_probe_batch_destroy(batch);
     eng_audio_probe_batch_destroy(batch2);
     eng_audio_source_destroy(sim, src);
@@ -587,6 +700,22 @@ static void run_fallback_suite(void)
 
 int main(void)
 {
+    // Sim-params defaults pin (M9-T4 c2): backend-independent — the
+    // defaults ARE the ADR-15 spike constants, and every golden in this
+    // file and in tests 224/226/227 rides on them.
+    eng_audio_sim_params p;
+    eng_audio_sim_params_init(&p);
+    CHECK(p.max_duration == 2.0f);
+    CHECK(p.irradiance_min_distance == 1.0f);
+    CHECK(p.max_order == 1);
+    CHECK(p.max_num_sources == 32);
+    CHECK(p.max_num_rays == 100);
+    CHECK(p.num_diffuse_samples == 8);
+    CHECK(p.max_num_occlusion_samples == 16);
+    CHECK(p.ray_batch_size == 32);
+    CHECK(p.num_bounces == 8);
+    printf("[params] defaults pinned (ADR-15 spike constants)\n");
+
     if (eng_audio_backend() == ENG_AUDIO_BACKEND_PHONON)
         run_phonon_suite();
     else

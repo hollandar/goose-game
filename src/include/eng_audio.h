@@ -145,13 +145,57 @@ void eng_audio_scene_destroy(uint64_t scene);
 
 // --- Simulation (R-AUDIO-5/6/15) ------------------------------------------------
 
-// Create a simulator over a scene. num_threads: ray-tracing threads
-// (0 = 1). The spike uses 1: propagation readouts must be deterministic
-// for a fixed binary + scene + query order (R-AUDIO-15); multi-threaded
-// tracing is per-ray deterministic too, but the golden gate wants the
-// cheap guarantee. maxDuration/maxOrder are fixed spike constants
-// (2 s / Ambisonics order 1 — ADR-15); M9-T4 makes them parameters.
+// Simulation params (M9-T4 c2): the ADR-15 spike constants became
+// parameters. Reordered padding-free like eng_jolt_character_params so
+// a Goose struct mirror is layout-identical (pinned by
+// test_audio_spike's static_asserts). Every field is a plain value — no
+// sentinels: the defaults below are what eng_audio_sim_params_init
+// writes, and sim_create_ex REFUSES anything out of range (no silent
+// clamping).
+typedef struct eng_audio_sim_params {
+    float   max_duration;              // offset 0:  IR window length (s, > 0)
+    float   irradiance_min_distance;   // 4:         irradiance probe min distance (m, >= 0)
+    int32_t max_order;                 // 8:         max Ambisonics order (>= 0; IR channels = (order+1)^2)
+    int32_t max_num_sources;           // 12:        max simultaneous reflected sources (>= 1; R-AUDIO-16 budget)
+    int32_t max_num_rays;              // 16:        max reflection rays per sim (>= 1)
+    int32_t num_diffuse_samples;       // 20:        diffuse reflection samples (>= 0)
+    int32_t max_num_occlusion_samples; // 24:        volumetric-occlusion sample max (>= 1)
+    int32_t ray_batch_size;            // 28:        rays per trace batch (>= 1)
+    int32_t num_bounces;               // 32:        reflection bounces (>= 0)
+} eng_audio_sim_params; // size 36, no padding anywhere
+
+// Fill `p` with the ADR-15 spike defaults: 2 s window, order 1,
+// 32 sources, 100 rays, 8 diffuse samples, 16 occlusion samples,
+// 32-ray batches, 8 bounces, 1 m irradiance distance — byte-for-byte
+// what the pre-M9-T4 hardcoded simulator ran.
+//
+//   eng_audio_sim_params p;
+//   eng_audio_sim_params_init(&p);
+void eng_audio_sim_params_init(eng_audio_sim_params *p);
+
+// Create a simulator over a scene with the DEFAULT params
+// (eng_audio_sim_params_init's values). num_threads: ray-tracing
+// threads (0 = 1). The default is 1: propagation readouts must be
+// deterministic for a fixed binary + scene + query order (R-AUDIO-15);
+// multi-threaded tracing is per-ray deterministic too, but the golden
+// gate wants the cheap guarantee.
 uint64_t eng_audio_sim_create(uint64_t ctx, uint64_t scene, int32_t num_threads);
+
+// Create a simulator over a scene with explicit params. `params` NULL =
+// the defaults (sim_create's shape). Returns a sim handle, or 0 on any
+// refusal (bad handles, out-of-range params — see eng_audio_sim_params'
+// per-field rules; phonon's own rejections surface as INIT_FAILED).
+// The params are kept for the sim's lifetime and drive every commit's
+// shared/per-source inputs (rays, bounces, duration, order, occlusion
+// samples) — they are budgets, not one-shot settings.
+//
+//   eng_audio_sim_params p;
+//   eng_audio_sim_params_init(&p);
+//   p.max_duration = 1.0f;  // cheaper, shorter reverb tails
+//   uint64_t sim = eng_audio_sim_create_ex(ctx, scene, 1, &p);
+uint64_t eng_audio_sim_create_ex(uint64_t ctx, uint64_t scene,
+                                 int32_t num_threads,
+                                 const eng_audio_sim_params *params);
 
 // Create a source (direct + reflections simulation flags).
 uint64_t eng_audio_source_create(uint64_t sim);
@@ -201,7 +245,9 @@ void eng_audio_source_get_direct(uint64_t sim, uint64_t src,
 // Reflections readout for one source: the simulation's impulse response
 // handle (opaque to callers — only the reverb renderer below consumes
 // it) and whether it is valid. num_channels/ir_size describe the IR the
-// reverb effect was created for (Ambisonics order 1 -> 4 channels).
+// simulator's params produce: (max_order+1)^2 channels,
+// max_duration * sampling_rate samples (M9-T4 c2 — the defaults are
+// order 1 / 2 s -> 4 channels).
 typedef struct {
     int valid;          // 1 when the simulation produced an IR
     int num_channels;   // (order+1)^2
@@ -325,7 +371,8 @@ uint64_t eng_audio_binaural_render(uint64_t fx, EngF32Slice direction,
 // Create the reverb renderer: a convolution reflection effect + an
 // Ambisonics decode effect (order-1 IR -> 4 channels -> stereo, binaural
 // via the same HRTF convention as the binaural path). duration/order MUST
-// match the simulator's maxDuration/maxOrder (2 s / 1 — ADR-15).
+// match the simulator's max_duration/max_order params (M9-T4 c2 — the
+// defaults are 2 s / order 1, ADR-15).
 uint64_t eng_audio_reverb_create(uint64_t ctx, int32_t sampling_rate,
                                  int32_t frame_size,
                                  float duration, int32_t order);

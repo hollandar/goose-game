@@ -368,15 +368,71 @@ fn scene_destroy(scene: u64) {
 
 // --- Simulation (R-AUDIO-5/6/15) ------------------------------------------------------
 
-/// Create a simulator over a scene. num_threads: ray-tracing threads
-/// (0 = 1; the spike uses 1 — propagation readouts must be
-/// deterministic for a fixed binary + scene + query order, R-AUDIO-15).
+/// Create a simulator over a scene with the DEFAULT simulation params
+/// (SimParams { .. }'s values — the ADR-15 spike constants). num_threads:
+/// ray-tracing threads (0 = 1; the spike uses 1 — propagation readouts
+/// must be deterministic for a fixed binary + scene + query order,
+/// R-AUDIO-15). For explicit budgets use sim_create_ex.
 /// Example:
 ///     var ctx = audio::init(0, 0);
 ///     var scene = audio::scene_create(ctx);
 ///     var sim = audio::sim_create(ctx, scene, 1);
 fn sim_create(ctx: u64, scene: u64, num_threads: i32) -> u64 {
     return eng_audio_sim_create(ctx, scene, num_threads);
+}
+
+/// The simulator's quality/path budgets (M9-T4 c2): the ADR-15 spike
+/// constants became parameters. The defaults are the pre-M9-T4
+/// hardcoded values (2 s window, order 1, 32 sources, 100 rays, 8
+/// diffuse samples, 16 occlusion samples, 32-ray batches, 8 bounces,
+/// 1 m irradiance distance) — sim_create is exactly
+/// sim_create_ex(.., SimParams { .. }). The shim REFUSES out-of-range
+/// values (max_duration <= 0, max_order outside 0..4, the counts <= 0,
+/// the distances < 0 — no silent clamping) and keeps them for the
+/// sim's lifetime: every commit re-applies them as the ray budget.
+/// Example:
+///     var sim = audio::sim_create_ex(ctx, scene, 1,
+///                 audio::SimParams { max_duration: 1.0, .. });
+struct SimParams {
+    max_duration:              f32 = 2.0,   // IR window (s, > 0)
+    irradiance_min_distance:   f32 = 1.0,   // irradiance probe distance (m, >= 0)
+    max_order:                 i32 = 1,     // Ambisonics order (0..4; channels = (order+1)^2)
+    max_num_sources:           i32 = 32,    // simultaneous reflected sources (>= 1)
+    max_num_rays:              i32 = 100,   // reflection rays per sim (>= 1)
+    num_diffuse_samples:       i32 = 8,     // diffuse samples (>= 0)
+    max_num_occlusion_samples: i32 = 16,    // volumetric occlusion max (>= 1)
+    ray_batch_size:            i32 = 32,    // rays per trace batch (>= 1)
+    num_bounces:               i32 = 8,     // reflection bounces (>= 0)
+}
+
+/// Create a simulator over a scene with explicit simulation params.
+/// Returns the sim handle, or 0 on refusal (bad handles — InvalidHandle;
+/// out-of-range params — InvalidArg; the backend's own rejections —
+/// InitFailed). The params drive every commit (rays, bounces, duration,
+/// order, occlusion samples) for the sim's lifetime.
+/// Example:
+///     var ctx = audio::init(0, 0);
+///     var scene = audio::scene_create(ctx);
+///     // cheaper: a 1 s window, order 0, fewer rays
+///     var sim = audio::sim_create_ex(ctx, scene, 1,
+///                 audio::SimParams {
+///                     max_duration: 1.0, max_order: 0, max_num_rays: 32,
+///                     .. });
+///     audio::scene_destroy(scene);
+///     audio::shutdown(ctx);  // frees the sim's slot
+fn sim_create_ex(ctx: u64, scene: u64, num_threads: i32, p: SimParams) -> u64 {
+    var raw = EngAudioSimParamsRaw {
+        max_duration:              p.max_duration,
+        irradiance_min_distance:   p.irradiance_min_distance,
+        max_order:                 p.max_order,
+        max_num_sources:           p.max_num_sources,
+        max_num_rays:              p.max_num_rays,
+        num_diffuse_samples:       p.num_diffuse_samples,
+        max_num_occlusion_samples: p.max_num_occlusion_samples,
+        ray_batch_size:            p.ray_batch_size,
+        num_bounces:               p.num_bounces,
+    };
+    return eng_audio_sim_create_ex(ctx, scene, num_threads, raw);
 }
 
 /// Create a source in a simulator (direct + reflections flags).
@@ -1291,6 +1347,23 @@ fn status_of(code: u64) -> Status {
     return Status.Ok;
 }
 
+// private: the layout mirror of eng_audio_sim_params (eng_audio.h) —
+// nine plain values, f32s first, padding-free 36 bytes (the shim
+// _Static_asserts the size; test_audio_spike pins the layout). The
+// defaults match eng_audio_sim_params_init's, and so does the public
+// SimParams below.
+struct EngAudioSimParamsRaw {
+    max_duration:              f32 = 2.0,   // s (> 0)
+    irradiance_min_distance:   f32 = 1.0,   // m (>= 0)
+    max_order:                 i32 = 1,     // (>= 0, <= 4)
+    max_num_sources:           i32 = 32,    // (>= 1)
+    max_num_rays:              i32 = 100,   // (>= 1)
+    num_diffuse_samples:       i32 = 8,     // (>= 0)
+    max_num_occlusion_samples: i32 = 16,    // (>= 1)
+    ray_batch_size:            i32 = 32,    // (>= 1)
+    num_bounces:               i32 = 8,     // (>= 0)
+}
+
 extern fn eng_audio_version() -> u64 = "eng_audio_version";
 extern fn eng_audio_backend() -> u64 = "eng_audio_backend";
 extern fn eng_audio_last_error() -> u64 = "eng_audio_last_error";
@@ -1306,6 +1379,9 @@ extern fn eng_audio_scene_commit(scene: u64) = "eng_audio_scene_commit";
 extern fn eng_audio_scene_destroy(scene: u64) = "eng_audio_scene_destroy";
 extern fn eng_audio_sim_create(ctx: u64, scene: u64, num_threads: i32) -> u64
     = "eng_audio_sim_create";
+extern fn eng_audio_sim_create_ex(ctx: u64, scene: u64, num_threads: i32,
+                                  params: const EngAudioSimParamsRaw&) -> u64
+    = "eng_audio_sim_create_ex";
 extern fn eng_audio_source_create(sim: u64) -> u64 = "eng_audio_source_create";
 extern fn eng_audio_source_destroy(sim: u64, src: u64)
     = "eng_audio_source_destroy";

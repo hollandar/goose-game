@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 70 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 71 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -366,16 +366,48 @@ audio::scene_destroy(scene);
 fn sim_create(ctx: u64, scene: u64, num_threads: i32) -> u64
 ```
 
-Create a simulator over a scene. num_threads: ray-tracing threads
+Create a simulator over a scene with the DEFAULT simulation params
 
-(0 = 1; the spike uses 1 — propagation readouts must be
+(SimParams { .. }'s values — the ADR-15 spike constants). num_threads:
 
-deterministic for a fixed binary + scene + query order, R-AUDIO-15).
+ray-tracing threads (0 = 1; the spike uses 1 — propagation readouts
+
+must be deterministic for a fixed binary + scene + query order,
+
+R-AUDIO-15). For explicit budgets use sim_create_ex.
 
 ```goose
 var ctx = audio::init(0, 0);
 var scene = audio::scene_create(ctx);
 var sim = audio::sim_create(ctx, scene, 1);
+```
+
+## `sim_create_ex`
+
+```goose
+fn sim_create_ex(ctx: u64, scene: u64, num_threads: i32, p: SimParams) -> u64
+```
+
+Create a simulator over a scene with explicit simulation params.
+
+Returns the sim handle, or 0 on refusal (bad handles — InvalidHandle;
+
+out-of-range params — InvalidArg; the backend's own rejections —
+
+InitFailed). The params drive every commit (rays, bounces, duration,
+
+order, occlusion samples) for the sim's lifetime.
+
+```goose
+var ctx = audio::init(0, 0);
+var scene = audio::scene_create(ctx);
+// cheaper: a 1 s window, order 0, fewer rays
+var sim = audio::sim_create_ex(ctx, scene, 1,
+            audio::SimParams {
+                max_duration: 1.0, max_order: 0, max_num_rays: 32,
+                .. });
+audio::scene_destroy(scene);
+audio::shutdown(ctx);  // frees the sim's slot
 ```
 
 ## `source_create`

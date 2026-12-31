@@ -82,7 +82,10 @@ TU boundary (R-AUDIO-1's opaque-handles rule). Effect **apply** cannot
 fail (`IPLAudioEffectState` has only `TAILREMAINING`/`TAILCOMPLETE` —
 both success); render functions return OK after apply.
 
-Spike constants (M9-T4 turns them into module parameters):
+Spike constants (M9-T4 c2 landed them as `eng_audio_sim_params` —
+`sim_create_ex`'s parameters, defaults byte-identical to the list
+below; `sim_create` is the defaults' path, and the shim refuses
+out-of-range values rather than clamping):
 `maxDuration = 2.0 s`, `maxOrder = 1`, `maxNumSources = 32`
 (R-AUDIO-16's budget), `maxNumRays = 100`, `numBounces = 8`,
 `maxNumOcclusionSamples = 16`, `numDiffuseSamples = 8`,
