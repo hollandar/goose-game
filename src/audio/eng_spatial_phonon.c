@@ -195,9 +195,11 @@ static uint32_t phonon_render_hook(void* user, uint64_t spatial_id,
     if (!v.active || v.gain <= 0.0f)
         return 0;  // silent (disabled, finished, or fully attenuated)
 
-    // The slot is valid (render_view resolved the handle): index the
-    // per-slot effect state.
-    const uint32_t idx = (uint32_t)(spatial_id & 0xFFFFFFFFu) - 1u;
+    // The slot is valid (render_view resolved the handle — type + liveness +
+    // generation, nightly #17): index the per-slot effect state. A recycled
+    // slot reuses the same index, but a new voice on it carries a new voice
+    // handle, so the g_voice check below resets the effect.
+    const uint32_t idx = (uint32_t)(spatial_id & 0xFFFFFFu) - 1u;
 
     // Per-voice effect lifecycle: a new voice on this slot (the view's voice
     // changed) resets the effect's convolution state; the first use creates

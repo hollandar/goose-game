@@ -50,12 +50,18 @@
 // use); the fields are plain f32/u32, and the version check makes any
 // interleaved write harmless.
 //
-// Handles: opaque u64s, (type << 32) | (slot + 1), 0 invalid — the
-// eng_mix/eng_audio_device convention. Source = tag 4, listener = tag 5
-// (mixers/voices = 1/2, streams/clips = 1/2, devices = 3), so a foreign
-// handle can never resolve here. A source handle is valid until destroyed;
-// a destroyed handle's slot may be reused (the generation is NOT tracked —
-// the Goose-side registry owns entity/generation validation, R-AUDIO-2).
+// Handles: opaque u64s, (type << 32) | (gen8 << 24) | (slot + 1), 0 invalid
+// — the eng_mix voice-handle convention (nightly #16/#17). Source = tag 4,
+// listener = tag 5 (mixers/voices = 1/2, streams/clips = 1/2, devices = 3),
+// so a foreign handle can never resolve here. The 8-bit generation owns
+// bits 24..31 and is bumped at every create, so a handle from a previous
+// life of a recycled slot never resolves: every entry point (the handle
+// resolvers, both destroys, the render hook) validates it. A stale handle
+// would have to outlive 256 reuses of the SAME slot to alias — the same
+// documented heuristic as eng_mix's voice handles. (The Goose-side registry
+// owns entity/generation validation for the game-facing APIs, R-AUDIO-2;
+// this is the C-side backstop for the worker paths that never cross it —
+// the render hook receives raw spatial_ids from the mix.)
 //
 // Example — the headless shape (also how a game plays a spatial one-shot):
 //   uint64_t lis = eng_spatial_listener_create();
@@ -158,7 +164,9 @@ uint64_t eng_spatial_listener_create(void);
 
 // Destroy a listener. If it was the active listener, the active selection
 // clears (no listener -> sources render centered/silent). Idempotent for an
-// already-dead handle.
+// already-dead handle; a stale handle from a previous life of a recycled
+// slot is a silent no-op (it never kills the new occupant, and never
+// clears its active selection).
 void eng_spatial_listener_destroy(uint64_t listener);
 
 // Set a listener's state (main thread). ENG_OK, or ENG_ERR_BAD_ARG for a
@@ -191,7 +199,10 @@ uint64_t eng_spatial_active_listener(void);
 // distance range (full gain everywhere) — set the rest with …_source_set.
 uint64_t eng_spatial_source_create(void);
 
-// Destroy a source and release any binding it holds. Idempotent.
+// Destroy a source (frees the slot; any binding it held becomes dead data —
+// the slot's next occupant starts unbound). Idempotent; a stale handle from
+// a previous life of a recycled slot is a silent no-op (it never destroys
+// the slot's new occupant).
 void eng_spatial_source_destroy(uint64_t source);
 
 // Set a source's state (main thread). ENG_OK, or ENG_ERR_BAD_ARG for a dead
@@ -221,8 +232,8 @@ int32_t eng_spatial_output_mode(void);
 // the control surface, so do not set the voice's gain/pitch directly) and
 // the render hook spatializes it. The `spatial_id` carried in the play spec
 // (and passed to the hook) is the SOURCE HANDLE — eng_mix carries it
-// opaquely. ENG_OK, or ENG_ERR_BAD_ARG (dead source / null voice). Re-binding
-// a source replaces its previous binding.
+// opaquely. ENG_OK, or ENG_ERR_BAD_ARG (stale/dead source / null voice).
+// Re-binding a source replaces its previous binding.
 int32_t eng_spatial_bind_voice(uint64_t source, uint64_t mixer,
                                uint64_t voice);
 

@@ -771,6 +771,153 @@ static void test_misc(void)
     eng_mix_shutdown(m);
 }
 
+// --- handle generations (nightly #17): stale handles never resolve ---------------
+
+static void test_handle_generations(void)
+{
+    eng_spatial_reset();
+    uint64_t m = eng_mix_init(48000, 2);
+    eng_mix_set_spatializer(m, eng_spatial_render_hook(), NULL, 8);
+    uint64_t lis = eng_spatial_listener_create();
+    EngSpatialListenerState ls;
+    mk_listener(&ls);
+    eng_spatial_listener_set(lis, &ls);
+    eng_spatial_set_active_listener(lis);
+
+    // --- listeners: a destroyed handle stops resolving; a recycled slot
+    // hands the new occupant a DIFFERENT handle (the generation bits) ---
+    uint64_t la = eng_spatial_listener_create();
+    CHECK(la != 0);
+    CHECK(eng_spatial_set_active_listener(la) == ENG_SPATIAL_OK);
+    eng_spatial_listener_destroy(la);
+    CHECK(eng_spatial_active_listener() == 0);  // the destroy cleared it
+    uint64_t lb = eng_spatial_listener_create();
+    CHECK(lb != 0);
+    CHECK(lb != la);                                   // generation differs
+    CHECK((lb & 0xFFFFFFu) == (la & 0xFFFFFFu));      // same slot, new life
+    CHECK(eng_spatial_set_active_listener(lb) == ENG_SPATIAL_OK);
+    CHECK(eng_spatial_active_listener() == lb);
+    // A stale handle is a no-op everywhere: it cannot kill the new occupant
+    // or clear its selection, and it never resolves to state.
+    eng_spatial_listener_destroy(la);
+    CHECK(eng_spatial_active_listener() == lb);
+    CHECK(eng_spatial_listener_set(la, &ls) == ENG_SPATIAL_ERR_BAD_ARG);
+    EngSpatialListenerState lget;
+    CHECK(eng_spatial_listener_get(la, &lget) == ENG_SPATIAL_ERR_BAD_ARG);
+    CHECK(eng_spatial_set_active_listener(la) == ENG_SPATIAL_ERR_BAD_ARG);
+    CHECK(eng_spatial_active_listener() == lb);
+    CHECK(eng_spatial_listener_get(lb, &lget) == ENG_SPATIAL_OK);
+    CHECK(lget.forward[2] == -1.0f);  // the new occupant's own state is intact
+    eng_spatial_listener_destroy(lb);
+    // lb WAS the active listener — its destroy cleared the selection (the
+    // documented behavior); re-arm lis for the source sections below.
+    CHECK(eng_spatial_set_active_listener(lis) == ENG_SPATIAL_OK);
+
+    // --- sources: the same lifecycle shape (the review's P2-1) ---
+    uint64_t a = eng_spatial_source_create();
+    CHECK(a != 0);
+    EngSpatialSourceState st;
+    mk_source(&st);
+    CHECK(eng_spatial_source_set(a, &st) == ENG_SPATIAL_OK);
+    eng_spatial_source_destroy(a);
+    CHECK(eng_spatial_source_get(a, &st) == ENG_SPATIAL_ERR_BAD_ARG);
+    CHECK(eng_spatial_source_set(a, &st) == ENG_SPATIAL_ERR_BAD_ARG);
+    CHECK(eng_spatial_bind_voice(a, m, 1) == ENG_SPATIAL_ERR_BAD_ARG);
+    eng_spatial_source_destroy(a);  // idempotent
+
+    uint64_t b = eng_spatial_source_create();
+    CHECK(b != 0);
+    CHECK(b != a);                               // generation differs
+    CHECK((b & 0xFFFFFFu) == (a & 0xFFFFFFu));  // same slot, new life
+    // A stale destroy is a no-op (the new occupant survives), and the new
+    // occupant starts clean: unbound even though the previous one was
+    // destroyed while... (here it was not bound — the binding-side half of
+    // the P2-2 fix is asserted below with a bound previous occupant).
+    eng_spatial_source_destroy(a);
+    CHECK(eng_spatial_source_get(b, &st) == ENG_SPATIAL_OK);
+    CHECK(st.enabled == 1 && st.gain == 1.0f && st.pitch == 1.0f);
+    CHECK(eng_spatial_source_bound(b) == 0);
+    EngSpatialRenderView rv;
+    CHECK(eng_spatial_render_view(a, &rv) == ENG_SPATIAL_ERR_BAD_ARG);
+
+    // --- the hook: a voice carrying a stale handle goes SILENT — it must
+    // not be spatialized with the new occupant's render state ---
+    enum { N = 8 };
+    static float pcm[N];
+    fill_mono(pcm, N);
+
+    // b live + right-panned: its voice is audible (the control).
+    st.pos[0] = 5.0f;
+    CHECK(eng_spatial_source_set(b, &st) == ENG_SPATIAL_OK);
+    eng_mix_source_spec spec_b;
+    mk_spec(&spec_b, pcm, N, 1, 1.0f, b);
+    uint64_t vb = eng_mix_play(m, &spec_b);
+    CHECK(vb != 0);
+    CHECK(eng_spatial_bind_voice(b, m, vb) == ENG_SPATIAL_OK);
+    eng_spatial_update(m);
+    static float out[N * 2];
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    for (int f = 0; f < N; f++) {
+        CHECK(feq(out[f * 2], 0.0f));       // right-panned: L ~ 0
+        CHECK(feq(out[f * 2 + 1], pat(f)));  // R ~ pat (full gain)
+    }
+    eng_mix_stop(m, vb);
+
+    // The stale voice (spatial_id = a, the slot's previous life): the hook's
+    // generation check silences it — without the check the slot would alias
+    // onto b's render state and the stale voice would be spatialized by it.
+    eng_mix_source_spec spec_a;
+    mk_spec(&spec_a, pcm, N, 1, 1.0f, a);
+    uint64_t vs = eng_mix_play(m, &spec_a);
+    CHECK(vs != 0);
+    eng_spatial_update(m);
+    memset(out, 0, sizeof(out));
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    for (int i = 0; i < N * 2; i++)
+        CHECK(out[i] == 0.0f);  // the stale voice contributes nothing
+
+    // --- a DESTROYED source's voice is silence (the review's P3): update()
+    // zeroes the free slot's render entry, so the hook returns 0 — the same
+    // dead-handle policy the phonon hook documents ---
+    uint64_t c = eng_spatial_source_create();
+    CHECK(c != 0);
+    eng_mix_source_spec spec_c;
+    mk_spec(&spec_c, pcm, N, 1, 1.0f, c);
+    uint64_t vc = eng_mix_play(m, &spec_c);
+    CHECK(vc != 0);
+    CHECK(eng_spatial_bind_voice(c, m, vc) == ENG_SPATIAL_OK);
+    eng_spatial_source_destroy(c);  // the voice keeps playing; the source is gone
+    eng_spatial_update(m);
+    memset(out, 0, sizeof(out));
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    for (int i = 0; i < N * 2; i++)
+        CHECK(out[i] == 0.0f);
+
+    // --- the P2-2 binding half: a source destroyed WHILE BOUND leaves the
+    // recycled slot clean — the new occupant starts unbound (destroy no
+    // longer writes the worker-owned binding; create owns it) ---
+    uint64_t d = eng_spatial_source_create();
+    CHECK(d != 0);
+    CHECK((d & 0xFFFFFFu) == (c & 0xFFFFFFu));  // same slot as the bound c
+    CHECK(eng_spatial_source_bound(d) == 0);
+    st.pos[0] = 5.0f;  // mk_source defaults + right
+    CHECK(eng_spatial_source_set(d, &st) == ENG_SPATIAL_OK);
+    eng_mix_source_spec spec_d;
+    mk_spec(&spec_d, pcm, N, 1, 1.0f, d);
+    uint64_t vd = eng_mix_play(m, &spec_d);
+    CHECK(eng_spatial_bind_voice(d, m, vd) == ENG_SPATIAL_OK);
+    eng_spatial_update(m);
+    memset(out, 0, sizeof(out));
+    CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
+    for (int f = 0; f < N; f++) {
+        CHECK(feq(out[f * 2], 0.0f));
+        CHECK(feq(out[f * 2 + 1], pat(f)));
+    }
+
+    eng_mix_shutdown(m);
+    eng_spatial_reset();
+}
+
 // --- the phonon HRTF path (M9-T3 c3): L/R energy ORDERING only (ADR-15 §3) ------------
 
 static void test_phonon_binaural(void)
@@ -995,6 +1142,8 @@ int main(void)
     printf("  disabled + unbound passthrough ok\n");
     test_misc();
     printf("  output mode + registration + invalid + reset ok\n");
+    test_handle_generations();
+    printf("  handle generations + stale-handle refusal ok\n");
     test_phonon_binaural();  // prints its own line (skips without phonon)
     printf("PASS audio_spatial\n");
     return 0;
