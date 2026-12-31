@@ -432,6 +432,82 @@ static void run_phonon_suite(void)
            (unsigned long long)blob_len,
            (unsigned long long)eng_audio_probe_batch_num_probes(batch2));
 
+    // --- mesh array lifetime (M9-T4 c1): the caller may free the input
+    // arrays as soon as mesh_add returns -------------------------------
+    // phonon.h does not document whether iplStaticMeshCreate copies the
+    // input arrays, and the engine's contract is the conservative one
+    // (ADR-15 §2): the arrays must stay valid until the mesh is destroyed.
+    // The shim owns that copy — this section proves the contract from the
+    // caller's side: the same floor+wall fixture, built from malloc'd
+    // arrays that are freed BEFORE the commit. The readouts must still be
+    // the exact fixture values (occlusion is binary). Under ASan, a
+    // pre-copy shape is a heap-use-after-free here.
+    {
+        const uint64_t scene2 = eng_audio_scene_create(ctx);
+        CHECK(scene2 != 0);
+
+        float* t_verts = (float*)malloc(sizeof(float) * 24);
+        int32_t* t_tris = (int32_t*)malloc(sizeof(int32_t) * 18);
+        float* t_mats = (float*)malloc(sizeof(float) * 7);
+        int32_t* t_ids = (int32_t*)malloc(sizeof(int32_t) * 6);
+        CHECK(t_verts != NULL && t_tris != NULL && t_mats != NULL &&
+              t_ids != NULL);
+        memcpy(t_verts, kFloorVerts, sizeof(kFloorVerts));
+        memcpy(t_verts + 12, kWallVerts, sizeof(kWallVerts));
+        memcpy(t_tris, kFloorTris, sizeof(kFloorTris));
+        // Wall triangles index vertices 4..7 (same as the main fixture).
+        t_tris[6] = 4; t_tris[7] = 5; t_tris[8] = 6;
+        t_tris[9] = 4; t_tris[10] = 6; t_tris[11] = 7;
+        t_tris[12] = 6; t_tris[13] = 5; t_tris[14] = 4;
+        t_tris[15] = 7; t_tris[16] = 6; t_tris[17] = 4;
+        memcpy(t_mats, kMat, sizeof(kMat));
+        for (int i = 0; i < 6; i++)
+            t_ids[i] = 0;
+
+        const uint64_t mesh2 = eng_audio_mesh_add(scene2,
+                                                  (EngF32Slice){ t_verts, 24 },
+                                                  (EngI32Slice){ t_tris, 18 },
+                                                  (EngF32Slice){ t_mats, 7 },
+                                                  (EngI32Slice){ t_ids, 6 });
+        CHECK(mesh2 != 0);
+
+        // Free the caller's arrays before the commit — from here the data
+        // must outlive this point (the mesh slot's copy owns it).
+        free(t_verts);
+        free(t_tris);
+        free(t_mats);
+        free(t_ids);
+
+        eng_audio_scene_commit(scene2);
+        const uint64_t sim2 = eng_audio_sim_create(ctx, scene2, 1);
+        CHECK(sim2 != 0);
+        const uint64_t src2 = eng_audio_source_create(sim2);
+        CHECK(src2 != 0);
+        eng_audio_sim_set_listener(sim2, (EngF32Slice){ kListenerRight, 3 },
+                                   (EngF32Slice){ kListenerUp, 3 },
+                                   (EngF32Slice){ kListenerAhead, 3 },
+                                   (EngF32Slice){ kListenerPos, 3 });
+
+        // Same fixture, same exact values as the main scene section: the
+        // wall is still there, and the data survived the free.
+        eng_audio_source_set(sim2, src2, (EngF32Slice){ kSourceBlocked, 3 });
+        eng_audio_sim_commit(sim2);
+        eng_audio_sim_run_direct(sim2);
+        EngAudioDirectOutputs out2;
+        eng_audio_source_get_direct(sim2, src2, &out2);
+        CHECK(out2.occlusion == 0.0f);
+        eng_audio_source_set(sim2, src2, (EngF32Slice){ kSourceClear, 3 });
+        eng_audio_sim_commit(sim2);
+        eng_audio_sim_run_direct(sim2);
+        eng_audio_source_get_direct(sim2, src2, &out2);
+        CHECK(out2.occlusion == 1.0f);
+
+        eng_audio_source_destroy(sim2, src2);
+        eng_audio_scene_destroy(scene2);  // sweeps mesh2 (sim2 at shutdown)
+        printf("[phonon] mesh lifetime: freed-before-commit arrays still "
+               "occlude (blocked=0.0, clear=1.0)\n");
+    }
+
     eng_audio_probe_batch_destroy(batch);
     eng_audio_probe_batch_destroy(batch2);
     eng_audio_source_destroy(sim, src);

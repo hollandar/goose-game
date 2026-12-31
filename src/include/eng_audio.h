@@ -130,9 +130,10 @@ uint64_t eng_audio_scene_create(uint64_t ctx);
 //                                      layout, 500 Hz/1 kHz/2 kHz bands)
 //   mat_indices num_tris  * 1 int32   (material index per triangle)
 // Returns a mesh handle (kept alive by the scene), 0 on failure.
-// phonon does not document copying the arrays: they must stay valid
-// until the mesh is destroyed (the Goose module copies into its own
-// storage — M9-T4).
+// The shim copies the arrays into slot-owned storage (M9-T4): the
+// caller may free its arrays as soon as mesh_add returns; the copies
+// live until the mesh's slot is released (the shutdown sweep — a
+// per-mesh release API lands with M9-T4 c4).
 uint64_t eng_audio_mesh_add(uint64_t scene,
                             EngF32Slice verts, EngI32Slice tris,
                             EngF32Slice materials, EngI32Slice mat_indices);

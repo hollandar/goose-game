@@ -64,7 +64,7 @@ The complete surface the shim consumes — nothing else is called:
 |---|---|---|
 | Context | `iplContextCreate/Release` | `IPLContextSettings{version=STEAMAUDIO_VERSION, logCallback, allocateCallback, freeCallback, simdLevel, flags}`. The version field is the handshake. |
 | Scene | `iplSceneCreate`, `iplSceneCommit`, `iplSceneRelease` | `IPL_SCENETYPE_DEFAULT` = built-in ray tracer. |
-| Geometry | `iplStaticMeshCreate/Add/Release` | `IPLStaticMeshSettings{numVertices, numTriangles, numMaterials, vertices, triangles, materialIndices, materials}`. phonon.h does not document whether the arrays are copied — the conservative contract wins: they must stay valid until the mesh is destroyed (the Goose module copies into its own storage, M9-T4). Triangles are `IPLTriangle{indices[3]}`, CCW. |
+| Geometry | `iplStaticMeshCreate/Add/Release` | `IPLStaticMeshSettings{numVertices, numTriangles, numMaterials, vertices, triangles, materialIndices, materials}`. phonon.h does not document whether the arrays are copied — the conservative contract wins: they must stay valid until the mesh is destroyed (the shim copies into slot-owned storage — M9-T4, addendum below). Triangles are `IPLTriangle{indices[3]}`, CCW. |
 | Materials | `IPLMaterial` | 7 floats: `absorption[3]` + `scattering` + `transmission[3]`. `IPL_NUM_BANDS == 3` in the standard build (11 only under the opt-in `IPL_ENABLE_OCTAVE_BANDS`) — the shim `_Static_assert`s 3. |
 | Simulation | `iplSimulatorCreate/SetScene/Commit/RunDirect/RunReflections/Release`, `iplSimulatorAddProbeBatch` | `IPLSimulationSettings{sceneType, reflectionType, maxNumOcclusionSamples, maxNumRays, numDiffuseSamples, maxDuration, maxOrder, maxNumSources, numThreads, rayBatchSize, samplingRate, frameSize, flags}`. **`flags` is required** (0 simulates nothing). |
 | Sources | `iplSourceCreate/Add/Remove/Release`, `iplSourceSetInputs`, `iplSourceGetOutputs` | Per-source `IPLSimulationInputs{flags, directFlags, source, distanceAttenuationModel, airAbsorptionModel, directivity, occlusionType, numOcclusionSamples, reverbScale[3]}`; shared `IPLSimulationSharedInputs{listener, numRays, numBounces, duration, order, irradianceMinDistance}` via `iplSimulatorSetSharedInputs`. `directFlags` must be set explicitly (0 = no direct effects). |
@@ -92,6 +92,27 @@ R-AUDIO-15), directivity zeroed (omni), `numThreads = 1` default.
 `simdLevel`: phonon has **no AUTO enumerator** — `memset(0)` would mean
 SSE2, and the maximum value (`IPL_SIMDLEVEL_AVX512`) means "phonon
 picks the best the CPU has" (the guide's default behavior).
+
+**Addendum (M9-T4 — landed 2026-12-31): the mesh-array copy decision.**
+The Geometry row above deferred the copy to M9-T4 ("the Goose module
+copies into its own storage"); it landed one layer DOWN — the shim
+itself. `eng_audio_mesh_add` now mallocs and copies the four arrays
+into slot-owned storage (the mesh slot frees them at the shutdown
+sweep; a per-mesh release API follows with M9-T4 c4), so the
+conservative contract is the SHIM's own guarantee and callers may free
+their arrays as soon as mesh_add returns. The empirical note that
+motivated the conservatism is now recorded too: phonon 4.8.1's
+`iplStaticMeshCreate` was observed to copy its inputs internally —
+test_audio_spike's freed-before-commit lifetime section passes under
+ASan+LSan both before and after the shim copy — but the engine's
+guarantee must not depend on undocumented backend behavior (R-AUDIO-1),
+and the lifetime section is the standing pin: a future phonon that
+stops copying fails the ASan gate at the exact spot. The Goose-side
+conversion primitives landed with it (`mesh_verts_of` / `mesh_tris_of`
+/ `mesh_add_prim` — the interleaved `{pos:3, nrm:3, tan:4, uv:2}` +
+u32 index layout assets.goose produces, deinterleaved + converted +
+assembled into mesh_add's layout), gated on both shapes by
+test/unit/226_audio_mesh.
 
 ### 3. Occlusion semantics (phonon's convention, verified against source)
 

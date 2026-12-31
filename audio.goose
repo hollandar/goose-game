@@ -222,10 +222,9 @@ fn scene_create(ctx: u64) -> u64 {
 ///                                      phonon's convention)
 ///   materials   num_mats  * 7 floats  (material_data()'s layout)
 ///   mat_indices num_tris  * 1 int32   (material index per triangle)
-/// Returns a mesh handle, 0 on failure. phonon does not document
-/// copying the arrays: they must stay valid until the mesh is destroyed
-/// (fixed arrays and module-owned storage satisfy this; M9-T4's scene
-/// sync keeps the copies).
+/// Returns a mesh handle, 0 on failure. The shim copies the arrays
+/// into slot-owned storage (M9-T4): the caller may free its arrays as
+/// soon as mesh_add returns.
 /// Example:
 ///     var ctx = audio::init(0, 0);
 ///     var scene = audio::scene_create(ctx);
@@ -239,6 +238,112 @@ fn scene_create(ctx: u64) -> u64 {
 fn mesh_add(scene: u64, verts: const f32[:], tris: const i32[:],
             materials: const f32[:], mat_indices: const i32[:]) -> u64 {
     return eng_audio_mesh_add(scene, verts, tris, materials, mat_indices);
+}
+
+/// Floats per interleaved vertex of the engine's GPU mesh layout
+/// ({pos:3, nrm:3, tan:4, uv:2} — mirrors assets.goose's
+/// MESH_VERTEX_FLOATS; audio does not import assets, so the layout is
+/// mirrored here).
+const MESH_INTERLEAVE_FLOATS: i64 = 12;
+
+/// Deinterleave the engine's GPU mesh vertex layout into the position
+/// triples mesh_add wants: {pos:3, nrm:3, tan:4, uv:2} interleaved ->
+/// positions only (3 floats per vertex, the first slot of each).
+/// Returns empty on a shape mismatch (len zero or not a multiple of
+/// MESH_INTERLEAVE_FLOATS).
+/// Example:
+///     // the glTF path hands you interleaved verts directly:
+///     //   var verts = assets::gltf_prim_verts(doc, 0, 0);
+///     var verts: f32[24] = [
+///         1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 0.0,  0.0, 0.0, 0.0,
+///         0.0, 0.0, 1.0,  0.0, 0.0, 0.0,  0.0, 0.0, 0.0,  1.0, 1.0, 0.0,
+///     ];
+///     var pos = audio::mesh_verts_of(verts);   // 6 floats: two positions
+fn mesh_verts_of(verts: const f32[:]) -> f32[>..] {
+    var out: f32[>..] = [];
+    if verts.len <= 0 || verts.len % MESH_INTERLEAVE_FLOATS != 0 {
+        return out;
+    }
+    let n = verts.len / MESH_INTERLEAVE_FLOATS;
+    var v: i64 = 0;
+    while v < n {
+        let o = v * MESH_INTERLEAVE_FLOATS;
+        out.push(verts[o]);
+        out.push(verts[o + 1]);
+        out.push(verts[o + 2]);
+        v += 1;
+    }
+    return out;
+}
+
+/// Convert GPU mesh indices (u32, the engine's index layout) to the
+/// i32 mesh_add wants. Returns empty when any index exceeds the i32
+/// range (a vertex count that large is a broken asset, not a mesh) or
+/// the input is empty.
+/// Example:
+///     //   var idx = assets::gltf_prim_indices(doc, 0, 0);
+///     var idx: u32[6] = [0, 1, 2, 0, 2, 3];
+///     var tris = audio::mesh_tris_of(idx);   // same length, i32
+fn mesh_tris_of(idx: const u32[:]) -> i32[>..] {
+    var out: i32[>..] = [];
+    if idx.len <= 0 {
+        return out;
+    }
+    var i: i64 = 0;
+    while i < idx.len {
+        let v = idx[i] as i64;
+        if v > 2147483647 {
+            var empty: i32[>..] = [];
+            return empty;
+        }
+        out.push(idx[i] as i32);
+        i += 1;
+    }
+    return out;
+}
+
+/// Single-material convenience over mesh_add — the glTF primitive
+/// path: deinterleave `verts` (mesh_verts_of), convert `idx`
+/// (mesh_tris_of), and give `mat` (ONE 7-float material block,
+/// material_data()'s layout) as the mesh's only material with every
+/// triangle's material index 0. Multi-material meshes: assemble the
+/// arrays yourself and call mesh_add. Returns 0 on any shape mismatch
+/// (or the backend's refusal).
+/// Example:
+///     var ctx = audio::init(0, 0);
+///     var scene = audio::scene_create(ctx);
+///     var verts: f32[48] = [
+///         -3.0, 0.0, -2.5,  0.0, 0.0, 1.0,  1.0, 0.0, 0.0,  0.0, 0.0, 0.0,
+///          3.0, 0.0, -2.5,  0.0, 0.0, 1.0,  1.0, 0.0, 0.0,  1.0, 0.0, 0.0,
+///          3.0, 3.0, -2.5,  0.0, 0.0, 1.0,  1.0, 0.0, 0.0,  1.0, 1.0, 0.0,
+///         -3.0, 3.0, -2.5,  0.0, 0.0, 1.0,  1.0, 0.0, 0.0,  0.0, 1.0, 0.0,
+///     ];
+///     var idx: u32[6] = [0, 1, 2, 0, 2, 3];
+///     var mats: f32[7] = audio::material_data(audio::Material { .. });
+///     var mesh = audio::mesh_add_prim(scene, verts, idx, mats);
+///     audio::scene_destroy(scene);
+///     audio::shutdown(ctx);
+fn mesh_add_prim(scene: u64, verts: const f32[:], idx: const u32[:],
+                 mat: const f32[:]) -> u64 {
+    if mat.len != 7 {
+        return 0;
+    }
+    let pos = mesh_verts_of(verts);
+    if pos.len <= 0 {
+        return 0;
+    }
+    let tris = mesh_tris_of(idx);
+    if tris.len <= 0 || tris.len % 3 != 0 {
+        return 0;
+    }
+    var ids: i32[>..] = [];
+    var i: i64 = 0;
+    let ntri = tris.len / 3;  // one material index PER TRIANGLE
+    while i < ntri {
+        ids.push(0);
+        i += 1;
+    }
+    return mesh_add(scene, pos, tris, mat, ids);
 }
 
 /// Commit pending mesh changes (required after mesh_add before

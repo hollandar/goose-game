@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 67 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 70 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -229,13 +229,11 @@ disagree with the pointers:
 
   mat_indices num_tris  * 1 int32   (material index per triangle)
 
-Returns a mesh handle, 0 on failure. phonon does not document
+Returns a mesh handle, 0 on failure. The shim copies the arrays
 
-copying the arrays: they must stay valid until the mesh is destroyed
+into slot-owned storage (M9-T4): the caller may free its arrays as
 
-(fixed arrays and module-owned storage satisfy this; M9-T4's scene
-
-sync keeps the copies).
+soon as mesh_add returns.
 
 ```goose
 var ctx = audio::init(0, 0);
@@ -245,6 +243,88 @@ var tris: i32[6] = [0, 1, 2,  0, 2, 3];
 var mats: f32[7] = audio::material_data(audio::Material { .. });
 var ids: i32[6] = [0, 0, 0, 0, 0, 0];
 var mesh = audio::mesh_add(scene, verts, tris, mats, ids);
+audio::scene_destroy(scene);
+audio::shutdown(ctx);
+```
+
+## `mesh_verts_of`
+
+```goose
+fn mesh_verts_of(verts: const f32[:]) -> f32[>..]
+```
+
+Deinterleave the engine's GPU mesh vertex layout into the position
+
+triples mesh_add wants: {pos:3, nrm:3, tan:4, uv:2} interleaved ->
+
+positions only (3 floats per vertex, the first slot of each).
+
+Returns empty on a shape mismatch (len zero or not a multiple of
+
+MESH_INTERLEAVE_FLOATS).
+
+```goose
+// the glTF path hands you interleaved verts directly:
+//   var verts = assets::gltf_prim_verts(doc, 0, 0);
+var verts: f32[24] = [
+    1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 0.0,  0.0, 0.0, 0.0,
+    0.0, 0.0, 1.0,  0.0, 0.0, 0.0,  0.0, 0.0, 0.0,  1.0, 1.0, 0.0,
+];
+var pos = audio::mesh_verts_of(verts);   // 6 floats: two positions
+```
+
+## `mesh_tris_of`
+
+```goose
+fn mesh_tris_of(idx: const u32[:]) -> i32[>..]
+```
+
+Convert GPU mesh indices (u32, the engine's index layout) to the
+
+i32 mesh_add wants. Returns empty when any index exceeds the i32
+
+range (a vertex count that large is a broken asset, not a mesh) or
+
+the input is empty.
+
+```goose
+//   var idx = assets::gltf_prim_indices(doc, 0, 0);
+var idx: u32[6] = [0, 1, 2, 0, 2, 3];
+var tris = audio::mesh_tris_of(idx);   // same length, i32
+```
+
+## `mesh_add_prim`
+
+```goose
+fn mesh_add_prim(scene: u64, verts: const f32[:], idx: const u32[:], mat: const f32[:]) -> u64
+```
+
+Single-material convenience over mesh_add — the glTF primitive
+
+path: deinterleave `verts` (mesh_verts_of), convert `idx`
+
+(mesh_tris_of), and give `mat` (ONE 7-float material block,
+
+material_data()'s layout) as the mesh's only material with every
+
+triangle's material index 0. Multi-material meshes: assemble the
+
+arrays yourself and call mesh_add. Returns 0 on any shape mismatch
+
+(or the backend's refusal).
+
+```goose
+var ctx = audio::init(0, 0);
+var scene = audio::scene_create(ctx);
+var verts: f32[48] = [
+    -3.0, 0.0, -2.5,  0.0, 0.0, 1.0,  1.0, 0.0, 0.0,  0.0, 0.0, 0.0,
+     3.0, 0.0, -2.5,  0.0, 0.0, 1.0,  1.0, 0.0, 0.0,  1.0, 0.0, 0.0,
+     3.0, 3.0, -2.5,  0.0, 0.0, 1.0,  1.0, 0.0, 0.0,  1.0, 1.0, 0.0,
+    -3.0, 3.0, -2.5,  0.0, 0.0, 1.0,  1.0, 0.0, 0.0,  0.0, 1.0, 0.0,
+];
+var idx: u32[6] = [0, 1, 2, 0, 2, 3];
+var mats: f32[7] = audio::material_data(audio::Material { .. });
+var mesh = audio::mesh_add_prim(scene, verts, idx, mats);
 audio::scene_destroy(scene);
 audio::shutdown(ctx);
 ```

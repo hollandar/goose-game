@@ -19,6 +19,7 @@
 #include "eng_audio.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 // --- Shared (both backends) -------------------------------------------------------
@@ -120,10 +121,26 @@ typedef struct {
     int32_t frame_size;
 } BinauralObj;
 
+// Mesh slot (M9-T4 c1): the shim owns copies of the input arrays.
+// phonon.h does not document whether iplStaticMeshCreate copies its
+// inputs, and the engine's contract must not depend on undocumented
+// backend behavior (R-AUDIO-1) — so the conservative contract (ADR-15
+// §2) becomes the shim's own guarantee: the caller may free its arrays
+// as soon as mesh_add returns, and the copies live until the slot is
+// released (the shutdown sweep; a per-mesh release API lands with
+// M9-T4 c4).
+typedef struct {
+    IPLStaticMesh mesh;
+    float*    verts;    // num_verts * 3 floats   (owned)
+    int32_t*  tris;     // num_tris  * 3 indices  (owned)
+    float*    mats;     // num_mats  * 7 floats   (owned)
+    int32_t*  mat_ids;  // num_tris  indices      (owned)
+} MeshObj;
+
 typedef union {
     CtxObj ctx;
     IPLScene scene;
-    IPLStaticMesh mesh;
+    MeshObj mesh;
     SimObj sim;
     SourceObj source;
     EffectsObj effects;
@@ -262,7 +279,11 @@ void eng_audio_shutdown(uint64_t ctx_handle)
             iplProbeBatchRelease(&o->obj.batch.batch);
             break;
         case ENG_AUDIO_T_MESH:
-            iplStaticMeshRelease(&o->obj.mesh);
+            iplStaticMeshRelease(&o->obj.mesh.mesh);
+            free(o->obj.mesh.verts);
+            free(o->obj.mesh.tris);
+            free(o->obj.mesh.mats);
+            free(o->obj.mesh.mat_ids);
             break;
         case ENG_AUDIO_T_SCENE:
             iplSceneRelease(&o->obj.scene);
@@ -338,33 +359,70 @@ uint64_t eng_audio_mesh_add(uint64_t scene_handle,
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);
         return 0;
     }
-    const uint64_t handle = slot_alloc(ENG_AUDIO_T_MESH);
-    if (handle == 0)
+    // Owned copies first (M9-T4 c1): the conservative contract (ADR-15
+    // §2 — phonon.h does not document whether iplStaticMeshCreate
+    // copies its inputs) becomes the shim's own guarantee, so the
+    // caller may free its arrays as soon as mesh_add returns. A malloc
+    // failure is a creation failure (the slot_alloc pool-full shape):
+    // handle 0 + INIT_FAILED, nothing left allocated.
+    const size_t verts_bytes = sizeof(float) * (size_t)num_verts * 3;
+    const size_t tris_bytes = sizeof(int32_t) * (size_t)num_tris * 3;
+    const size_t mats_bytes = sizeof(float) * (size_t)num_mats * 7;
+    const size_t ids_bytes = sizeof(int32_t) * (size_t)num_tris;
+    float* c_verts = (float*)malloc(verts_bytes);
+    int32_t* c_tris = (int32_t*)malloc(tris_bytes);
+    float* c_mats = (float*)malloc(mats_bytes);
+    int32_t* c_ids = (int32_t*)malloc(ids_bytes);
+    if (!c_verts || !c_tris || !c_mats || !c_ids) {
+        free(c_verts);
+        free(c_tris);
+        free(c_mats);
+        free(c_ids);
+        set_error(ENG_AUDIO_STATUS_INIT_FAILED);
         return 0;
+    }
+    memcpy(c_verts, verts.data, verts_bytes);
+    memcpy(c_tris, tris.data, tris_bytes);
+    memcpy(c_mats, materials.data, mats_bytes);
+    memcpy(c_ids, mat_indices.data, ids_bytes);
 
-    // phonon.h does not document whether iplStaticMeshCreate copies the
-    // arrays, so the conservative contract holds (the header says it too):
-    // they must stay valid until the mesh is destroyed. The Goose module
-    // copies into its own storage for exactly this reason (M9-T4).
+    const uint64_t handle = slot_alloc(ENG_AUDIO_T_MESH);
+    if (handle == 0) {
+        free(c_verts);
+        free(c_tris);
+        free(c_mats);
+        free(c_ids);
+        return 0;  // slot_alloc set the error (pool full)
+    }
+
     IPLStaticMeshSettings settings;
     memset(&settings, 0, sizeof(settings));
     settings.numVertices = (IPLint32)num_verts;
     settings.numTriangles = (IPLint32)num_tris;
     settings.numMaterials = (IPLint32)num_mats;
-    settings.vertices = (IPLVector3*)verts.data;
-    settings.triangles = (IPLTriangle*)tris.data;
-    settings.materialIndices = (IPLint32*)mat_indices.data;
-    settings.materials = (IPLMaterial*)materials.data;
+    settings.vertices = (IPLVector3*)c_verts;
+    settings.triangles = (IPLTriangle*)c_tris;
+    settings.materialIndices = (IPLint32*)c_ids;
+    settings.materials = (IPLMaterial*)c_mats;
 
     IPLStaticMesh mesh = NULL;
     if (iplStaticMeshCreate(scene_slot->obj.scene, &settings, &mesh)
             != IPL_STATUS_SUCCESS || mesh == NULL) {
+        free(c_verts);
+        free(c_tris);
+        free(c_mats);
+        free(c_ids);
         memset(slot_get(handle, ENG_AUDIO_T_MESH), 0, sizeof(Slot));
         set_error(ENG_AUDIO_STATUS_INIT_FAILED);
         return 0;
     }
     iplStaticMeshAdd(mesh, scene_slot->obj.scene);
-    slot_get(handle, ENG_AUDIO_T_MESH)->obj.mesh = mesh;
+    Slot* ms = slot_get(handle, ENG_AUDIO_T_MESH);
+    ms->obj.mesh.mesh = mesh;
+    ms->obj.mesh.verts = c_verts;
+    ms->obj.mesh.tris = c_tris;
+    ms->obj.mesh.mats = c_mats;
+    ms->obj.mesh.mat_ids = c_ids;
     set_error(ENG_AUDIO_STATUS_OK);
     return handle;
 }
