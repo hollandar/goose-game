@@ -452,6 +452,62 @@ future mirror structs inherit: `type` is a Goose reserved word — the C
 event struct's field is renamed `kind` in the mirror (FFI marshals by
 ABI/position, not name; the engine.goose `EngEventRaw` precedent).
 
+### 12. Geometry, materials & runtime propagation (M9-T4 — landed 2026-12-31)
+
+The propagation surface M9-T4 landed, recorded so T5-T9 build on
+decided ground. The per-commit mechanics live in §2's c1/c4/c5
+addenda; this is the module-level contract.
+
+**Meshes are shim-owned and immutable.** `mesh_add` copies the four
+input arrays into slot-owned storage on the way in (the caller may free
+its arrays the moment it returns — phonon's undocumented copy behavior
+is irrelevant), and phonon's static meshes never change after creation.
+The engine's answer to MOVING geometry is therefore release +
+`mesh_add` at the new position + `scene_commit`: `mesh_release` detaches
+(phonon's documented Remove-before-Release order), releases, frees the
+copies, and clears the slot; `scene_destroy` sweeps every mesh slot
+referencing the scene BEFORE releasing it (a mesh slot can never outlive
+its scene's slot under a reused handle). The invalidation claim — "moving
+geometry invalidates ONLY the affected audio data" — is pinned on the
+deterministic surface (test 229: an untouched mesh's direct readouts are
+bit-identical across another mesh's move).
+
+**Sim budgets are parameters, refuse-not-clamp.** c2's `sim_params`
+(nine plain values, padding-free 36 B) ARE the quality/path/update
+budgets; the defaults are the ADR-15 spike constants (every pre-T4
+golden rides on that equality), and the budgets are re-applied every
+`sim_commit` (a sim's settings cannot drift from its handle's record).
+Out-of-range params are refused, never clamped (the
+eng_jolt_character_create shape). The MINIMUM budget — every count at
+its validation floor — still occludes (the binary raycast is
+budget-independent) and reports the floor dimensions: bounded work,
+valid output, at any setting (c5).
+
+**The golden methodology (228's header, binding for T5-T9).** Direct
+readouts and IR dimensions are DETERMINISTIC (bit-identical across
+runs) → exact asserts (occlusion is binary per §3) or rel 1e-4.
+Reverb energies are STOCHASTIC (phonon Monte Carlo; the library exposes
+no seed) → default-budget variance is ±90%, the HIGH budget (2000 rays
+/ 16 diffuse) converges to ±2–9% → ±50% band goldens with ORDERING
+assertions as the backstop. Never band-golden a deterministic surface;
+never exact-golden a stochastic one.
+
+**The lifecycle IS the runtime reinit path.** `shutdown` + `init`
+recreates the backend with no state surviving; a sample-rate change is
+a reinit (the new rate feeds the sim — the readout's `ir_size` follows
+it). It is SEQUENTIAL, and that is phonon's constraint, not style:
+phonon keeps process-global state that leaks when a second context is
+created while one is alive (verified under LSan — concurrent init leaks
+72 B, sequential is clean), so the engine runs ONE context at a time.
+Backend failures are actionable on both channels (R-AUDIO-13): the
+status (`last_status()`, programmatic) and a filtered stderr log sink
+(WARNING/ERROR forwarded with a `[steam-audio]` prefix; INFO/DEBUG
+dropped as noise — normal operation stays silent).
+
+Tests: 226 (mesh lifetime + conversion), 227 (params + refusals), 228
+(propagation fixtures + goldens), 229 (dynamic moves), 230 (reinit +
+minimum budget) — each both-shape (the fallback refuses explicitly).
+
 ## Consequences
 
 - Programs link everywhere: the fallback keeps the fresh-clone job,

@@ -2409,6 +2409,70 @@ mixing, threading, and editor workflows remain engine-owned.
   occluded, reflected, and reverberant output against toleranced golden
   metrics; moving geometry invalidates only affected audio data; update
   budgets and backend failure remain bounded and log actionable errors.
+- **State (2026-12-31 — done):** Landed as six commits. **c1** — the
+  mesh lifetime contract internalized: eng_audio_mesh_add mallocs and
+  copies the four input arrays into slot-owned storage (MeshObj), the
+  caller may free its arrays as soon as mesh_add returns — ADR-15 §2's
+  conservative contract becomes the shim's own guarantee (phonon's
+  undocumented copy behavior no longer matters, R-AUDIO-1); the
+  glTF-path conversion primitives (mesh_verts_of/mesh_tris_of/
+  mesh_add_prim, mirroring assets' MESH_VERTEX_FLOATS); test 226.
+  **c2** — the ADR-15 spike constants become budgets:
+  eng_audio_sim_params (nine plain values, f32s first, padding-free
+  36 B — the eng_jolt_character_params layout contract),
+  eng_audio_sim_create_ex (NULL params = the defaults = sim_create's
+  exact path), refuse-not-clamp ranges, the budgets re-applied every
+  sim_commit; the Goose SimParams + EngAudioSimParamsRaw mirror;
+  layout static_asserts + the defaults pin; test 227. **c3** — the
+  T4 test spec's fixture battery: corridor, doorway, material pair,
+  open field — compared against toleranced goldens across
+  DIRECT/OCCLUDED/REFLECTED/REVERBERANT (test 228). The golden
+  methodology (recorded in 228's header): direct readouts + IR dims
+  are DETERMINISTIC (bit-identical across runs) → exact (occlusion
+  binary per ADR-15 §3) or rel 1e-4; reverb energies are STOCHASTIC
+  (phonon Monte Carlo, no seed API — verified in phonon.h) → default
+  budget variance ±90%, the HIGH budget (2000 rays / 16 diffuse —
+  c2's params, end-to-end demo) converges ±2–9% → ±50% bands +
+  ORDERING assertions as the backstop. The doorway fixture needed the
+  room-behind-doorway shape: an isolated wall has no
+  source→wall→listener path (reverb exactly at the floor); the opening
+  gates real leakage (the sealed control collapses to the floor).
+  **c4** — dynamic updates: eng_audio_mesh_release (detach via
+  phonon's documented Remove-before-Release order, phonon release,
+  free the slot-owned copies, clear the slot; a second release is a
+  silent no-op — the destroy-family convention); scene_destroy sweeps
+  referencing mesh slots FIRST (the reused-handle wrong-scene hole
+  closed); phonon's static meshes are immutable, so the move pattern
+  is release + mesh_add + scene_commit — only the released mesh's
+  data is invalidated (test 229: an untouched mesh's occ/att/air/dir
+  readouts are BIT-IDENTICAL across another mesh's move — measured on
+  the deterministic surface; the reverb energies are stochastic,
+  228's methodology). **c5** — budgets + runtime backend
+  reinitialization: the MINIMUM budget (every count at its validation
+  floor: 0.5 s / order 0 / 1 ray / 0 diffuse / 1 occlusion sample / 1
+  source / batch 1 / 0 bounces) still occludes (the binary raycast is
+  budget-independent) and reports the floor dimensions; the lifecycle
+  IS the reinit path (shutdown + init, NO state surviving — a
+  sample-rate change is a reinit, the readout's ir_size follows the
+  new rate) and it is SEQUENTIAL, a phonon CONSTRAINT verified under
+  LSan (concurrent init leaks 72 B of process-global state, sequential
+  is clean) — 8 sequential cycles reproduce the goldens, LSan is the
+  no-carry-over pin; the log sink: eng_audio_init wires phonon's
+  logCallback to a filtered stderr forwarder (WARNING/ERROR only,
+  [steam-audio] prefix — R-AUDIO-13's "explicit error", the human
+  half; the status channel is the programmatic half; the c1 deferral
+  closed). Test 230. **c6** — this closure + the ADR-15 addendum.
+  Traceability rows stay `planned` until each R-ID's full task set
+  lands (the M9-T1/T3 precedent — R-AUDIO-5/6 also ride M9-T6/T7/T9;
+  R-AUDIO-13 rides M9-T7/T8/T9). Gates: doc_lint --compile 898/898
+  (examples compile); gen_api --check 16 pages (audio.md regenerated);
+  check_boundary + check_traceability clean (129 R-IDs, 25 planned);
+  ctest dev 27/27; ASan+LSan (detect_leaks=1) clean on all 6 audio
+  tests (the reinit battery executes under it); run_tests.py 90/90
+  (tests 226–230); goose check clean on all 7 examples and on
+  226–230; 226–230 passed on both shapes (the fallback shape via a
+  clean GOOSE_HOME with the fetch stashed); ENGINE_WERROR=ON (-Wall
+  -Wextra -Werror) zero warnings.
 
 #### M9-T5 · Ambisonics & baked propagation pipeline
 - **Deps:** M9-T4, M1-T3, M1-T4, M7-T4 · **Covers:** R-AUDIO-7,
