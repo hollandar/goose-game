@@ -40,7 +40,7 @@ axis/plane handles), the gizmo + outline line geometry (the root draws
 them through the viewport's scene pass like the grid), and the
 selection state (selected/hover entity, gizmo mode + snap, drag).
 
-Public API: 152 functions (source order). Doc comments + examples come from `editor.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 160 functions (source order). Doc comments + examples come from `editor.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -2984,6 +2984,198 @@ var s = editor::shell_new();
 editor::aud_prev_stop(s);
 ```
 
+## `aud_bake_ensure`
+
+```goose
+fn aud_bake_ensure(s: Shell&) -> u64
+```
+
+The bake section's phonon context: created on first use (48000/
+
+1024 — the 224/fixture's rate), 0 on a fallback build or a refused
+
+init (last_status says why; the section's line shows it). The ctx
+
+rides the process's life like the panel device. The tested surface
+
+for the section's Load/Save/Cancel (the write-back contract).
+
+```goose
+var s = editor::shell_new();
+let ctx = editor::aud_bake_ensure(s);   // 0 without phonon
+```
+
+## `aud_bake_load`
+
+```goose
+fn aud_bake_load(s: Shell&, path: const u8[:]) -> bool
+```
+
+Load a bake container from `path` into the panel's phonon ctx: the
+
+version + format gate runs inside bake_load (a foreign/v1 blob is
+
+rejected whole — never misread), the hash block rides along (the
+
+staleness check reads it back), and the previously loaded batch is
+
+destroyed first (the swap frees — the preview-clip precedent).
+
+false + a status line (aud_bake_buf) on every refusal: no backend,
+
+no ctx, missing/unreadable file, or the gate's rejection (the
+
+status's name says which). The Load button calls this; tests drive
+
+it directly.
+
+```goose
+var s = editor::shell_new();
+editor::aud_bake_load(s, "build/room.bin");
+```
+
+## `aud_bake_save`
+
+```goose
+fn aud_bake_save(s: Shell&, path: const u8[:]) -> bool
+```
+
+Save the loaded batch + the editor's CURRENT hash triple to
+
+`path` (the container bake_save_hashes writes: header + hash block
+
++ phonon payload — re-stamping the triple with the editor's present
+
+scene/materials/settings hashes is what makes the container's
+
+staleness checkable). The buffer is sized from the loaded
+
+container's size (the re-serialization is byte-identical — 224's
+
+relocation equivalence — so the source file bounds the payload; a
+
+growth past it retries by doubling, then reports rather than
+
+truncating). false + a status line on every refusal.
+
+```goose
+var s = editor::shell_new();
+editor::aud_bake_save(s, "build/room.bin");
+```
+
+## `aud_bake_cancel`
+
+```goose
+fn aud_bake_cancel(s: Shell&) -> bool
+```
+
+Cancel any bake running on the panel's phonon ctx (bake_cancel is
+
+per-context, both data types). The editor's own bakes are
+
+synchronous (phonon's bakers block the caller + return void), so a
+
+cancel from the editor's thread lands on an idle context: a benign
+
+Ok (224's "bake_cancel idle" — the status line shows it). false =
+
+refused (no backend / the shim's rejection — the status line says
+
+which). The Cancel button calls this; tests drive it.
+
+```goose
+var s = editor::shell_new();
+editor::aud_bake_cancel(s);
+```
+
+## `aud_sim_ensure`
+
+```goose
+fn aud_sim_ensure(s: Shell&) -> u64
+```
+
+The debug section's diagnostic sim: lazily creates the phonon ctx
+
++ an EMPTY audio scene + the sim + one debug source, and sets the
+
+listener to the defaults (origin, identity basis — the Listener's
+
+defaults). Returns the sim handle, or 0 on a fallback build / a
+
+refused create (last_status says why; the section's line shows
+
+it). The scene is empty by design (the editor holds no bakeable
+
+geometry), so the overlay reads the sim's own outputs at the debug
+
+source's position — which the section makes editable. Handles ride
+
+the process's life (no shell teardown exists). The tested surface.
+
+```goose
+var s = editor::shell_new();
+let sim = editor::aud_sim_ensure(s);   // 0 without phonon
+```
+
+## `aud_sim_run`
+
+```goose
+fn aud_sim_run(s: Shell&) -> i32
+```
+
+Push the section's current source position into the sim, commit,
+
+and run the direct + reflections passes (synchronous — the editor's
+
+main thread, not the audio worker: ADR-15's ownership note). 0 =
+
+ran; -1 = no sim (ensure refused — last_status says why; a fallback
+
+build always lands here). The Run button calls this; the readouts
+
+refresh from the sim's outputs on the next frame.
+
+```goose
+var s = editor::shell_new();
+editor::aud_sim_run(s);
+```
+
+## `aud_sim_direct`
+
+```goose
+fn aud_sim_direct(s: Shell&) -> audio::DirectOutputs
+```
+
+The debug source's direct-sim readout (occlusion, distance
+
+attenuation, air absorption, directivity) — zeros when no sim
+
+exists (ensure refused; last_status says why). The Debug section
+
+displays this; the test asserts it against the backend directly.
+
+```goose
+var s = editor::shell_new();
+editor::aud_sim_run(s);
+let d = editor::aud_sim_direct(s);
+```
+
+## `aud_sim_refl`
+
+```goose
+fn aud_sim_refl(s: Shell&) -> audio::ReflectionOutputs
+```
+
+The debug source's reflections readout (valid, channel count, IR
+
+size) — zeros when no sim exists. The Debug section displays this.
+
+```goose
+var s = editor::shell_new();
+editor::aud_sim_run(s);
+let r = editor::aud_sim_refl(s);
+```
+
 ## `draw_audio`
 
 ```goose
@@ -3029,6 +3221,22 @@ Three sections:
   VoicePlayed pairs the token, voice_active retires the voice, and
 
   the clip is freed only once no voice references its buffer.
+
+- Debug (c5): the backend counter overlay (the cache aud_dbg_
+
+  refresh mirrors every visible frame) + the phonon sim's
+
+  propagation readouts at an editable debug source (phonon-only;
+
+  a fallback build degrades to a status line).
+
+- Bake (c5): the container's path + Load/Save/Cancel, the status
+
+  line, the staleness warning (R-AUDIO-7's editor surface), the
+
+  probe/progress/hash readouts, and the settings form the hash
+
+  triple records.
 
 The panel owns a silent device (created + started on the first
 

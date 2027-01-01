@@ -350,6 +350,37 @@ struct Shell {
     aud_prev_state:    i32 = 0,
     aud_prev_stop_req: i32 = 0,
     aud_prev_loop:     i32 = 0,
+    // M9-T6 c5's debug overlay + bake container state (R-AUDIO-7/12's
+    // editor surface): the backend-counter cache the Debug section
+    // mirrors (refreshed every visible frame — the "debug overlays
+    // match backend counters" surface), the lazy diagnostic sim
+    // (phonon only; 0 = not created / no backend) + its source
+    // position, and the bake management state (the lazy phonon ctx,
+    // the loaded batch + the container's size for the save buffer,
+    // the path, the staleness flag, the status line, and the settings
+    // form the container's hash triple records).
+    aud_dbg_frames:    u64 = 0,
+    aud_dbg_cmds:      u64 = 0,
+    aud_dbg_drops:     u64 = 0,
+    aud_dbg_active:    u32 = 0,
+    aud_dbg_underruns: u32 = 0,
+    aud_sim_on:        i32 = 0,
+    aud_sim_ctx:       u64 = 0,
+    aud_sim_scene:     u64 = 0,
+    aud_sim:           u64 = 0,
+    aud_sim_src:       u64 = 0,
+    aud_sim_px:        f32 = 2.0,
+    aud_sim_py:        f32 = 1.5,
+    aud_sim_pz:        f32 = 0.0,
+    aud_bake_ctx:      u64 = 0,
+    aud_bake_batch:    u64 = 0,
+    aud_bake_size:     u64 = 0,
+    aud_bake_path:     u8[260] = [0; 260],
+    aud_bake_stale:    i32 = 0,
+    aud_bake_status:   i32 = 0,
+    aud_bake_buf:      u8[192] = [0; 192],
+    aud_bake_refl:     audio::ReflectionsBakeParams,
+    aud_bake_pathp:    audio::PathBakeParams,
     frame:            i64 = 0,
     layout:           u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
@@ -396,6 +427,11 @@ fn shell_new() -> Shell {
         anim_machine: 0, anim_preview_tex: 0,
         insp_audio_mat: default<audio::Material>(),
         show_audio: 0, audio_dev: 0, aud_status: 0,
+        // M9-T6 c5: the bake settings form starts at the engine's
+        // defaults (the partial literal zero-fills — a zero-duration
+        // bake would be refused, not silent).
+        aud_bake_refl:  default<audio::ReflectionsBakeParams>(),
+        aud_bake_pathp: default<audio::PathBakeParams>(),
         layout:       [],
         // The hierarchy state takes its struct defaults (the zero-
         // filled buffers + no selection — shell_new lists the fields
@@ -410,6 +446,12 @@ fn shell_new() -> Shell {
     // absorption 0/scattering 0 would author a mirror-room by
     // accident).
     s.insp_audio_mat = audio::Material { .. };
+    // M9-T6 c5: the bake settings form starts at the engine's bake
+    // defaults (the zero-filled block would carry a zero duration —
+    // the shim refuses it, and the settings hash would record the
+    // refusal, not a usable starting point).
+    s.aud_bake_refl = audio::ReflectionsBakeParams { .. };
+    s.aud_bake_pathp = audio::PathBakeParams { .. };
     return s;
 }
 
@@ -5993,6 +6035,15 @@ const AUD_PREV_POSTED:   i32 = 1;
 const AUD_PREV_PLAYING:  i32 = 2;
 const AUD_PREV_STOPPING: i32 = 3;
 
+/// The bake status line's codes (aud_bake_status + aud_bake_buf —
+/// M9-T6 c5's "bake errors are visible" surface). NOBACKEND is the
+/// R-AUDIO-13 degradation (phonon-only surface on a fallback build);
+/// FAIL carries the refusal's reason in the buffer.
+const AUD_BK_NONE:      i32 = 0;
+const AUD_BK_OK:        i32 = 1;
+const AUD_BK_FAIL:      i32 = 2;
+const AUD_BK_NOBACKEND: i32 = 3;
+
 // private: the sidecar's format version (the bindings.json precedent —
 // a build rejects files it does not understand).
 const AUD_SETTINGS_VERSION: i64 = 1;
@@ -6461,6 +6512,546 @@ fn aud_prev_stop(s: Shell&) -> bool {
     return false;
 }
 
+// === Debug overlay + bake management (M9-T6 c5, R-AUDIO-7/12) =================
+//
+// The editor's audio diagnostics + the bake container's editor
+// surface. Two halves:
+//
+// - DEBUG (the overlay): the backend counters mirrored into a cache
+//   every visible frame (aud_dbg_refresh — the "debug overlays match
+//   backend counters" surface: the cache is what the section shows,
+//   the test asserts it against the same backend reads) + the
+//   phonon sim's propagation readouts (occlusion/attenuation/
+//   reflections at an editable debug source). The sim's scene is
+//   EMPTY by design: the editor holds no bakeable geometry (the
+//   scene's meshes are asset-table indices — resolving them into
+//   audio meshes is the game's build-time job), so the overlay reads
+//   the sim's own outputs rather than baking in-editor. Phonon-only;
+//   a fallback build degrades to a status line (R-AUDIO-13).
+//
+// - BAKE (the container management): load/save the versioned bake
+//   container, the hash triple's staleness warning (R-AUDIO-7's
+//   editor surface — bake_is_stale against the editor's CURRENT
+//   scene/materials/settings), the progress readout, and the cancel
+//   surface. The editor does not RUN bakes (phonon's bakers block the
+//   caller + return void — the bug catalog — and Goose has no thread
+//   primitives, so a cancel from the editor's thread lands on an idle
+//   context: the benign Ok 224 pins); the bake itself is the game's
+//   build-time job (M9-T5's surface, tested in 224). The editor's
+//   job is the container's STATE: what's loaded, is it current, what
+//   settings produced it.
+//
+// The write-backs are the tested surface (the insp_apply_* contract):
+// aud_sim_ensure/run/direct/refl + aud_bake_ensure/load/save/cancel.
+// The handles (ctx/scene/sim/batch) ride the process's life like the
+// panel device — no shell teardown exists (88's comment).
+
+// private: the phonon status's name (the bake error line — the enum's
+// order, audio.goose's Status).
+fn aud_st_name(st: audio::Status) -> const u8[:] {
+    if st == audio::Status.Ok          { return "ok"; }
+    if st == audio::Status.NoBackend   { return "no backend"; }
+    if st == audio::Status.InitFailed  { return "init failed"; }
+    if st == audio::Status.InvalidArg  { return "invalid argument"; }
+    if st == audio::Status.InvalidHandle { return "invalid handle"; }
+    if st == audio::Status.VersionMismatch { return "version mismatch"; }
+    if st == audio::Status.BufferTooSmall  { return "buffer too small"; }
+    return "error";
+}
+
+// private: the bake status line's failure wiring (msg as the line —
+// logged, since the panel may be hidden when the refusal lands).
+fn aud_bake_fail(s: Shell&, msg: const u8[:]) -> bool {
+    s.aud_bake_status = AUD_BK_FAIL;
+    hier_buf_load(s.aud_bake_buf, msg);
+    engine::log(str("audio bake: ", msg), engine::LOG_WARN, "editor");
+    return false;
+}
+
+// private: the NOBACKEND wiring (the R-AUDIO-13 degradation — the
+// bake surface is phonon-only).
+fn aud_bake_nobackend(s: Shell&) -> bool {
+    s.aud_bake_status = AUD_BK_NOBACKEND;
+    hier_buf_load(s.aud_bake_buf, "no phonon backend (R-AUDIO-13)");
+    return false;
+}
+
+/// The bake section's phonon context: created on first use (48000/
+/// 1024 — the 224/fixture's rate), 0 on a fallback build or a refused
+/// init (last_status says why; the section's line shows it). The ctx
+/// rides the process's life like the panel device. The tested surface
+/// for the section's Load/Save/Cancel (the write-back contract).
+/// Example:
+///     var s = editor::shell_new();
+///     let ctx = editor::aud_bake_ensure(s);   // 0 without phonon
+fn aud_bake_ensure(s: Shell&) -> u64 {
+    if s.aud_bake_ctx == 0 {
+        s.aud_bake_ctx = audio::init(48000, 1024);
+        if s.aud_bake_ctx == 0 {
+            engine::log("audio bake: phonon init refused (fallback build?)",
+                        engine::LOG_WARN, "editor");
+        }
+    }
+    return s.aud_bake_ctx;
+}
+
+// private: the editor's CURRENT hash triple — the staleness baseline:
+// the scene's serialization (bake_hash_scene), the inspector's
+// acoustic material (the editor's material-authoring surface — c2's
+// insp_audio_mat, through material_data's 7 bands), and the settings
+// form (the section's drags/combo). All three are always provided, so
+// bake_is_stale compares all three (a zero never participates).
+fn aud_bake_hashes_now(s: Shell&) -> audio::BakeHashes {
+    var mat: f32[7] = audio::material_data(s.insp_audio_mat);
+    return audio::BakeHashes {
+        scene:    audio::bake_hash_scene(),
+        material: audio::bake_hash_materials(mat),
+        settings: audio::bake_hash_settings(s.aud_bake_refl,
+                                            s.aud_bake_pathp),
+    };
+}
+
+/// Load a bake container from `path` into the panel's phonon ctx: the
+/// version + format gate runs inside bake_load (a foreign/v1 blob is
+/// rejected whole — never misread), the hash block rides along (the
+/// staleness check reads it back), and the previously loaded batch is
+/// destroyed first (the swap frees — the preview-clip precedent).
+/// false + a status line (aud_bake_buf) on every refusal: no backend,
+/// no ctx, missing/unreadable file, or the gate's rejection (the
+/// status's name says which). The Load button calls this; tests drive
+/// it directly.
+/// Example:
+///     var s = editor::shell_new();
+///     editor::aud_bake_load(s, "build/room.bin");
+fn aud_bake_load(s: Shell&, path: const u8[:]) -> bool {
+    if path.len == 0 { return aud_bake_fail(s, "no container path"); }
+    if audio::backend() == audio::BACKEND_FALLBACK {
+        return aud_bake_nobackend(s);
+    }
+    let ctx = aud_bake_ensure(s);
+    if ctx == 0 { return aud_bake_fail(s, "phonon init refused"); }
+    if !file_exists(path) {
+        return aud_bake_fail(s, str("no such file: ", path));
+    }
+    var blob: u8[>..] = [];
+    if !read_file(path, blob) {
+        return aud_bake_fail(s, str("cannot read ", path));
+    }
+    if s.aud_bake_batch != 0 {
+        audio::probe_destroy(s.aud_bake_batch);
+        s.aud_bake_batch = 0;
+    }
+    let batch = audio::bake_load(ctx, blob);
+    if batch == 0 {
+        var msg: u8[>..] = [];
+        format(msg, "load refused: ", aud_st_name(audio::last_status()));
+        return aud_bake_fail(s, msg);
+    }
+    s.aud_bake_batch = batch;
+    s.aud_bake_size = blob.len as u64;
+    s.aud_bake_stale = 0;  // the refresh recomputes it next frame
+    hier_buf_load(s.aud_bake_path, path);
+    var ok: u8[>..] = [];
+    format(ok, "loaded ", audio::probe_count(batch), " probes (", path, ")");
+    s.aud_bake_status = AUD_BK_OK;
+    hier_buf_load(s.aud_bake_buf, ok);
+    return true;
+}
+
+/// Save the loaded batch + the editor's CURRENT hash triple to
+/// `path` (the container bake_save_hashes writes: header + hash block
+/// + phonon payload — re-stamping the triple with the editor's present
+/// scene/materials/settings hashes is what makes the container's
+/// staleness checkable). The buffer is sized from the loaded
+/// container's size (the re-serialization is byte-identical — 224's
+/// relocation equivalence — so the source file bounds the payload; a
+/// growth past it retries by doubling, then reports rather than
+/// truncating). false + a status line on every refusal.
+/// Example:
+///     var s = editor::shell_new();
+///     editor::aud_bake_save(s, "build/room.bin");
+fn aud_bake_save(s: Shell&, path: const u8[:]) -> bool {
+    if path.len == 0 { return aud_bake_fail(s, "no container path"); }
+    if audio::backend() == audio::BACKEND_FALLBACK {
+        return aud_bake_nobackend(s);
+    }
+    if s.aud_bake_batch == 0 {
+        return aud_bake_fail(s, "no batch loaded — load a container first");
+    }
+    if aud_bake_ensure(s) == 0 {
+        return aud_bake_fail(s, "phonon init refused");
+    }
+    let hashes = aud_bake_hashes_now(s);
+    var cap: i64 = 65536;
+    let want: i64 = (s.aud_bake_size + 4096) as i64;
+    if want > cap { cap = want; }
+    var blob: u8[>..] = [];
+    var n: u64 = 0;
+    var tries: i32 = 0;
+    while n == 0 && tries < 12 {
+        blob = [];
+        blob.resize(cap, 0);
+        n = audio::bake_save_hashes(s.aud_bake_batch, hashes, blob);
+        if n == 0 { cap = cap * 2; tries = tries + 1; }
+    }
+    if n == 0 {
+        var msg: u8[>..] = [];
+        format(msg, "save refused: ", aud_st_name(audio::last_status()));
+        return aud_bake_fail(s, msg);
+    }
+    if !write_file_atomic(path, blob[0..n as i64]) {
+        return aud_bake_fail(s, str("cannot write ", path));
+    }
+    s.aud_bake_size = n;
+    var ok: u8[>..] = [];
+    format(ok, "saved ", n, " bytes (", path, ")");
+    s.aud_bake_status = AUD_BK_OK;
+    hier_buf_load(s.aud_bake_buf, ok);
+    return true;
+}
+
+/// Cancel any bake running on the panel's phonon ctx (bake_cancel is
+/// per-context, both data types). The editor's own bakes are
+/// synchronous (phonon's bakers block the caller + return void), so a
+/// cancel from the editor's thread lands on an idle context: a benign
+/// Ok (224's "bake_cancel idle" — the status line shows it). false =
+/// refused (no backend / the shim's rejection — the status line says
+/// which). The Cancel button calls this; tests drive it.
+/// Example:
+///     var s = editor::shell_new();
+///     editor::aud_bake_cancel(s);
+fn aud_bake_cancel(s: Shell&) -> bool {
+    if audio::backend() == audio::BACKEND_FALLBACK {
+        return aud_bake_nobackend(s);
+    }
+    if s.aud_bake_ctx == 0 {
+        // Nothing ever posted here: the idle-cancel's benign shape
+        // without standing up a ctx to cancel into.
+        s.aud_bake_status = AUD_BK_OK;
+        hier_buf_load(s.aud_bake_buf, "nothing to cancel (no bake context)");
+        return true;
+    }
+    let st = audio::bake_cancel(s.aud_bake_ctx);
+    if st != audio::Status.Ok {
+        var msg: u8[>..] = [];
+        format(msg, "cancel refused: ", aud_st_name(st));
+        return aud_bake_fail(s, msg);
+    }
+    s.aud_bake_status = AUD_BK_OK;
+    hier_buf_load(s.aud_bake_buf, "cancel: ok (no bake running)");
+    return true;
+}
+
+// private: the Debug section's counter cache — the backend counters
+// mirrored every visible frame (the "debug overlays match backend
+// counters" surface: the cache is what the section displays, the test
+// asserts it against the same backend reads). frames_rendered is a
+// snapshot (the worker keeps counting — the cache is always <= the
+// live read); commands_applied/events_dropped/active_sources are
+// event-driven (stable between posts).
+fn aud_dbg_refresh(s: Shell&, dev: u64) {
+    s.aud_dbg_frames = audio::device_frames_rendered(dev);
+    s.aud_dbg_cmds = audio::device_commands_applied(dev);
+    s.aud_dbg_drops = audio::device_events_dropped(dev);
+    let st = audio::mixer_state(dev);
+    s.aud_dbg_active = st.active_sources;
+    s.aud_dbg_underruns = st.underruns;
+}
+
+// private: the staleness flag's per-frame refresh — only while a
+// batch is loaded (the triple's cost is the scene serialization; no
+// batch, nothing to compare). The Bake section's warning line + the
+// test read the flag ("stale-data warnings are visible").
+fn aud_bake_refresh(s: Shell&) {
+    if s.aud_bake_batch == 0 { s.aud_bake_stale = 0; return; }
+    s.aud_bake_stale = if audio::bake_is_stale(s.aud_bake_batch,
+                                               aud_bake_hashes_now(s))
+                       { 1 } else { 0 };
+}
+
+/// The debug section's diagnostic sim: lazily creates the phonon ctx
+/// + an EMPTY audio scene + the sim + one debug source, and sets the
+/// listener to the defaults (origin, identity basis — the Listener's
+/// defaults). Returns the sim handle, or 0 on a fallback build / a
+/// refused create (last_status says why; the section's line shows
+/// it). The scene is empty by design (the editor holds no bakeable
+/// geometry), so the overlay reads the sim's own outputs at the debug
+/// source's position — which the section makes editable. Handles ride
+/// the process's life (no shell teardown exists). The tested surface.
+/// Example:
+///     var s = editor::shell_new();
+///     let sim = editor::aud_sim_ensure(s);   // 0 without phonon
+fn aud_sim_ensure(s: Shell&) -> u64 {
+    if s.aud_sim == 0 {
+        if s.aud_sim_ctx == 0 {
+            s.aud_sim_ctx = audio::init(48000, 1024);
+            if s.aud_sim_ctx == 0 { return 0; }
+        }
+        if s.aud_sim_scene == 0 {
+            s.aud_sim_scene = audio::scene_create(s.aud_sim_ctx);
+            if s.aud_sim_scene == 0 { return 0; }
+            audio::scene_commit(s.aud_sim_scene);
+        }
+        s.aud_sim = audio::sim_create(s.aud_sim_ctx, s.aud_sim_scene, 1);
+        if s.aud_sim == 0 { return 0; }
+        s.aud_sim_src = audio::source_create(s.aud_sim);
+        if s.aud_sim_src == 0 { s.aud_sim = 0; return 0; }
+        audio::set_listener(s.aud_sim, audio::Listener { .. });
+        audio::source_set(s.aud_sim, s.aud_sim_src,
+                          vec3<f32> { s.aud_sim_px, s.aud_sim_py,
+                                      s.aud_sim_pz });
+        audio::sim_commit(s.aud_sim);
+    }
+    return s.aud_sim;
+}
+
+/// Push the section's current source position into the sim, commit,
+/// and run the direct + reflections passes (synchronous — the editor's
+/// main thread, not the audio worker: ADR-15's ownership note). 0 =
+/// ran; -1 = no sim (ensure refused — last_status says why; a fallback
+/// build always lands here). The Run button calls this; the readouts
+/// refresh from the sim's outputs on the next frame.
+/// Example:
+///     var s = editor::shell_new();
+///     editor::aud_sim_run(s);
+fn aud_sim_run(s: Shell&) -> i32 {
+    let sim = aud_sim_ensure(s);
+    if sim == 0 { return -1; }
+    audio::source_set(sim, s.aud_sim_src,
+                      vec3<f32> { s.aud_sim_px, s.aud_sim_py,
+                                  s.aud_sim_pz });
+    audio::sim_commit(sim);
+    audio::sim_run_direct(sim);
+    audio::sim_run_reflections(sim);
+    return 0;
+}
+
+/// The debug source's direct-sim readout (occlusion, distance
+/// attenuation, air absorption, directivity) — zeros when no sim
+/// exists (ensure refused; last_status says why). The Debug section
+/// displays this; the test asserts it against the backend directly.
+/// Example:
+///     var s = editor::shell_new();
+///     editor::aud_sim_run(s);
+///     let d = editor::aud_sim_direct(s);
+fn aud_sim_direct(s: Shell&) -> audio::DirectOutputs {
+    if s.aud_sim == 0 { return audio::DirectOutputs { .. }; }
+    return audio::direct_outputs(s.aud_sim, s.aud_sim_src);
+}
+
+/// The debug source's reflections readout (valid, channel count, IR
+/// size) — zeros when no sim exists. The Debug section displays this.
+/// Example:
+///     var s = editor::shell_new();
+///     editor::aud_sim_run(s);
+///     let r = editor::aud_sim_refl(s);
+fn aud_sim_refl(s: Shell&) -> audio::ReflectionOutputs {
+    if s.aud_sim == 0 { return audio::ReflectionOutputs { .. }; }
+    return audio::reflections_outputs(s.aud_sim, s.aud_sim_src);
+}
+
+// private: the bake settings form's variation name (the combo's
+// preview + rows).
+fn aud_bk_var_name(v: audio::BakeVariation) -> const u8[:] {
+    if v == audio::BakeVariation.Reverb       { return "Reverb"; }
+    if v == audio::BakeVariation.StaticSource { return "StaticSource"; }
+    if v == audio::BakeVariation.StaticListener { return "StaticListener"; }
+    if v == audio::BakeVariation.Dynamic      { return "Dynamic"; }
+    return "Reverb";
+}
+
+// private: the Debug section — the backend counter overlay (the whole
+// diagnostic surface in one place; the Device section's counters are
+// the device's liveness, this mirrors them + the mixer's + the spatial
+// attach) + the phonon sim's propagation readouts (occlusion/
+// reflections at the editable debug source). Phonon-only half: a
+// fallback build's line degrades to the status (R-AUDIO-13).
+fn aud_draw_debug(s: Shell&, c: imgui::Context&, dev: u64) {
+    if imgui::collapsing_header(c, "Debug",
+                                imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    var buf: u8[>..] = [];
+    format(buf, "frames rendered: ", s.aud_dbg_frames);
+    imgui::text(c, buf);
+    buf = [];
+    format(buf, "commands applied: ", s.aud_dbg_cmds);
+    imgui::text(c, buf);
+    buf = [];
+    format(buf, "events dropped: ", s.aud_dbg_drops);
+    imgui::text(c, buf);
+    buf = [];
+    format(buf, "active sources: ", s.aud_dbg_active);
+    imgui::text(c, buf);
+    buf = [];
+    format(buf, "underruns: ", s.aud_dbg_underruns);
+    imgui::text(c, buf);
+    buf = [];
+    format(buf, "spatial attached: ",
+           if audio::device_spatial_attached(dev) { "yes" } else { "no" });
+    imgui::text(c, buf);
+
+    // The sim half (phonon only — the checkbox gates the lazy create).
+    imgui::checkbox(c, "Spatial sim##audio", s.aud_sim_on);
+    if s.aud_sim_on == 0 { return; }
+    if aud_sim_ensure(s) == 0 {
+        buf = [];
+        format(buf, "sim: ", aud_st_name(audio::last_status()));
+        imgui::text(c, buf);
+        return;
+    }
+    // The debug source's position (the overlay's subject — drag it,
+    // Run, and the attenuation follows).
+    var px = s.aud_sim_px as f64;
+    var py = s.aud_sim_py as f64;
+    var pz = s.aud_sim_pz as f64;
+    if imgui::drag_float(c, "Sim Src X", px, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        s.aud_sim_px = px as f32;
+    }
+    if imgui::drag_float(c, "Sim Src Y", py, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        s.aud_sim_py = py as f32;
+    }
+    if imgui::drag_float(c, "Sim Src Z", pz, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        s.aud_sim_pz = pz as f32;
+    }
+    if imgui::button(c, "Run##audio") != 0 { aud_sim_run(s); }
+
+    // The readouts (the sim's own outputs — the overlay's payload).
+    let d = aud_sim_direct(s);
+    let r = aud_sim_refl(s);
+    buf = [];
+    format(buf, "occlusion: ");
+    format_flt(buf, d.occlusion, 2);
+    imgui::text(c, buf);
+    buf = [];
+    format(buf, "distance attenuation: ");
+    format_flt(buf, d.distance_attenuation, 3);
+    imgui::text(c, buf);
+    buf = [];
+    format(buf, "air absorption: ", d.air_absorption.x, " ",
+           d.air_absorption.y, " ", d.air_absorption.z);
+    imgui::text(c, buf);
+    buf = [];
+    format(buf, "directivity: ");
+    format_flt(buf, d.directivity, 2);
+    imgui::text(c, buf);
+    buf = [];
+    format(buf, "reflections: ",
+           if r.valid { "valid" } else { "none" },
+           " (", r.num_channels, " ch, ir ", r.ir_size, ")");
+    imgui::text(c, buf);
+}
+
+// private: the Bake section — the container's path + transport
+// (Load/Save/Cancel), the status line, the staleness warning
+// (R-AUDIO-7's editor surface), the probe/progress/hash readouts, and
+// the settings form the container's hash triple records.
+fn aud_draw_bake(s: Shell&, c: imgui::Context&) {
+    if imgui::collapsing_header(c, "Bake",
+                                imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    imgui::input_text(c, "Bake file##audio", s.aud_bake_path);
+    if imgui::button(c, "Load##audio") != 0 {
+        aud_bake_load(s, browser_trunc(s.aud_bake_path));
+    }
+    if imgui::button(c, "Save##audio") != 0 {
+        aud_bake_save(s, browser_trunc(s.aud_bake_path));
+    }
+    if imgui::button(c, "Cancel##audio") != 0 { aud_bake_cancel(s); }
+    if s.aud_bake_status != AUD_BK_NONE { imgui::text(c, s.aud_bake_buf); }
+
+    if s.aud_bake_batch != 0 {
+        // The staleness warning (the visible half of R-AUDIO-7's
+        // stale detection: the flag the refresh computes + this line).
+        if s.aud_bake_stale != 0 {
+            imgui::text(c, "STALE — scene/materials/settings differ; re-bake");
+        }
+        var buf: u8[>..] = [];
+        format(buf, "probes: ", audio::probe_count(s.aud_bake_batch));
+        imgui::text(c, buf);
+        buf = [];
+        format(buf, "progress: ");
+        format_flt(buf, audio::bake_progress(s.aud_bake_batch), 2);
+        imgui::text(c, buf);
+        let h = audio::bake_hashes(s.aud_bake_batch);
+        buf = [];
+        format(buf, "hash scene: ", h.scene);
+        imgui::text(c, buf);
+        buf = [];
+        format(buf, "hash material: ", h.material);
+        imgui::text(c, buf);
+        buf = [];
+        format(buf, "hash settings: ", h.settings);
+        imgui::text(c, buf);
+    }
+
+    // The settings form (the drags/combo write the structs the
+    // settings hash records — the form IS the settings).
+    var r = s.aud_bake_refl;
+    var sim_d = r.simulated_duration as f64;
+    if imgui::drag_float(c, "Bake Sim Duration##audio", sim_d,
+                         0.1, 0.0, 0.0, INSP_FMT) != 0 {
+        r.simulated_duration = sim_d as f32;
+    }
+    var sav_d = r.saved_duration as f64;
+    if imgui::drag_float(c, "Bake Saved Duration##audio", sav_d,
+                         0.1, 0.0, 0.0, INSP_FMT) != 0 {
+        r.saved_duration = sav_d as f32;
+    }
+    var ord = r.order;
+    if imgui::drag_int(c, "Bake Order##audio", ord, 1.0, 0, 4) != 0 {
+        r.order = ord;
+    }
+    var rays = r.num_rays;
+    if imgui::drag_int(c, "Bake Rays##audio", rays, 1.0, 1, 512) != 0 {
+        r.num_rays = rays;
+    }
+    var dif = r.num_diffuse_samples;
+    if imgui::drag_int(c, "Bake Diffuse##audio", dif, 1.0, 0, 64) != 0 {
+        r.num_diffuse_samples = dif;
+    }
+    var bnc = r.num_bounces;
+    if imgui::drag_int(c, "Bake Bounces##audio", bnc, 1.0, 0, 32) != 0 {
+        r.num_bounces = bnc;
+    }
+    var vprev: u8[48] = [0; 48];
+    hier_buf_load(vprev, aud_bk_var_name(r.variation));
+    if imgui::combo_begin(c, "Bake Variation##audio", vprev) == 1 {
+        var isel: i32 = if r.variation == audio::BakeVariation.Reverb
+                        { 1 } else { 0 };
+        if imgui::selectable(c, "Reverb", isel) != 0 {
+            r.variation = audio::BakeVariation.Reverb;
+        }
+        isel = if r.variation == audio::BakeVariation.StaticSource
+               { 1 } else { 0 };
+        if imgui::selectable(c, "StaticSource", isel) != 0 {
+            r.variation = audio::BakeVariation.StaticSource;
+        }
+        isel = if r.variation == audio::BakeVariation.StaticListener
+               { 1 } else { 0 };
+        if imgui::selectable(c, "StaticListener", isel) != 0 {
+            r.variation = audio::BakeVariation.StaticListener;
+        }
+        isel = if r.variation == audio::BakeVariation.Dynamic
+               { 1 } else { 0 };
+        if imgui::selectable(c, "Dynamic", isel) != 0 {
+            r.variation = audio::BakeVariation.Dynamic;
+        }
+        imgui::combo_end(c);
+    }
+    s.aud_bake_refl = r;
+
+    var p = s.aud_bake_pathp;
+    var rad = p.radius as f64;
+    if imgui::drag_float(c, "Bake Path Radius##audio", rad,
+                         0.1, 0.0, 0.0, INSP_FMT) != 0 {
+        p.radius = rad as f32;
+    }
+    var thr = p.threshold as f64;
+    if imgui::drag_float(c, "Bake Path Threshold##audio", thr,
+                         0.1, 0.0, 1.0, INSP_FMT) != 0 {
+        p.threshold = thr as f32;
+    }
+    s.aud_bake_pathp = p;
+}
+
 /// The Audio panel (M9-T6, R-AUDIO-10/12/13): the editor's mixer
 /// controls + the device-status readout + the persisted settings.
 /// Three sections:
@@ -6481,6 +7072,14 @@ fn aud_prev_stop(s: Shell&) -> bool {
 ///   PLAYING -> STOPPING -> IDLE) advances every visible frame:
 ///   VoicePlayed pairs the token, voice_active retires the voice, and
 ///   the clip is freed only once no voice references its buffer.
+/// - Debug (c5): the backend counter overlay (the cache aud_dbg_
+///   refresh mirrors every visible frame) + the phonon sim's
+///   propagation readouts at an editable debug source (phonon-only;
+///   a fallback build degrades to a status line).
+/// - Bake (c5): the container's path + Load/Save/Cancel, the status
+///   line, the staleness warning (R-AUDIO-7's editor surface), the
+///   probe/progress/hash readouts, and the settings form the hash
+///   triple records.
 /// The panel owns a silent device (created + started on the first
 /// visible frame — the writes need the worker to apply them); the
 /// editor is a long-running tool, so the device rides the process's
@@ -6493,6 +7092,10 @@ fn draw_audio(s: Shell&, c: imgui::Context&) {
     // event ring's only consumer — a hidden panel stops draining; the
     // ring's drop-newest policy bounds the backlog, R-AUDIO-13).
     aud_prev_advance(s, dev);
+    // The Debug section's counter cache + the Bake section's staleness
+    // flag refresh with the panel (the same visible-frame cadence).
+    aud_dbg_refresh(s, dev);
+    aud_bake_refresh(s);
 
     // --- Device status (R-AUDIO-13's visible degradation) --------------
     if imgui::collapsing_header(c, "Device",
@@ -6626,6 +7229,12 @@ fn draw_audio(s: Shell&, c: imgui::Context&) {
         }
         imgui::text(c, buf);
     }
+
+    // --- Debug (c5: the counter overlay + the sim readouts) ------------
+    aud_draw_debug(s, c, dev);
+
+    // --- Bake (c5: the container management + staleness) ---------------
+    aud_draw_bake(s, c);
 
     // --- Settings (R-AUDIO-10's persistence) ----------------------------
     if imgui::collapsing_header(c, "Settings",
