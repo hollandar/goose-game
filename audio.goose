@@ -937,9 +937,16 @@ fn bake_load(ctx: u64, data: const u8[:]) -> u64 {
     return eng_audio_bake_load(ctx, data);
 }
 
-/// Attach a loaded batch's baked layers to a simulator (the runtime may
-/// combine baked results with dynamic occlusion — R-AUDIO-7; the layer
-/// wiring itself is M9-T5's, the handle path is proven by the spike).
+/// Attach a probe batch's baked layers to a simulator (the attach is
+/// committed immediately): the sim's reflection runs may then combine
+/// the baked field with dynamic raytracing — R-AUDIO-7's "runtime may
+/// combine baked results with dynamic occlusion and moving
+/// sources/listeners". The dynamic direct path is pure raycasting: the
+/// attachment never changes its goldens. A batch carrying no baked
+/// layers attaches cleanly and changes nothing at runtime. bake_load
+/// commits the loaded batch, so a round-tripped batch is ready to
+/// attach as-is (phonon 4.8.1 segfaults the reflection run otherwise —
+/// the engine's bake_load owns that commit).
 /// Example:
 ///     var ctx = audio::init(0, 0);
 ///     var scene = audio::scene_create(ctx);

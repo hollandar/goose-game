@@ -2108,6 +2108,13 @@ uint64_t eng_audio_bake_load(uint64_t ctx_handle, EngU8ConstSlice data_in)
         set_error(ENG_AUDIO_STATUS_INVALID_ARG);  // corrupt payload
         return 0;
     }
+    // Commit the loaded batch before handing it out (phonon 4.8.1
+    // requirement, characterized by the c5 spike probe): a batch from
+    // iplProbeBatchLoad carries an unfinalized internal state — attached
+    // to a simulator WITHOUT this commit, iplSimulatorRunReflections
+    // segfaults. A freshly built batch is committed by the caller's own
+    // probe_add/commit sequence, so only the load path needs this.
+    iplProbeBatchCommit(batch);
     iplSerializedObjectRelease(&so);
     slot_get(handle, ENG_AUDIO_T_BATCH)->obj.batch.batch = batch;
     slot_get(handle, ENG_AUDIO_T_BATCH)->obj.batch.ctx = ctx_handle;

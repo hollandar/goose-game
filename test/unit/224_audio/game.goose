@@ -12,9 +12,11 @@
 //      monotonicity, the IR shape (4ch x 96000), reverb render +
 //      decode, fresh-instance gain exactness (occluded -> silence,
 //      clear -> unity first sample), L > R panning with bit-identical
-//      double renders, the bake round-trip + version gate, and the
+//      double renders, the bake round-trip + version gate, the
 //      bake commands: probe generation, both bakers, progress, the
-//      hash triple's round-trip, stale-bake detection.
+//      hash triple's round-trip, stale-bake detection, and the runtime
+//      combination (baked attached: dynamic occlusion exact, IR +
+//      render valid).
 //   C. fallback (no phonon: fresh clone, machines that never ran
 //      tools/fetch_audio.py): every create refused (0), every render
 //      NoBackend, readouts zero-filled — R-AUDIO-13's explicit
@@ -332,6 +334,57 @@ fn phonon_checks() {
           !audio::bake_is_stale(hbatch, audio::BakeHashes { .. }));
     // A batch that never rode a container carries zeros: never stale.
     check("unloaded batch never stale", !audio::bake_is_stale(gbatch, hs));
+
+    // M9-T5 c5: the runtime combination (R-AUDIO-7) — baked static
+    // propagation attached to the sim (batch2, attached above), dynamic
+    // occlusion still exact, moving sources/listeners unaffected. The
+    // probe facts this section rides on: the direct path is pure
+    // raycasting (the baked field never touches it), and each
+    // run_reflections produces ONE consumable IR generation (a re-render
+    // of the same generation delivers silence — render once per run).
+    audio::source_set(sim, src, vec3<f32> { 0.0, 1.5, -5.0 });
+    audio::sim_commit(sim);
+    audio::sim_run_direct(sim);
+    check("occlusion blocked (baked attached)",
+          audio::direct_outputs(sim, src).occlusion == 0.0);
+    audio::source_set(sim, src, vec3<f32> { 0.0, 1.5, 5.0 });
+    audio::sim_commit(sim);
+    audio::sim_run_direct(sim);
+    check("occlusion clear (baked attached)",
+          audio::direct_outputs(sim, src).occlusion == 1.0);
+    // Moving the listener: the readout stays valid (the occlusion
+    // golden depends on the geometry; the move itself is a smoke).
+    audio::set_listener(sim, audio::Listener {
+        pos: vec3<f32> { 2.0, 1.5, 0.0 }, .. });
+    audio::sim_commit(sim);
+    audio::sim_run_direct(sim);
+    var moved = audio::direct_outputs(sim, src);
+    check("listener move readout valid",
+          moved.occlusion >= 0.0 && moved.occlusion <= 1.0);
+    // The reflections path with the baked batch attached: the sim still
+    // produces an IR (its own params govern the dimensions — the baked
+    // layer never changes the readout), and the render consumes it.
+    audio::set_listener(sim, audio::Listener {
+        pos: vec3<f32> { 0.0, 1.5, 0.0 }, .. });
+    audio::source_set(sim, src, vec3<f32> { 0.0, 1.5, -5.0 });
+    audio::sim_commit(sim);
+    audio::sim_run_reflections(sim);
+    var rro = audio::reflections_outputs(sim, src);
+    check("reflections valid (baked attached)", rro.valid);
+    check("reflections dims unchanged",
+          rro.num_channels == 4 && rro.ir_size == 96000);
+    var rev2 = audio::reverb_create(ctx, 48000, 1024, 2.0, 1);
+    check("reverb_create (runtime)", rev2 != 0);
+    var impulse2: f32[1024] = [0.0; 1024];
+    impulse2[0] = 1.0;
+    var amb2: f32[4096] = [0.0; 4096];
+    check("reverb_render (baked attached)",
+          audio::reverb_render(rev2, sim, src, impulse2, amb2)
+              == audio::Status.Ok);
+    check("reverb energy > 0 (baked attached)",
+          energy_at(amb2, 0, 4096) > 0.0);
+    audio::reverb_destroy(rev2);
+
     audio::probe_destroy(gbatch);
     audio::probe_destroy(gbatch2);
     audio::probe_destroy(hbatch);

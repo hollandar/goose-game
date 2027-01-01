@@ -701,6 +701,51 @@ static void run_phonon_suite(void)
     // wiring is M9-T5's; the handle path is proven here).
     eng_audio_sim_add_baked(sim, batch2);
 
+    // M9-T5 c5: the runtime combination (R-AUDIO-7) — the loaded batch
+    // attached above, then the simulator RUNS. This is the exact shape
+    // that segfaulted inside iplSimulatorRunReflections until bake_load
+    // grew its post-load iplProbeBatchCommit (phonon 4.8.1: a loaded
+    // batch carries an unfinalized internal state — characterized by
+    // the c5 design probe; a freshly built batch never needs it because
+    // the caller's own probe_add/commit sequence finalizes it).
+    eng_audio_sim_run_reflections(sim);
+    EngAudioReflectionOutputs baked_refl;
+    eng_audio_source_get_reflections(sim, src, &baked_refl);
+    CHECK(baked_refl.valid);
+    CHECK(baked_refl.num_channels == 4);
+    CHECK(baked_refl.ir_size > 0);
+    // The dynamic direct path is pure raycasting: the baked field never
+    // touches it — the occlusion goldens hold EXACTLY with the batch
+    // attached (R-AUDIO-7's "combine baked results with dynamic
+    // occlusion").
+    eng_audio_source_set(sim, src, (EngF32Slice){ kSourceBlocked, 3 });
+    eng_audio_sim_commit(sim);
+    eng_audio_sim_run_direct(sim);
+    EngAudioDirectOutputs baked_blocked;
+    eng_audio_source_get_direct(sim, src, &baked_blocked);
+    CHECK(baked_blocked.occlusion == 0.0f);
+    eng_audio_source_set(sim, src, (EngF32Slice){ kSourceClear, 3 });
+    eng_audio_sim_commit(sim);
+    eng_audio_sim_run_direct(sim);
+    EngAudioDirectOutputs baked_clear;
+    eng_audio_source_get_direct(sim, src, &baked_clear);
+    CHECK(baked_clear.occlusion == 1.0f);
+    // The render path still consumes the sim's IR with the batch
+    // attached (one render per run: each run_reflections produces one
+    // consumable generation).
+    const uint64_t rev_baked = eng_audio_reverb_create(ctx, SAMPLE_RATE,
+                                                       FRAME_SIZE, 2.0f, 1);
+    CHECK(rev_baked != 0);
+    float baked_amb[4 * FRAME_SIZE];
+    memset(baked_amb, 0, sizeof(baked_amb));
+    CHECK(eng_audio_reverb_render(rev_baked, sim, src,
+                                  (EngF32Slice){ impulse, FRAME_SIZE },
+                                  (EngF32SliceMut){ baked_amb,
+                                                    4 * FRAME_SIZE })
+          == ENG_AUDIO_STATUS_OK);
+    CHECK(plane_energy(baked_amb, 4 * FRAME_SIZE) > 0.0);
+    eng_audio_reverb_destroy(rev_baked);
+
     // Version gate: a foreign container revision or a different phonon
     // is rejected with VERSION_MISMATCH, never misread.
     uint8_t bad[65536];
