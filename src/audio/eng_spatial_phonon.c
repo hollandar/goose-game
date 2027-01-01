@@ -69,6 +69,7 @@ static uint64_t g_hrtf;        // the shared HRTF handle
 // the lazily created binaural effect + the voice it was last reset for.
 static uint64_t g_fx[ENG_SPATIAL_MAX_SOURCES];
 static uint64_t g_voice[ENG_SPATIAL_MAX_SOURCES];
+static uint64_t g_source[ENG_SPATIAL_MAX_SOURCES];
 
 // Render scratch (worker-local, hook-only): the mono downmix + the stereo
 // render target. Bounded by ENG_MIX_SPATIAL_MAX_BLOCK (attach validates the
@@ -134,6 +135,7 @@ void eng_spatial_phonon_detach(void)
             eng_audio_binaural_destroy(g_fx[i]);
             g_fx[i] = 0;
             g_voice[i] = 0;
+            g_source[i] = 0;
         }
     }
     eng_audio_hrtf_destroy(g_hrtf);
@@ -195,17 +197,15 @@ static uint32_t phonon_render_hook(void* user, uint64_t spatial_id,
     if (!v.active || v.gain <= 0.0f)
         return 0;  // silent (disabled, finished, or fully attenuated)
 
-    // The slot is valid (render_view resolved the handle — type + liveness +
-    // generation, nightly #17): index the per-slot effect state. A recycled
-    // slot reuses the same index, but a new voice on it carries a new voice
-    // handle, so the g_voice check below resets the effect.
+    // The slot is valid (render_view resolved type, liveness and generation).
     const uint32_t idx = (uint32_t)(spatial_id & 0xFFFFFFu) - 1u;
 
     // Per-voice effect lifecycle: a new voice on this slot (the view's voice
     // changed) resets the effect's convolution state; the first use creates
     // it (~11 us against the shared HRTF). A creation failure is silence for
     // this block (R-AUDIO-16's drop policy: never block, never crash).
-    if (g_fx[idx] == 0 || g_voice[idx] != v.voice) {
+    if (g_fx[idx] == 0 || g_voice[idx] != v.voice ||
+        g_source[idx] != spatial_id) {
         if (g_fx[idx] == 0) {
             g_fx[idx] = eng_audio_binaural_create(g_ctx, g_sample_rate,
                                                   g_frame_size, g_hrtf);
@@ -215,6 +215,7 @@ static uint32_t phonon_render_hook(void* user, uint64_t spatial_id,
             eng_audio_binaural_reset(g_fx[idx]);
         }
         g_voice[idx] = v.voice;
+        g_source[idx] = spatial_id;
     }
 
     // Direction: the render view's listener-space vector (phonon convention
