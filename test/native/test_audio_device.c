@@ -720,6 +720,36 @@ static void test_spatial_attach(void)
     }
     CHECK(saw_played == 1);  // the voice played despite the dead spatial_id
 
+    // Exercise slot reuse while the audio worker is taking snapshots.
+    uint64_t target_frames = eng_audio_device_frames_rendered(dev) + 2048;
+    clock_t reuse_start = clock();
+    int reuse_count = 0;
+    while (eng_audio_device_frames_rendered(dev) < target_frames &&
+           wait_elapsed(&reuse_start) < WAIT_TIMEOUT_S) {
+        uint64_t a = eng_spatial_source_create();
+        uint64_t l = eng_spatial_listener_create();
+        CHECK(a != 0 && l != 0);
+        CHECK(eng_spatial_source_set(a, &st) == ENG_SPATIAL_OK);
+        CHECK(eng_spatial_listener_set(l, &ls) == ENG_SPATIAL_OK);
+        CHECK(eng_spatial_set_active_listener(l) == ENG_SPATIAL_OK);
+        eng_spatial_source_destroy(a);
+        eng_spatial_listener_destroy(l);
+        uint64_t b = eng_spatial_source_create();
+        uint64_t next = eng_spatial_listener_create();
+        CHECK(b != 0 && b != a && next != 0 && next != l);
+        CHECK(eng_spatial_source_bound(b) == 0);
+        eng_spatial_source_destroy(a);
+        eng_spatial_listener_destroy(l);
+        CHECK(eng_spatial_source_get(b, &st) == ENG_SPATIAL_OK);
+        CHECK(eng_spatial_listener_get(next, &ls) == ENG_SPATIAL_OK);
+        eng_spatial_source_destroy(b);
+        eng_spatial_listener_destroy(next);
+        reuse_count++;
+    }
+    CHECK(reuse_count > 0);
+    CHECK(eng_audio_device_frames_rendered(dev) >= target_frames);
+    CHECK(eng_spatial_set_active_listener(lis) == ENG_SPATIAL_OK);
+
     // --- attach WHILE RUNNING: a second device, started first; the attach
     // lands on a later callback (command ordering through the ring) ---
     uint64_t dev2 = eng_audio_device_init_null(48000, 1024);

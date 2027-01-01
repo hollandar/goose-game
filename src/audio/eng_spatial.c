@@ -9,29 +9,16 @@
 // and safe to drive from a real-time audio callback (R-AUDIO-13).
 //
 // Thread boundary (R-AUDIO-13's "flat snapshots at thread boundaries"):
-//   * `state` (the transform / cone / gain / pitch block) is written by the
-//     MAIN thread under a per-slot seqlock (an _Atomic uint32_t version + plain
-//     fields — the VS2022-proven integer-atomic shape the device rings use;
-//     no _Atomic float). The audio worker's eng_spatial_update() snapshots
-//     every live slot under version validation into a worker-local buffer;
-//     the render hook reads ONLY that buffer, so a torn or mid-write read
-//     retries (bounded), never corrupts.
+//   * `state` is published as atomic bytes under a per-slot version. The
+//     worker snapshots it with bounded retries; even an overlapping write is
+//     therefore well-defined in the C memory model.
 //   * `in_use` (slot liveness) is written by the main thread (create/destroy)
 //     and read by the worker — an _Atomic int32_t so the worker never sees a
 //     torn liveness flag. A destroy concurrent with an in-flight worker pass
 //     is benign: the slot re-validates on the next pass (at worst one frame
 //     of stale render state).
-//   * Bindings (bound/mixer/voice) are WORKER-owned while the slot is LIVE:
-//     the device's command path creates them (apply_command runs on the
-//     audio worker) and eng_spatial_update() releases finished ones. The
-//     main thread NEVER writes a live slot's binding (destroy only flips
-//     in_use — a main-thread write racing the worker's bind/unbind would be
-//     a data race, nightly #17). A FREE slot's binding is dead data the
-//     worker never reads (update's in_use gate runs before the snapshot),
-//     so create owns its initialisation: a fresh occupant starts unbound
-//     even when the previous one was destroyed while bound. A main-thread
-//     bind is only safe when the worker is not running (headless tests /
-//     before the device starts).
+//   * Bindings are worker-owned, including across slot reuse. An atomic
+//     source handle identifies their occupant and allows main-thread queries.
 //   * g_snap / g_render are worker-only (update writes, the hook reads — the
 //     same thread). g_active_listener and g_output_mode cross the boundary as
 //     atomics (main writes, worker reads).
@@ -66,7 +53,7 @@ const char* eng_spatial_last_error(void)
 
 // Per-slot generations (handle validation — nightly #17, the eng_mix
 // g_source_gen shape): kept OUTSIDE the pools because create initialises
-// slot fields (and eng_spatial_reset memsets the pools); bumped (8-bit
+// slot fields; bumped (8-bit
 // wrap) at every create, so the generation changes exactly when the
 // slot's occupant changes. _Atomic because create writes (main thread)
 // while bind_voice/update read (audio worker) CONCURRENTLY — eng_mix's
@@ -97,9 +84,9 @@ static uint64_t make_handle(int32_t type, uint32_t slot, uint32_t gen)
 typedef struct {
     _Atomic int32_t in_use;
     _Atomic uint32_t version;    // seqlock (covers `state`)
-    EngSpatialSourceState state; // main thread writes, worker reads
+    _Atomic unsigned char state[sizeof(EngSpatialSourceState)];
     // Binding (worker-thread only — the device command path + update()):
-    int32_t  bound;
+    _Atomic uint64_t bound_source;
     uint64_t mixer;
     uint64_t voice;
 } SpatialSource;
@@ -107,7 +94,7 @@ typedef struct {
 typedef struct {
     _Atomic int32_t in_use;
     _Atomic uint32_t version;    // seqlock (covers `state`)
-    EngSpatialListenerState state; // main thread writes, worker reads
+    _Atomic unsigned char state[sizeof(EngSpatialListenerState)];
 } SpatialListener;
 
 static SpatialSource g_sources[ENG_SPATIAL_MAX_SOURCES];
@@ -165,59 +152,74 @@ static SpatialListener* get_listener(uint64_t handle)
 
 static void src_write_begin(SpatialSource* s)
 {
-    atomic_fetch_add_explicit(&s->version, 1, memory_order_relaxed);  // -> odd
+    atomic_fetch_add(&s->version, 1);  // -> odd
 }
 static void src_write_end(SpatialSource* s)
 {
-    atomic_fetch_add_explicit(&s->version, 1, memory_order_release);  // -> even
+    atomic_fetch_add(&s->version, 1);  // -> even
 }
 static void lis_write_begin(SpatialListener* l)
 {
-    atomic_fetch_add_explicit(&l->version, 1, memory_order_relaxed);
+    atomic_fetch_add(&l->version, 1);
 }
 static void lis_write_end(SpatialListener* l)
 {
-    atomic_fetch_add_explicit(&l->version, 1, memory_order_release);
+    atomic_fetch_add(&l->version, 1);
 }
 
-// Snapshot one source slot under version validation. The `state` block is
-// main-thread-written and version-checked; bound/mixer/voice are worker-owned
-// (stable while the worker runs, so copied as-is). Returns 1 on a consistent
-// copy, 0 if the slot stayed in flux past the retry budget (the caller then
-// treats it as inactive — bounded, never corrupt).
+static void store_state(_Atomic unsigned char* dst, const void* src, size_t n)
+{
+    const unsigned char* bytes = src;
+    for (size_t i = 0; i < n; i++)
+        atomic_store(&dst[i], bytes[i]);
+}
+
+static void load_state(void* dst, const _Atomic unsigned char* src, size_t n)
+{
+    unsigned char* bytes = dst;
+    for (size_t i = 0; i < n; i++)
+        bytes[i] = atomic_load(&src[i]);
+}
+
+// Sequentially consistent version and state accesses make version validation
+// meaningful even when a slot is destroyed and recreated during the copy.
 #define SPATIAL_SNAP_RETRIES 8
 
-static int32_t snap_source(const SpatialSource* s,
-                           EngSpatialSourceState* out_state,
-                           int32_t* out_bound, uint64_t* out_mixer,
-                           uint64_t* out_voice)
+static int32_t snap_source(const SpatialSource* s, int32_t slot,
+                           EngSpatialSourceState* out_state, uint64_t* handle)
 {
     for (int32_t attempt = 0; attempt < SPATIAL_SNAP_RETRIES; attempt++) {
-        uint32_t v1 = atomic_load_explicit(&s->version, memory_order_acquire);
+        uint32_t v1 = atomic_load(&s->version);
         if (v1 & 1u)
-            continue;  // a write is in flight; retry
-        *out_state = s->state;
-        *out_bound = s->bound;
-        *out_mixer = s->mixer;
-        *out_voice = s->voice;
-        uint32_t v2 = atomic_load_explicit(&s->version, memory_order_acquire);
-        if (v1 == v2)
-            return 1;  // consistent
+            continue;
+        int32_t live = atomic_load(&s->in_use);
+        uint32_t gen = atomic_load(&g_source_gen[slot]);
+        if (live)
+            load_state(out_state, s->state, sizeof(*out_state));
+        uint32_t v2 = atomic_load(&s->version);
+        if (v1 == v2) {
+            *handle = live ? make_handle(SPATIAL_T_SOURCE, (uint32_t)slot, gen) : 0;
+            return 1;
+        }
     }
-    return 0;  // still in flux: treat as inactive this pass
+    return 0;
 }
 
 static int32_t snap_listener(const SpatialListener* l,
-                             EngSpatialListenerState* out)
+                             uint64_t handle, EngSpatialListenerState* out)
 {
+    uint32_t slot = (uint32_t)(handle & 0xFFFFFFu) - 1u;
     for (int32_t attempt = 0; attempt < SPATIAL_SNAP_RETRIES; attempt++) {
-        uint32_t v1 = atomic_load_explicit(&l->version, memory_order_acquire);
+        uint32_t v1 = atomic_load(&l->version);
         if (v1 & 1u)
             continue;
-        *out = l->state;
-        uint32_t v2 = atomic_load_explicit(&l->version, memory_order_acquire);
+        int32_t live = atomic_load(&l->in_use);
+        uint32_t gen = atomic_load(&g_listener_gen[slot]);
+        if (live)
+            load_state(out, l->state, sizeof(*out));
+        uint32_t v2 = atomic_load(&l->version);
         if (v1 == v2)
-            return 1;
+            return live && gen == ((handle >> 24) & 0xFFu);
     }
     return 0;
 }
@@ -244,6 +246,7 @@ static EngSpatialSnapshot g_snap;  // worker-local (single audio thread)
 // EngSpatialRenderView in eng_spatial.h — the phonon HRTF hook reads it
 // through eng_spatial_render_view, M9-T3 c3).
 static EngSpatialRenderView g_render[ENG_SPATIAL_MAX_SOURCES];
+static uint64_t g_render_source[ENG_SPATIAL_MAX_SOURCES];
 
 // --- Spatial math (pure, deterministic; the engine-pan goldens pin these) --------
 
@@ -369,16 +372,15 @@ uint64_t eng_spatial_listener_create(void)
     const uint32_t gen =
         (atomic_load_explicit(&g_listener_gen[slot], memory_order_relaxed)
              + 1u) & 0xFFu;
-    atomic_store_explicit(&g_listener_gen[slot], gen, memory_order_relaxed);
-    memset(&l->state, 0, sizeof(l->state));  // state only — never the atomics
+    EngSpatialListenerState state = {0};
     // At the origin looking down -z with +y up (the camera's yaw-0 axes).
-    l->state.forward[2] = -1.0f;
-    l->state.up[1] = 1.0f;
-    atomic_init(&l->version, 0);
-    // in_use = 1 (release) AFTER the state is fully written + the gen
-    // stored, so a worker that acquires in_use == 1 sees a complete,
-    // consistent slot (the gen store included).
-    atomic_store_explicit(&l->in_use, 1, memory_order_release);
+    state.forward[2] = -1.0f;
+    state.up[1] = 1.0f;
+    lis_write_begin(l);
+    atomic_store(&g_listener_gen[slot], gen);
+    store_state(l->state, &state, sizeof(state));
+    atomic_store(&l->in_use, 1);
+    lis_write_end(l);
     return make_handle(SPATIAL_T_LISTENER, (uint32_t)slot, gen);
 }
 
@@ -402,7 +404,7 @@ void eng_spatial_listener_destroy(uint64_t listener)
                                     memory_order_relaxed))
         return;
     lis_write_begin(l);
-    atomic_store_explicit(&l->in_use, 0, memory_order_relaxed);
+    atomic_store(&l->in_use, 0);
     lis_write_end(l);
     uint64_t active = atomic_load_explicit(&g_active_listener,
                                            memory_order_relaxed);
@@ -419,7 +421,7 @@ int32_t eng_spatial_listener_set(uint64_t listener,
         return ENG_SPATIAL_ERR_BAD_ARG;
     }
     lis_write_begin(l);
-    l->state = *state;
+    store_state(l->state, state, sizeof(*state));
     lis_write_end(l);
     return ENG_SPATIAL_OK;
 }
@@ -432,7 +434,7 @@ int32_t eng_spatial_listener_get(uint64_t listener,
         set_error("eng_spatial_listener_get: bad handle or null out");
         return ENG_SPATIAL_ERR_BAD_ARG;
     }
-    *out = l->state;
+    load_state(out, l->state, sizeof(*out));
     return ENG_SPATIAL_OK;
 }
 
@@ -478,38 +480,20 @@ uint64_t eng_spatial_source_create(void)
     const uint32_t gen =
         (atomic_load_explicit(&g_source_gen[slot], memory_order_relaxed)
              + 1u) & 0xFFu;
-    atomic_store_explicit(&g_source_gen[slot], gen, memory_order_relaxed);
-    // Initialise the slot's fields INDIVIDUALLY — never a whole-slot
-    // memset (nightly #17): in_use/version are atomics, and a plain
-    // memset would reset them non-atomically while the worker may be
-    // loading in_use. The slot is FREE here (in_use == 0 — that is why
-    // it was picked), and the worker never reads a free slot's fields
-    // (update's in_use gate runs before the snapshot), so these plain
-    // writes race with nothing.
-    // The binding (bound/mixer/voice) is worker-owned while the slot is
-    // live; a free slot's binding is dead data the worker never reads,
-    // and create owns it here — a fresh occupant starts unbound even
-    // when the previous one was destroyed while bound (destroy no
-    // longer writes it: a main-thread write racing the worker's
-    // bind/unbind would be a data race).
-    s->bound = 0;
-    s->mixer = 0;
-    s->voice = 0;
-    memset(&s->state, 0, sizeof(s->state));  // state only — never the atomics
+    EngSpatialSourceState state = {0};
     // Fresh defaults: enabled, 3D, at the origin, omni, unity gain/pitch,
     // attenuation OFF (full gain until the game sets max_distance).
-    s->state.gain = 1.0f;
-    s->state.pitch = 1.0f;
-    s->state.mode = ENG_SPATIAL_MODE_3D;
-    s->state.enabled = 1;
-    s->state.min_distance = 1.0f;
-    s->state.max_distance = 0.0f;  // 0 = attenuation disabled
-    atomic_init(&s->version, 0);
-    // in_use = 1 (release) AFTER the state + binding + generation are
-    // fully written, so a worker that acquires in_use == 1 sees a
-    // complete, consistent slot — the gen store above included (the
-    // acquire pairs with this release).
-    atomic_store_explicit(&s->in_use, 1, memory_order_release);
+    state.gain = 1.0f;
+    state.pitch = 1.0f;
+    state.mode = ENG_SPATIAL_MODE_3D;
+    state.enabled = 1;
+    state.min_distance = 1.0f;
+    state.max_distance = 0.0f;
+    src_write_begin(s);
+    atomic_store(&g_source_gen[slot], gen);
+    store_state(s->state, &state, sizeof(state));
+    atomic_store(&s->in_use, 1);
+    src_write_end(s);
     return make_handle(SPATIAL_T_SOURCE, (uint32_t)slot, gen);
 }
 
@@ -535,11 +519,8 @@ void eng_spatial_source_destroy(uint64_t source)
     // flight validates). The binding is NOT touched (nightly #17):
     // bound/mixer/voice are worker-owned while the slot is live, and a
     // main-thread write racing the worker's bind/unbind is a data race.
-    // The stale binding on the free slot is dead data — the worker never
-    // reads a free slot's fields, and the next create overwrites them
-    // before in_use goes back to 1.
     src_write_begin(s);
-    atomic_store_explicit(&s->in_use, 0, memory_order_relaxed);
+    atomic_store(&s->in_use, 0);
     src_write_end(s);
 }
 
@@ -574,7 +555,7 @@ int32_t eng_spatial_source_set(uint64_t source,
     v.mode = v.mode == ENG_SPATIAL_MODE_2D ? ENG_SPATIAL_MODE_2D
                                            : ENG_SPATIAL_MODE_3D;
     src_write_begin(s);
-    s->state = v;
+    store_state(s->state, &v, sizeof(v));
     src_write_end(s);
     return ENG_SPATIAL_OK;
 }
@@ -586,7 +567,7 @@ int32_t eng_spatial_source_get(uint64_t source, EngSpatialSourceState* out)
         set_error("eng_spatial_source_get: bad handle or null out");
         return ENG_SPATIAL_ERR_BAD_ARG;
     }
-    *out = s->state;
+    load_state(out, s->state, sizeof(*out));
     return ENG_SPATIAL_OK;
 }
 
@@ -618,9 +599,9 @@ int32_t eng_spatial_bind_voice(uint64_t source, uint64_t mixer,
     }
     // Worker-thread state: the device command path is the only writer in a
     // running engine (headless tests are single-threaded).
-    s->bound = 1;
     s->mixer = mixer;
     s->voice = voice;
+    atomic_store_explicit(&s->bound_source, source, memory_order_release);
     return ENG_SPATIAL_OK;
 }
 
@@ -629,15 +610,17 @@ void eng_spatial_unbind_voice(uint64_t source)
     SpatialSource* s = get_source(source);
     if (!s)
         return;
-    s->bound = 0;
-    s->mixer = 0;
-    s->voice = 0;
+    if (atomic_load_explicit(&s->bound_source, memory_order_acquire) == source) {
+        atomic_store_explicit(&s->bound_source, 0, memory_order_release);
+        s->mixer = 0;
+        s->voice = 0;
+    }
 }
 
 int32_t eng_spatial_source_bound(uint64_t source)
 {
     SpatialSource* s = get_source(source);
-    return (s && s->bound) ? 1 : 0;
+    return s && atomic_load_explicit(&s->bound_source, memory_order_acquire) == source;
 }
 
 // --- The per-frame worker pass ------------------------------------------------------------
@@ -653,7 +636,7 @@ uint32_t eng_spatial_update(uint64_t mixer)
     SpatialListener* al = active ? get_listener(active) : NULL;
     if (al) {
         EngSpatialListenerState ls;
-        if (snap_listener(al, &ls)) {
+        if (snap_listener(al, active, &ls)) {
             g_snap.has_listener = 1;
             g_snap.listener = ls;
         }
@@ -668,14 +651,27 @@ uint32_t eng_spatial_update(uint64_t mixer)
         r->active = 0;
         r->unbound = 0;
         r->voice = 0;
-        if (!atomic_load_explicit(&s->in_use, memory_order_acquire))
-            continue;
+        g_render_source[i] = 0;
         SnapSource* snap = &g_snap.sources[i];
-        if (!snap_source(s, &snap->state, &snap->bound, &snap->mixer,
-                         &snap->voice)) {
+        uint64_t source;
+        if (!snap_source(s, i, &snap->state, &source)) {
             continue;  // in flux past the retry budget: treat as inactive
         }
+        uint64_t bound_source = atomic_load_explicit(&s->bound_source,
+                                                      memory_order_acquire);
+        if (bound_source && bound_source != source) {
+            atomic_store_explicit(&s->bound_source, 0, memory_order_release);
+            s->mixer = 0;
+            s->voice = 0;
+            bound_source = 0;
+        }
+        if (!source)
+            continue;
+        g_render_source[i] = source;
         snap->in_use = 1;
+        snap->bound = bound_source == source;
+        snap->mixer = s->mixer;
+        snap->voice = s->voice;
         if (!snap->bound) {
             r->unbound = 1;  // exists but no voice: the hook passes it through
             continue;
@@ -683,7 +679,7 @@ uint32_t eng_spatial_update(uint64_t mixer)
         // One-shot cleanup: a finished (or stopped/dead) voice releases the
         // binding. Only an explicit eng_mix live (1) counts as live.
         if (eng_mix_source_active(snap->mixer, snap->voice) != 1) {
-            s->bound = 0;  // worker-thread write: safe here
+            atomic_store_explicit(&s->bound_source, 0, memory_order_release);
             s->mixer = 0;
             s->voice = 0;
             continue;
@@ -775,9 +771,7 @@ static uint32_t spatial_render_hook(void* user, uint64_t spatial_id,
     // spatializing it with the new occupant's render state would be wrong,
     // so a generation mismatch is silence (the same dead-handle policy the
     // phonon hook reaches through render_view's gen check).
-    if ((uint32_t)((spatial_id >> 24) & 0xFFu)
-            != atomic_load_explicit(&g_source_gen[slot - 1],
-                                    memory_order_relaxed))
+    if (!get_source(spatial_id) || g_render_source[slot - 1] != spatial_id)
         return 0;
     const EngSpatialRenderView* r = &g_render[slot - 1];
     float gl, gr;
@@ -832,6 +826,10 @@ int32_t eng_spatial_render_view(uint64_t source, EngSpatialRenderView* out)
     // above validated type + liveness + generation (nightly #17), so the
     // slot belongs to the handle's current occupant.
     uint32_t slot = (uint32_t)(source & 0xFFFFFFu);  // gen owns bits 24..31
+    if (g_render_source[slot - 1] != source) {
+        memset(out, 0, sizeof(*out));
+        return ENG_SPATIAL_OK;
+    }
     *out = g_render[slot - 1];
     return ENG_SPATIAL_OK;
 }
@@ -845,10 +843,17 @@ void eng_spatial_reset(void)
     // alias onto the new occupant of a recycled slot (the generation would
     // wrap back to the stale handle's value). Pre-reset handles die through
     // in_use (every slot is freed here), not through the generations.
-    memset(g_sources, 0, sizeof(g_sources));
-    memset(g_listeners, 0, sizeof(g_listeners));
+    for (int32_t i = 0; i < ENG_SPATIAL_MAX_SOURCES; i++) {
+        atomic_store(&g_sources[i].in_use, 0);
+        atomic_store(&g_sources[i].bound_source, 0);
+        g_sources[i].mixer = 0;
+        g_sources[i].voice = 0;
+    }
+    for (int32_t i = 0; i < ENG_SPATIAL_MAX_LISTENERS; i++)
+        atomic_store(&g_listeners[i].in_use, 0);
     memset(&g_snap, 0, sizeof(g_snap));
     memset(g_render, 0, sizeof(g_render));
+    memset(g_render_source, 0, sizeof(g_render_source));
     atomic_store_explicit(&g_active_listener, 0, memory_order_release);
     atomic_store_explicit(&g_output_mode, ENG_SPATIAL_OUTPUT_BINAURAL,
                           memory_order_release);

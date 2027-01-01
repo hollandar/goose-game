@@ -41,14 +41,10 @@
 //
 // Threading (R-AUDIO-13's "flat snapshots at thread boundaries"): the
 // main/gameplay thread WRITES source + listener state (…_set); the audio
-// worker READS it through a seqlock. Each slot carries a plain-field state
-// block plus an _Atomic uint32_t version (odd = a write is in flight). The
-// worker's eng_spatial_update() snapshots every live slot under version
-// validation into a worker-local buffer; the render hook reads ONLY that
-// snapshot, so a torn or mid-write read retries, never corrupts. Integer
-// atomics only (no _Atomic float — the VS2022-proven shape the device rings
-// use); the fields are plain f32/u32, and the version check makes any
-// interleaved write harmless.
+// worker READS it through a versioned snapshot. State bytes and the version
+// are atomic, so an overlapping write is well-defined and a torn snapshot
+// retries. Lifecycle and state writes have one main-thread caller; binding
+// changes and rendering belong to the audio worker.
 //
 // Handles: opaque u64s, (type << 32) | (gen8 << 24) | (slot + 1), 0 invalid
 // — the eng_mix voice-handle convention (nightly #16/#17). Source = tag 4,
@@ -199,8 +195,8 @@ uint64_t eng_spatial_active_listener(void);
 // distance range (full gain everywhere) — set the rest with …_source_set.
 uint64_t eng_spatial_source_create(void);
 
-// Destroy a source (frees the slot; any binding it held becomes dead data —
-// the slot's next occupant starts unbound). Idempotent; a stale handle from
+// Destroy a source (frees the slot; its binding is discarded by the worker,
+// and the slot's next occupant starts unbound). Idempotent; a stale handle from
 // a previous life of a recycled slot is a silent no-op (it never destroys
 // the slot's new occupant).
 void eng_spatial_source_destroy(uint64_t source);
@@ -314,8 +310,7 @@ int32_t eng_spatial_render_view(uint64_t source, EngSpatialRenderView* out);
 // --- Test / isolation --------------------------------------------------------------------
 
 // Reset every pool, binding, the active listener, and the output mode to
-// their fresh state. For tests and engine shutdown; a game never calls this
-// mid-session.
+// their fresh state. For tests and engine shutdown, after the worker stops.
 void eng_spatial_reset(void);
 
 #ifdef __cplusplus

@@ -893,9 +893,7 @@ static void test_handle_generations(void)
     for (int i = 0; i < N * 2; i++)
         CHECK(out[i] == 0.0f);
 
-    // --- the P2-2 binding half: a source destroyed WHILE BOUND leaves the
-    // recycled slot clean — the new occupant starts unbound (destroy no
-    // longer writes the worker-owned binding; create owns it) ---
+    // --- a bound source recycled without an intervening worker update ---
     uint64_t d = eng_spatial_source_create();
     CHECK(d != 0);
     CHECK((d & 0xFFFFFFu) == (c & 0xFFFFFFu));  // same slot as the bound c
@@ -906,6 +904,8 @@ static void test_handle_generations(void)
     mk_spec(&spec_d, pcm, N, 1, 1.0f, d);
     uint64_t vd = eng_mix_play(m, &spec_d);
     CHECK(eng_spatial_bind_voice(d, m, vd) == ENG_SPATIAL_OK);
+    eng_spatial_unbind_voice(c);  // stale unbind must not affect d
+    CHECK(eng_spatial_source_bound(d) == 1);
     eng_spatial_update(m);
     memset(out, 0, sizeof(out));
     CHECK(eng_mix_render(m, out, N, NULL) == ENG_MIX_OK);
@@ -913,6 +913,26 @@ static void test_handle_generations(void)
         CHECK(feq(out[f * 2], 0.0f));
         CHECK(feq(out[f * 2 + 1], pat(f)));
     }
+
+    // Recycle again before update: neither the old render snapshot nor its
+    // binding belongs to the new occupant, even when the voice is reused.
+    eng_spatial_source_destroy(d);
+    uint64_t e = eng_spatial_source_create();
+    CHECK(e != d);
+    CHECK((e & 0xFFFFFFu) == (d & 0xFFFFFFu));
+    CHECK(eng_spatial_source_bound(e) == 0);
+    CHECK(eng_spatial_render_view(e, &rv) == ENG_SPATIAL_OK);
+    CHECK(rv.active == 0 && rv.unbound == 0);
+    float dry = 1.0f, wet[2];
+    EngSpatialRenderFn hook = eng_spatial_render_hook();
+    CHECK(hook(NULL, e, &dry, 1, 1, wet, 2) == 0);
+    CHECK(hook(NULL, (e & 0xFFFFFFFFu) | ((uint64_t)5 << 32),
+               &dry, 1, 1, wet, 2) == 0);
+    CHECK(eng_spatial_bind_voice(e, m, vd) == ENG_SPATIAL_OK);
+    CHECK(eng_spatial_update(m) == 1);
+    CHECK(eng_spatial_source_bound(e) == 1);
+    CHECK(eng_spatial_render_view(e, &rv) == ENG_SPATIAL_OK);
+    CHECK(rv.active == 1 && rv.voice == vd);
 
     eng_mix_shutdown(m);
     eng_spatial_reset();
