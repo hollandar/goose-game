@@ -40,7 +40,7 @@ axis/plane handles), the gizmo + outline line geometry (the root draws
 them through the viewport's scene pass like the grid), and the
 selection state (selected/hover entity, gizmo mode + snap, drag).
 
-Public API: 149 functions (source order). Doc comments + examples come from `editor.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 152 functions (source order). Doc comments + examples come from `editor.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -2912,6 +2912,78 @@ editor::hier_buf_load(s.aud_profile, "05_game");
 editor::aud_load(s);
 ```
 
+## `aud_prev_select`
+
+```goose
+fn aud_prev_select(s: Shell&, path: const u8[:]) -> bool
+```
+
+Select the preview's clip: gate on IDLE (a voice in flight keeps
+
+its clip's buffer alive — the swap would race the audio thread),
+
+free the old clip (safe at IDLE: the retirement gate only reaches
+
+it once no voice references it), load the new path. Same path with
+
+a clip loaded is a no-op; a failed load clears the clip (the
+
+selection shows the attempt, Play refuses until a good one lands).
+
+The combo's rows call this; tests drive it directly (the
+
+write-back contract — 232's precedent).
+
+```goose
+var s = editor::shell_new();
+editor::aud_prev_select(s, "assets/hit.wav");
+```
+
+## `aud_prev_play`
+
+```goose
+fn aud_prev_play(s: Shell&) -> bool
+```
+
+Post the preview's clip (gain/pitch 1.0 — the mixer's master/bus
+
+levels are the control surface under audit; non-spatial). Refused
+
+while a voice is in flight (one preview voice at a time: the
+
+pairing is single-slot, and a second voice would orphan its
+
+token). The token posts; VoicePlayed pairs it (aud_prev_advance).
+
+```goose
+var s = editor::shell_new();
+editor::aud_prev_select(s, "assets/hit.wav");
+editor::aud_prev_play(s);
+```
+
+## `aud_prev_stop`
+
+```goose
+fn aud_prev_stop(s: Shell&) -> bool
+```
+
+Stop the preview's voice (the STOP rides the command ring; the
+
+retirement gate lands IDLE once the worker applies it). Pressed
+
+while POSTED, the intent queues (stop_req) and lands at the
+
+pairing. Re-pressing at STOPPING re-posts (the worker swallows
+
+foreign/dead voices — a lost post is retryable). false = nothing
+
+to stop.
+
+```goose
+var s = editor::shell_new();
+editor::aud_prev_stop(s);
+```
+
 ## `draw_audio`
 
 ```goose
@@ -2944,15 +3016,27 @@ Three sections:
 
 - Settings: Save/Load the profile's sidecar (aud_save/aud_load).
 
+- Preview (c4, R-AUDIO-12's preview path): the .wav picker under
+
+  the browser's root + Loop/Play/Stop + the machine's state line.
+
+  The preview voice rides the panel device — the mixer edits above
+
+  are what you hear, with no game rebuild. The machine (POSTED ->
+
+  PLAYING -> STOPPING -> IDLE) advances every visible frame:
+
+  VoicePlayed pairs the token, voice_active retires the voice, and
+
+  the clip is freed only once no voice references its buffer.
+
 The panel owns a silent device (created + started on the first
 
 visible frame — the writes need the worker to apply them); the
 
 editor is a long-running tool, so the device rides the process's
 
-life (no shell teardown exists). The preview voice (c4) rides the
-
-same device.
+life (no shell teardown exists).
 
 ```goose
 // draw_panels routes it

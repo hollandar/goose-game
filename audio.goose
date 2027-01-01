@@ -1767,6 +1767,29 @@ fn stop_voice(dev: u64, voice: u64) -> bool {
     return eng_audio_device_stop_voice(dev, voice) == 0;
 }
 
+/// Whether a voice is still being rendered (the clip-free gate): 1 =
+/// active, 0 = finished naturally (ran past its buffer), negative =
+/// the handle no longer resolves (stopped, recycled, or dead —
+/// eng_mix_source_active's bad-arg). The mix pass guards finished/
+/// stopped voices out BEFORE reading their samples, so a voice that
+/// answers <= 0 will never touch its clip's buffer again: the clip may
+/// be freed (the eng_mix contract — "the buffer must outlive every
+/// voice playing it"). A stale 1 is harmless (re-poll next frame); a
+/// stale 0 cannot exist (the flag is set only after the last read).
+/// Cross-thread like the device's other readouts: the mix pass
+/// publishes finished/in_use on the audio thread.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     audio::device_start(dev);
+///     let clip = audio::clip_load("assets/hit.wav", 0, 0);
+///     let tok = audio::play_clip(dev, clip, 1.0, 1.0, false, 0);
+///     // ... poll_event pairs tok with its voice handle; once the
+///     // voice answers <= 0 (or device_uninit joins the worker):
+///     if audio::voice_active(dev, voice) <= 0 { audio::clip_free(clip); }
+fn voice_active(dev: u64, voice: u64) -> i32 {
+    return eng_mix_source_active(device_mixer(dev), voice);
+}
+
 /// Poll ONE event from the worker (main thread only — the event ring's
 /// single consumer): DeviceEvent.None when the queue is empty or the
 /// handle is dead. Never waits, never blocks — call it once per frame
@@ -2408,6 +2431,9 @@ extern fn eng_mix_get_bus_mute(mixer: u64, bus: u32, out: i32&) -> i32
 extern fn eng_mix_get_bus_solo(mixer: u64, bus: u32, out: i32&) -> i32
     = "eng_mix_get_bus_solo";
 extern fn eng_mix_active_sources(mixer: u64) -> u32 = "eng_mix_active_sources";
+// The clip-free gate (M9-T6 c4): 1 active / 0 finished / negative bad-arg.
+extern fn eng_mix_source_active(mixer: u64, source: u64) -> i32
+    = "eng_mix_source_active";
 extern fn eng_mix_underruns(mixer: u64) -> u32 = "eng_mix_underruns";
 extern fn eng_clip_load_str(path: const u8[:], channels: u32,
                             sample_rate: u32) -> u64 = "eng_clip_load_str";

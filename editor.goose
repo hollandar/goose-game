@@ -335,6 +335,21 @@ struct Shell {
     aud_profile:    u8[64] = [0; 64],
     aud_status:     i32,
     aud_status_buf: u8[128] = [0; 128],
+    // M9-T6 c4's preview (R-AUDIO-12's preview path): the selected
+    // clip's path + the loaded clip handle, the play request token and
+    // the voice handle VoicePlayed pairs with it, the machine's state
+    // (AUD_PREV_*), the stop-while-posted intent, and the Loop
+    // checkbox. All zeros = IDLE / no clip / no voice (shell_new's
+    // partial literal skips them). The retirement gate (voice_active)
+    // is what makes the pairing leak-free: a clip is freed only once
+    // no voice references its buffer.
+    aud_prev_path:     u8[260] = [0; 260],
+    aud_prev_clip:     u64 = 0,
+    aud_prev_token:    u64 = 0,
+    aud_prev_voice:    u64 = 0,
+    aud_prev_state:    i32 = 0,
+    aud_prev_stop_req: i32 = 0,
+    aud_prev_loop:     i32 = 0,
     frame:            i64 = 0,
     layout:           u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
@@ -5968,6 +5983,16 @@ const AUD_ST_LOADED:     i32 = 2;
 const AUD_ST_FAIL:       i32 = -1;
 const AUD_ST_NO_PROFILE: i32 = -2;
 
+/// The preview voice's machine state (aud_prev_state — R-AUDIO-12's
+/// preview path). IDLE: no voice in flight (a clip may still be
+/// loaded). POSTED: the PLAY is on the command ring, VoicePlayed has
+/// not paired the voice yet. PLAYING: the voice is confirmed. STOPPING:
+/// the STOP is posted, waiting for the retirement gate (voice_active).
+const AUD_PREV_IDLE:     i32 = 0;
+const AUD_PREV_POSTED:   i32 = 1;
+const AUD_PREV_PLAYING:  i32 = 2;
+const AUD_PREV_STOPPING: i32 = 3;
+
 // private: the sidecar's format version (the bindings.json precedent —
 // a build rejects files it does not understand).
 const AUD_SETTINGS_VERSION: i64 = 1;
@@ -6246,6 +6271,196 @@ fn aud_panel_save(s: Shell&, c: imgui::Context&) {
     if s.aud_status != AUD_ST_NONE { imgui::text(c, s.aud_status_buf); }
 }
 
+// private: the panel device, lazy + started (draw_audio and the
+// preview write-backs share it — the mixer writes queue while stopped
+// and never apply; the status readout wants RUNNING).
+fn aud_dev_ensure(s: Shell&) -> u64 {
+    if s.audio_dev == 0 {
+        s.audio_dev = audio::device_init_silent(0, 0);
+        audio::device_start(s.audio_dev);
+    }
+    return s.audio_dev;
+}
+
+// private: a ".wav" path (the preview picker's filter — R-AUDIO-9's
+// short-clip format; FLAC rides the streaming surface, not the picker).
+fn aud_prev_is_wav(path: const u8[:]) -> bool {
+    if path.len < 4 { return false; }
+    return path[path.len - 4..] == ".wav";
+}
+
+// private: the .wav files under `root`, newline-joined (the browser's
+// listing format — browser_collect's files buffer, filtered). A
+// missing/unreadable root yields nothing.
+fn aud_prev_wavs(root: const u8[:], out: u8[>..]&) {
+    out.clear();
+    var files: u8[>..] = [];
+    var plan:  u8[>..] = [];
+    browser_collect(root, files, plan);
+    var n = browser_line_count(files);
+    var i: i64 = 0;
+    while i < n {
+        let p = browser_line_at(files, i);
+        if aud_prev_is_wav(p) {
+            if out.len > 0 { format(out, "\n"); }
+            format(out, p);
+        }
+        i += 1;
+    }
+}
+
+// private: advance the preview machine — drain the event ring (the
+// editor is the ring's only consumer; a stale event left in a full
+// ring would drop the NEXT VoicePlayed, the ring drops newest on
+// overflow), pair the current token with its voice, and retire voices
+// the mix pass has finished (natural end) or stopped. The retirement
+// gate is voice_active: <= 0 means the voice's samples will never be
+// read again, which is what makes the clip-free pairing leak-free.
+fn aud_prev_advance(s: Shell&, dev: u64) {
+    var iters: i32 = 0;
+    var more = true;
+    while more && iters < 64 {
+        var ev = audio::poll_event(dev);
+        match ev {
+            None => { more = false; },
+            VoicePlayed vp => {
+                if s.aud_prev_state == AUD_PREV_POSTED
+                        && vp.request == s.aud_prev_token
+                        && vp.voice != 0 {
+                    s.aud_prev_voice = vp.voice;
+                    s.aud_prev_state = AUD_PREV_PLAYING;
+                    if s.aud_prev_stop_req != 0 {
+                        // Stop pressed before the pairing: stop now —
+                        // the voice plays at most the one period since
+                        // its apply (a bounded blip, no leak).
+                        if !audio::stop_voice(dev, vp.voice) {
+                            engine::log("audio preview: stop post failed (ring full?)",
+                                        engine::LOG_ERROR, "editor");
+                        }
+                        s.aud_prev_state = AUD_PREV_STOPPING;
+                    }
+                }
+            },
+            _ => {},  // Underrun/Notification: the retirement gate covers
+                      // natural ends; notifications need no pairing.
+        }
+        iters += 1;
+    }
+    if (s.aud_prev_state == AUD_PREV_PLAYING
+            || s.aud_prev_state == AUD_PREV_STOPPING)
+            && s.aud_prev_voice != 0
+            && audio::voice_active(dev, s.aud_prev_voice) <= 0 {
+        s.aud_prev_state = AUD_PREV_IDLE;
+        s.aud_prev_voice = 0;
+        s.aud_prev_token = 0;
+        s.aud_prev_stop_req = 0;
+    }
+}
+
+/// Select the preview's clip: gate on IDLE (a voice in flight keeps
+/// its clip's buffer alive — the swap would race the audio thread),
+/// free the old clip (safe at IDLE: the retirement gate only reaches
+/// it once no voice references it), load the new path. Same path with
+/// a clip loaded is a no-op; a failed load clears the clip (the
+/// selection shows the attempt, Play refuses until a good one lands).
+/// The combo's rows call this; tests drive it directly (the
+/// write-back contract — 232's precedent).
+/// Example:
+///     var s = editor::shell_new();
+///     editor::aud_prev_select(s, "assets/hit.wav");
+fn aud_prev_select(s: Shell&, path: const u8[:]) -> bool {
+    if s.aud_prev_state != AUD_PREV_IDLE {
+        engine::log("audio preview: stop the current voice before switching clips",
+                    engine::LOG_WARN, "editor");
+        return false;
+    }
+    if path.len == 0 { return false; }
+    let cur = browser_trunc(s.aud_prev_path);
+    if cur == path && s.aud_prev_clip != 0 { return true; }
+    if s.aud_prev_clip != 0 {
+        audio::clip_free(s.aud_prev_clip);
+        s.aud_prev_clip = 0;
+    }
+    let clip = audio::clip_load(path, 0, 0);
+    hier_buf_load(s.aud_prev_path, path);
+    if clip == 0 {
+        engine::log(str("audio preview: clip load failed: ", path),
+                    engine::LOG_ERROR, "editor");
+        return false;
+    }
+    s.aud_prev_clip = clip;
+    return true;
+}
+
+/// Post the preview's clip (gain/pitch 1.0 — the mixer's master/bus
+/// levels are the control surface under audit; non-spatial). Refused
+/// while a voice is in flight (one preview voice at a time: the
+/// pairing is single-slot, and a second voice would orphan its
+/// token). The token posts; VoicePlayed pairs it (aud_prev_advance).
+/// Example:
+///     var s = editor::shell_new();
+///     editor::aud_prev_select(s, "assets/hit.wav");
+///     editor::aud_prev_play(s);
+fn aud_prev_play(s: Shell&) -> bool {
+    let dev = aud_dev_ensure(s);
+    if dev == 0 {
+        engine::log("audio preview: device init failed",
+                    engine::LOG_ERROR, "editor");
+        return false;
+    }
+    if s.aud_prev_state != AUD_PREV_IDLE {
+        engine::log("audio preview: busy — stop the current voice first",
+                    engine::LOG_WARN, "editor");
+        return false;
+    }
+    if s.aud_prev_clip == 0 {
+        engine::log("audio preview: no clip loaded — select a .wav first",
+                    engine::LOG_WARN, "editor");
+        return false;
+    }
+    let tok = audio::play_clip(dev, s.aud_prev_clip, 1.0, 1.0,
+                               s.aud_prev_loop != 0, 0);
+    if tok == 0 {
+        engine::log("audio preview: play post failed (dead device or ring full)",
+                    engine::LOG_ERROR, "editor");
+        return false;
+    }
+    s.aud_prev_token = tok;
+    s.aud_prev_voice = 0;
+    s.aud_prev_stop_req = 0;
+    s.aud_prev_state = AUD_PREV_POSTED;
+    return true;
+}
+
+/// Stop the preview's voice (the STOP rides the command ring; the
+/// retirement gate lands IDLE once the worker applies it). Pressed
+/// while POSTED, the intent queues (stop_req) and lands at the
+/// pairing. Re-pressing at STOPPING re-posts (the worker swallows
+/// foreign/dead voices — a lost post is retryable). false = nothing
+/// to stop.
+/// Example:
+///     var s = editor::shell_new();
+///     editor::aud_prev_stop(s);
+fn aud_prev_stop(s: Shell&) -> bool {
+    let dev = s.audio_dev;
+    if dev == 0 { return false; }
+    if (s.aud_prev_state == AUD_PREV_PLAYING
+            || s.aud_prev_state == AUD_PREV_STOPPING)
+            && s.aud_prev_voice != 0 {
+        if !audio::stop_voice(dev, s.aud_prev_voice) {
+            engine::log("audio preview: stop post failed (ring full?)",
+                        engine::LOG_ERROR, "editor");
+        }
+        s.aud_prev_state = AUD_PREV_STOPPING;
+        return true;
+    }
+    if s.aud_prev_state == AUD_PREV_POSTED {
+        s.aud_prev_stop_req = 1;
+        return true;
+    }
+    return false;
+}
+
 /// The Audio panel (M9-T6, R-AUDIO-10/12/13): the editor's mixer
 /// controls + the device-status readout + the persisted settings.
 /// Three sections:
@@ -6259,21 +6474,25 @@ fn aud_panel_save(s: Shell&, c: imgui::Context&) {
 ///   (the batched read — a field straddling an apply is the device's
 ///   read-only-inspection contract).
 /// - Settings: Save/Load the profile's sidecar (aud_save/aud_load).
+/// - Preview (c4, R-AUDIO-12's preview path): the .wav picker under
+///   the browser's root + Loop/Play/Stop + the machine's state line.
+///   The preview voice rides the panel device — the mixer edits above
+///   are what you hear, with no game rebuild. The machine (POSTED ->
+///   PLAYING -> STOPPING -> IDLE) advances every visible frame:
+///   VoicePlayed pairs the token, voice_active retires the voice, and
+///   the clip is freed only once no voice references its buffer.
 /// The panel owns a silent device (created + started on the first
 /// visible frame — the writes need the worker to apply them); the
 /// editor is a long-running tool, so the device rides the process's
-/// life (no shell teardown exists). The preview voice (c4) rides the
-/// same device.
+/// life (no shell teardown exists).
 /// Example:
 ///     // draw_panels routes it
 fn draw_audio(s: Shell&, c: imgui::Context&) {
-    // The panel device: lazy + started (the mixer writes queue while
-    // stopped and never apply; the status readout wants RUNNING).
-    if s.audio_dev == 0 {
-        s.audio_dev = audio::device_init_silent(0, 0);
-        audio::device_start(s.audio_dev);
-    }
-    let dev = s.audio_dev;
+    let dev = aud_dev_ensure(s);
+    // The preview machine advances with the panel (the editor is the
+    // event ring's only consumer — a hidden panel stops draining; the
+    // ring's drop-newest policy bounds the backlog, R-AUDIO-13).
+    aud_prev_advance(s, dev);
 
     // --- Device status (R-AUDIO-13's visible degradation) --------------
     if imgui::collapsing_header(c, "Device",
@@ -6352,6 +6571,60 @@ fn draw_audio(s: Shell&, c: imgui::Context&) {
             }
             i += 1;
         }
+    }
+
+    // --- Preview (R-AUDIO-12: the preview path, no game rebuild) --------
+    if imgui::collapsing_header(c, "Preview",
+                                imgui::TREE_NODE_DEFAULT_OPEN) != 0 {
+        // The clip picker: the .wav files under the browser's root
+        // (the listing is collected per frame — the browser panel's
+        // one-frame pattern; a deleted file's load refuses at select).
+        var wavs: u8[>..] = [];
+        aud_prev_wavs(browser_root_of(s), wavs);
+        let sel = browser_trunc(s.aud_prev_path);
+        let nw = browser_line_count(wavs);
+        if nw > 0 {
+            var preview: u8[260] = [0; 260];
+            if sel.len > 0 { hier_buf_load(preview, sel); }
+            else { hier_buf_load(preview, "(select a clip)"); }
+            if imgui::combo_begin(c, "Clip##audio", preview) == 1 {
+                var i: i64 = 0;
+                while i < nw {
+                    let p = browser_line_at(wavs, i);
+                    var is_sel: i32 = if p == sel { 1 } else { 0 };
+                    if imgui::selectable(c, p, is_sel) != 0 {
+                        aud_prev_select(s, p);
+                    }
+                    i += 1;
+                }
+                imgui::combo_end(c);
+            }
+        } else {
+            imgui::text(c, "(no .wav files under the browser root)");
+        }
+
+        // The transport row.
+        imgui::checkbox(c, "Loop##audio", s.aud_prev_loop);
+        if imgui::button(c, "Play##audio") != 0 { aud_prev_play(s); }
+        if imgui::button(c, "Stop##audio") != 0 { aud_prev_stop(s); }
+
+        // The machine's state line (the pairing made visible: the
+        // token posts, VoicePlayed pairs the voice, the retirement
+        // gate lands IDLE).
+        var buf: u8[>..] = [];
+        if s.aud_prev_state == AUD_PREV_PLAYING {
+            format(buf, "state: playing");
+        } else if s.aud_prev_state == AUD_PREV_POSTED {
+            format(buf, "state: posted");
+        } else if s.aud_prev_state == AUD_PREV_STOPPING {
+            format(buf, "state: stopping");
+        } else {
+            format(buf, "state: idle");
+        }
+        if sel.len > 0 {
+            format(buf, " — ", browser_basename(sel));
+        }
+        imgui::text(c, buf);
     }
 
     // --- Settings (R-AUDIO-10's persistence) ----------------------------

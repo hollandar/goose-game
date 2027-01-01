@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 100 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 101 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -1932,6 +1932,44 @@ device or the ring is full.
 
 ```goose
 audio::stop_voice(dev, voice);
+```
+
+## `voice_active`
+
+```goose
+fn voice_active(dev: u64, voice: u64) -> i32
+```
+
+Whether a voice is still being rendered (the clip-free gate): 1 =
+
+active, 0 = finished naturally (ran past its buffer), negative =
+
+the handle no longer resolves (stopped, recycled, or dead —
+
+eng_mix_source_active's bad-arg). The mix pass guards finished/
+
+stopped voices out BEFORE reading their samples, so a voice that
+
+answers <= 0 will never touch its clip's buffer again: the clip may
+
+be freed (the eng_mix contract — "the buffer must outlive every
+
+voice playing it"). A stale 1 is harmless (re-poll next frame); a
+
+stale 0 cannot exist (the flag is set only after the last read).
+
+Cross-thread like the device's other readouts: the mix pass
+
+publishes finished/in_use on the audio thread.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_start(dev);
+let clip = audio::clip_load("assets/hit.wav", 0, 0);
+let tok = audio::play_clip(dev, clip, 1.0, 1.0, false, 0);
+// ... poll_event pairs tok with its voice handle; once the
+// voice answers <= 0 (or device_uninit joins the worker):
+if audio::voice_active(dev, voice) <= 0 { audio::clip_free(clip); }
 ```
 
 ## `poll_event`
