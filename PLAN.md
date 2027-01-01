@@ -2580,6 +2580,78 @@ mixing, threading, and editor workflows remain engine-owned.
   preview does not leak handles; debug overlays match backend counters;
   bake cancellation and stale-data warnings are visible; shipping-game
   builds exclude editor-only audio diagnostics.
+- **State (2027-01-01 — done):** Landed as six commits. **c1** — the
+  mixer control surface: five flat scalar command-ring write wrappers
+  (set_master_gain/mute, set_bus_gain/mute/solo — the play_clip pattern,
+  the bus range rule delegated to post_command so it lives in ONE
+  place) + the Goose mixer section: MixerState as ONE batched
+  mixer_state(dev) read (the panel redraws every frame; dead handles
+  read all-zero), device_mixer (the raw handle), device_commands_applied
+  (the liveness poll). The underrun reset deliberately unbound (no ring
+  path; the read-modify-write races the audio thread's plain-u32
+  increment); per-source mixer writes stay out (a bound voice's
+  gain/pitch are owned by the source state — the inspector's path writes
+  them). Test 224 + test_audio_device. **c2** — the inspector audio
+  sections: the entity-scoped Audio section (the full R-AUDIO-2 surface
+  — position/velocity/cone/distances/gain/pitch/2D/enabled; NOT
+  mask-gated — the binding is registry state, the entity-keyed
+  R-AUDIO-2 contract), the scene-global Listener section (pos/vel
+  editable, orientation READ-ONLY — the camera binding owns it,
+  R-AUDIO-3), the Audio Material section (the seven phonon bands into
+  insp_audio_mat, seeded to Material's drywall-ish defaults — the
+  default<T>() literal + the post-literal assignment), and the four
+  insp_apply_* write-backs (the tested contract). **c3** — the audio
+  panel: PANEL_AUDIO (floating, hidden by default, View-menu checkbox)
+  owning a lazy SILENT device (device_init_silent — never steals the
+  game's device; a device-less host degrades to the null backend
+  exactly like the game, R-AUDIO-13); the device status readouts
+  (state/sample rate/period/frames rendered/commands applied/events
+  dropped — eng_audio_device_fallback_reason deliberately unbound: a
+  const char* return has no Goose extern shape, and the reason is
+  logged at init); the mixer section through c1's wrappers; the
+  persisted settings sidecar ($XDG_CONFIG_HOME/<game>/audio.json —
+  strict shape both ways, collect-then-apply, version gate). Test 88.
+  **c4** — the preview playback: the ring-driven machine (IDLE →
+  POSTED → PLAYING → STOPPING → IDLE — VoicePlayed pairs the token,
+  voice_active is the retirement gate, the stop-while-posted intent
+  queues) + the clip picker; clip handles carry NO generation
+  (eng_stream's make_handle), so the leak-freeness proof is clip-pool
+  exhaustion (the bounded 64 slots survive 70 alternating load swaps —
+  test 89) + the manual checklist for the audible half
+  (docs/checklists/m9-t6-preview.md). **c5** — the debug overlays +
+  bake management: the counter cache (aud_dbg_refresh mirrors the
+  backend counters every visible frame — frames a snapshot ≤ the live
+  read, the rest exact between posts — the "debug overlays match
+  backend counters" surface) + the phonon sim diagnostics (lazy ctx +
+  EMPTY scene + sim + debug source — empty by design: the editor holds
+  no bakeable geometry, meshes are asset-table indices and resolving
+  them is the game's build-time job; occlusion/attenuation/reflections
+  readouts at an editable source; phonon-only, a fallback build
+  degrades to a status line); the bake container management
+  (load/save/cancel/ensure — NO in-editor bake execution: the bakers
+  block the caller + return void and Goose has no threads, so a cancel
+  lands on an idle context — the idle-Ok is the recorded surface; the
+  save buffer sizes from the loaded container + 4096, byte-identical
+  re-save, doubling ladder, refuse rather than truncate); the
+  staleness warning (the refresh gated on a loaded batch; the triple =
+  the scene serialization + the inspector's material + the settings
+  form — the form IS the settings); the settings form + the
+  probe/progress/hash readouts. Test 90 (both shapes; the STALE row's
+  draw path pinned by the pixel probe). **c6** — this closure + the
+  ADR-14 addendum (the M9 verification: the caveat catalog with
+  workarounds, the trigger status, the shipping-exclusion nm audit) +
+  ADR-15 §14 (the editor surface's contract). Traceability rows stay
+  `planned` until each R-ID's full task set lands (R-AUDIO-2/3/5/6/7/
+  10/12/14 all also ride M9-T7/T8/T9 — the M9-T4 precedent). Gates:
+  doc_lint --compile 948/948 (+8 public fns); gen_api --check 16 pages
+  (editor.md/index.md regenerated); check_boundary +
+  check_traceability clean (129 R-IDs, 25 planned); ctest dev 27/27
+  (ENGINE_WERROR=ON); ASan+LSan (detect_leaks=1) clean on all 6 audio
+  tests; run_tests.py 95/95 + the fallback shape's audio tests 12/12
+  (steamaudio stashed, clean GOOSE_HOME, restored + rebuilt); goose
+  check clean on editor.goose + 90; the nm audit (four goose builds —
+  the shipping 00/03/04 all-zero on eng_audio_/editor-panel/eng_imgui_
+  symbols, editor_05 carrying 94 eng_audio_ + 7 panel + 76 eng_imgui_).
 
 #### M9-T7 · Audio demo & integration hardening
 - **Deps:** M9-T2..T6, M3-T7, M4-T7, M6-T16 · **Covers:** R-AUDIO-1..15

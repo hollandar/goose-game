@@ -157,3 +157,99 @@ scope per the task text.
   under nearest + spatialBlend 1 on arm64), recorded per R-AUDIO-14.
 - **Per-release upstream check**: version-bump decision + caveat
   re-verification against the triggers above.
+
+## Addendum — M9 verification (2027-01-01, tasks M9-T1..M9-T6)
+
+R-AUDIO-14's documented record is completed here with what the M9
+implementation verified against the pinned backend. The full technical
+record lives in ADR-15 (§2's pinned surface, §8's versioned container,
+§13's pipeline contract, §14's editor surface); this addendum is the
+R-AUDIO-14 record — backend limitations, correctness caveats with
+workarounds, dependency shape, and trigger status.
+
+### Verified in-engine (M9-T1..T6)
+
+- **phonon 4.8.1 (the pinned fetch) behaves as pinned**: the API
+  surface matches §2's pin (the spike's layout pins + the orchestration
+  battery); the bake pipeline (generate → bake → save v2 → load →
+  attach) round-trips with relocation byte-identity (test 224,
+  ASan+LSan clean).
+- **miniaudio device layer + decode**: the device/decode surface
+  (M9-T2) works as designed, and the fallback is real, not theoretical
+  (R-AUDIO-13): a device-less host degrades every surface explicitly to
+  the silent null backend, and the full audio suite passes identically
+  on both shapes (the fallback shape verified with the fetch stashed +
+  a clean GOOSE_HOME — the nm-confirmed phonon-free sidecar).
+- **No editor-plugin or middleware dependency** (R-AUDIO-14's second
+  clause): the engine consumes phonon's C API only (the `ipl*` surface
+  through the `eng_audio` shim) — no Steam Audio editor plugins
+  (Houdini/Unity/Unreal), no proprietary middleware integrations. The
+  bake orchestration is engine code (the Decision's consequence held).
+- **Shipping-exclusion audit** (M9-T6's test criterion — the ADR-11
+  mechanism applied to audio): four `goose build` executables (the
+  ADR-11 reproduction shape, gcc 15.2.0 / Linux x86_64). The three
+  shipping games (`00_triangle`, `03_anim`, `04_physics` — no `import
+  engine.editor`): **zero** `eng_audio_*` symbols, **zero** editor audio
+  panel symbols (`editor_aud_*`/`editor_draw_audio`), **zero**
+  `eng_imgui_*` symbols. The editor build (`05_game`): 94 `eng_audio_*`
+  + 7 editor audio panel symbols + 76 `eng_imgui_*`. The editor's audio
+  diagnostics are Goose-side (editor.goose — whole-program compilation,
+  ADR-01/ADR-11's mechanism), and the audio module itself is opt-in: no
+  shipping example imports `engine.audio` yet (M9-T7's `06_audio` is the
+  first shipping-root audio importer — the engine's audio surface ships
+  with it; the editor-only panel symbols stay editor-only by the same
+  mechanism).
+
+### Known correctness caveats found in M9 (with workarounds)
+
+All characterized against upstream and guarded in the `eng_audio` shim
+(refuse-not-crash) — the shim is the guard layer, and ASan/UBSan covers
+it around the prebuilt phonon (the Consequences' limitation held, and
+the first ASan run earned its keep: it caught a real shim bug — the
+shutdown sweep's context leak — fixed; ADR-15's Verification records
+it):
+
+1. **AmbisonicsDecodeEffect stack-overflows at order 4** (orders 1/2/3
+   clean): the shim refuses order-4 decode buffers
+   (`ENG_AUDIO_DECODE_MAX_ORDER` 3 / 16 planes); the IR/render path
+   handles order 4 fine (`reverb_create` keeps 0..4 — M9-T8's output
+   needs it).
+2. **reverb_create SEGVs below frame_size 1024** (the convolution
+   reflection effect over-reads): the shim refuses — the engine's
+   standard frame is ≥ 1024.
+3. **reverb_render/decode over-read or SEGV when num_samples <
+   frame_size** (the decode effect SEGVs when created with frame ≤
+   512): the shim refuses.
+4. **The bakers BLOCK the caller's thread and return void** — a
+   phonon-side rejection surfaces only through the log sink: the shim
+   verifies the layer's data size after the call (INIT_FAILED when no
+   data came out). Corollary for the editor surface: with no thread
+   primitives in Goose, a cancel from the editor's thread always lands
+   on an idle context — the idle-Ok is the recorded surface (ADR-15
+   §14).
+5. **A batch from iplProbeBatchLoad SEGFAULTS inside
+   iplSimulatorRunReflections unless committed first** (fresh batches
+   never crash — the caller's probe_add/commit finalizes them):
+   bake_load commits the loaded batch before handing it out.
+6. **iplProbeBatchSave into a fixed-buffer-wrapped serialized object
+   crashes**: the engine never does it — bake_save_ex saves into an
+   EMPTY object (phonon allocates, then the shim copies out).
+7. **Wrapping a serialized object's buffer after releasing the object
+   is a heap-use-after-free inside phonon**: bake_save copies the
+   payload into the caller's buffer before releasing.
+8. **No per-source "requires baked data" opt-in** (phonon 4.8.1 exposes
+   none — baked consumption is internal): at fixture scale the baked
+   layer has no measurable energy effect; R-AUDIO-7's "may combine"
+   lands as mechanism + coexistence + exact-dynamics goldens (ADR-15
+   §13).
+
+### Trigger status (Decision 4)
+
+No trigger has fired. The closest is item 1 — a #581-class correctness
+bug (a crash) on a primary platform — but it is characterized, guarded
+(refuse-not-crash), and the shipped surface never reaches it: the
+engine's decode ceiling is order 3 by design (16 planes cover the
+engine's ambisonics), and the order-4 IR/render path is proven clean.
+The macOS arm64 #581 workaround record (nearest + spatialBlend 1)
+stands as of M8 — re-checked per upstream release (the standing item).
+phonon 4.8.1 remains the pinned backend.

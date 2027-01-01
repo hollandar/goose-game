@@ -595,6 +595,85 @@ Tests: 231 (ambisonic format + decode rotation, both shapes), 224
 (layout pins, the orchestration battery, the v2 container gates, the
 runtime combination — ASan+LSan clean).
 
+### 14. Editor authoring & diagnostics surface (M9-T6 — landed 2027-01-01)
+
+§13 recorded the pipeline contract "so T6-T9 build on decided ground".
+T6 is the editor's surface on that ground (editor.goose — Goose-side
+only: whole-program compilation excludes it from shipping roots, the
+ADR-11 mechanism; the M9-T6 nm audit pins the exclusion — shipping
+games carry zero audio/panel symbols, ADR-14's addendum). The
+module-level contracts, recorded for T7-T9:
+
+**The mixer writes ride the command ring; the reads batch.** Five flat
+scalar write wrappers (set_master_gain/mute, set_bus_gain/mute/solo)
+post through the device's ring (post-time bus validation, audio-thread
+apply — the rule lives in post_command, one place). The panel's
+readback is ONE batched mixer_state(dev) call (master + buses 1..7 +
+active_sources + underruns — the panel redraws every frame; a field
+straddling an apply reads as a snapshot; dead handles read all-zero).
+The underrun reset is deliberately unbound (no ring path; the
+read-modify-write races the audio thread's plain-u32 increment — the
+monotonic count covers the display). Per-source mixer writes stay out:
+a bound voice's gain/pitch are OWNED by the source state (M9-T3's
+control-surface sync — the inspector's source path writes them).
+
+**The preview machine is ring-driven with a retirement gate.**
+IDLE → POSTED (the PLAY posted) → PLAYING (VoicePlayed pairs the
+token) → STOPPING (the STOP posted) → IDLE (voice_active's retirement
+gate; the stop-while-posted intent queues). Clip handles carry NO
+generation (eng_stream's make_handle), so the leak-freeness proof is
+clip-pool exhaustion instead: the bounded 64 slots survive 70
+alternating load swaps with every clip loading (test 89). The panel
+owns a lazy SILENT device (device_init_silent — the editor never
+steals the game's device; a device-less host degrades to the null
+backend exactly like the game, R-AUDIO-13). No shell teardown: handles
+ride the process's life; tests own device_uninit.
+
+**The debug overlay is a per-visible-frame counter cache.**
+aud_dbg_refresh mirrors the backend counters into the Shell every
+visible frame: frames_rendered is a snapshot (the worker keeps
+counting — the cache is always ≤ the live read); commands_applied /
+events_dropped / active_sources / underruns are event-driven (exact
+between posts). The test asserts the cache against the same backend
+reads — the cache IS the section's display (the "debug overlays match
+backend counters" criterion).
+
+**The sim diagnostics run an EMPTY scene by design.** The editor holds
+no bakeable geometry (the scene's meshes are asset-table indices —
+resolving them into audio meshes is the game's build-time job, M9-T4's
+immutable-mesh contract), so the overlay reads the sim's own outputs
+(occlusion/distance attenuation/air absorption/directivity;
+reflections valid/channels/IR size) at an editable debug source.
+Phonon accepts an empty-scene sim (verified before writing the test:
+occlusion 1.0 clear, order-1 reflections valid). Lazy ctx + scene +
+sim + source on the checkbox; a fallback build degrades to a status
+line (R-AUDIO-13). Runs are synchronous on the editor's main thread
+(§5's ownership note).
+
+**The bake section manages the container; it does not RUN bakes.**
+phonon's bakers block the caller + return void (§13) and Goose has no
+thread primitives — a cancel from the editor's thread lands on an idle
+context (the benign Ok is the recorded surface; 224 pins the same). The
+editor's job is the container's STATE: load/save through the versioned
+container (§8 — the swap frees the previously loaded batch; the
+version/format gate rejects whole), the save buffer sized from the
+loaded container's size + 4096 (the re-serialization is byte-identical
+— §13's relocation equivalence; a doubling ladder covers growth, a
+final refusal reports rather than truncating), the staleness refresh
+gated on a loaded batch (the triple costs a scene serialization), and
+the settings form — the form IS the settings, and the settings hash
+records it. The staleness triple: scene::save()'s serialization + the
+inspector's acoustic material (c2's authoring surface through
+material_data) + the form. All three are always provided (a zero never
+participates).
+
+Tests: 88 (the panel + persisted settings), 89 (the preview machine +
+the pool-exhaustion proof), 90 (the counter cache against the backend
+reads, the sim readouts, the container lifecycle + the staleness arc —
+fresh → scene edit → stale → restore → fresh, the idle cancel, the
+refusals — and the pixel probe with the STALE row drawn), 232 (the
+inspector sections). Both shapes wherever the backend splits.
+
 ## Consequences
 
 - Programs link everywhere: the fallback keeps the fresh-clone job,
