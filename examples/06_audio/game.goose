@@ -10,11 +10,18 @@
 // audible source gain (R-AUDIO-15's game-side trick: the floor keeps
 // occluded sources faint, never silent — no low-pass on the audible
 // path, R-AUDIO-13), a reflections bake round-tripped through the
-// versioned container and attached to the sim (R-AUDIO-7), and an
+// versioned container and attached to the sim (R-AUDIO-7), an
 // on-demand reverb drive (R: a deterministic 440 Hz decaying tone
 // through sim_run_reflections -> reverb_render -> reverb_decode_ex,
 // the decoded stereo's RMS printed — the reverb/ambisonic surface is
-// CPU-side by design: there is no sample-push API into the device).
+// CPU-side by design: there is no sample-push API into the device),
+// and an ambisonic bed (N: a synthetic first-order N3D field — the
+// engine's native format, ADR-15 §13 — decoded per frame through
+// reverb_decode_ex against the listener's basis, so the decoded stereo
+// rotates with the camera; the cumulative L/R energy is the readout —
+// an emitter on the listener's right reads dom=r, and turning 180°
+// migrates it to dom=l — plus an N3D<->SN3D round-trip proving the
+// format layer, R-AUDIO-8).
 //
 // The audible path (ADR-15 §5's ownership): device_init degrades to
 // the silent null backend with no hardware (R-AUDIO-13 — the demo runs
@@ -48,6 +55,7 @@
 //     E            positional one-shot (the click, behind the partition)
 //     L            toggle the looping ambience bed
 //     R            reverb drive (reflections run + tone render + decode)
+//     N            toggle the ambisonic N3D bed (listener-basis decode)
 //     B            toggle binaural / stereo output (R-AUDIO-4's seam)
 //     PageUp/Down  master volume (keyboard mirror of the gamepad)
 //     gamepad RT/LT  master volume (analog, deadzoned)
@@ -75,6 +83,19 @@ const SUMMARY_FRAME: i64 = 600;
 // The headless reverb drive (the windowed R key's scripted twin — the
 // CI smoke exercises the reflections/render/decode path too).
 const REVERB_FRAME:  i64 = 120;
+// The headless bed start (the windowed N key's scripted twin — the bed
+// runs from here to the summary; the camera is input-free so the
+// cumulative L/R readout is deterministic).
+const BED_FRAME:     i64 = 60;
+
+// The ambisonic bed (N3D, order 1): one emitter at world +x with a
+// small omni (W) component — directional enough that the listener-basis
+// rotation migrates the decoded L/R dominance (the readout), W carrying
+// a little diffuse energy so the field is not purely directional.
+const BED_HZ:     f64 = 440.0;   // the bed's tone
+const BED_OMNI:   f32 = 0.1;     // the W (omni) component's amplitude
+const BED_DIR:    f32 = 1.0;     // the X (directional) component's amplitude
+const BED_SAMPLES: i64 = 1024;   // the decode frame (the reverb's frame_size)
 
 // The propagation tick: 10 Hz at 60 fps (the sim is the expensive
 // path; the audible gain rides the tick, not the frame).
@@ -116,6 +137,7 @@ const KEY_D:      i32 = 68;
 const KEY_B:      i32 = 66;
 const KEY_E:      i32 = 69;
 const KEY_L:      i32 = 76;
+const KEY_N:      i32 = 78;
 const KEY_R:      i32 = 82;
 const KEY_ESCAPE: i32 = 256;
 const KEY_PAGEUP:   i32 = 266;
@@ -282,6 +304,39 @@ fn sim_listener_of(cam: camera::Camera) -> audio::Listener {
         ahead: vec3<f32> { fw.x as f32, fw.y as f32, fw.z as f32 },
         pos:   audio::to_sim(cam.pos),
     };
+}
+
+/// The listener's basis as the 9-float decode orientation
+/// ([right(3), up(3), ahead(3)] — reverb_decode_ex's contract, the same
+/// basis set_listener documents). The bed rides the camera through it.
+/// Example:
+///     let o = listener_orient(cam);
+fn listener_orient(cam: camera::Camera) -> f32[9] {
+    let l = sim_listener_of(cam);
+    return [l.right.x, l.right.y, l.right.z,
+            l.up.x, l.up.y, l.up.z,
+            l.ahead.x, l.ahead.y, l.ahead.z];
+}
+
+/// One ambisonic bed block (N3D, order 1): 4 planes x 1024 samples,
+/// phase-continuous across blocks (phase = the running sample count).
+/// ACN channel order: 0=W (omni), 1=Y, 2=Z, 3=X — the emitter sits at
+/// world +x, so the directional energy rides the X channel (Y/Z stay
+/// zero). The W component carries a little diffuse energy (BED_OMNI) so
+/// the field is not purely directional. Deterministic: no library RNG.
+/// Example:
+///     bed_block(bed, bed_samples);
+fn bed_block(bed: f32[:], phase: i64) {
+    var i: i64 = 0;
+    while i < BED_SAMPLES {
+        let t = (phase + i) as f64 / 48000.0;
+        let s = sin(2.0 * PI * BED_HZ * t);
+        bed[0 * BED_SAMPLES + i] = (BED_OMNI * s) as f32;   // W (omni)
+        bed[1 * BED_SAMPLES + i] = 0.0;                     // Y
+        bed[2 * BED_SAMPLES + i] = 0.0;                     // Z
+        bed[3 * BED_SAMPLES + i] = (BED_DIR * s) as f32;    // X (emitter)
+        i += 1;
+    }
 }
 
 /// One reverb drive (the R key + the headless scripted twin): a
@@ -478,6 +533,17 @@ fn main() {
     var occ_shot: f32 = 0.0;
     var occ_amb: f32 = 0.0;
     var rev_rms: f32 = -1.0;
+    // The ambisonic bed (c3): a dedicated decode handle (its own HRTF +
+    // decode effect — the convolver state stays independent of the R-key
+    // reverb drive's), the N3D<->SN3D round-trip state, the running
+    // phase + cumulative L/R energy (the readout), and the toggle.
+    var rev_bed: u64 = 0;
+    var bed_fmt: i32 = 0;        // 0 = skip, 1 = ok, 2 = fail
+    var bed_on = false;
+    var bed_samples: i64 = 0;    // the phase-continuous sample count
+    var bed_frames: i64 = 0;     // the decoded block count
+    var bed_l: f64 = 0.0;
+    var bed_r: f64 = 0.0;
     if prop {
         print("audio: propagation on — shared attach ctx (one context:",
               " HRTF playback + sim + reverb + bake)");
@@ -576,6 +642,48 @@ fn main() {
         rev = audio::reverb_create(pctx, 48000, 1024, 1.0, 1);
         if rev == 0 {
             print("WARN: reverb_create failed — no reverb path");
+        }
+        // The bed's decode handle (c3): its own HRTF + decode effect, so
+        // the bed's convolver state stays independent of the R-key
+        // reverb drive's (reverb_decode_ex is a streaming decoder — the
+        // repeated per-frame applies are the intended shape). The
+        // duration/order only size the (unused here) reflection effect;
+        // they match the sim's for consistency.
+        rev_bed = audio::reverb_create(pctx, 48000, 1024, 1.0, 1);
+        if rev_bed == 0 {
+            print("WARN: bed reverb_create failed — no ambisonic bed");
+        } else {
+            // The format layer (R-AUDIO-8): the bed is synthesized N3D
+            // (the engine's native format); one round-trip N3D -> SN3D
+            // -> N3D proves the conversion is lossless at order 1 (the
+            // schemes agree there — ADR-15 §13).
+            var bed_t: f32[4096] = [0.0; 4096];
+            bed_block(bed_t, 0);
+            var bed_sn: f32[4096] = [0.0; 4096];
+            var bed_bk: f32[4096] = [0.0; 4096];
+            let cs1 = audio::ambisonic_convert(pctx,
+                          audio::AmbisonicFormat.N3D,
+                          audio::AmbisonicFormat.SN3D, 4, bed_t, bed_sn);
+            let cs2 = audio::ambisonic_convert(pctx,
+                          audio::AmbisonicFormat.SN3D,
+                          audio::AmbisonicFormat.N3D, 4, bed_sn, bed_bk);
+            var md: f64 = 0.0;
+            var ci: i64 = 0;
+            while ci < 4096 {
+                var dd = bed_t[ci] - bed_bk[ci];
+                if dd < 0.0 { dd = -dd; }
+                if dd > md { md = dd; }
+                ci += 1;
+            }
+            if cs1 == audio::Status.Ok && cs2 == audio::Status.Ok
+                    && md < 0.0001 {
+                bed_fmt = 1;
+                print("audio: bed fmt ok — N3D<->SN3D round-trip maxdiff=",
+                      md);
+            } else {
+                bed_fmt = 2;
+                print("WARN: bed fmt round-trip failed — maxdiff=", md);
+            }
         }
         // The bake (R-AUDIO-7): probes over the room, a small
         // reflections layer, the hash triple (scene image + the room's
@@ -827,6 +935,26 @@ fn main() {
                                           " off — R-AUDIO-13)");
                                 }
                             }
+                            if kk.key == KEY_N {
+                                if prop && rev_bed != 0 {
+                                    bed_on = !bed_on;
+                                    if bed_on {
+                                        // A fresh session: reset the
+                                        // running phase + the cumulative
+                                        // energy (the readout restarts).
+                                        bed_samples = 0;
+                                        bed_frames = 0;
+                                        bed_l = 0.0;
+                                        bed_r = 0.0;
+                                    }
+                                    print("trace: bed ",
+                                          if bed_on { "on" } else { "off" },
+                                          " (frame=", f, ")");
+                                } else {
+                                    print("bed: unavailable (propagation",
+                                          " off — R-AUDIO-13)");
+                                }
+                            }
                             if kk.key == KEY_B {
                                 out_binaural = !out_binaural;
                                 audio::set_output_mode(
@@ -915,6 +1043,44 @@ fn main() {
         if engine::headless() && prop && rev != 0 && f == REVERB_FRAME {
             rev_rms = reverb_drive(rev, sim, ssrc_shot, cam, f);
         }
+        // The headless bed start (the windowed N key's scripted twin —
+        // the bed runs from here to the summary; the camera is input-free
+        // so the cumulative L/R readout is deterministic).
+        if engine::headless() && prop && rev_bed != 0 && f == BED_FRAME {
+            bed_on = true;
+        }
+
+        // --- the ambisonic bed (c3): while on, synthesize one N3D block
+        // per frame and decode it against the listener's basis (the
+        // camera), accumulating the L/R energy — the basis-rotation
+        // readout (an emitter on the listener's right reads dom=r; a 180°
+        // turn migrates it to dom=l). Runs on the GAME thread (the same
+        // threading as the reverb drive — the decode effect is applied
+        // here only; the worker never touches the bed's handle). -------
+        if bed_on && prop && rev_bed != 0 {
+            var bed: f32[4096] = [0.0; 4096];
+            bed_block(bed, bed_samples);
+            var bed_out: f32[2048] = [0.0; 2048];
+            let bst = audio::reverb_decode_ex(rev_bed, bed, bed_out,
+                                              listener_orient(cam));
+            if bst == audio::Status.Ok {
+                var bi: i64 = 0;
+                while bi < BED_SAMPLES {
+                    bed_l += bed_out[bi] * bed_out[bi];
+                    bed_r += bed_out[BED_SAMPLES + bi] * bed_out[BED_SAMPLES + bi];
+                    bi += 1;
+                }
+                bed_samples = bed_samples + BED_SAMPLES;
+                bed_frames = bed_frames + 1;
+                if dbg && f % 60 == 0 {
+                    let bn = (bed_frames * BED_SAMPLES) as f64;
+                    print("trace: frame=", f, " bed_l=", sqrt(bed_l / bn),
+                          " bed_r=", sqrt(bed_r / bn));
+                }
+            } else if dbg {
+                print("trace: bed decode failed (frame=", f, ")");
+            }
+        }
 
         // --- the volume: gamepad RT/LT (analog, deadzoned) or the
         // keyboard mirror — a ramped master gain, posted only on a
@@ -990,6 +1156,14 @@ fn main() {
         // the spawn is input-free).
         if f == SUMMARY_FRAME {
             let ms = audio::mixer_state(dev);
+            // The bed readout (the cumulative L/R energy; dom is the
+            // 5%-margin dominance — the basis-rotation signal).
+            let bed_n = (bed_frames * BED_SAMPLES) as f64;
+            let bed_lr = if bed_n > 0.0 { sqrt(bed_l / bed_n) } else { 0.0 };
+            let bed_rr = if bed_n > 0.0 { sqrt(bed_r / bed_n) } else { 0.0 };
+            let bed_dom = if bed_frames == 0 { "na" }
+                          else if bed_rr > bed_lr * 1.05 { "r" }
+                          else if bed_lr > bed_rr * 1.05 { "l" } else { "even" };
             print("AUDIO_SUMMARY backend=",
                   if audio::device_backend(dev) == audio::DEVICE_BACKEND_REAL
                   { "real" } else { "null" },
@@ -1013,7 +1187,13 @@ fn main() {
                   " probes=", probe_n,
                   " rev_rms=", rev_rms,
                   " stale=", if bake_state != 1 { "na" }
-                             else if stale_flag { "yes" } else { "no" });
+                             else if stale_flag { "yes" } else { "no" },
+                  " bed=", if bed_on { "on" } else { "off" },
+                  " bed_l=", bed_lr,
+                  " bed_r=", bed_rr,
+                  " dom=", bed_dom,
+                  " fmt=", if !prop { "skip" }
+                           else if bed_fmt == 1 { "ok" } else { "fail" });
         }
 
         // The draw: the room's boxes + the source markers.
@@ -1088,7 +1268,8 @@ fn main() {
     } };
 
     // --- teardown: the render objects first, then the phonon objects
-    // on the shared context (reverb + the loaded bake batch — the
+    // on the shared context (the reverb drive + the bed's decode handle
+    // + the loaded bake batch — the
     // scene + sim ride the context: there is no sim_destroy and the
     // device owns the context, so they die at process exit), then the
     // device (the worker stops; the voices go with it), the clips (no
@@ -1105,6 +1286,7 @@ fn main() {
     render::render_pass_destroy(rp);
     if prop {
         if rev != 0 { audio::reverb_destroy(rev); }
+        if rev_bed != 0 { audio::reverb_destroy(rev_bed); }
         if lbatch != 0 { audio::probe_destroy(lbatch); }
     }
     audio::device_uninit(dev);
