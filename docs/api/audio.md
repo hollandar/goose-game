@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 86 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 94 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -1893,4 +1893,147 @@ let clip = audio::clip_load("assets/hit.wav", 0, 0);
 var e = scene::entity_new();
 audio::source_bind(e, clip);
 audio::trigger_marker(dev, e);
+```
+
+## `mixer_state`
+
+```goose
+fn mixer_state(dev: u64) -> MixerState
+```
+
+Read the device's mixer control surface. Writes go through the
+
+device_set_* fns below (the command ring — eng_audio_device.h's
+
+threading note: the mixer is read-only from outside the audio
+
+thread).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let st = audio::mixer_state(dev);
+print("master ", st.master_gain);
+```
+
+## `device_set_master_gain`
+
+```goose
+fn device_set_master_gain(dev: u64, gain: f32) -> bool
+```
+
+Post a master-gain write (the command ring; applied on the audio
+
+thread's next callback — post while stopped and it waits for the
+
+first one). Gain semantics are eng_mix's (negative clamps to 0).
+
+false = dead handle or the ring is full (retry or drop; never
+
+blocks). The readback: mixer_state.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_set_master_gain(dev, 0.5);
+```
+
+## `device_set_master_mute`
+
+```goose
+fn device_set_master_mute(dev: u64, muted: bool) -> bool
+```
+
+Post a master-mute write. Same statuses as device_set_master_gain.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_set_master_mute(dev, true);
+```
+
+## `device_set_bus_gain`
+
+```goose
+fn device_set_bus_gain(dev: u64, bus: u32, gain: f32) -> bool
+```
+
+Post a sub-bus gain write (bus 1..7; bus 0 is the master — the
+
+master functions' job — and any other index fails at post time).
+
+Same statuses as device_set_master_gain.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_set_bus_gain(dev, 2, 0.25);
+```
+
+## `device_set_bus_mute`
+
+```goose
+fn device_set_bus_mute(dev: u64, bus: u32, muted: bool) -> bool
+```
+
+Post a sub-bus mute write (bus 1..7). Same statuses as
+
+device_set_master_gain.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_set_bus_mute(dev, 2, false);
+```
+
+## `device_set_bus_solo`
+
+```goose
+fn device_set_bus_solo(dev: u64, bus: u32, solo: bool) -> bool
+```
+
+Post a sub-bus solo write (bus 1..7 — solo does not apply to the
+
+master). Solo semantics are eng_mix's: while any sub-bus is soloed,
+
+every non-soloed sub-bus is silenced. Same statuses as
+
+device_set_master_gain.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_set_bus_solo(dev, 2, true);
+```
+
+## `device_mixer`
+
+```goose
+fn device_mixer(dev: u64) -> u64
+```
+
+The device's internal mixer handle (0 = dead handle). READ-ONLY
+
+inspection per eng_audio_device.h's threading note — mixer_state
+
+batches the panel-facing reads; the raw handle is for advanced
+
+per-source inspection (eng_mix's get surface takes it).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let m = audio::device_mixer(dev);
+```
+
+## `device_commands_applied`
+
+```goose
+fn device_commands_applied(dev: u64) -> u64
+```
+
+Commands the audio thread has APPLIED since init (atomic — poll it
+
+to learn when a posted write landed: post, spin until this advances,
+
+then read the surface back; the device's liveness signal for tests
+
+and diagnostics).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let n = audio::device_commands_applied(dev);
 ```

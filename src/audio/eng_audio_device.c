@@ -638,6 +638,90 @@ int32_t eng_audio_device_stop_voice(uint64_t dev, uint64_t voice)
     return eng_audio_device_post_command(dev, &c);
 }
 
+// --- Mixer control convenience (M9-T6) ----------------------------------------------
+
+// Master/bus level writes ride the command ring (the header's threading
+// note — the mixer is read-only from outside the audio thread): each
+// wrapper builds and posts its ENG_AUDIO_CMD_SET_* command; the audio
+// thread applies it on the next data callback. The bus range rule lives
+// in ONE place — post_command's validation (a bad bus is ERR_BAD_ARG at
+// post time, never swallowed by the ring) — so the bus wrappers only add
+// the device-handle check and let post_command own the index rule.
+int32_t eng_audio_device_set_master_gain(uint64_t dev, float gain)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL) {
+        set_error("eng_audio_device_set_master_gain: invalid device handle");
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    EngAudioDeviceCommand c;
+    memset(&c, 0, sizeof(c));
+    c.type = ENG_AUDIO_CMD_SET_MASTER_GAIN;
+    c.gain = gain;
+    return eng_audio_device_post_command(dev, &c);
+}
+
+int32_t eng_audio_device_set_master_mute(uint64_t dev, int32_t muted)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL) {
+        set_error("eng_audio_device_set_master_mute: invalid device handle");
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    EngAudioDeviceCommand c;
+    memset(&c, 0, sizeof(c));
+    c.type = ENG_AUDIO_CMD_SET_MASTER_MUTE;
+    c.flag = muted;
+    return eng_audio_device_post_command(dev, &c);
+}
+
+int32_t eng_audio_device_set_bus_gain(uint64_t dev, uint32_t bus, float gain)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL) {
+        set_error("eng_audio_device_set_bus_gain: invalid device handle");
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    EngAudioDeviceCommand c;
+    memset(&c, 0, sizeof(c));
+    c.type = ENG_AUDIO_CMD_SET_BUS_GAIN;
+    c.bus = bus;
+    c.gain = gain;
+    return eng_audio_device_post_command(dev, &c);
+}
+
+int32_t eng_audio_device_set_bus_mute(uint64_t dev, uint32_t bus,
+                                      int32_t muted)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL) {
+        set_error("eng_audio_device_set_bus_mute: invalid device handle");
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    EngAudioDeviceCommand c;
+    memset(&c, 0, sizeof(c));
+    c.type = ENG_AUDIO_CMD_SET_BUS_MUTE;
+    c.bus = bus;
+    c.flag = muted;
+    return eng_audio_device_post_command(dev, &c);
+}
+
+int32_t eng_audio_device_set_bus_solo(uint64_t dev, uint32_t bus,
+                                      int32_t solo)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL) {
+        set_error("eng_audio_device_set_bus_solo: invalid device handle");
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    EngAudioDeviceCommand c;
+    memset(&c, 0, sizeof(c));
+    c.type = ENG_AUDIO_CMD_SET_BUS_SOLO;
+    c.bus = bus;
+    c.flag = solo;
+    return eng_audio_device_post_command(dev, &c);
+}
+
 // --- Flat queues ---------------------------------------------------------------------
 
 int32_t eng_audio_device_post_command(uint64_t dev,

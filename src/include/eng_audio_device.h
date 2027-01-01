@@ -306,6 +306,28 @@ int32_t eng_audio_device_play_clip(uint64_t dev, uint64_t request_id,
 // eng_audio_device_stop(), which stops the whole device's DELIVERY.
 int32_t eng_audio_device_stop_voice(uint64_t dev, uint64_t voice);
 
+// --- Mixer control (M9-T6) -----------------------------------------------------------
+
+// Master/bus level writes ride the command ring (the header's threading
+// note — the mixer is read-only from outside the audio thread): these
+// build and post the ENG_AUDIO_CMD_SET_MASTER_*/SET_BUS_* commands, which
+// the audio thread applies on the next data callback. Post while stopped
+// and they wait in the ring for the first callback. Gain/mute/solo
+// semantics are eng_mix's (eng_mix.h's bus / master control section); the
+// eng_mix results are swallowed on the audio thread, so validate before
+// posting. Bus index: 0 is the master (the master functions' job) —
+// sub-buses are 1..ENG_MIX_MAX_BUSES-1, and a bad index is ERR_BAD_ARG at
+// post time (post_command validates; the ring never swallows).
+// ENG_AUDIO_DEVICE_OK, ERR_BAD_ARG (dead handle / bad bus), or ERR_FULL
+// (the ring is full — retry or drop; this never blocks).
+int32_t eng_audio_device_set_master_gain(uint64_t dev, float gain);
+int32_t eng_audio_device_set_master_mute(uint64_t dev, int32_t muted);
+int32_t eng_audio_device_set_bus_gain(uint64_t dev, uint32_t bus, float gain);
+int32_t eng_audio_device_set_bus_mute(uint64_t dev, uint32_t bus,
+                                      int32_t muted);
+int32_t eng_audio_device_set_bus_solo(uint64_t dev, uint32_t bus,
+                                      int32_t solo);
+
 // --- Flat queues ---------------------------------------------------------------------
 
 // Post one command for the audio thread to apply on its next data callback

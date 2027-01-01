@@ -454,6 +454,53 @@ fn fallback_checks() {
           !audio::bake_is_stale(1, audio::BakeHashes { scene: 7, .. }));
 }
 
+// M9-T6 c1: the mixer control surface (R-AUDIO-10's editor view) —
+// device-level and backend-independent, so it runs identically on both
+// shapes. The null device makes the timing bounded: the writes ride the
+// command ring, the applied counter gates the readback, and the bad bus
+// fails at post time (the ring never swallows it).
+fn mixer_checks() {
+    let dev = audio::device_init_silent(0, 0);
+    check("mixer: null device", dev != 0);
+    // Defaults: unity master, nothing muted/soloed, no activity yet.
+    var st = audio::mixer_state(dev);
+    check("mixer: defaults",
+          st.master_gain == 1.0 && !st.master_mute
+              && st.active_sources == 0 && st.underruns == 0);
+    // Bad bus / dead device fail at post time.
+    check("mixer: bus 0 refused", !audio::device_set_bus_gain(dev, 0, 0.5));
+    check("mixer: bus 8 refused", !audio::device_set_bus_solo(dev, 8, true));
+    check("mixer: dead device refused",
+          !audio::device_set_master_gain(0, 0.5));
+    check("mixer: dead device read zero",
+          audio::mixer_state(0).master_gain == 0.0);
+    // The five writes post clean...
+    let n0 = audio::device_commands_applied(dev);
+    check("mixer: writes post",
+          audio::device_set_master_gain(dev, 0.5)
+              && audio::device_set_master_mute(dev, true)
+              && audio::device_set_bus_gain(dev, 3, 0.25)
+              && audio::device_set_bus_mute(dev, 5, true)
+              && audio::device_set_bus_solo(dev, 2, true));
+    audio::device_start(dev);
+    // ...wait for the audio thread to apply them (bounded spin — the
+    // null backend's first period is ~21 ms; the bound is a backstop).
+    var waited: i32 = 0;
+    while audio::device_commands_applied(dev) - n0 < 5 && waited < 4000000 {
+        waited = waited + 1;
+    }
+    check("mixer: commands applied",
+          audio::device_commands_applied(dev) - n0 >= 5);
+    audio::device_stop(dev);
+    // ...and all five land (the batch read after the stop).
+    st = audio::mixer_state(dev);
+    check("mixer: master landed", st.master_gain == 0.5 && st.master_mute);
+    check("mixer: buses landed",
+          st.bus_gain[3] == 0.25 && st.bus_mute[5] && st.bus_solo[2]
+              && !st.bus_solo[3]);
+    audio::device_uninit(dev);
+}
+
 fn main() {
     // A. the pure surface — identical on every backend.
     print("name ", audio::name());
@@ -499,6 +546,9 @@ fn main() {
     check("scene hash restored", sh1 == audio::bake_hash_scene());
 
     // B/C. the backend contract — assertions differ, stdout does not.
+    // The mixer surface (M9-T6 c1) sits between them: device-level,
+    // backend-independent, identical on both shapes.
+    mixer_checks();
     if audio::backend() == audio::BACKEND_PHONON {
         phonon_checks();
     } else {

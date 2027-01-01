@@ -747,6 +747,60 @@ static void test_spatial_attach(void)
     printf("  spatial attach + worker pass ok\n");
 }
 
+// --- 10. mixer control wrappers (M9-T6): the flat scalar write path ----------------------
+
+static void test_mixer_control_wrappers(void)
+{
+    uint64_t dev = eng_audio_device_init_null(0, 0);
+    CHECK(dev != 0);
+    uint64_t mixer = eng_audio_device_mixer(dev);
+
+    // Bad bus / dead device fail AT POST TIME (post_command owns the bus
+    // rule — the wrappers delegate; the ring never swallows a bad index).
+    CHECK(eng_audio_device_set_bus_gain(dev, 0, 0.5f)
+              == ENG_AUDIO_DEVICE_ERR_BAD_ARG);
+    CHECK(eng_audio_device_set_bus_solo(dev, ENG_MIX_MAX_BUSES, 1)
+              == ENG_AUDIO_DEVICE_ERR_BAD_ARG);
+    CHECK(eng_audio_device_set_master_gain(0, 0.5f)
+              == ENG_AUDIO_DEVICE_ERR_BAD_ARG);
+    CHECK(eng_audio_device_set_bus_mute(0, 1, 1)
+              == ENG_AUDIO_DEVICE_ERR_BAD_ARG);
+
+    // The five writes post clean (bus 0 refused above — the master is the
+    // master functions' job).
+    CHECK(eng_audio_device_set_master_gain(dev, 0.5f)
+              == ENG_AUDIO_DEVICE_OK);
+    CHECK(eng_audio_device_set_master_mute(dev, 1) == ENG_AUDIO_DEVICE_OK);
+    CHECK(eng_audio_device_set_bus_gain(dev, 3, 0.25f)
+              == ENG_AUDIO_DEVICE_OK);
+    CHECK(eng_audio_device_set_bus_mute(dev, 5, 1) == ENG_AUDIO_DEVICE_OK);
+    CHECK(eng_audio_device_set_bus_solo(dev, 2, 1) == ENG_AUDIO_DEVICE_OK);
+
+    CHECK(eng_audio_device_start(dev) == ENG_AUDIO_DEVICE_OK);
+    AppliedWait aw = {dev, 5};
+    clock_t t0 = clock();
+    CHECK(wait_until(applied_done, &aw, &t0) == 1);
+    CHECK(eng_audio_device_stop(dev) == ENG_AUDIO_DEVICE_OK);
+
+    // All five landed (single-threaded reads after the stop).
+    float g = 0.0f;
+    CHECK(eng_mix_get_master_gain(mixer, &g) == ENG_MIX_OK);
+    CHECK(g == 0.5f);
+    int32_t m = 0;
+    CHECK(eng_mix_get_master_mute(mixer, &m) == ENG_MIX_OK);
+    CHECK(m == 1);
+    CHECK(eng_mix_get_bus_gain(mixer, 3, &g) == ENG_MIX_OK);
+    CHECK(g == 0.25f);
+    CHECK(eng_mix_get_bus_mute(mixer, 5, &m) == ENG_MIX_OK);
+    CHECK(m == 1);
+    int32_t solo = 0;
+    CHECK(eng_mix_get_bus_solo(mixer, 2, &solo) == ENG_MIX_OK);
+    CHECK(solo == 1);
+
+    eng_audio_device_uninit(dev);
+    printf("  mixer control wrappers ok\n");
+}
+
 int main(void)
 {
     printf("audio_device\n");
@@ -759,6 +813,7 @@ int main(void)
     test_mixer_control_commands();
     test_clip_through_device();
     test_spatial_attach();
+    test_mixer_control_wrappers();
     printf("PASS audio_device\n");
     return 0;
 }

@@ -1749,6 +1749,134 @@ fn trigger_marker(dev: u64, entity: u32) -> bool {
     return false;
 }
 
+// === Mixer control (M9-T6) =================================================
+
+/// One device mixer's control surface (R-AUDIO-10's editor view):
+/// master + the sub-buses (1..7) + the two counters. A batch read —
+/// the individual fields may straddle a command apply (the device's
+/// read-only-inspection note is the contract); a dead handle reads
+/// all-zero. The `bus_*` arrays index by bus (index 0 is unused — bus 0
+/// is the master, whose state rides the dedicated fields).
+struct MixerState {
+    master_gain:    f32     = 0.0,
+    master_mute:    bool    = false,
+    bus_gain:       f32[8]  = [0.0; 8],
+    bus_mute:       bool[8] = [false; 8],
+    bus_solo:       bool[8] = [false; 8],
+    active_sources: u32     = 0,
+    underruns:      u32     = 0,
+}
+
+/// Read the device's mixer control surface. Writes go through the
+/// device_set_* fns below (the command ring — eng_audio_device.h's
+/// threading note: the mixer is read-only from outside the audio
+/// thread).
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     let st = audio::mixer_state(dev);
+///     print("master ", st.master_gain);
+fn mixer_state(dev: u64) -> MixerState {
+    var st = MixerState { .. };
+    let mixer = eng_audio_device_mixer(dev);
+    if mixer == 0 { return st; }
+    var g: f32 = 0.0;
+    var v: i32 = 0;
+    if eng_mix_get_master_gain(mixer, g) == 0 { st.master_gain = g; }
+    if eng_mix_get_master_mute(mixer, v) == 0 { st.master_mute = v != 0; }
+    for i in 1..8 {
+        g = 0.0;
+        if eng_mix_get_bus_gain(mixer, i as u32, g) == 0 {
+            st.bus_gain[i] = g;
+        }
+        v = 0;
+        if eng_mix_get_bus_mute(mixer, i as u32, v) == 0 {
+            st.bus_mute[i] = v != 0;
+        }
+        v = 0;
+        if eng_mix_get_bus_solo(mixer, i as u32, v) == 0 {
+            st.bus_solo[i] = v != 0;
+        }
+    }
+    st.active_sources = eng_mix_active_sources(mixer);
+    st.underruns = eng_mix_underruns(mixer);
+    return st;
+}
+
+/// Post a master-gain write (the command ring; applied on the audio
+/// thread's next callback — post while stopped and it waits for the
+/// first one). Gain semantics are eng_mix's (negative clamps to 0).
+/// false = dead handle or the ring is full (retry or drop; never
+/// blocks). The readback: mixer_state.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     audio::device_set_master_gain(dev, 0.5);
+fn device_set_master_gain(dev: u64, gain: f32) -> bool {
+    return eng_audio_device_set_master_gain(dev, gain) == 0;
+}
+
+/// Post a master-mute write. Same statuses as device_set_master_gain.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     audio::device_set_master_mute(dev, true);
+fn device_set_master_mute(dev: u64, muted: bool) -> bool {
+    let v: i32 = if muted { 1 } else { 0 };
+    return eng_audio_device_set_master_mute(dev, v) == 0;
+}
+
+/// Post a sub-bus gain write (bus 1..7; bus 0 is the master — the
+/// master functions' job — and any other index fails at post time).
+/// Same statuses as device_set_master_gain.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     audio::device_set_bus_gain(dev, 2, 0.25);
+fn device_set_bus_gain(dev: u64, bus: u32, gain: f32) -> bool {
+    return eng_audio_device_set_bus_gain(dev, bus, gain) == 0;
+}
+
+/// Post a sub-bus mute write (bus 1..7). Same statuses as
+/// device_set_master_gain.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     audio::device_set_bus_mute(dev, 2, false);
+fn device_set_bus_mute(dev: u64, bus: u32, muted: bool) -> bool {
+    let v: i32 = if muted { 1 } else { 0 };
+    return eng_audio_device_set_bus_mute(dev, bus, v) == 0;
+}
+
+/// Post a sub-bus solo write (bus 1..7 — solo does not apply to the
+/// master). Solo semantics are eng_mix's: while any sub-bus is soloed,
+/// every non-soloed sub-bus is silenced. Same statuses as
+/// device_set_master_gain.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     audio::device_set_bus_solo(dev, 2, true);
+fn device_set_bus_solo(dev: u64, bus: u32, solo: bool) -> bool {
+    let v: i32 = if solo { 1 } else { 0 };
+    return eng_audio_device_set_bus_solo(dev, bus, v) == 0;
+}
+
+/// The device's internal mixer handle (0 = dead handle). READ-ONLY
+/// inspection per eng_audio_device.h's threading note — mixer_state
+/// batches the panel-facing reads; the raw handle is for advanced
+/// per-source inspection (eng_mix's get surface takes it).
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     let m = audio::device_mixer(dev);
+fn device_mixer(dev: u64) -> u64 {
+    return eng_audio_device_mixer(dev);
+}
+
+/// Commands the audio thread has APPLIED since init (atomic — poll it
+/// to learn when a posted write landed: post, spin until this advances,
+/// then read the surface back; the device's liveness signal for tests
+/// and diagnostics).
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     let n = audio::device_commands_applied(dev);
+fn device_commands_applied(dev: u64) -> u64 {
+    return eng_audio_device_commands_applied(dev);
+}
+
 // === Raw shim layer (private) ==================================================
 
 // Mirrors C's EngAudioDirectOutputs field-for-field, padding-free
@@ -2167,6 +2295,41 @@ extern fn eng_audio_device_stop_voice(dev: u64, voice: u64) -> i32
 extern fn eng_audio_device_poll_event(dev: u64,
                                       out: EngDeviceEventRaw&) -> i32
     = "eng_audio_device_poll_event";
+// Mixer control (M9-T6): the flat scalar write wrappers (the bus range
+// rule lives in post_command — the ring never swallows a bad index) +
+// the read-only inspection surface (eng_audio_device.h's threading
+// note: the mixer handle is for reads; writes ride the ring).
+extern fn eng_audio_device_set_master_gain(dev: u64, gain: f32) -> i32
+    = "eng_audio_device_set_master_gain";
+extern fn eng_audio_device_set_master_mute(dev: u64, muted: i32) -> i32
+    = "eng_audio_device_set_master_mute";
+extern fn eng_audio_device_set_bus_gain(dev: u64, bus: u32, gain: f32) -> i32
+    = "eng_audio_device_set_bus_gain";
+extern fn eng_audio_device_set_bus_mute(dev: u64, bus: u32, muted: i32) -> i32
+    = "eng_audio_device_set_bus_mute";
+extern fn eng_audio_device_set_bus_solo(dev: u64, bus: u32, solo: i32) -> i32
+    = "eng_audio_device_set_bus_solo";
+extern fn eng_audio_device_mixer(dev: u64) -> u64 = "eng_audio_device_mixer";
+extern fn eng_audio_device_commands_applied(dev: u64) -> u64
+    = "eng_audio_device_commands_applied";
+// eng_mix's read surface on the device's internal mixer (ENG_MIX_OK 0;
+// the counters are the mixer's own — single-word reads converge per the
+// device's threading note). The underrun RESET is deliberately not
+// bound: it has no command-ring path and its read-modify-write races
+// the audio thread's increment (the monotonic event count covers the
+// display use).
+extern fn eng_mix_get_master_gain(mixer: u64, out: f32&) -> i32
+    = "eng_mix_get_master_gain";
+extern fn eng_mix_get_master_mute(mixer: u64, out: i32&) -> i32
+    = "eng_mix_get_master_mute";
+extern fn eng_mix_get_bus_gain(mixer: u64, bus: u32, out: f32&) -> i32
+    = "eng_mix_get_bus_gain";
+extern fn eng_mix_get_bus_mute(mixer: u64, bus: u32, out: i32&) -> i32
+    = "eng_mix_get_bus_mute";
+extern fn eng_mix_get_bus_solo(mixer: u64, bus: u32, out: i32&) -> i32
+    = "eng_mix_get_bus_solo";
+extern fn eng_mix_active_sources(mixer: u64) -> u32 = "eng_mix_active_sources";
+extern fn eng_mix_underruns(mixer: u64) -> u32 = "eng_mix_underruns";
 extern fn eng_clip_load_str(path: const u8[:], channels: u32,
                             sample_rate: u32) -> u64 = "eng_clip_load_str";
 extern fn eng_clip_free(clip: u64) -> i32 = "eng_clip_free";
