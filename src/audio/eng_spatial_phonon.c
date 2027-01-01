@@ -27,9 +27,17 @@
 // Thread boundary: attach / the hook run on the audio worker (the device's
 // command path / the data callback); detach runs after the worker joined
 // (engine shutdown / test teardown). All module state is worker-local —
-// no atomics, no locks (the single-audio-worker model, ADR-15 §5).
+// no locks (the single-audio-worker model, ADR-15 §5) — with ONE documented
+// exception: g_ctx is _Atomic, because eng_spatial_phonon_ctx() publishes it
+// to the game thread (M9-T7 c2: the demo shares the attached phonon context
+// with the propagation sim — the one-context contract, ADR-15, forbids a
+// second eng_audio_init while this one is alive). The worker remains the
+// only writer; the reader pairs with the device's spatial_attached
+// release/acquire flag, and the load here is acquire for the standalone
+// reader that never checks the flag.
 #include "eng_spatial_phonon.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -57,12 +65,16 @@ const char* eng_spatial_phonon_last_error(void)
 // engine-pan hook's exactly).
 #define PHONON_CENTER_GAIN 0.70710678f
 
-// --- Module state (worker-local; attach/detach are the only writers) ----------------
+// --- Module state (worker-local; attach/detach are the only writers — g_ctx
+// is the documented cross-thread exception, read via eng_spatial_phonon_ctx)
 
 static int32_t g_attached;
 static int32_t g_sample_rate;
 static int32_t g_frame_size;   // == the HRTF block == the registered block
-static uint64_t g_ctx;         // eng_audio context handle
+// eng_audio context handle — _Atomic: the worker writes (attach/detach),
+// the game thread reads via eng_spatial_phonon_ctx() (see the header
+// comment's thread-boundary note).
+static _Atomic uint64_t g_ctx;
 static uint64_t g_hrtf;        // the shared HRTF handle
 
 // Per-source-slot effect state (indexed slot - 1, ENG_SPATIAL_MAX_SOURCES):
@@ -104,15 +116,20 @@ int32_t eng_spatial_phonon_attach(int32_t sample_rate, int32_t frame_size)
     // The context + the shared HRTF — both on the audio worker (this runs
     // from the device's command path). iplHRTFCreate is the one expensive
     // call (~6-20 ms, once per process); everything after it is cheap.
-    g_ctx = eng_audio_init(sample_rate, frame_size);
-    if (g_ctx == 0) {
+    // The release store publishes the handle to eng_spatial_phonon_ctx()'s
+    // acquire load (the device sets spatial_attached AFTER this returns —
+    // the flag pair is the primary handoff; the atomic makes the standalone
+    // read well-formed too).
+    const uint64_t ctx = eng_audio_init(sample_rate, frame_size);
+    atomic_store_explicit(&g_ctx, ctx, memory_order_release);
+    if (ctx == 0) {
         set_error("eng_spatial_phonon_attach: eng_audio_init failed");
         return ENG_SPATIAL_PHONON_ERR;
     }
-    g_hrtf = eng_audio_hrtf_create(g_ctx, sample_rate, frame_size);
+    g_hrtf = eng_audio_hrtf_create(ctx, sample_rate, frame_size);
     if (g_hrtf == 0) {
-        eng_audio_shutdown(g_ctx);
-        g_ctx = 0;
+        eng_audio_shutdown(ctx);
+        atomic_store_explicit(&g_ctx, 0, memory_order_release);
         set_error("eng_spatial_phonon_attach: shared HRTF creation failed");
         return ENG_SPATIAL_PHONON_ERR;
     }
@@ -140,8 +157,8 @@ void eng_spatial_phonon_detach(void)
     }
     eng_audio_hrtf_destroy(g_hrtf);
     g_hrtf = 0;
-    eng_audio_shutdown(g_ctx);
-    g_ctx = 0;
+    eng_audio_shutdown(atomic_load_explicit(&g_ctx, memory_order_relaxed));
+    atomic_store_explicit(&g_ctx, 0, memory_order_release);
     g_sample_rate = 0;
     g_frame_size = 0;
     g_attached = 0;
@@ -150,6 +167,16 @@ void eng_spatial_phonon_detach(void)
 int32_t eng_spatial_phonon_attached(void)
 {
     return g_attached;
+}
+
+uint64_t eng_spatial_phonon_ctx(void)
+{
+    // Acquire: pairs with attach's release store (the device's
+    // spatial_attached flag is the primary handoff; this stands alone for
+    // a reader that never checks the flag). 0 = never attached / detached
+    // / no phonon backend — callers needing the propagation surface must
+    // treat 0 as "no context" (the demo degrades to audible-core only).
+    return atomic_load_explicit(&g_ctx, memory_order_acquire);
 }
 
 // --- The render hook -------------------------------------------------------------------
@@ -207,8 +234,11 @@ static uint32_t phonon_render_hook(void* user, uint64_t spatial_id,
     if (g_fx[idx] == 0 || g_voice[idx] != v.voice ||
         g_source[idx] != spatial_id) {
         if (g_fx[idx] == 0) {
-            g_fx[idx] = eng_audio_binaural_create(g_ctx, g_sample_rate,
-                                                  g_frame_size, g_hrtf);
+            // Worker-local read of the atomic (the worker is the only
+            // writer — relaxed is enough for the same-thread case).
+            g_fx[idx] = eng_audio_binaural_create(
+                atomic_load_explicit(&g_ctx, memory_order_relaxed),
+                g_sample_rate, g_frame_size, g_hrtf);
             if (g_fx[idx] == 0)
                 return 0;
         } else {

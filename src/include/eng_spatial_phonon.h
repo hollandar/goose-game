@@ -79,6 +79,20 @@ void eng_spatial_phonon_detach(void);
 // 1 if attached (the phonon spatializer is live), else 0.
 int32_t eng_spatial_phonon_attached(void);
 
+// The eng_audio context handle the attach created (0 = never attached /
+// detached / no phonon backend). This publishes the context so a game can
+// SHARE it with the propagation surface (scene / sim / bake / reverb)
+// instead of calling eng_audio_init a second time — phonon keeps
+// process-global state that leaks with two concurrent contexts (72 B under
+// LSan; ADR-15's one-context contract), and the device's attach owns the
+// only one a spatially-attached device may have. Thread boundary: the
+// worker writes (attach/detach); any thread may read (atomic, acquire).
+// Objects built on the handle outlive the reader only while the attach
+// does — detach (or device teardown) ends them; there is no sim_destroy
+// (sim dies with the context), so a sharing game simply stops using the
+// handle and lets process exit reclaim it.
+uint64_t eng_spatial_phonon_ctx(void);
+
 // --- The render hook ------------------------------------------------------------------
 
 // The phonon HRTF hook — register with eng_mix_set_spatializer (block size =

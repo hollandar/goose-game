@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 101 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 102 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -1883,6 +1883,47 @@ from the main thread; it's atomic).
 ```goose
 let dev = audio::device_init_silent(0, 0);
 if audio::device_spatial_attached(dev) { print("hooked"); }
+```
+
+## `spatial_context`
+
+```goose
+fn spatial_context() -> u64
+```
+
+The phonon context the device's spatial attach created (M9-T7 c2) — the
+
+handle the propagation surface (scene_create / sim_create / bake /
+
+reverb_create) must be built on when the device is spatially attached.
+
+phonon runs ONE context at a time (process-global state leaks with two
+
+concurrent ones — ADR-15), and the attach owns the only one an attached
+
+device has, so a game that wants BOTH the HRTF playback path AND
+
+propagation shares this handle instead of calling init() a second time.
+
+0 = no phonon context to share: never attached, the attach has not
+
+landed yet (poll device_spatial_attached first), or no phonon backend
+
+(the engine-pan hook) — degrade to the audible core alone. The handle
+
+belongs to the device: stop using it before device_uninit, and there is
+
+no sim_destroy (sim dies with the context) — process exit reclaims it.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_start(dev);
+audio::device_spatial_attach(dev);
+// wait for device_spatial_attached(dev), then:
+let ctx = audio::spatial_context();
+if ctx != 0 {
+    let scene = audio::scene_create(ctx);
+}
 ```
 
 ## `clip_load`

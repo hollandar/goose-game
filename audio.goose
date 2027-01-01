@@ -1754,6 +1754,31 @@ fn device_spatial_attached(dev: u64) -> bool {
     return eng_audio_device_spatial_attached(dev) != 0;
 }
 
+/// The phonon context the device's spatial attach created (M9-T7 c2) — the
+/// handle the propagation surface (scene_create / sim_create / bake /
+/// reverb_create) must be built on when the device is spatially attached.
+/// phonon runs ONE context at a time (process-global state leaks with two
+/// concurrent ones — ADR-15), and the attach owns the only one an attached
+/// device has, so a game that wants BOTH the HRTF playback path AND
+/// propagation shares this handle instead of calling init() a second time.
+/// 0 = no phonon context to share: never attached, the attach has not
+/// landed yet (poll device_spatial_attached first), or no phonon backend
+/// (the engine-pan hook) — degrade to the audible core alone. The handle
+/// belongs to the device: stop using it before device_uninit, and there is
+/// no sim_destroy (sim dies with the context) — process exit reclaims it.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     audio::device_start(dev);
+///     audio::device_spatial_attach(dev);
+///     // wait for device_spatial_attached(dev), then:
+///     let ctx = audio::spatial_context();
+///     if ctx != 0 {
+///         let scene = audio::scene_create(ctx);
+///     }
+fn spatial_context() -> u64 {
+    return eng_spatial_phonon_ctx();
+}
+
 /// Preload a clip: decode the whole file to interleaved f32 and return
 /// a clip handle (0 = bad/empty path, undecodable file, empty file, or
 /// the clip pool is full). channels/sample_rate are the OUTPUT format:
@@ -2457,6 +2482,7 @@ extern fn eng_audio_device_attach_spatial(dev: u64) -> i32
     = "eng_audio_device_attach_spatial";
 extern fn eng_audio_device_spatial_attached(dev: u64) -> i32
     = "eng_audio_device_spatial_attached";
+extern fn eng_spatial_phonon_ctx() -> u64 = "eng_spatial_phonon_ctx";
 extern fn eng_audio_device_play_clip(dev: u64, request: u64, clip: u64,
                                      gain: f32, pitch: f32, looping: i32,
                                      spatial: u64) -> i32

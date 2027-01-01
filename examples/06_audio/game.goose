@@ -1,13 +1,20 @@
 // examples/06_audio — M9-T7 (R-AUDIO-1..15): the audio playground.
 //
-// The spatial-audio demo: a moving listener (the FP camera IS the
-// listener — listener_bind_camera's patch semantics), positional
-// one-shots (play_clip bound to a spatial source), a looping ambience
-// bed, gamepad volume controls (the raw polled state — R-INP-6's
-// granularity; the SRC_GAMEPAD action bindings are a follow-up), and
-// the debug trace (F3). The room, the occlusion/reverb/bake surfaces
-// and the rendered scene land with the rest of M9-T7's commits; this
-// file is the audible core.
+// The spatial-audio demo, now with the room: a 12x12x3 m interior
+// (rendered flat-color boxes AND the acoustic scene — one geometry,
+// two consumers), a CPU propagation sim on the context the device's
+// spatial attach created (audio::spatial_context — phonon runs ONE
+// context at a time, ADR-15, so the HRTF playback path and the
+// propagation path SHARE the attach's context instead of initing a
+// second one), occlusion read back per PROP tick and scaled into the
+// audible source gain (R-AUDIO-15's game-side trick: the floor keeps
+// occluded sources faint, never silent — no low-pass on the audible
+// path, R-AUDIO-13), a reflections bake round-tripped through the
+// versioned container and attached to the sim (R-AUDIO-7), and an
+// on-demand reverb drive (R: a deterministic 440 Hz decaying tone
+// through sim_run_reflections -> reverb_render -> reverb_decode_ex,
+// the decoded stereo's RMS printed — the reverb/ambisonic surface is
+// CPU-side by design: there is no sample-push API into the device).
 //
 // The audible path (ADR-15 §5's ownership): device_init degrades to
 // the silent null backend with no hardware (R-AUDIO-13 — the demo runs
@@ -18,14 +25,29 @@
 // game reads the mixer state back once per frame (the batched read —
 // a field straddling an apply reads as a snapshot).
 //
+// Degradation shape (both build shapes run): no phonon context ->
+// prop=off (the audible core + engine-pan only); no hardware -> the
+// null backend; no Vulkan windowless -> FATAL (the CI gate must not
+// pass on a stale artifact, 04_physics's rule).
+//
+// Threading (ADR-15 §5 + the shared-context note): the sim/bake/reverb
+// calls run on the GAME thread — never the audio callback (phonon's
+// own rule for sim with occlusion enabled) — while the worker renders
+// the HRTF path on the same context. Phonon documents iplHRTFCreate as
+// the one not-thread-safe call (the attach creates it on the worker,
+// before the first sim call); the ray tracer is documented
+// multi-thread-capable. The trace test (M9-T7 c4) pins this pattern's
+// determinism.
+//
 // Run:
 //     goose run examples/06_audio/game.goose     (windowed walk)
 //     (headless CI runs cap at FRAME_CAP and print AUDIO_SUMMARY)
 //
 // Controls:
 //     WASD + mouse (click to capture, ESC releases)   move the listener
-//     E            positional one-shot (the click, left side)
+//     E            positional one-shot (the click, behind the partition)
 //     L            toggle the looping ambience bed
+//     R            reverb drive (reflections run + tone render + decode)
 //     B            toggle binaural / stereo output (R-AUDIO-4's seam)
 //     PageUp/Down  master volume (keyboard mirror of the gamepad)
 //     gamepad RT/LT  master volume (analog, deadzoned)
@@ -35,8 +57,13 @@ import engine from "../..";
 import engine.audio;
 import engine.camera;
 import engine.input;
+import engine.render;
+import engine.assets;
 import engine.scene;
-import os;   // sleep (the spatial-attach guard's wall-clock wait)
+import quat;    // compose — the room boxes' world matrices
+import vec;     // vec4<f64> (the identity block for light_list_build)
+import math;    // sin / sqrt / PI (the reverb tone + the RMS)
+import os;      // sleep (the spatial-attach guard's wall-clock wait)
 
 // --- constants -------------------------------------------------------------------
 
@@ -45,12 +72,31 @@ import os;   // sleep (the spatial-attach guard's wall-clock wait)
 // request_close lands after the log line.
 const FRAME_CAP:     u64 = 601;
 const SUMMARY_FRAME: i64 = 600;
+// The headless reverb drive (the windowed R key's scripted twin — the
+// CI smoke exercises the reflections/render/decode path too).
+const REVERB_FRAME:  i64 = 120;
 
-// The spawn + the source placements (meters — the spatial core's
-// space; the listener starts facing -z, the sources' direction).
-const SPAWN: vec3<f64> = vec3<f64> { 0.0, 1.6, 4.0 };
-const SHOT_POS:  vec3<f32> = vec3<f32> { -3.0, 1.2, 0.0 };
-const AMB_POS:   vec3<f32> = vec3<f32> { 0.0, 1.5, -4.0 };
+// The propagation tick: 10 Hz at 60 fps (the sim is the expensive
+// path; the audible gain rides the tick, not the frame).
+const PROP_EVERY: i64 = 6;
+// The occlusion floor (R-AUDIO-15): an occluded source keeps this
+// fraction of its gain — faint, never silent (the audible path carries
+// no low-pass, R-AUDIO-13; the floor IS the occlusion cue).
+const OCCL_FLOOR: f32 = 0.1;
+
+// The room (meters): 12x12 floor, 3 m walls at x/z = ±6, a partition
+// at x = -1 with a 2 m doorway (z in [0.5, 2.5]). The spawn faces -z;
+// the one-shot sits BEHIND the partition (occluded from the spawn —
+// the doorway is the clear path), the ambience bed on the spawn's
+// side (always clear).
+const SPAWN: vec3<f64> = vec3<f64> { 2.5, 1.6, 3.5 };
+const SHOT_POS: vec3<f32> = vec3<f32> { -3.5, 1.2, -2.5 };
+const AMB_POS:  vec3<f32> = vec3<f32> { 3.5, 1.5, -3.5 };
+
+// The wall/partition slab geometry (the render boxes double as the
+// acoustic meshes — add_box's centers/halves, in meters).
+const WALL_T: f32 = 0.1;   // wall half-thickness
+const PART_T: f32 = 0.1;   // partition half-thickness
 
 // The fixture clips (committed, deterministic — tools/gen_audio_fixtures.py):
 // click.wav is the 0.25 s mono one-shot, clip.wav the 2.0 s stereo bed.
@@ -70,6 +116,7 @@ const KEY_D:      i32 = 68;
 const KEY_B:      i32 = 66;
 const KEY_E:      i32 = 69;
 const KEY_L:      i32 = 76;
+const KEY_R:      i32 = 82;
 const KEY_ESCAPE: i32 = 256;
 const KEY_PAGEUP:   i32 = 266;
 const KEY_PAGEDOWN: i32 = 267;
@@ -77,6 +124,233 @@ const KEY_F3:     i32 = 292;
 const KEY_MAX:    i32 = 512;
 const GLFW_PRESS: i32 = 1;
 const MOUSE_LEFT: i32 = 0;
+
+// --- helpers ---------------------------------------------------------------------
+
+/// Column-major f32 matrix (194's): the layout every uniform block here
+/// uses (04_physics's).
+/// Example:
+///     let vf = mat4_f32(camera::view(cam));
+fn mat4_f32(m: vec4<f64>[4]) -> f32[16] {
+    return [m[0].x as f32, m[0].y as f32, m[0].z as f32, m[0].w as f32,
+            m[1].x as f32, m[1].y as f32, m[1].z as f32, m[1].w as f32,
+            m[2].x as f32, m[2].y as f32, m[2].z as f32, m[2].w as f32,
+            m[3].x as f32, m[3].y as f32, m[3].z as f32, m[3].w as f32];
+}
+
+/// A flat-color material block (the 194/03_anim 16-float layout):
+/// zero lights make the shader's output the emissive exactly (144's
+/// invariant), so the emissive slot carries the box's color.
+/// Example:
+///     let m = mat_color(0.78, 0.47, 0.16);
+fn mat_color(r: f64, g: f64, b: f64) -> f32[16] {
+    return [r as f32, g as f32, b as f32, 1.0,
+            0.0, 1.0,
+            0.0, 0.0,
+            r as f32, g as f32, b as f32, 0.0,
+            1.0, 1.0, 0.0, 0.0];
+}
+
+/// The 1x1x1 cube centered at the origin: 24 verts, flat per-face
+/// normals, tangent +x, zero UVs (04_physics's — every box draws it
+/// scaled by its full extents through the world push constant).
+/// Example:
+///     let v = cube_verts();
+fn cube_verts() -> f32[>..] {
+    var out: f32[>..] = [];
+    out.resize(24 * assets::MESH_VERTEX_FLOATS, 0.0);
+    // Per face: normal + the four corners (CCW seen from outside).
+    let nrm: f64[18] = [
+        1.0, 0.0, 0.0, -1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0, -1.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, -1.0,
+    ];
+    let cor: f64[72] = [
+        // +X
+        0.5, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5,
+        // -X
+        -0.5, -0.5, -0.5, -0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5, -0.5,
+        // +Y
+        -0.5, 0.5, -0.5, -0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, -0.5,
+        // -Y
+        -0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5, -0.5, 0.5, -0.5, -0.5, 0.5,
+        // +Z
+        -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5, 0.5,
+        // -Z
+        -0.5, -0.5, -0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5, -0.5, -0.5,
+    ];
+    var f: i64 = 0;
+    while f < 6 {
+        let o = f * 12;   // 12 floats/vert: pos3 + nrm3 + tan4 + uv2
+        var v: i64 = 0;
+        while v < 4 {
+            let vo = (f * 4 + v) * assets::MESH_VERTEX_FLOATS;
+            out[vo] = cor[f * 12 + v * 3] as f32;
+            out[vo + 1] = cor[f * 12 + v * 3 + 1] as f32;
+            out[vo + 2] = cor[f * 12 + v * 3 + 2] as f32;
+            out[vo + 3] = nrm[f * 3] as f32;
+            out[vo + 4] = nrm[f * 3 + 1] as f32;
+            out[vo + 5] = nrm[f * 3 + 2] as f32;
+            out[vo + 6] = 1.0;   // tangent +x
+            out[vo + 7] = 0.0;
+            out[vo + 8] = 0.0;
+            out[vo + 9] = 1.0;
+            v += 1;
+        }
+        f += 1;
+    }
+    return out;
+}
+
+/// Add one axis-aligned box to the ACOUSTIC scene: 8 corners + 24
+/// triangles (every quad BOTH windings — the occlusion raycasts hit
+/// the walls from either side, 224's double-sided-wall rule). The
+/// material slice is material_data()'s 7-float layout.
+/// Example:
+///     let m = add_box(scene, vec3<f32> { 0.0, -0.25, 0.0 },
+///                     vec3<f32> { 6.2, 0.25, 6.2 }, mat);
+fn add_box(scene: u64, c: vec3<f32>, h: vec3<f32>,
+           mat: const f32[:]) -> u64 {
+    var verts: f32[24] = [
+        c.x - h.x, c.y - h.y, c.z - h.z,   // 0
+        c.x + h.x, c.y - h.y, c.z - h.z,   // 1
+        c.x + h.x, c.y + h.y, c.z - h.z,   // 2
+        c.x - h.x, c.y + h.y, c.z - h.z,   // 3
+        c.x - h.x, c.y - h.y, c.z + h.z,   // 4
+        c.x + h.x, c.y - h.y, c.z + h.z,   // 5
+        c.x + h.x, c.y + h.y, c.z + h.z,   // 6
+        c.x - h.x, c.y + h.y, c.z + h.z,   // 7
+    ];
+    // The six quads (corner indices); each emits its two forward tris
+    // plus the two reversed (double-sided).
+    let quads: i32[24] = [
+        0, 1, 2, 3,   // -z
+        5, 4, 7, 6,   // +z
+        4, 0, 3, 7,   // -x
+        1, 5, 6, 2,   // +x
+        4, 5, 1, 0,   // -y
+        3, 2, 6, 7,   // +y
+    ];
+    var tris: i32[>..] = [];
+    var ids: i32[>..] = [];
+    var q: i64 = 0;
+    while q < 6 {
+        let a = quads[q * 4];
+        let b = quads[q * 4 + 1];
+        let d = quads[q * 4 + 2];
+        let e = quads[q * 4 + 3];
+        tris.push(a); tris.push(b); tris.push(d);
+        tris.push(a); tris.push(d); tris.push(e);
+        tris.push(d); tris.push(b); tris.push(a);   // reversed
+        tris.push(e); tris.push(d); tris.push(a);   // reversed
+        // One material index per triangle (4 per quad).
+        ids.push(0); ids.push(0); ids.push(0); ids.push(0);
+        q += 1;
+    }
+    return audio::mesh_add(scene, verts, tris, mat, ids);
+}
+
+/// Append one material's 7-float block to the hash buffer (the bake's
+/// material hash covers the room's whole material table).
+/// Example:
+///     push_material(mats, audio::Material { .. });
+fn push_material(mats: f32[>..]&, m: audio::Material) {
+    let md = audio::material_data(m);
+    for i in 0..7 { mats.push(md[i]); }
+}
+
+/// The sim listener from the camera: the basis is the camera's axes
+/// (camera::forward; right = the horizontal cross with world-up, no
+/// roll — the FP controller clamps the pitch short of the pole), the
+/// position the camera's (to_sim's f64 -> f32, ADR-15 §10).
+/// Example:
+///     audio::set_listener(sim, sim_listener_of(cam));
+fn sim_listener_of(cam: camera::Camera) -> audio::Listener {
+    let fw = camera::forward(cam);
+    // right = normalize(cross(fw, (0,1,0))) = (-fw.z, 0, fw.x) / len
+    var rx = -fw.z;
+    var rz = fw.x;
+    let rl = sqrt(rx * rx + rz * rz);
+    if rl < 1e-9 { rx = 1.0; rz = 0.0; } else { rx = rx / rl; rz = rz / rl; }
+    // up = cross(right, fw)
+    let ux = -rz * fw.y;
+    let uy = rz * fw.x - rx * fw.z;
+    let uz = rx * fw.y;
+    return audio::Listener {
+        right: vec3<f32> { rx as f32, 0.0, rz as f32 },
+        up:    vec3<f32> { ux as f32, uy as f32, uz as f32 },
+        ahead: vec3<f32> { fw.x as f32, fw.y as f32, fw.z as f32 },
+        pos:   audio::to_sim(cam.pos),
+    };
+}
+
+/// One reverb drive (the R key + the headless scripted twin): a
+/// reflections run (one consumable IR generation), a deterministic
+/// 440 Hz decaying tone (linear envelope — no library variance)
+/// through reverb_render, the Ambisonics decoded to stereo through
+/// the listener's basis (reverb_decode_ex — the world-fixed field
+/// rotates with it), and the decoded stereo's RMS printed. Returns
+/// the RMS (-1 on a refusal).
+/// Example:
+///     rev_rms = reverb_drive(rev, sim, src, cam, f);
+fn reverb_drive(rev: u64, sim: u64, src: u64, cam: camera::Camera,
+                f: i64) -> f32 {
+    audio::sim_run_reflections(sim);
+    // The tone: 440 Hz, linear decay over the block.
+    var tone: f32[1024] = [0.0; 1024];
+    var i: i64 = 0;
+    while i < 1024 {
+        let t = i / 48000.0;
+        tone[i] = (sin(2.0 * PI * 440.0 * t)
+                   * (1.0 - i / 1024.0)) as f32;
+        i += 1;
+    }
+    // Order 1 -> (1+1)^2 = 4 Ambisonics planes of 1024.
+    var amb: f32[4096] = [0.0; 4096];
+    let st = audio::reverb_render(rev, sim, src, tone, amb);
+    // The decode orientation: [right(3), up(3), ahead(3)].
+    let l = sim_listener_of(cam);
+    var orient: f32[9] = [l.right.x, l.right.y, l.right.z,
+                          l.up.x, l.up.y, l.up.z,
+                          l.ahead.x, l.ahead.y, l.ahead.z];
+    var out: f32[2048] = [0.0; 2048];
+    let st2 = audio::reverb_decode_ex(rev, amb, out, orient);
+    if st != audio::Status.Ok || st2 != audio::Status.Ok {
+        print("reverb: frame=", f, " render=",
+              if st == audio::Status.Ok { "ok" } else { "err" },
+              " decode=", if st2 == audio::Status.Ok { "ok" } else { "err" });
+        return -1.0;
+    }
+    var acc: f64 = 0.0;
+    var j: i64 = 0;
+    while j < 2048 {
+        acc += out[j] * out[j];
+        j += 1;
+    }
+    let rms = sqrt(acc / 2048.0) as f32;
+    print("reverb: frame=", f, " render=ok decode=ok rms=", rms);
+    return rms;
+}
+
+/// One room-box draw: the unit cube scaled to the box's full extents
+/// through the world push constant (04_physics's draw_body shape).
+/// Example:
+///     draw_box(sc, pipe, cube_mesh.handle, FLOOR_C, FLOOR_H, mat_floor,
+///              frame48, tex5, samp5, lights);
+fn draw_box(sc: render::Swapchain&, p: render::Pipeline&, mesh: u64,
+            pos: vec3<f64>, half: vec3<f64>, mat: const f32[:],
+            frame48: const f32[:], tex: const u64[:], samp: const u64[:],
+            lights: const f32[:]) {
+    let w = compose(pos, quat<f64> { 0.0, 0.0, 0.0, 1.0 },
+                    vec3<f64> { half.x * 2.0, half.y * 2.0, half.z * 2.0 });
+    let m = mat4_f32(w);
+    if render::draw_mesh(sc, p, mesh, mat, frame48, tex, samp, m,
+                         lights) != 0 {
+        print("FATAL: draw_mesh: ", render::last_error());
+        engine::shutdown();
+        exit(1);
+    }
+}
 
 fn main() {
     var v: u8[>..] = [];
@@ -142,10 +416,12 @@ fn main() {
     }
     audio::listener_set_active(lis);
 
-    // --- the sources: entity-bound (the registry owns the entity-keyed
-    // validation — R-AUDIO-2's contract); the shot attenuates over 24 m,
-    // the bed over 40 m (beyond: silence — the distance range is the
-    // demo's attenuation demo; the cone stays omni). ---------------------
+    // --- the audible sources: entity-bound (the registry owns the
+    // entity-keyed validation — R-AUDIO-2's contract); the shot
+    // attenuates over 24 m, the bed over 40 m (beyond: silence — the
+    // distance range is the demo's attenuation demo; the cone stays
+    // omni). The per-tick occlusion scaling (below) re-sets the state
+    // with the occlusion-scaled gain. ----------------------------------
     let ent_shot = scene::entity_new();
     let ent_amb = scene::entity_new();
     if ent_shot == scene::ENTITY_NONE || ent_amb == scene::ENTITY_NONE {
@@ -183,6 +459,277 @@ fn main() {
     var shots_fired: i64 = 0;
     amb_token = audio::play_clip(dev, clip_amb, 0.8, 1.0, true, src_amb);
 
+    // --- propagation (M9-T7 c2): the room scene + the CPU sim + the
+    // bake, on the context the device's spatial attach created
+    // (audio::spatial_context — the one-context contract, ADR-15: a
+    // second audio::init while the attach is live leaks phonon's
+    // process-global state). No context -> the audible core alone
+    // (R-AUDIO-13's degradation). ----------------------------------------
+    let pctx = audio::spatial_context();
+    var prop = pctx != 0;
+    var sim: u64 = 0;
+    var rev: u64 = 0;
+    var ssrc_shot: u64 = 0;
+    var ssrc_amb: u64 = 0;
+    var lbatch: u64 = 0;
+    var probe_n: u64 = 0;
+    var bake_state: i32 = 0;    // 0 = skip, 1 = ok, 2 = fail
+    var stale_flag = false;
+    var occ_shot: f32 = 0.0;
+    var occ_amb: f32 = 0.0;
+    var rev_rms: f32 = -1.0;
+    if prop {
+        print("audio: propagation on — shared attach ctx (one context:",
+              " HRTF playback + sim + reverb + bake)");
+        // The room: 7 boxes (floor, 4 walls, 2 partition segments with
+        // the 2 m doorway), double-sided triangles, per-box acoustic
+        // materials (the floor absorptive, the walls drywall-default,
+        // the partition heavier).
+        let ascene = audio::scene_create(pctx);
+        if ascene == 0 {
+            print("FATAL: propagation scene_create failed");
+            engine::shutdown();
+            exit(1);
+        }
+        let mat_floor_ac = audio::Material {
+            absorption: vec3<f32> { 0.5, 0.6, 0.7 }, scattering: 0.3,
+            transmission: vec3<f32> { 0.05, 0.05, 0.05 } };
+        let mat_wall_ac = audio::Material { .. };
+        let mat_part_ac = audio::Material {
+            absorption: vec3<f32> { 0.1, 0.08, 0.06 }, scattering: 0.2,
+            transmission: vec3<f32> { 0.15, 0.1, 0.05 } };
+        // The boxes: floor, 4 walls, partition A (z -6..0.5), partition
+        // B (z 2.5..6) — the doorway gap between them.
+        if add_box(ascene, vec3<f32> { 0.0, -0.25, 0.0 },
+                   vec3<f32> { 6.2, 0.25, 6.2 },
+                   audio::material_data(mat_floor_ac)) == 0 {
+            print("FATAL: floor mesh_add failed: ",
+                  if audio::last_status() == audio::Status.InvalidArg
+                  { "InvalidArg" }
+                  else if audio::last_status() == audio::Status.InitFailed
+                  { "InitFailed" }
+                  else if audio::last_status() == audio::Status.NoBackend
+                  { "NoBackend" } else { "?" });
+            engine::shutdown();
+            exit(1);
+        }
+        if add_box(ascene, vec3<f32> { 0.0, 1.5, -6.0 },
+                   vec3<f32> { 6.1, 1.5, WALL_T },
+                   audio::material_data(mat_wall_ac)) == 0
+                || add_box(ascene, vec3<f32> { 0.0, 1.5, 6.0 },
+                           vec3<f32> { 6.1, 1.5, WALL_T },
+                           audio::material_data(mat_wall_ac)) == 0
+                || add_box(ascene, vec3<f32> { -6.0, 1.5, 0.0 },
+                           vec3<f32> { WALL_T, 1.5, 6.1 },
+                           audio::material_data(mat_wall_ac)) == 0
+                || add_box(ascene, vec3<f32> { 6.0, 1.5, 0.0 },
+                           vec3<f32> { WALL_T, 1.5, 6.1 },
+                           audio::material_data(mat_wall_ac)) == 0 {
+            print("FATAL: wall mesh_add failed");
+            engine::shutdown();
+            exit(1);
+        }
+        if add_box(ascene, vec3<f32> { -1.0, 1.5, -2.75 },
+                   vec3<f32> { PART_T, 1.5, 3.25 },
+                   audio::material_data(mat_part_ac)) == 0
+                || add_box(ascene, vec3<f32> { -1.0, 1.5, 4.25 },
+                           vec3<f32> { PART_T, 1.5, 1.75 },
+                           audio::material_data(mat_part_ac)) == 0 {
+            print("FATAL: partition mesh_add failed");
+            engine::shutdown();
+            exit(1);
+        }
+        audio::scene_commit(ascene);
+        // The sim: a 1 s window at order 1 (the reverb's duration/order
+        // MUST match), a modest ray budget (the demo's scale), 8
+        // occlusion samples (the binary raycast is budget-independent —
+        // ADR-15).
+        sim = audio::sim_create_ex(pctx, ascene, 1, audio::SimParams {
+            max_duration: 1.0, max_order: 1, max_num_rays: 64,
+            num_diffuse_samples: 2, max_num_occlusion_samples: 8,
+            num_bounces: 2, .. });
+        if sim == 0 {
+            print("FATAL: sim_create_ex failed");
+            engine::shutdown();
+            exit(1);
+        }
+        // The sim sources: the one-shot (behind the partition) + the
+        // bed (always clear) — static positions; the listener rides.
+        ssrc_shot = audio::source_create(sim);
+        ssrc_amb = audio::source_create(sim);
+        if ssrc_shot == 0 || ssrc_amb == 0 {
+            print("FATAL: propagation source_create failed");
+            engine::shutdown();
+            exit(1);
+        }
+        audio::source_set(sim, ssrc_shot, SHOT_POS);
+        audio::source_set(sim, ssrc_amb, AMB_POS);
+        // The spawn basis is the Listener's default (yaw 0); the first
+        // PROP tick sets the camera's full basis.
+        audio::set_listener(sim, audio::Listener {
+            pos: audio::to_sim(SPAWN), .. });
+        audio::sim_commit(sim);
+        // The warm-up reflections run (the R key re-runs + renders; each
+        // run produces ONE consumable IR generation).
+        audio::sim_run_reflections(sim);
+        // The reverb renderer — duration/order MATCH the sim's.
+        rev = audio::reverb_create(pctx, 48000, 1024, 1.0, 1);
+        if rev == 0 {
+            print("WARN: reverb_create failed — no reverb path");
+        }
+        // The bake (R-AUDIO-7): probes over the room, a small
+        // reflections layer, the hash triple (scene image + the room's
+        // material table + the bake settings), an in-memory save/load
+        // round-trip through the versioned container, and the attach.
+        let gbatch = audio::probe_batch_create(pctx);
+        if gbatch != 0 {
+            probe_n = audio::probe_generate(gbatch, ascene,
+                            vec3<f32> { -6.0, 0.0, -6.0 },
+                            vec3<f32> { 6.0, 3.0, 6.0 }, 4.0, 1.5);
+            if probe_n > 0 {
+                audio::probe_commit(gbatch);
+                let refl_p = audio::ReflectionsBakeParams {
+                    simulated_duration: 0.5, saved_duration: 0.25,
+                    num_rays: 16, num_diffuse_samples: 0, num_bounces: 1,
+                    bake_batch_size: 2, .. };
+                let path_p = audio::PathBakeParams { .. };
+                let bst = audio::bake_reflections(gbatch, ascene, refl_p);
+                if bst == audio::Status.Ok
+                        && audio::bake_progress(gbatch) == 1.0 {
+                    // The material hash covers the room's whole table
+                    // (box order: floor, 4 walls, 2 partition segments).
+                    var mats: f32[>..] = [];
+                    push_material(mats, mat_floor_ac);
+                    push_material(mats, mat_wall_ac);
+                    push_material(mats, mat_wall_ac);
+                    push_material(mats, mat_wall_ac);
+                    push_material(mats, mat_wall_ac);
+                    push_material(mats, mat_part_ac);
+                    push_material(mats, mat_part_ac);
+                    let hs = audio::BakeHashes {
+                        scene: audio::bake_hash_scene(),
+                        material: audio::bake_hash_materials(mats),
+                        settings: audio::bake_hash_settings(refl_p, path_p),
+                    };
+                    // The growable blob: 4 MiB start, double on a
+                    // BufferTooSmall refusal (there is no size-query
+                    // API — bake_save reports 0).
+                    var blob: u8[>..] = [];
+                    blob.resize(4 * 1024 * 1024, 0);
+                    var n = audio::bake_save_hashes(gbatch, hs, blob[..]);
+                    var tries: i64 = 0;
+                    while n == 0 && tries < 8 {
+                        blob.resize(blob.len * 2, 0);
+                        n = audio::bake_save_hashes(gbatch, hs, blob[..]);
+                        tries += 1;
+                    }
+                    if n > 0 {
+                        lbatch = audio::bake_load(pctx, blob[0..n as i64]);
+                    }
+                    if lbatch != 0 {
+                        audio::sim_add_baked(sim, lbatch);
+                        stale_flag = audio::bake_is_stale(lbatch, hs);
+                        bake_state = 1;
+                        print("audio: bake ok — probes=", probe_n,
+                              " · blob=", n, " B · attached · stale=",
+                              if stale_flag { "yes" } else { "no" });
+                    } else {
+                        print("WARN: bake_load failed — runtime reverb only");
+                        bake_state = 2;
+                    }
+                } else {
+                    print("WARN: bake_reflections failed — runtime reverb only");
+                    bake_state = 2;
+                }
+            } else {
+                print("WARN: probe_generate failed — runtime reverb only");
+                bake_state = 2;
+            }
+            audio::probe_destroy(gbatch);
+        } else {
+            print("WARN: probe_batch_create failed — runtime reverb only");
+            bake_state = 2;
+        }
+    } else {
+        print("audio: propagation off — no phonon context (engine-pan",
+              " hook; audible core only — R-AUDIO-13)");
+    }
+
+    // --- render setup: the room's flat-color boxes (04_physics's
+    // pattern — one unit-cube mesh, scaled draws; no readback/goldens:
+    // the CI gate is the headless run + the AUDIO_SUMMARY line). -----
+    var sw: i32 = 0;
+    var sh: i32 = 0;
+    var rendered = false;
+    var rp = render::RenderPass { handle: 0, error: [] };
+    var pipe = render::Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var cube_mesh = default<assets::GpuMesh>();
+    var fbh: u64[>..] = [];
+    var frame48: f32[48] = [0.0; 48];
+    var tex5: u64[>..] = [0, 0, 0, 0, 0];
+    var samp5: u64[>..] = [0, 0, 0, 0, 0];
+    // The zero-light block (194's invariant: output = emissive exactly
+    // — the flat colors ARE the lighting).
+    let ident: vec4<f64>[4] = [vec4<f64> { 1.0, 0.0, 0.0, 0.0 },
+                               vec4<f64> { 0.0, 1.0, 0.0, 0.0 },
+                               vec4<f64> { 0.0, 0.0, 1.0, 0.0 },
+                               vec4<f64> { 0.0, 0.0, 0.0, 1.0 }];
+    let lights = scene::light_list_build(ident, 8);
+    let mat_floor = mat_color(0.35, 0.35, 0.38);
+    let mat_wall  = mat_color(0.55, 0.52, 0.48);
+    let mat_part  = mat_color(0.78, 0.47, 0.16);
+    // The source markers (what you hear, what you see — the one-shot's
+    // red cube sits behind the partition; the bed's green on this side).
+    let mat_shot = mat_color(0.85, 0.25, 0.20);
+    let mat_amb  = mat_color(0.30, 0.75, 0.35);
+
+    var sc = engine::swapchain();
+    var d = engine::device();
+    if sc.handle != 0 && d.handle != 0 {
+        let info = render::info(sc);
+        sw = info.width;
+        sh = info.height;
+        print("swapchain: ", sw, "x", sh, " · ", info.image_count,
+              " images · fmt ", info.format);
+
+        let cverts = cube_verts();
+        let cidx: u32[36] = [
+            0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7,
+            8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15,
+            16, 17, 18, 16, 18, 19, 20, 21, 22, 20, 22, 23,
+        ];
+        cube_mesh = assets::mesh_upload(d.handle, cverts, 24, cidx, 36);
+        if cube_mesh.handle == 0 || !assets::mesh_wait(cube_mesh) {
+            print("WARN: cube mesh upload failed: ", assets::last_error());
+        }
+
+        rp = render::render_pass_create(d, info.format, 126);
+        pipe = render::mesh_pipeline_lights(d, rp);
+        var i: i32 = 0;
+        while i < info.image_count {
+            var fb = render::framebuffer_create(d, rp, sc, i);
+            if fb.handle != 0 { fbh.push(fb.handle); }
+            i = i + 1;
+        }
+        rendered = cube_mesh.handle != 0 && rp.handle != 0
+                && pipe.handle != 0 && fbh.len == info.image_count;
+        if !rendered { print("render setup failed — loop runs window-only"); }
+    } else {
+        print("no swapchain (no Vulkan runtime?) — window-only mode");
+    }
+
+    // Windowless runs must fail loudly (the CI gate must not pass on a
+    // stale artifact, 04_physics's rule); windowed runs degrade like
+    // 00/01/02/03 (the audio demo's point survives window-only).
+    if !rendered && (engine::headless() || w.handle == 0) {
+        print("FATAL: render setup failed in windowless mode");
+        engine::shutdown();
+        exit(1);
+    }
+    // The cap: headless runs (the CI smoke) and windowless runs
+    // terminate; a windowed run stays uncapped (the X button closes it).
+    var capped = engine::headless() || w.handle == 0;
+
     // --- the camera: the FP controller over the window's event stream
     // (the listener rides it — listener_bind_camera's patch semantics
     // keep the listener's velocity). --------------------------------------
@@ -207,12 +754,7 @@ fn main() {
     audio::device_set_master_gain(dev, gain);
     var out_binaural = true;
 
-    // Windowless runs (headless CI or a degraded host) cap; a windowed
-    // run stays uncapped (the X button closes it — the playground runs
-    // until the player leaves).
-    var capped = engine::headless() || w.handle == 0;
-
-    // --- run: events -> input -> camera -> listener -> audio ----------
+    // --- run: events -> input -> camera -> listener -> audio -> draw --
     var f: i64 = 0;
     engine::run() { dt => {
         f = f + 1;
@@ -276,6 +818,15 @@ fn main() {
                                     }
                                 }
                             }
+                            if kk.key == KEY_R {
+                                if prop && rev != 0 {
+                                    rev_rms = reverb_drive(rev, sim,
+                                                           ssrc_shot, cam, f);
+                                } else {
+                                    print("reverb: unavailable (propagation",
+                                          " off — R-AUDIO-13)");
+                                }
+                            }
                             if kk.key == KEY_B {
                                 out_binaural = !out_binaural;
                                 audio::set_output_mode(
@@ -308,7 +859,7 @@ fn main() {
                     }
                 },
                 _ => {}, // Closed/Resized/Char/Scroll/Gamepad*/Unknown:
-                         // the gamepad rides the polled state below.
+                          // the gamepad rides the polled state below.
             }
         }
         if dbg_flag {
@@ -328,6 +879,42 @@ fn main() {
         // The listener rides the camera (pos/forward/up patched; the
         // velocity is preserved — a moving listener keeps its Doppler).
         audio::listener_bind_camera(lis, cam);
+
+        // --- the propagation tick (10 Hz): the sim listener rides the
+        // camera, the direct pass runs on the GAME thread (never the
+        // audio callback — phonon's rule with occlusion enabled), the
+        // occlusion readouts scale the audible source gains (R-AUDIO-15's
+        // game-side trick: eff = floor + (1 - floor) * occ — the floor
+        // keeps occluded sources faint, not silent; the audible path
+        // carries no low-pass, R-AUDIO-13; distance attenuation stays
+        // in eng_spatial's max_distance — phonon's distance_attenuation /
+        // air_absorption are NOT applied here (they would double it)). -
+        if prop && f % PROP_EVERY == 0 {
+            audio::set_listener(sim, sim_listener_of(cam));
+            audio::sim_commit(sim);
+            audio::sim_run_direct(sim);
+            occ_shot = audio::direct_outputs(sim, ssrc_shot).occlusion;
+            occ_amb = audio::direct_outputs(sim, ssrc_amb).occlusion;
+            var st_s = audio::AudioSourceState {
+                pos: SHOT_POS,
+                gain: OCCL_FLOOR + (1.0 - OCCL_FLOOR) * occ_shot,
+                max_distance: 24.0, .. };
+            audio::source_set(src_shot, st_s);
+            var st_a = audio::AudioSourceState {
+                pos: AMB_POS,
+                gain: OCCL_FLOOR + (1.0 - OCCL_FLOOR) * occ_amb,
+                max_distance: 40.0, .. };
+            audio::source_set(src_amb, st_a);
+            if dbg && f % 60 == 0 {
+                print("trace: frame=", f, " occ_shot=", occ_shot,
+                      " occ_amb=", occ_amb);
+            }
+        }
+        // The headless reverb drive (the windowed R key's scripted
+        // twin — the CI smoke exercises the whole CPU reverb path).
+        if engine::headless() && prop && rev != 0 && f == REVERB_FRAME {
+            rev_rms = reverb_drive(rev, sim, ssrc_shot, cam, f);
+        }
 
         // --- the volume: gamepad RT/LT (analog, deadzoned) or the
         // keyboard mirror — a ramped master gain, posted only on a
@@ -397,8 +984,10 @@ fn main() {
                   { "real" } else { "null" });
         }
 
-        // The summary (the headless CI gate's line — structure
-        // deterministic; the counters ride the run).
+        // The summary (the headless CI gate's line — the device
+        // counters ride the run; the propagation fields are
+        // deterministic: the sim/bake/reverb are single-threaded and
+        // the spawn is input-free).
         if f == SUMMARY_FRAME {
             let ms = audio::mixer_state(dev);
             print("AUDIO_SUMMARY backend=",
@@ -415,13 +1004,109 @@ fn main() {
                   " out=",
                   if audio::output_mode() == audio::OutputMode.Stereo
                   { "stereo" } else { "binaural" },
-                  " shots=", shots_fired);
+                  " shots=", shots_fired,
+                  " prop=", if prop { "on" } else { "off" },
+                  " occ_shot=", occ_shot,
+                  " occ_amb=", occ_amb,
+                  " bake=", if !prop { "skip" }
+                            else if bake_state == 1 { "ok" } else { "fail" },
+                  " probes=", probe_n,
+                  " rev_rms=", rev_rms,
+                  " stale=", if bake_state != 1 { "na" }
+                             else if stale_flag { "yes" } else { "no" });
+        }
+
+        // The draw: the room's boxes + the source markers.
+        if rendered {
+            let idx = engine::frame_image_index();
+            if idx >= 0 && idx < fbh.len {
+                var fb = render::Framebuffer {
+                    handle: fbh[idx as i32], error: [],
+                };
+                render::begin_pass(sc, rp, fb, 0, 0, sc.width as u32,
+                                   sc.height as u32, 0.0, 0.0, 0.0, 1.0);
+                render::pipeline_new_frame(pipe);
+                // The frame block (the 48-float layout): view, proj,
+                // zero lights, the camera position, no fog.
+                let view = camera::view(cam);
+                let proj = camera::projection(cam,
+                              (sw as f64) / (sh as f64));
+                let vf = mat4_f32(view);
+                let pf = mat4_f32(proj);
+                var k: i64 = 0;
+                while k < 16 {
+                    frame48[k] = vf[k];
+                    frame48[k + 16] = pf[k];
+                    k += 1;
+                }
+                frame48[40] = cam.pos.x as f32;
+                frame48[41] = cam.pos.y as f32;
+                frame48[42] = cam.pos.z as f32;
+                // The room: floor, 4 walls, 2 partition segments.
+                draw_box(sc, pipe, cube_mesh.handle,
+                         vec3<f64> { 0.0, -0.25, 0.0 },
+                         vec3<f64> { 6.2, 0.25, 6.2 }, mat_floor,
+                         frame48, tex5, samp5, lights);
+                draw_box(sc, pipe, cube_mesh.handle,
+                         vec3<f64> { 0.0, 1.5, -6.0 },
+                         vec3<f64> { 6.1, 1.5, WALL_T as f64 }, mat_wall,
+                         frame48, tex5, samp5, lights);
+                draw_box(sc, pipe, cube_mesh.handle,
+                         vec3<f64> { 0.0, 1.5, 6.0 },
+                         vec3<f64> { 6.1, 1.5, WALL_T as f64 }, mat_wall,
+                         frame48, tex5, samp5, lights);
+                draw_box(sc, pipe, cube_mesh.handle,
+                         vec3<f64> { -6.0, 1.5, 0.0 },
+                         vec3<f64> { WALL_T as f64, 1.5, 6.1 }, mat_wall,
+                         frame48, tex5, samp5, lights);
+                draw_box(sc, pipe, cube_mesh.handle,
+                         vec3<f64> { 6.0, 1.5, 0.0 },
+                         vec3<f64> { WALL_T as f64, 1.5, 6.1 }, mat_wall,
+                         frame48, tex5, samp5, lights);
+                draw_box(sc, pipe, cube_mesh.handle,
+                         vec3<f64> { -1.0, 1.5, -2.75 },
+                         vec3<f64> { PART_T as f64, 1.5, 3.25 }, mat_part,
+                         frame48, tex5, samp5, lights);
+                draw_box(sc, pipe, cube_mesh.handle,
+                         vec3<f64> { -1.0, 1.5, 4.25 },
+                         vec3<f64> { PART_T as f64, 1.5, 1.75 }, mat_part,
+                         frame48, tex5, samp5, lights);
+                // The source markers (0.3 m cubes at the emitters).
+                draw_box(sc, pipe, cube_mesh.handle,
+                         vec3<f64> { SHOT_POS.x as f64, SHOT_POS.y as f64,
+                                     SHOT_POS.z as f64 },
+                         vec3<f64> { 0.3, 0.3, 0.3 }, mat_shot,
+                         frame48, tex5, samp5, lights);
+                draw_box(sc, pipe, cube_mesh.handle,
+                         vec3<f64> { AMB_POS.x as f64, AMB_POS.y as f64,
+                                     AMB_POS.z as f64 },
+                         vec3<f64> { 0.3, 0.3, 0.3 }, mat_amb,
+                         frame48, tex5, samp5, lights);
+                render::end_pass(sc);
+            }
         }
     } };
 
-    // --- teardown: the device first (the worker stops; the voices go
-    // with it), then the clips (no voice can reference them), the
-    // sources + entities, the listener, the engine. ---------------------
+    // --- teardown: the render objects first, then the phonon objects
+    // on the shared context (reverb + the loaded bake batch — the
+    // scene + sim ride the context: there is no sim_destroy and the
+    // device owns the context, so they die at process exit), then the
+    // device (the worker stops; the voices go with it), the clips (no
+    // voice can reference them), the sources + entities, the listener,
+    // the engine. ----------------------------------------------------------
+    var i: i64 = 0;
+    while i < fbh.len {
+        var fb = render::Framebuffer { handle: fbh[i], error: [] };
+        render::framebuffer_destroy(fb);
+        i += 1;
+    }
+    if cube_mesh.handle != 0 { assets::mesh_destroy(cube_mesh); }
+    render::pipeline_destroy(pipe);
+    render::render_pass_destroy(rp);
+    if prop {
+        if rev != 0 { audio::reverb_destroy(rev); }
+        if lbatch != 0 { audio::probe_destroy(lbatch); }
+    }
     audio::device_uninit(dev);
     audio::clip_free(clip_shot);
     audio::clip_free(clip_amb);
