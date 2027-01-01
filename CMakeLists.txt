@@ -423,6 +423,12 @@ add_library(eng_audio_device OBJECT src/audio/eng_audio_device.c)
 target_include_directories(eng_audio_device PUBLIC src/include)
 target_include_directories(eng_audio_device PRIVATE third_party/miniaudio)
 
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+  # MSVC requires an explicit opt-in for C11 <stdatomic.h>.
+  target_compile_options(eng_spatial PRIVATE /experimental:c11atomics)
+  target_compile_options(eng_audio_device PRIVATE /experimental:c11atomics)
+endif()
+
 # miniaudio — the engine-owned device/decode layer (M9-T2, ADR-14/ADR-15
 # §9). Vendored VERBATIM as a single header (third_party/miniaudio/
 # miniaudio.h, v0.11.26, sha256 6b376c7fbb1352ba1e0e432ab66069b335ea9405e

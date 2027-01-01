@@ -482,8 +482,8 @@ jobs:
       - name: Build native (engine_native + tests, /W4 /WX)
         run: cmake --build build\win --config Release --parallel 4
 
-      - name: ctest core (pure-C shim test, no Vulkan runtime needed)
-        run: ctest --test-dir build\win -C Release -R "^core$" --output-on-failure
+      - name: ctest core and spatial audio (no Vulkan runtime needed)
+        run: ctest --test-dir build\win -C Release -R "^(core|audio_spatial)$" --output-on-failure
 
   fresh-clone:
     # M7-T4 / R-NF-6 — the test criterion, scripted: a fresh clone
