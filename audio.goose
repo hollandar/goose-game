@@ -1045,6 +1045,8 @@ struct PathBakeParams {
 /// scene + params. Returns the probe count (0 on failure: InvalidHandle
 /// / InvalidArg / InitFailed when the grid comes out empty).
 /// Example:
+///     var ctx = audio::init(0, 0);
+///     var scene = audio::scene_create(ctx);
 ///     var batch = audio::probe_batch_create(ctx);
 ///     var n = audio::probe_generate(batch, scene,
 ///                     vec3<f32> { -8.0, 0.0, -8.0 },
@@ -1063,6 +1065,11 @@ fn probe_generate(batch: u64, scene: u64, bounds_min: vec3<f32>, bounds_max: vec
 /// as InitFailed). Returns Ok or the refusal's status (InvalidArg for
 /// the ranges above, InvalidHandle, NoBackend in the fallback build).
 /// Example:
+///     var ctx = audio::init(0, 0);
+///     var scene = audio::scene_create(ctx);
+///     var batch = audio::probe_batch_create(ctx);
+///     audio::probe_add(batch, vec3<f32> { 0.0, 1.5, 0.0 }, 0.5);
+///     audio::probe_commit(batch);
 ///     var st = audio::bake_reflections(batch, scene,
 ///                  audio::ReflectionsBakeParams { num_rays: 64, .. });
 ///     if st == audio::Status.Ok { /* progress reads 1.0 */ }
@@ -1090,6 +1097,11 @@ fn bake_reflections(batch: u64, scene: u64, p: ReflectionsBakeParams) -> Status 
 /// variation, fixed) into a committed batch. Same synchronous contract
 /// and refusal shape as bake_reflections.
 /// Example:
+///     var ctx = audio::init(0, 0);
+///     var scene = audio::scene_create(ctx);
+///     var batch = audio::probe_batch_create(ctx);
+///     audio::probe_add(batch, vec3<f32> { 0.0, 1.5, 0.0 }, 0.5);
+///     audio::probe_commit(batch);
 ///     var st = audio::bake_pathing(batch, scene,
 ///                  audio::PathBakeParams { num_samples: 4, .. });
 fn bake_pathing(batch: u64, scene: u64, p: PathBakeParams) -> Status {
@@ -1109,6 +1121,8 @@ fn bake_pathing(batch: u64, scene: u64, p: PathBakeParams) -> Status {
 /// InvalidHandle and 0). The bake blocks the caller's thread, so a
 /// progress poller is normally another thread.
 /// Example:
+///     var ctx = audio::init(0, 0);
+///     var batch = audio::probe_batch_create(ctx);
 ///     var pr = audio::bake_progress(batch);   // 1.0 after a finished bake
 fn bake_progress(batch: u64) -> f32 {
     return eng_audio_bake_progress(batch);
@@ -1119,6 +1133,7 @@ fn bake_progress(batch: u64) -> f32 {
 /// whichever bake is running is the one that responds). Cancelling an
 /// idle context is a benign no-op (Ok). Bad handle: InvalidHandle.
 /// Example:
+///     var ctx = audio::init(0, 0);
 ///     audio::bake_cancel(ctx);   // from the thread owning the bake's UI
 fn bake_cancel(ctx: u64) -> Status {
     return status_of(eng_audio_bake_cancel(ctx));
@@ -1149,6 +1164,7 @@ fn bake_hash_scene() -> u64 {
 /// 7-floats-per-material arrays mesh_add consumes — absorption[3],
 /// scattering, transmission[3]).
 /// Example:
+///     var kMat: f32[7] = [0.1, 0.1, 0.1, 0.05, 0.0, 0.0, 0.0];
 ///     let hm = audio::bake_hash_materials(kMat);
 fn bake_hash_materials(materials: const f32[:]) -> u64 {
     var buf: u8[>..] = [];
@@ -1164,6 +1180,8 @@ fn bake_hash_materials(materials: const f32[:]) -> u64 {
 /// input, not part of this hash: the probe positions serialize into the
 /// payload, so a placement change means a re-bake, not a staleness flag.
 /// Example:
+///     var refl = audio::ReflectionsBakeParams {};
+///     var path = audio::PathBakeParams {};
 ///     let hset = audio::bake_hash_settings(refl, path);
 fn bake_hash_settings(refl: ReflectionsBakeParams, path: PathBakeParams) -> u64 {
     var buf: u8[>..] = [];
@@ -1196,6 +1214,14 @@ fn bake_hash_settings(refl: ReflectionsBakeParams, path: PathBakeParams) -> u64 
 /// (the same container as bake_save; the triple rides in the hash
 /// block). Returns the bytes written, 0 on failure.
 /// Example:
+///     var ctx = audio::init(0, 0);
+///     var batch = audio::probe_batch_create(ctx);
+///     audio::probe_add(batch, vec3<f32> { 0.0, 1.5, 0.0 }, 0.5);
+///     audio::probe_commit(batch);
+///     var blob: u8[4096] = [0; 4096];
+///     var kMat: f32[7] = [0.1, 0.1, 0.1, 0.05, 0.0, 0.0, 0.0];
+///     var refl = audio::ReflectionsBakeParams {};
+///     var path = audio::PathBakeParams {};
 ///     var h = audio::BakeHashes {
 ///         scene: audio::bake_hash_scene(),
 ///         material: audio::bake_hash_materials(kMat),
@@ -1211,6 +1237,8 @@ fn bake_save_hashes(batch: u64, hashes: BakeHashes, out: u8[:]) -> u64 {
 /// from a container (or a hash was not provided); a bad handle reports
 /// InvalidHandle and zeros.
 /// Example:
+///     var ctx = audio::init(0, 0);
+///     var batch = audio::probe_batch_create(ctx);
 ///     let h = audio::bake_hashes(batch);   // the container's triple
 fn bake_hashes(batch: u64) -> BakeHashes {
     var s: u64 = 0;
@@ -1226,6 +1254,9 @@ fn bake_hashes(batch: u64) -> BakeHashes {
 /// (InvalidHandle) and reports false — the freshness of a nonexistent
 /// bake is the caller's handle problem, not a stale verdict.
 /// Example:
+///     var ctx = audio::init(0, 0);
+///     var batch = audio::probe_batch_create(ctx);
+///     var current = audio::BakeHashes { scene: audio::bake_hash_scene(), .. };
 ///     if audio::bake_is_stale(batch, current) { /* re-bake */ }
 fn bake_is_stale(batch: u64, current: BakeHashes) -> bool {
     let h = bake_hashes(batch);
@@ -1318,6 +1349,7 @@ fn listener_create() -> u64 {
 /// active selection clears — sources then render centered/silent (there
 /// is no reference point).
 /// Example:
+///     let l = audio::listener_create();
 ///     audio::listener_destroy(l);
 fn listener_destroy(l: u64) {
     eng_spatial_listener_destroy(l);
@@ -1326,7 +1358,9 @@ fn listener_destroy(l: u64) {
 /// Point the active listener at `l` — every source is spatialized
 /// against it from now on. false = dead handle.
 /// Example:
+///     let l = audio::listener_create();
 ///     audio::listener_set_active(l);
+///     audio::listener_destroy(l);
 fn listener_set_active(l: u64) -> bool {
     return eng_spatial_set_active_listener(l) == 0;
 }
@@ -1351,11 +1385,13 @@ fn active_listener() -> u64 {
 /// listener_bind_camera derives them from yaw/pitch), and velocity
 /// (m/s, for listener Doppler). false = dead listener.
 /// Example:
+///     let l = audio::listener_create();
 ///     audio::listener_set_transform(l,
 ///         vec3<f32> { 0.0, 1.6, 0.0 },
 ///         vec3<f32> { 0.0, 0.0, -1.0 },
 ///         vec3<f32> { 0.0, 1.0, 0.0 },
 ///         vec3<f32> { 0.0, 0.0, 0.0 });
+///     audio::listener_destroy(l);
 fn listener_set_transform(l: u64, pos: vec3<f32>, fwd: vec3<f32>,
                           up: vec3<f32>, vel: vec3<f32>) -> bool {
     var raw = EngSpatialListenerRaw { .. };
@@ -1377,8 +1413,10 @@ fn listener_set_transform(l: u64, pos: vec3<f32>, fwd: vec3<f32>,
 /// Read a listener's transform: { pos, forward, up, vel } (the native
 /// struct's field order). A dead listener reads zero-filled.
 /// Example:
+///     let l = audio::listener_create();
 ///     let t = audio::listener_get_transform(l);
 ///     // t[0] = pos, t[1] = forward, t[2] = up, t[3] = vel
+///     audio::listener_destroy(l);
 fn listener_get_transform(l: u64) -> vec3<f32>[4] {
     var raw = EngSpatialListenerRaw { .. };
     eng_spatial_listener_get(l, raw);
@@ -1398,8 +1436,10 @@ fn listener_get_transform(l: u64) -> vec3<f32>[4] {
 /// the game sets velocity through listener_set_transform). f64 camera
 /// space converts to the f32 spatial core here. false = dead listener.
 /// Example:
+///     let l = audio::listener_create();
 ///     var cam = camera::camera_new();
 ///     audio::listener_bind_camera(l, cam);
+///     audio::listener_destroy(l);
 fn listener_bind_camera(l: u64, cam: camera::Camera) -> bool {
     let f = camera::forward(cam);
     let r = camera::right(cam);
@@ -1425,7 +1465,7 @@ fn listener_bind_camera(l: u64, cam: camera::Camera) -> bool {
 /// re-resolve with source_for(entity).
 /// Example:
 ///     var e = scene::entity_new();
-///     let h = audio::source_bind(e, clip);
+///     let h = audio::source_bind(e, 0);
 fn source_bind(entity: u32, clip: u64) -> u64 {
     registry_sweep();
     if !scene::entity_valid(entity) { return 0; }
@@ -1452,6 +1492,8 @@ fn source_bind(entity: u32, clip: u64) -> u64 {
 /// entity died — fails safe: a dead entity's source is destroyed, so a
 /// stale handle can never resolve to a live source).
 /// Example:
+///     var entity = scene::entity_new();
+///     audio::source_bind(entity, 0);
 ///     let h = audio::source_for(entity);
 fn source_for(entity: u32) -> u64 {
     registry_sweep();
@@ -1469,6 +1511,8 @@ fn source_for(entity: u32) -> u64 {
 /// release (never bound, already released, or the entity died — death
 /// already swept the entry).
 /// Example:
+///     var entity = scene::entity_new();
+///     audio::source_bind(entity, 0);
 ///     audio::source_release(entity);
 fn source_release(entity: u32) -> bool {
     registry_sweep();
@@ -1495,7 +1539,7 @@ fn source_release(entity: u32) -> bool {
 /// pattern.
 /// Example:
 ///     var e = scene::entity_new();
-///     let h = audio::source_bind(e);
+///     let h = audio::source_bind(e, 0);
 ///     var s = audio::AudioSourceState { .. };
 ///     s.pos = vec3<f32> { 0.0, 1.0, -2.0 };
 ///     audio::source_set(h, s);
@@ -1509,6 +1553,8 @@ fn source_set(h: u64, s: AudioSourceState) -> bool {
 /// Read a source's state. A handle not in the registry reads
 /// zero-filled — the safe readout (gain 0, disabled: silent).
 /// Example:
+///     var e = scene::entity_new();
+///     let h = audio::source_bind(e, 0);
 ///     let s = audio::source_get(h);
 fn source_get(h: u64) -> AudioSourceState {
     var raw = EngSpatialSourceRaw { .. };
@@ -1599,7 +1645,10 @@ fn device_start(dev: u64) -> bool {
 /// the ring; the worker applies them on the next callback after a
 /// start. false = dead handle or the backend refused to stop.
 /// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     audio::device_start(dev);
 ///     audio::device_stop(dev);
+///     audio::device_uninit(dev);
 fn device_stop(dev: u64) -> bool {
     return eng_audio_device_stop(dev) == 0;
 }
@@ -1610,6 +1659,7 @@ fn device_stop(dev: u64) -> bool {
 /// stay valid (they are engine state, not device state) — free them
 /// once no voice can reference them any more.
 /// Example:
+///     let dev = audio::device_init_silent(0, 0);
 ///     audio::device_uninit(dev);
 fn device_uninit(dev: u64) {
     eng_audio_device_uninit(dev);
@@ -1762,7 +1812,16 @@ fn play_clip(dev: u64, clip: u64, gain: f32, pitch: f32,
 /// convention) — the post itself is what this reports. false = dead
 /// device or the ring is full.
 /// Example:
-///     audio::stop_voice(dev, voice);
+///     let dev = audio::device_init_silent(0, 0);
+///     audio::device_start(dev);
+///     let clip = audio::clip_load("assets/hit.wav", 0, 0);
+///     let tok = audio::play_clip(dev, clip, 1.0, 1.0, false, 0);
+///     match audio::poll_event(dev) {
+///         VoicePlayed ev => { if ev.request == tok { audio::stop_voice(dev, ev.voice); } },
+///         _ => {},
+///     }
+///     audio::device_uninit(dev);
+///     audio::clip_free(clip);
 fn stop_voice(dev: u64, voice: u64) -> bool {
     return eng_audio_device_stop_voice(dev, voice) == 0;
 }
@@ -1783,9 +1842,16 @@ fn stop_voice(dev: u64, voice: u64) -> bool {
 ///     audio::device_start(dev);
 ///     let clip = audio::clip_load("assets/hit.wav", 0, 0);
 ///     let tok = audio::play_clip(dev, clip, 1.0, 1.0, false, 0);
-///     // ... poll_event pairs tok with its voice handle; once the
-///     // voice answers <= 0 (or device_uninit joins the worker):
-///     if audio::voice_active(dev, voice) <= 0 { audio::clip_free(clip); }
+///     match audio::poll_event(dev) {
+///         VoicePlayed ev => {
+///             if ev.request == tok && audio::voice_active(dev, ev.voice) <= 0 {
+///                 audio::clip_free(clip);
+///             }
+///         },
+///         _ => {},
+///     }
+///     audio::device_uninit(dev);
+///     audio::clip_free(clip);  // safe even if already freed
 fn voice_active(dev: u64, voice: u64) -> i32 {
     return eng_mix_source_active(device_mixer(dev), voice);
 }
