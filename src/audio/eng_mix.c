@@ -10,12 +10,9 @@
 // Handle convention mirrors eng_audio.c: opaque u64s, (type << 32) |
 // (slot + 1), 0 invalid. Mixers and voices are separate fixed tables; the
 // type tag keeps a voice handle from ever resolving as a mixer.
-// VOICE handles additionally carry an 8-bit slot generation in bits
-// 24..31 (the slot keeps the low 24 bits — ENG_MIX_MAX_SOURCES is far
-// below 2^24): a recycled slot issues a fresh generation, so a stale
-// handle never resolves to the new voice that now occupies the slot (a
-// stale eng_mix_stop is refused instead of killing the new voice — the
-// nightly review's P2-1). Mixer handles keep the plain shape (gen 0).
+// Voice handles carry a 32-bit slot generation in bits 24..31 and 40..63;
+// the slot occupies bits 0..23 and the type tag bits 32..39. A slot is
+// retired rather than wrapping its generation, so stale handles stay dead.
 #include "eng_mix.h"
 
 #include <math.h>
@@ -93,23 +90,23 @@ static MixSource g_sources[ENG_MIX_MAX_SOURCES];
 
 // Per-slot voice generations (handle validation — see the header
 // comment). Kept OUTSIDE MixSource because eng_mix_play memsets the
-// slot on acquisition; bumped (8-bit wrap) at every acquisition, so
-// the generation changes exactly when the slot's occupant changes.
-// The 8-bit wrap is a documented heuristic: a stale handle would have
-// to be held across 256 reuses of the SAME slot to alias — a
-// pathological window (the handle dies with the voice in every normal
-// flow).
+// slot on acquisition; bumped at every acquisition, so the generation
+// changes exactly when the slot's occupant changes. Exhausted slots are
+// retired rather than reissuing an old handle.
 static uint32_t g_source_gen[ENG_MIX_MAX_SOURCES];
+
+_Static_assert(ENG_MIX_MAX_SOURCES <= 0xFFFFFFu, "voice slot exceeds handle capacity");
 
 static uint64_t make_handle(int32_t type, uint32_t slot)
 {
     return ((uint64_t)type << 32) | (uint64_t)(slot + 1);
 }
 
-// Voice handle: (MIX_T_SOURCE << 32) | (gen8 << 24) | (slot + 1).
+// Voice handle: gen[31:8], type, gen[7:0], slot.
 static uint64_t make_source_handle(int32_t slot, uint32_t gen)
 {
-    return ((uint64_t)MIX_T_SOURCE << 32) |
+    return ((uint64_t)(gen >> 8) << 40) |
+           ((uint64_t)MIX_T_SOURCE << 32) |
            ((uint64_t)(gen & 0xFFu) << 24) |
            (uint64_t)(slot + 1);
 }
@@ -132,12 +129,14 @@ static MixSource* get_source(uint64_t handle)
     uint32_t slot = (uint32_t)(handle & 0xFFFFFFu);  // gen owns bits 24..31
     if (slot == 0 || slot > (uint32_t)ENG_MIX_MAX_SOURCES)
         return NULL;
-    if ((int32_t)(handle >> 32) != MIX_T_SOURCE)
+    if (((handle >> 32) & 0xFFu) != MIX_T_SOURCE)
         return NULL;
     // Generation check: a handle from a previous life of this slot
     // (recycled after stop/shutdown/full-pool reclamation) never
     // resolves — the slot now belongs to a different voice.
-    if ((uint32_t)((handle >> 24) & 0xFFu) != g_source_gen[slot - 1])
+    uint32_t gen = (uint32_t)((handle >> 24) & 0xFFu) |
+                   (uint32_t)((handle >> 40) << 8);
+    if (gen != g_source_gen[slot - 1])
         return NULL;
     MixSource* s = &g_sources[slot - 1];
     return s->in_use ? s : NULL;
@@ -273,14 +272,15 @@ uint64_t eng_mix_play(uint64_t mixer, const eng_mix_source_spec* spec)
     // (bounded: the pool never grows, so this is the only reclamation path).
     int32_t slot = -1;
     for (int32_t i = 0; i < ENG_MIX_MAX_SOURCES; i++) {
-        if (!g_sources[i].in_use) {
+        if (!g_sources[i].in_use && g_source_gen[i] != UINT32_MAX) {
             slot = i;
             break;
         }
     }
     if (slot < 0) {
         for (int32_t i = 0; i < ENG_MIX_MAX_SOURCES; i++) {
-            if (g_sources[i].in_use && g_sources[i].finished) {
+            if (g_sources[i].in_use && g_sources[i].finished &&
+                g_source_gen[i] != UINT32_MAX) {
                 g_sources[i].in_use = 0;
                 slot = i;
                 break;
@@ -294,7 +294,7 @@ uint64_t eng_mix_play(uint64_t mixer, const eng_mix_source_spec* spec)
 
     // Fresh generation for this slot: every handle from a previous
     // life of it stops resolving (get_source's gen check).
-    g_source_gen[slot] = (g_source_gen[slot] + 1u) & 0xFFu;
+    g_source_gen[slot]++;
 
     MixSource* s = &g_sources[slot];
     memset(s, 0, sizeof(*s));

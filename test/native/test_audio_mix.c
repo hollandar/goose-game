@@ -518,6 +518,16 @@ static void test_stale_voice_handle(void)
     CHECK(eng_mix_stop(m, v1) == ENG_MIX_ERR_BAD_ARG);
     CHECK(eng_mix_source_active(m, v2) == 1);  // v2 untouched
     CHECK(eng_mix_stop(m, v2) == ENG_MIX_OK);
+
+    // Reuse the same slot beyond the previous 8-bit generation wrap.
+    for (int i = 0; i < 256; i++) {
+        uint64_t v = play(m, mk_spec(src, N, 1, 1.0f, 0));
+        CHECK(v != 0 && v != v1);
+        CHECK(eng_mix_stop(m, v1) == ENG_MIX_ERR_BAD_ARG);
+        CHECK(eng_mix_source_active(m, v1) == ENG_MIX_ERR_BAD_ARG);
+        CHECK(eng_mix_source_active(m, v) == 1);
+        CHECK(eng_mix_stop(m, v) == ENG_MIX_OK);
+    }
     eng_mix_shutdown(m);
 }
 
