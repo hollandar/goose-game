@@ -53,26 +53,26 @@ const char* eng_spatial_last_error(void)
 
 // Per-slot generations (handle validation — nightly #17, the eng_mix
 // g_source_gen shape): kept OUTSIDE the pools because create initialises
-// slot fields; bumped (8-bit
-// wrap) at every create, so the generation changes exactly when the
-// slot's occupant changes. _Atomic because create writes (main thread)
+// slot fields; bumped at every create, with exhausted slots retired.
+// _Atomic because create writes (main thread)
 // while bind_voice/update read (audio worker) CONCURRENTLY — eng_mix's
 // plain array is safe only because eng_mix is single-caller by contract;
 // eng_spatial is explicitly concurrent (R-AUDIO-13).
 static _Atomic uint32_t g_source_gen[ENG_SPATIAL_MAX_SOURCES];
 static _Atomic uint32_t g_listener_gen[ENG_SPATIAL_MAX_LISTENERS];
 
-// Source/listener handle: (type << 32) | (gen8 << 24) | (slot + 1) — the
-// eng_mix voice-handle shape (nightly #16/#17): the generation owns bits
-// 24..31, so a handle from a previous life of a recycled slot never
-// resolves. The 8-bit wrap is the same documented heuristic as eng_mix: a
-// stale handle would have to outlive 256 reuses of the SAME slot to alias
-// (a pathological window — the handle dies with the source in every
-// normal flow).
+// Source/listener handle: gen[31:8], type, gen[7:0], slot, as in eng_mix.
 static uint64_t make_handle(int32_t type, uint32_t slot, uint32_t gen)
 {
-    return ((uint64_t)type << 32) | ((uint64_t)(gen & 0xFFu) << 24) |
+    return ((uint64_t)(gen >> 8) << 40) | ((uint64_t)type << 32) |
+           ((uint64_t)(gen & 0xFFu) << 24) |
            (uint64_t)(slot + 1);
+}
+
+static uint32_t handle_generation(uint64_t handle)
+{
+    return (uint32_t)((handle >> 24) & 0xFFu) |
+           (uint32_t)((handle >> 40) << 8);
 }
 
 // Equal-power center (L = R = cos/sin(pi/4)): the same total power as mono at
@@ -109,7 +109,7 @@ static SpatialSource* get_source(uint64_t handle)
     uint32_t slot = (uint32_t)(handle & 0xFFFFFFu);  // gen owns bits 24..31
     if (slot == 0 || slot > (uint32_t)ENG_SPATIAL_MAX_SOURCES)
         return NULL;
-    if ((int32_t)(handle >> 32) != SPATIAL_T_SOURCE)
+    if (((handle >> 32) & 0xFFu) != SPATIAL_T_SOURCE)
         return NULL;
     // Liveness FIRST (acquire): a slot that reads in_use == 1 has passed
     // create's release store, so the generation load below is the CURRENT
@@ -122,7 +122,7 @@ static SpatialSource* get_source(uint64_t handle)
     // handle from a previous life of this slot never resolves — the slot
     // now belongs to a different occupant, so a stale handle can never
     // reach source_set/bind_voice/a second destroy.
-    if ((uint32_t)((handle >> 24) & 0xFFu)
+    if (handle_generation(handle)
             != atomic_load_explicit(&g_source_gen[slot - 1],
                                     memory_order_relaxed))
         return NULL;
@@ -134,14 +134,14 @@ static SpatialListener* get_listener(uint64_t handle)
     uint32_t slot = (uint32_t)(handle & 0xFFFFFFu);  // gen owns bits 24..31
     if (slot == 0 || slot > (uint32_t)ENG_SPATIAL_MAX_LISTENERS)
         return NULL;
-    if ((int32_t)(handle >> 32) != SPATIAL_T_LISTENER)
+    if (((handle >> 32) & 0xFFu) != SPATIAL_T_LISTENER)
         return NULL;
     // Liveness first (acquire), then generation — the get_source shape
     // (nightly #17).
     if (!atomic_load_explicit(&g_listeners[slot - 1].in_use,
                               memory_order_acquire))
         return NULL;
-    if ((uint32_t)((handle >> 24) & 0xFFu)
+    if (handle_generation(handle)
             != atomic_load_explicit(&g_listener_gen[slot - 1],
                                     memory_order_relaxed))
         return NULL;
@@ -219,7 +219,7 @@ static int32_t snap_listener(const SpatialListener* l,
             load_state(out, l->state, sizeof(*out));
         uint32_t v2 = atomic_load(&l->version);
         if (v1 == v2)
-            return live && gen == ((handle >> 24) & 0xFFu);
+            return live && gen == handle_generation(handle);
     }
     return 0;
 }
@@ -357,7 +357,9 @@ uint64_t eng_spatial_listener_create(void)
     int32_t slot = -1;
     for (int32_t i = 0; i < ENG_SPATIAL_MAX_LISTENERS; i++) {
         if (!atomic_load_explicit(&g_listeners[i].in_use,
-                                  memory_order_relaxed)) {
+                                  memory_order_relaxed) &&
+            atomic_load_explicit(&g_listener_gen[i],
+                                 memory_order_relaxed) != UINT32_MAX) {
             slot = i;
             break;
         }
@@ -370,8 +372,7 @@ uint64_t eng_spatial_listener_create(void)
     // Fresh generation for this slot: every handle from a previous life
     // of it stops resolving (get_listener's gen check — nightly #17).
     const uint32_t gen =
-        (atomic_load_explicit(&g_listener_gen[slot], memory_order_relaxed)
-             + 1u) & 0xFFu;
+        atomic_load_explicit(&g_listener_gen[slot], memory_order_relaxed) + 1u;
     EngSpatialListenerState state = {0};
     // At the origin looking down -z with +y up (the camera's yaw-0 axes).
     state.forward[2] = -1.0f;
@@ -389,7 +390,7 @@ void eng_spatial_listener_destroy(uint64_t listener)
     uint32_t slot = (uint32_t)(listener & 0xFFFFFFu);  // gen owns bits 24..31
     if (slot == 0 || slot > (uint32_t)ENG_SPATIAL_MAX_LISTENERS)
         return;
-    if ((int32_t)(listener >> 32) != SPATIAL_T_LISTENER)
+    if (((listener >> 32) & 0xFFu) != SPATIAL_T_LISTENER)
         return;
     SpatialListener* l = &g_listeners[slot - 1];
     if (!atomic_load_explicit(&l->in_use, memory_order_relaxed))
@@ -399,7 +400,7 @@ void eng_spatial_listener_destroy(uint64_t listener)
     // because the handle carries the generation, the active-listener
     // comparison below then also fails to match: a stale destroy never
     // clears the new occupant's selection (exactly right).
-    if ((uint32_t)((listener >> 24) & 0xFFu)
+    if (handle_generation(listener)
             != atomic_load_explicit(&g_listener_gen[slot - 1],
                                     memory_order_relaxed))
         return;
@@ -465,7 +466,9 @@ uint64_t eng_spatial_source_create(void)
     int32_t slot = -1;
     for (int32_t i = 0; i < ENG_SPATIAL_MAX_SOURCES; i++) {
         if (!atomic_load_explicit(&g_sources[i].in_use,
-                                  memory_order_relaxed)) {
+                                  memory_order_relaxed) &&
+            atomic_load_explicit(&g_source_gen[i],
+                                 memory_order_relaxed) != UINT32_MAX) {
             slot = i;
             break;
         }
@@ -478,8 +481,7 @@ uint64_t eng_spatial_source_create(void)
     // Fresh generation for this slot: every handle from a previous life
     // of it stops resolving (get_source's gen check — nightly #17).
     const uint32_t gen =
-        (atomic_load_explicit(&g_source_gen[slot], memory_order_relaxed)
-             + 1u) & 0xFFu;
+        atomic_load_explicit(&g_source_gen[slot], memory_order_relaxed) + 1u;
     EngSpatialSourceState state = {0};
     // Fresh defaults: enabled, 3D, at the origin, omni, unity gain/pitch,
     // attenuation OFF (full gain until the game sets max_distance).
@@ -502,7 +504,7 @@ void eng_spatial_source_destroy(uint64_t source)
     uint32_t slot = (uint32_t)(source & 0xFFFFFFu);  // gen owns bits 24..31
     if (slot == 0 || slot > (uint32_t)ENG_SPATIAL_MAX_SOURCES)
         return;
-    if ((int32_t)(source >> 32) != SPATIAL_T_SOURCE)
+    if (((source >> 32) & 0xFFu) != SPATIAL_T_SOURCE)
         return;
     SpatialSource* s = &g_sources[slot - 1];
     if (!atomic_load_explicit(&s->in_use, memory_order_relaxed))
@@ -511,7 +513,7 @@ void eng_spatial_source_destroy(uint64_t source)
     // to a DIFFERENT live source — destroying through the stale handle
     // would kill it. Stale handles are silent no-ops (the destroy-family
     // convention).
-    if ((uint32_t)((source >> 24) & 0xFFu)
+    if (handle_generation(source)
             != atomic_load_explicit(&g_source_gen[slot - 1],
                                     memory_order_relaxed))
         return;

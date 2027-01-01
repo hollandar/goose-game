@@ -791,6 +791,12 @@ static void test_handle_generations(void)
     CHECK(eng_spatial_set_active_listener(la) == ENG_SPATIAL_OK);
     eng_spatial_listener_destroy(la);
     CHECK(eng_spatial_active_listener() == 0);  // the destroy cleared it
+    for (int i = 0; i < 255; i++) {
+        uint64_t l = eng_spatial_listener_create();
+        CHECK(l != 0 && l != la);
+        CHECK((l & 0xFFFFFFu) == (la & 0xFFFFFFu));
+        eng_spatial_listener_destroy(l);
+    }
     uint64_t lb = eng_spatial_listener_create();
     CHECK(lb != 0);
     CHECK(lb != la);                                   // generation differs
@@ -808,10 +814,7 @@ static void test_handle_generations(void)
     CHECK(eng_spatial_active_listener() == lb);
     CHECK(eng_spatial_listener_get(lb, &lget) == ENG_SPATIAL_OK);
     CHECK(lget.forward[2] == -1.0f);  // the new occupant's own state is intact
-    eng_spatial_listener_destroy(lb);
-    // lb WAS the active listener — its destroy cleared the selection (the
-    // documented behavior); re-arm lis for the source sections below.
-    CHECK(eng_spatial_set_active_listener(lis) == ENG_SPATIAL_OK);
+    // Keep lb active to exercise the listener snapshot with high generation bits.
 
     // --- sources: the same lifecycle shape (the review's P2-1) ---
     uint64_t a = eng_spatial_source_create();
@@ -825,6 +828,12 @@ static void test_handle_generations(void)
     CHECK(eng_spatial_bind_voice(a, m, 1) == ENG_SPATIAL_ERR_BAD_ARG);
     eng_spatial_source_destroy(a);  // idempotent
 
+    for (int i = 0; i < 255; i++) {
+        uint64_t s = eng_spatial_source_create();
+        CHECK(s != 0 && s != a);
+        CHECK((s & 0xFFFFFFu) == (a & 0xFFFFFFu));
+        eng_spatial_source_destroy(s);
+    }
     uint64_t b = eng_spatial_source_create();
     CHECK(b != 0);
     CHECK(b != a);                               // generation differs
@@ -835,6 +844,7 @@ static void test_handle_generations(void)
     // the P2-2 fix is asserted below with a bound previous occupant).
     eng_spatial_source_destroy(a);
     CHECK(eng_spatial_source_get(b, &st) == ENG_SPATIAL_OK);
+    CHECK(eng_spatial_bind_voice(a, m, 1) == ENG_SPATIAL_ERR_BAD_ARG);
     CHECK(st.enabled == 1 && st.gain == 1.0f && st.pitch == 1.0f);
     CHECK(eng_spatial_source_bound(b) == 0);
     EngSpatialRenderView rv;
@@ -862,6 +872,9 @@ static void test_handle_generations(void)
         CHECK(feq(out[f * 2 + 1], pat(f)));  // R ~ pat (full gain)
     }
     eng_mix_stop(m, vb);
+    eng_spatial_listener_destroy(lb);
+    CHECK(eng_spatial_active_listener() == 0);
+    CHECK(eng_spatial_set_active_listener(lis) == ENG_SPATIAL_OK);
 
     // The stale voice (spatial_id = a, the slot's previous life): the hook's
     // generation check silences it — without the check the slot would alias
