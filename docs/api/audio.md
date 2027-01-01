@@ -569,7 +569,7 @@ pattern.
 
 ```goose
 var e = scene::entity_new();
-let h = audio::source_bind(e);
+let h = audio::source_bind(e, 0);
 var s = audio::AudioSourceState { .. };
 s.pos = vec3<f32> { 0.0, 1.0, -2.0 };
 audio::source_set(h, s);
@@ -1153,6 +1153,8 @@ scene + params. Returns the probe count (0 on failure: InvalidHandle
 / InvalidArg / InitFailed when the grid comes out empty).
 
 ```goose
+var ctx = audio::init(0, 0);
+var scene = audio::scene_create(ctx);
 var batch = audio::probe_batch_create(ctx);
 var n = audio::probe_generate(batch, scene,
                 vec3<f32> { -8.0, 0.0, -8.0 },
@@ -1177,6 +1179,11 @@ as InitFailed). Returns Ok or the refusal's status (InvalidArg for
 the ranges above, InvalidHandle, NoBackend in the fallback build).
 
 ```goose
+var ctx = audio::init(0, 0);
+var scene = audio::scene_create(ctx);
+var batch = audio::probe_batch_create(ctx);
+audio::probe_add(batch, vec3<f32> { 0.0, 1.5, 0.0 }, 0.5);
+audio::probe_commit(batch);
 var st = audio::bake_reflections(batch, scene,
              audio::ReflectionsBakeParams { num_rays: 64, .. });
 if st == audio::Status.Ok { /* progress reads 1.0 */ }
@@ -1195,6 +1202,11 @@ variation, fixed) into a committed batch. Same synchronous contract
 and refusal shape as bake_reflections.
 
 ```goose
+var ctx = audio::init(0, 0);
+var scene = audio::scene_create(ctx);
+var batch = audio::probe_batch_create(ctx);
+audio::probe_add(batch, vec3<f32> { 0.0, 1.5, 0.0 }, 0.5);
+audio::probe_commit(batch);
 var st = audio::bake_pathing(batch, scene,
              audio::PathBakeParams { num_samples: 4, .. });
 ```
@@ -1214,6 +1226,8 @@ InvalidHandle and 0). The bake blocks the caller's thread, so a
 progress poller is normally another thread.
 
 ```goose
+var ctx = audio::init(0, 0);
+var batch = audio::probe_batch_create(ctx);
 var pr = audio::bake_progress(batch);   // 1.0 after a finished bake
 ```
 
@@ -1232,6 +1246,7 @@ whichever bake is running is the one that responds). Cancelling an
 idle context is a benign no-op (Ok). Bad handle: InvalidHandle.
 
 ```goose
+var ctx = audio::init(0, 0);
 audio::bake_cancel(ctx);   // from the thread owning the bake's UI
 ```
 
@@ -1264,6 +1279,7 @@ The materials hash: FNV-1a 64 over the acoustic material data (the
 scattering, transmission[3]).
 
 ```goose
+var kMat: f32[7] = [0.1, 0.1, 0.1, 0.05, 0.0, 0.0, 0.0];
 let hm = audio::bake_hash_materials(kMat);
 ```
 
@@ -1284,6 +1300,8 @@ input, not part of this hash: the probe positions serialize into the
 payload, so a placement change means a re-bake, not a staleness flag.
 
 ```goose
+var refl = audio::ReflectionsBakeParams {};
+var path = audio::PathBakeParams {};
 let hset = audio::bake_hash_settings(refl, path);
 ```
 
@@ -1300,6 +1318,14 @@ Save a batch with its hash triple — the bake commands' save path
 block). Returns the bytes written, 0 on failure.
 
 ```goose
+var ctx = audio::init(0, 0);
+var batch = audio::probe_batch_create(ctx);
+audio::probe_add(batch, vec3<f32> { 0.0, 1.5, 0.0 }, 0.5);
+audio::probe_commit(batch);
+var blob: u8[4096] = [0; 4096];
+var kMat: f32[7] = [0.1, 0.1, 0.1, 0.05, 0.0, 0.0, 0.0];
+var refl = audio::ReflectionsBakeParams {};
+var path = audio::PathBakeParams {};
 var h = audio::BakeHashes {
     scene: audio::bake_hash_scene(),
     material: audio::bake_hash_materials(kMat),
@@ -1321,6 +1347,8 @@ from a container (or a hash was not provided); a bad handle reports
 InvalidHandle and zeros.
 
 ```goose
+var ctx = audio::init(0, 0);
+var batch = audio::probe_batch_create(ctx);
 let h = audio::bake_hashes(batch);   // the container's triple
 ```
 
@@ -1341,6 +1369,9 @@ container and the current state provide disagrees. A 0 hash is
 bake is the caller's handle problem, not a stale verdict.
 
 ```goose
+var ctx = audio::init(0, 0);
+var batch = audio::probe_batch_create(ctx);
+var current = audio::BakeHashes { scene: audio::bake_hash_scene(), .. };
 if audio::bake_is_stale(batch, current) { /* re-bake */ }
 ```
 
@@ -1376,6 +1407,7 @@ active selection clears — sources then render centered/silent (there
 is no reference point).
 
 ```goose
+let l = audio::listener_create();
 audio::listener_destroy(l);
 ```
 
@@ -1390,7 +1422,9 @@ Point the active listener at `l` — every source is spatialized
 against it from now on. false = dead handle.
 
 ```goose
+let l = audio::listener_create();
 audio::listener_set_active(l);
+audio::listener_destroy(l);
 ```
 
 ## `listener_clear_active`
@@ -1434,11 +1468,13 @@ listener_bind_camera derives them from yaw/pitch), and velocity
 (m/s, for listener Doppler). false = dead listener.
 
 ```goose
+let l = audio::listener_create();
 audio::listener_set_transform(l,
     vec3<f32> { 0.0, 1.6, 0.0 },
     vec3<f32> { 0.0, 0.0, -1.0 },
     vec3<f32> { 0.0, 1.0, 0.0 },
     vec3<f32> { 0.0, 0.0, 0.0 });
+audio::listener_destroy(l);
 ```
 
 ## `listener_get_transform`
@@ -1452,8 +1488,10 @@ Read a listener's transform: { pos, forward, up, vel } (the native
 struct's field order). A dead listener reads zero-filled.
 
 ```goose
+let l = audio::listener_create();
 let t = audio::listener_get_transform(l);
 // t[0] = pos, t[1] = forward, t[2] = up, t[3] = vel
+audio::listener_destroy(l);
 ```
 
 ## `listener_bind_camera`
@@ -1475,8 +1513,10 @@ the game sets velocity through listener_set_transform). f64 camera
 space converts to the f32 spatial core here. false = dead listener.
 
 ```goose
+let l = audio::listener_create();
 var cam = camera::camera_new();
 audio::listener_bind_camera(l, cam);
+audio::listener_destroy(l);
 ```
 
 ## `source_bind`
@@ -1515,7 +1555,7 @@ re-resolve with source_for(entity).
 
 ```goose
 var e = scene::entity_new();
-let h = audio::source_bind(e, clip);
+let h = audio::source_bind(e, 0);
 ```
 
 ## `source_for`
@@ -1531,6 +1571,8 @@ entity died — fails safe: a dead entity's source is destroyed, so a
 stale handle can never resolve to a live source).
 
 ```goose
+var entity = scene::entity_new();
+audio::source_bind(entity, 0);
 let h = audio::source_for(entity);
 ```
 
@@ -1549,6 +1591,8 @@ release (never bound, already released, or the entity died — death
 already swept the entry).
 
 ```goose
+var entity = scene::entity_new();
+audio::source_bind(entity, 0);
 audio::source_release(entity);
 ```
 
@@ -1563,6 +1607,8 @@ Read a source's state. A handle not in the registry reads
 zero-filled — the safe readout (gain 0, disabled: silent).
 
 ```goose
+var e = scene::entity_new();
+let h = audio::source_bind(e, 0);
 let s = audio::source_get(h);
 ```
 
@@ -1662,7 +1708,10 @@ the ring; the worker applies them on the next callback after a
 start. false = dead handle or the backend refused to stop.
 
 ```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_start(dev);
 audio::device_stop(dev);
+audio::device_uninit(dev);
 ```
 
 ## `device_uninit`
@@ -1682,6 +1731,7 @@ stay valid (they are engine state, not device state) — free them
 once no voice can reference them any more.
 
 ```goose
+let dev = audio::device_init_silent(0, 0);
 audio::device_uninit(dev);
 ```
 
@@ -1931,7 +1981,16 @@ convention) — the post itself is what this reports. false = dead
 device or the ring is full.
 
 ```goose
-audio::stop_voice(dev, voice);
+let dev = audio::device_init_silent(0, 0);
+audio::device_start(dev);
+let clip = audio::clip_load("assets/hit.wav", 0, 0);
+let tok = audio::play_clip(dev, clip, 1.0, 1.0, false, 0);
+match audio::poll_event(dev) {
+    VoicePlayed ev => { if ev.request == tok { audio::stop_voice(dev, ev.voice); } },
+    _ => {},
+}
+audio::device_uninit(dev);
+audio::clip_free(clip);
 ```
 
 ## `voice_active`
@@ -1967,9 +2026,16 @@ let dev = audio::device_init_silent(0, 0);
 audio::device_start(dev);
 let clip = audio::clip_load("assets/hit.wav", 0, 0);
 let tok = audio::play_clip(dev, clip, 1.0, 1.0, false, 0);
-// ... poll_event pairs tok with its voice handle; once the
-// voice answers <= 0 (or device_uninit joins the worker):
-if audio::voice_active(dev, voice) <= 0 { audio::clip_free(clip); }
+match audio::poll_event(dev) {
+    VoicePlayed ev => {
+        if ev.request == tok && audio::voice_active(dev, ev.voice) <= 0 {
+            audio::clip_free(clip);
+        }
+    },
+    _ => {},
+}
+audio::device_uninit(dev);
+audio::clip_free(clip);  // safe even if already freed
 ```
 
 ## `poll_event`
