@@ -271,6 +271,30 @@ rejected with `VERSION_MISMATCH`/`INVALID_ARG` at load — the
 relocatability R-AUDIO-7 demands across engine upgrades is enforced
 by the gate, not by convention.
 
+**Addendum (M9-T5 — landed 2027-01-01): container v2, the hash block,
+and the load lifecycle.** The container moved to revision 2: the
+header's reserved slot is now `has_hash_block`, and `payload_size`
+counts a 24-byte hash block [scene, material, settings — FNV-1a 64,
+the assets `file_hash` parity] + the phonon payload. v1 blobs fall to
+the format gate — `VERSION_MISMATCH` forces the re-bake by design (the
+version gate is the point: never misread). The hash triple is the
+stale-detection surface: any PROVIDED-hash disagreement flags stale
+(0 = not provided, never participates); probe placement is deliberately
+NOT hashed — positions serialize into the payload, so a placement
+change is a re-bake, not a staleness flag. Relocation equivalence is
+byte-identity: the same state re-saved produces identical bytes (the
+container carries no paths or timestamps). The load lifecycle carries
+a phonon 4.8.1 requirement the c5 design probe characterized: a batch
+from `iplProbeBatchLoad` carries an unfinalized internal state —
+attached to a simulator WITHOUT a commit,
+`iplSimulatorRunReflections` segfaults — so `bake_load` commits the
+loaded batch before handing it out (freshly built batches are
+finalized by the caller's own probe_add/commit sequence). Also
+characterized: `iplProbeBatchSave` into a fixed-buffer-WRAPPED
+serialized object crashes; `bake_save_ex` saves into an EMPTY object
+(phonon allocates) and copies the payload out — the shape that stays
+avoided.
+
 ### 9. miniaudio decode matrix (pins M9-T2's vendor step)
 
 miniaudio vendors as a single header; decoding of compressed formats
@@ -508,6 +532,69 @@ Tests: 226 (mesh lifetime + conversion), 227 (params + refusals), 228
 (propagation fixtures + goldens), 229 (dynamic moves), 230 (reinit +
 minimum budget) — each both-shape (the fallback refuses explicitly).
 
+### 13. Ambisonics & baked propagation pipeline (M9-T5 — landed 2027-01-01)
+
+The T5 surface, recorded so T6-T9 build on decided ground. The
+per-commit mechanics live in §2's pinned surface and §8's addendum;
+this is the module-level contract.
+
+**Ambisonic formats: N3D in-engine, SN3D for interchange.**
+`eng_audio_ambisonic_convert` converts planar buffers between N3D /
+SN3D / FUMA at the SAME channel count (all three schemes are
+(order+1)² at a given order); `num_channels` must be a perfect square
+in [1, 25] (MAX_ORDER 4), and the call is refuse-not-clamp. The engine
+keeps its data N3D (phonon's native format); SN3D/AmbiX is the
+baked-asset interchange; FUMA is B-format.
+
+**Decode: the listener basis rotates a world-fixed field, order ≤ 3.**
+`reverb_decode_ex` takes the listener's basis [right(3), up(3),
+ahead(3)] — the `set_listener` contract — and the sound field is
+WORLD-fixed. The decode ceiling is `ENG_AUDIO_DECODE_MAX_ORDER` 3 /
+16 planes: phonon 4.8.1's AmbisonicsDecodeEffect stack-overflows at
+order 4 (verified — orders 1/2/3 clean, order 4 crashes regardless of
+orientation), so the shim REFUSES order-4 decode buffers, while the
+IR/render path handles order 4 fine (`reverb_create` keeps 0..4 —
+M9-T8's ambisonic output needs it).
+
+**The bake workflow is engine-built** (ADR-14's no-plugin constraint):
+`probe_batch_generate` places a uniform-floor grid over an AABB
+(deterministic for a fixed scene + params; the probe RADIUS is
+phonon's internal rule — the grid spacing); both bakers
+(reflections/pathing) run SYNCHRONOUSLY behind padding-free params
+structs with refuse-not-clamp ranges. The phonon 4.8.1 bakers BLOCK
+the caller's thread and return VOID — a phonon-side rejection surfaces
+only through the log sink — so the shim verifies the layer's data size
+after the call and reports INIT_FAILED when no data came out. Progress
+sinks into the batch slot (finish pinned 1.0); cancel is per-context,
+idle = benign Ok; num_threads 0 = 1 (the deterministic default).
+
+**Stale detection is the hash triple, not paths or timestamps.** The
+container carries [scene, material, settings] FNV-1a 64 hashes (the
+assets `file_hash` parity); relocation equivalence is byte-identity
+(the same state re-saved produces identical bytes — no paths, no
+timestamps); a different state is caught by the hash block; any
+provided-hash disagreement flags stale.
+
+**Runtime combination: mechanism + coexistence + exact dynamics.**
+`sim_add_baked` attaches a (loaded) batch to a simulator — the attach
+is committed immediately. The characterized semantics (the c5 probe):
+attaching never changes `reflections_outputs` (the sim's own params
+govern the IR dimensions); the dynamic direct path is pure raycasting —
+the occlusion goldens hold EXACTLY (0.0 blocked / 1.0 clear) with the
+batch attached; each `run_reflections` produces ONE consumable IR
+generation (render once per run — a render without a fresh run
+delivers silence); at fixture scale the baked layer has no measurable
+energy effect (phonon 4.8.1 exposes no per-source "requires baked
+data" opt-in — consumption is internal; repeat runs drift smoothly
+through the attach). R-AUDIO-7 says the runtime "MAY combine" baked
+with dynamic occlusion — the engine's duty is the mechanism and the
+coexistence goldens, which is what the spike + test 224 pin.
+
+Tests: 231 (ambisonic format + decode rotation, both shapes), 224
+(bake commands + the runtime combination, both shapes), the spike
+(layout pins, the orchestration battery, the v2 container gates, the
+runtime combination — ASan+LSan clean).
+
 ## Consequences
 
 - Programs link everywhere: the fallback keeps the fresh-clone job,
@@ -522,8 +609,10 @@ minimum budget) — each both-shape (the fallback refuses explicitly).
 - Occlusion convention (1 = clear) is now executable documentation:
   the spike's direct-effect test is the record, and M9-T3's golden
   renders assert against it.
-- Bake format v1 ships with a hard version gate; M9-T5 builds the
-  full baker on top without touching the container.
+- Bake format v1 shipped with a hard version gate; M9-T5's full baker
+  landed on container v2 (§8's addendum — the hash block + the load
+  lifecycle), and the gate did its job: v1 blobs are VERSION_MISMATCH,
+  never misread.
 - M9-T2 inherits: worker-thread ownership, log callback wiring,
   miniaudio vendoring per §9, and the null-device test path.
 

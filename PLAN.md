@@ -2487,6 +2487,85 @@ mixing, threading, and editor workflows remain engine-owned.
   listener and decode to expected channel hashes; bake/reload is
   reproducible, detects changed geometry/settings, rejects incompatible
   versions, and produces equivalent results from a relocated project.
+- **State (2027-01-01 — done):** Landed as six commits. **c1** — the
+  ambisonic format layer: ENG_AUDIO_AMBISONIC_{N3D,SN3D,FUMA} (phonon's
+  IPLAmbisonicsType mirror — N3D is the engine's native format, SN3D/
+  AmbiX the baked-asset interchange, FUMA the B-format) +
+  eng_audio_ambisonic_convert (planar in/out at the SAME channel count —
+  all three schemes are (order+1)² at a given order; num_channels a
+  perfect square in [1, 25], MAX_ORDER 4; refuse-not-clamp). Two shape
+  fixes surfaced: PlaneStore 8 → 25 planes (the old store overflowed for
+  order ≥ 2 reverb renders — latent since T1) and sim_params_init moved
+  above the ENGINE_HAS_PHONON ifdef (the fallback-shape binaries link
+  it). Test 231. **c2** — the decode rotation: reverb_decode_ex
+  (orientation = 9 floats [right, up, ahead] — the listener's basis;
+  the sound field WORLD-fixed), the decode ceiling
+  ENG_AUDIO_DECODE_MAX_ORDER 3 / 16 planes (phonon 4.8.1's
+  AmbisonicsDecodeEffect stack-overflows at order 4 — verified with
+  order 1/2/3 clean; the shim REFUSES order-4 decode buffers while
+  reverb_create keeps 0..4 — the IR/render path is proven at order 4,
+  M9-T8's output needs it), and the old 8-channel cap (which contradicted
+  reverb_create's range — order 2 = 9 planes was refused) raised to 16.
+  Three phonon 4.8.1 frame-guard classes, all refuse-not-crash:
+  reverb_create refuses frame_size < 1024 (the convolution reflection
+  effect SEGVs below the engine's standard frame); reverb_render/
+  decode(_ex) refuse num_samples < frame_size (the reflection effect
+  over-reads; the decode effect SEGVs when created with frame ≤ 512).
+  **c3** — bake orchestration + container v2: probe_batch_generate
+  (uniform-floor grid over an AABB; deterministic for a fixed scene +
+  params; the probe RADIUS is phonon's internal rule = the grid
+  spacing), both bakers behind padding-free params structs (reflections
+  64 B / pathing 24 B — the sim_params contract) with refuse-not-clamp
+  ranges (DYNAMIC refused for reflections — probe-pair data is
+  meaningless there; num_threads 0 = 1, the deterministic default);
+  progress sinks into the batch slot (finish pinned 1.0), idle cancel
+  benign. The phonon 4.8.1 bakers BLOCK the caller's thread and return
+  VOID — a phonon-side rejection surfaces only through the log sink, so
+  the shim verifies the layer's data size after the call (INIT_FAILED
+  when no data came out). Container v2: VERSION 2, has_hash_block, the
+  24-byte hash block [scene, material, settings] (FNV-1a 64 — the
+  assets file_hash parity); v1 blobs fall to the format gate —
+  VERSION_MISMATCH forces the re-bake BY DESIGN (the 224 version-gate
+  constants ride the bump: the foreign revision byte is now 3). **c4** —
+  the bake commands on the Goose side: 11 public functions (probe_
+  generate, bake_reflections/bake_pathing with the padding-free params
+  mirrors + BakeVariation enum, bake_progress/bake_cancel, the hash
+  triple bake_hash_{scene,materials,settings} + bake_save_hashes/
+  bake_hashes/bake_is_stale). bake_hash_scene hashes scene::save();
+  probe placement is deliberately NOT hashed (positions serialize into
+  the payload — a placement change is a re-bake, not staleness);
+  staleness is any PROVIDED-hash disagreement (0 = not provided, never
+  participates; an unloaded batch is never stale). Test 224 +40 checks
+  (both shapes); docs/api 75 → 86 functions. **c5** — the runtime
+  combination: the design probe (raw phonon, no shim) found the crash —
+  a batch from iplProbeBatchLoad attached to a simulator SEGFAULTS
+  inside iplSimulatorRunReflections unless the batch is committed first
+  (fresh batches never crash; the caller's probe_add/commit finalizes
+  them) — so bake_load now commits the loaded batch before handing it
+  out. The runtime semantics, characterized: attaching never changes
+  reflections_outputs (the sim's own params govern the IR dimensions);
+  the direct path is pure raycasting — the occlusion goldens hold
+  EXACTLY (0.0 blocked / 1.0 clear) with the batch attached; each
+  run_reflections produces ONE consumable IR generation (render once per
+  run); at fixture scale the baked layer has no measurable energy
+  effect (phonon 4.8.1 exposes no per-source "requires baked data"
+  opt-in — consumption is internal; repeat runs drift smoothly through
+  the attach), so R-AUDIO-7's "may combine" lands as mechanism +
+  coexistence + exact dynamics — what the spike + 224 pin (ASan-clean).
+  Also characterized: iplProbeBatchSave into a fixed-buffer-wrapped
+  serialized object crashes — the engine never does it (bake_save_ex
+  saves into an EMPTY object, phonon allocates, then copies out). **c6**
+  — this closure + the ADR-15 addenda (§8's container-v2/load-lifecycle
+  addendum, §13's pipeline contract). Traceability rows stay `planned`
+  until each R-ID's full task set lands (R-AUDIO-7/8/9/14 all also ride
+  M9-T6/T7/T8/T9 — the M9-T4 precedent). Gates: doc_lint --compile
+  912/912 (examples compile); gen_api --check 16 pages (audio.md
+  regenerated); check_boundary + check_traceability clean (129 R-IDs);
+  ctest dev 27/27; ASan+LSan (detect_leaks=1) clean on all 6 audio
+  tests; run_tests.py 91/91 on BOTH shapes (the fallback shape via a
+  clean GOOSE_HOME with the fetch stashed); goose check clean on 231 +
+  224 + audio.goose; ENGINE_WERROR=ON (-Wall -Wextra -Werror) zero
+  warnings.
 
 #### M9-T6 · Editor audio authoring & diagnostics
 - **Deps:** M9-T3, M9-T4, M9-T5, M6-T6, M6-T7, M6-T12 · **Covers:**
