@@ -1919,9 +1919,15 @@ fn clip_free(clip: u64) -> bool
 
 Free a preloaded clip's decoded buffer (false = dead/foreign
 
-handle). The eng_mix contract: the buffer must outlive every voice
+handle). Keep the clip until every queued play has been applied and
 
-playing it — stop those voices (or device_uninit) first.
+every resulting voice has finished or had its stop applied, or
+
+until every device referencing it has been uninitialized. Posting
+
+a stop or receiving VoicePlayed is not enough. device_stop retains
+
+queued plays and voices for restart. This lifetime is not checked.
 
 ```goose
 let clip = audio::clip_load("assets/hit.wav", 0, 0);

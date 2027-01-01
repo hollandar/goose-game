@@ -1769,8 +1769,11 @@ fn clip_load(path: const u8[:], channels: u32, sample_rate: u32) -> u64 {
 }
 
 /// Free a preloaded clip's decoded buffer (false = dead/foreign
-/// handle). The eng_mix contract: the buffer must outlive every voice
-/// playing it — stop those voices (or device_uninit) first.
+/// handle). Keep the clip until every queued play has been applied and
+/// every resulting voice has finished or had its stop applied, or
+/// until every device referencing it has been uninitialized. Posting
+/// a stop or receiving VoicePlayed is not enough. device_stop retains
+/// queued plays and voices for restart. This lifetime is not checked.
 /// Example:
 ///     let clip = audio::clip_load("assets/hit.wav", 0, 0);
 ///     audio::clip_free(clip);

@@ -285,8 +285,11 @@ int32_t eng_audio_device_spatial_attached(uint64_t dev);
 // main-thread state; the worker never touches eng_stream) and the spec is
 // copied by value into the command ring, so the samples pointer never
 // crosses into Goose. The worker plays from the engine-owned clip PCM —
-// eng_mix's contract applies: the clip's buffer must outlive the voice
-// (hold the clip until the voice ends or is stopped, then eng_clip_free).
+// eng_mix's contract applies: keep the clip until all queued plays have
+// been applied and their voices have ended or had STOP applied, or until
+// every device referencing it is uninitialized. A stopped device retains
+// queued plays and voices for restart; a VOICE_PLAYED event or a posted
+// STOP alone does not make freeing the clip safe. See eng_clip_free.
 // loop != 0 loops the whole clip; spatial_id is an eng_spatial source
 // handle (0 = a plain non-spatial voice — the worker binds it on the audio
 // thread when the spatial pass is attached, M9-T3 c2). request_id is the

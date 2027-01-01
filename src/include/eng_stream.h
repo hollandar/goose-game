@@ -117,10 +117,12 @@ uint64_t eng_clip_load_str(EngStr path, uint32_t channels, uint32_t sample_rate)
 // buffer; the mixer never copies it): the buffer must outlive every
 // voice referencing it. eng_audio_device_play_clip resolves the buffer
 // on the POSTING side, but the worker reads it later, on the audio
-// thread — so free a clip only once the voices that reference it have
-// finished or been stopped and drained, or once the device is stopped /
-// uninitialized. Freeing right after posting a PLAY is a use-after-free
-// on the worker (the nightly review's P3).
+// thread — so keep the buffer alive until all queued PLAYs have been
+// applied and every resulting voice has finished or had its STOP applied.
+// Posting STOP or receiving VOICE_PLAYED alone is not sufficient. Device
+// stop only suspends delivery: queued PLAYs and voices survive a restart.
+// Alternatively, uninitialize every device referencing the clip before
+// freeing it. The caller must enforce this; eng_clip_free does not check.
 int32_t eng_clip_free(uint64_t clip);
 
 // The clip's interleaved-f32 samples (frames * channels floats) — pass
