@@ -11,10 +11,10 @@ Architecture: the per-subsystem docs live in [docs/arch/](../arch/); DESIGN.md i
 |---|---|---:|---:|
 | [anim](anim.md) | anim — skeletons & clips (from glTF), CPU pose evaluation, blending & | 85 | 85 |
 | [assets](assets.md) | assets — asset registry (path → handle, refcount, content hash), | 115 | 115 |
-| [audio](audio.md) | audio — the engine's audio surface (M9-T1): a thin typed shell over | 86 | 88 |
+| [audio](audio.md) | audio — the engine's audio surface (M9-T1): a thin typed shell over | 100 | 102 |
 | [camera](camera.md) | camera — the Camera component (perspective/ortho projection, view/projection | 19 | 21 |
 | [detmath](detmath.md) | detmath — deterministic math for the simulation path (M8-T1, ADR-13). | 4 | 4 |
-| [editor](editor.md) | editor — Dear ImGui editor mode: docking shell & layout persistence, | 139 | 141 |
+| [editor](editor.md) | editor — Dear ImGui editor mode: docking shell & layout persistence, | 149 | 151 |
 | [engine](engine.md) | The engine entry module: `namespace engine`. | 79 | 85 |
 | [geometry](geometry.md) | geometry — engine geometry primitives: AABB, sphere, plane, frustum, | 39 | 39 |
 | [imgui](imgui.md) | imgui — Dear ImGui editor shim bindings (M6-T1, R-EDIT-14, ADR-09). | 77 | 78 |

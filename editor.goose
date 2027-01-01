@@ -75,6 +75,7 @@ const PANEL_STATS:     u8[:] = "Stats";     // profiler overlay — M6-T11
 const PANEL_CONSOLE:   u8[:] = "Console";   // log console — M6-T9
 const PANEL_KEYBINDS:  u8[:] = "Keybinds";  // keybinding panel — M6-T13
 const PANEL_ANIM:      u8[:] = "Animation"; // animation preview — M6-T15
+const PANEL_AUDIO:     u8[:] = "Audio";     // mixer/device status — M9-T6
 const PANEL_VIEWPORT:  u8[:] = "Viewport";  // the 3D viewport — M6-T3
 
 // The dockspace's stable root ID (GetID hash — deterministic across
@@ -317,6 +318,23 @@ struct Shell {
     // authors, the game applies). Seeded to audio::Material's defaults
     // in shell_new (the partial literal would zero-fill).
     insp_audio_mat: audio::Material,
+    // M9-T6's audio panel state (R-AUDIO-10/12/13): the panel's
+    // visibility (the View menu's checkbox; starts hidden — a FLOATING
+    // window, the keybinds/anim precedent: not a dock node, so the
+    // default layout's panel stack keeps its shape), the panel-owned
+    // silent device the mixer controls, the status readout and the
+    // preview (c4) run on (0 = not created yet — draw_audio creates +
+    // starts it on the panel's first visible frame; the writes need
+    // the worker to apply them), the settings profile the Save button
+    // writes to (audio_settings_path's <profile> component — the root
+    // seeds the game's name; "" = no profile, Save reports it; the
+    // kb_profile precedent), and the last Save/Load's status
+    // (AUD_ST_* + the path/message buffer).
+    show_audio:     i32,
+    audio_dev:      u64,
+    aud_profile:    u8[64] = [0; 64],
+    aud_status:     i32,
+    aud_status_buf: u8[128] = [0; 128],
     frame:            i64 = 0,
     layout:           u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
@@ -362,6 +380,7 @@ fn shell_new() -> Shell {
         show_anim:    0, anim_skel: 0, anim_clip: 0, anim_pb: 0,
         anim_machine: 0, anim_preview_tex: 0,
         insp_audio_mat: default<audio::Material>(),
+        show_audio: 0, audio_dev: 0, aud_status: 0,
         layout:       [],
         // The hierarchy state takes its struct defaults (the zero-
         // filled buffers + no selection — shell_new lists the fields
@@ -556,6 +575,7 @@ fn draw_menu_bar(s: Shell&, c: imgui::Context&) -> i32 {
         imgui::checkbox(c, "Console", s.show_console);
         imgui::checkbox(c, "Keybinds", s.show_keybinds);
         imgui::checkbox(c, "Animation", s.show_anim);
+        imgui::checkbox(c, "Audio", s.show_audio);
         imgui::end_menu(c);
     }
     imgui::end_main_bar(c);
@@ -621,6 +641,12 @@ fn draw_panels(s: Shell&, sel: Selection&, c: imgui::Context&) -> i32 {
     if s.show_anim != 0 {
         if imgui::begin(c, PANEL_ANIM) != 0 {
             draw_anim(s, c);
+        }
+        imgui::end(c);
+    }
+    if s.show_audio != 0 {
+        if imgui::begin(c, PANEL_AUDIO) != 0 {
+            draw_audio(s, c);
         }
         imgui::end(c);
     }
@@ -5929,5 +5955,408 @@ fn draw_anim(s: Shell&, c: imgui::Context&) {
         }
     } else {
         imgui::text(c, "no state machine");
+    }
+}
+
+// === Audio panel (M9-T6, R-AUDIO-10/12/13) =================================
+
+/// The last Save/Load's status on the audio panel (aud_status; the
+/// status line renders it with aud_status_buf's path/message).
+const AUD_ST_NONE:       i32 = 0;
+const AUD_ST_SAVED:      i32 = 1;
+const AUD_ST_LOADED:     i32 = 2;
+const AUD_ST_FAIL:       i32 = -1;
+const AUD_ST_NO_PROFILE: i32 = -2;
+
+// private: the sidecar's format version (the bindings.json precedent —
+// a build rejects files it does not understand).
+const AUD_SETTINGS_VERSION: i64 = 1;
+
+// private: the gains' decimal places in the sidecar — 9 is exact for
+// every f32 gain in [1e-9, 1e9] (f32 needs 8 significant digits; the
+// integer part covers the rest), so a save/load round-trip is
+// bit-stable.
+const AUD_GAIN_DECIMALS: i64 = 9;
+
+/// The conventional per-profile location of the editor's audio
+/// settings sidecar: $XDG_CONFIG_HOME or $HOME/.config, then
+/// /<game>/audio.json (the bindings_path convention — R-AUDIO-10's
+/// "configuration persistence through the engine config system").
+/// Empty when the home cannot be resolved (the caller falls back or
+/// skips persistence). The parent directory may not exist yet
+/// (make_dir before saving).
+/// Example:
+///     let p = editor::audio_settings_path("mygame");
+fn audio_settings_path(game: const u8[:]) -> u8[>..] {
+    var base: u8[>..] = [];
+    var ok = env("XDG_CONFIG_HOME", base);
+    if !ok || base.len == 0 {
+        base = [];
+        ok = env("HOME", base);
+        if !ok || base.len == 0 { return []; }
+        format(base, "/.config");
+    }
+    format(base, "/", game, "/audio.json");
+    return base;
+}
+
+/// Save the device's mixer state (master + buses 1..7: gain, mute,
+/// solo) as an audio-settings sidecar — JSON, atomic write (a crash
+/// mid-write cannot corrupt; the bindings precedent). The parent
+/// directory is created first (make_dir; audio_settings_path builds
+/// the conventional location). The gains round-trip bit-stable
+/// (AUD_GAIN_DECIMALS).
+/// 0 = written; -1 = dead device (the mixer would read zeros — a save
+/// of zeros is a corruption of the user's settings, so it is refused);
+/// -2 = io failure (logged).
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     editor::aud_save_settings(dev, "build/audio.json");
+fn aud_save_settings(dev: u64, path: const u8[:]) -> i32 {
+    if dev == 0 { return -1; }
+    let st = audio::mixer_state(dev);
+    var out: u8[>..] = [];
+    format(out, "{\n  \"version\": ", AUD_SETTINGS_VERSION,
+           ",\n  \"master_gain\": ");
+    format_flt(out, st.master_gain, AUD_GAIN_DECIMALS);
+    format(out, ",\n  \"master_mute\": ");
+    if st.master_mute { format(out, "true"); } else { format(out, "false"); }
+    format(out, ",\n  \"buses\": [");
+    var i: i32 = 1;
+    while i < 8 {
+        format(out, "\n    { \"gain\": ");
+        format_flt(out, st.bus_gain[i], AUD_GAIN_DECIMALS);
+        format(out, ", \"mute\": ");
+        if st.bus_mute[i] { format(out, "true"); } else { format(out, "false"); }
+        format(out, ", \"solo\": ");
+        if st.bus_solo[i] { format(out, "true"); } else { format(out, "false"); }
+        format(out, " }");
+        if i < 7 { format(out, ","); }
+        i += 1;
+    }
+    format(out, "\n  ]\n}\n");
+    let dir = parent_dir(path);
+    if dir.len > 0 && !make_dir(dir) {
+        engine::log(str("audio settings: cannot create ", dir),
+                    engine::LOG_ERROR, "editor");
+        return -2;
+    }
+    if !write_file_atomic(path, out) {
+        engine::log(str("audio settings: cannot write ", path),
+                    engine::LOG_ERROR, "editor");
+        return -2;
+    }
+    return 0;
+}
+
+/// Apply a saved sidecar to the device: master gain/mute + buses 1..7
+/// gain/mute/solo, through the command ring (device_set_* — the writes
+/// land on the audio thread's next callback; poll device_commands_
+/// applied to gate the readback). Strict shape: the buses array must
+/// carry exactly 7 well-formed rows (a file from a build with a
+/// different mixer shape is rejected whole — nothing half-applied;
+/// the version gate covers forward compatibility).
+/// 0 = applied, or nothing saved (a missing file is a no-op — the
+/// first-run case, the bindings precedent); 1 = malformed or a write
+/// was refused (logged); 2 = version this build rejects (logged);
+/// -1 = dead device.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     editor::aud_load_settings(dev, "build/audio.json");
+fn aud_load_settings(dev: u64, path: const u8[:]) -> i32 {
+    if dev == 0 { return -1; }
+    if !file_exists(path) { return 0; } // first run: nothing saved
+    var text: u8[>..] = [];
+    if !read_file(path, text) {
+        engine::log(str("audio settings: cannot read ", path),
+                    engine::LOG_ERROR, "editor");
+        return 1;
+    }
+    var doc:     json::Node[>..] = [];
+    var decoded: u8[>..]         = [];
+    let root, err = json::parse(text, doc, decoded);
+    guard root else {
+        engine::log(str("audio settings: malformed (", path, "): ", err),
+                    engine::LOG_WARN, "editor");
+        return 1;
+    }
+    let ver, vok = json::as_i64(json::member(root, "version"));
+    if !vok || ver != AUD_SETTINGS_VERSION {
+        engine::log(str("audio settings: version ", ver,
+                        " not understood (this build speaks v",
+                        AUD_SETTINGS_VERSION, ")"),
+                    engine::LOG_WARN, "editor");
+        return 2;
+    }
+    let mg, mgok = json::as_f64(json::member(root, "master_gain"));
+    let mm, mmok = json::as_bool(json::member(root, "master_mute"));
+    if !mgok || !mmok {
+        engine::log(str("audio settings: bad master fields (", path, ")"),
+                    engine::LOG_WARN, "editor");
+        return 1;
+    }
+    let bn = json::member(root, "buses");
+    guard bn else {
+        engine::log(str("audio settings: no \"buses\" array (", path, ")"),
+                    engine::LOG_WARN, "editor");
+        return 1;
+    }
+    match bn.val {
+        Arr => {},
+        _ => {
+            engine::log(str("audio settings: \"buses\" is not an array (",
+                            path, ")"), engine::LOG_WARN, "editor");
+            return 1;
+        },
+    }
+    // Collect first, apply after: a malformed row refuses the whole
+    // file (the strict shape) rather than half-applying a mixer.
+    var got: i64 = 0;
+    var bad = false;
+    var bus_g: f32[8] = [0.0; 8];
+    var bus_m: bool[8] = [false; 8];
+    var bus_s: bool[8] = [false; 8];
+    json::each(bn) { row => {
+        let g, gok = json::as_f64(json::member(row, "gain"));
+        let m, mok = json::as_bool(json::member(row, "mute"));
+        let s, sok = json::as_bool(json::member(row, "solo"));
+        if !gok || !mok || !sok { bad = true; }
+        else if got < 7 {
+            bus_g[got + 1] = g as f32;
+            bus_m[got + 1] = m;
+            bus_s[got + 1] = s;
+        }
+        got += 1;
+    }; }
+    if bad || got != 7 {
+        engine::log(str("audio settings: buses malformed (", got,
+                        " rows): ", path), engine::LOG_WARN, "editor");
+        return 1;
+    }
+    // All parsed clean — apply (the ring refuses a dead handle; the
+    // dev != 0 check above makes a refusal a full-ring case).
+    if !audio::device_set_master_gain(dev, mg as f32)
+            || !audio::device_set_master_mute(dev, mm) {
+        engine::log(str("audio settings: master write refused (", path, ")"),
+                    engine::LOG_ERROR, "editor");
+        return 1;
+    }
+    var i: i32 = 1;
+    while i < 8 {
+        if !audio::device_set_bus_gain(dev, i as u32, bus_g[i])
+                || !audio::device_set_bus_mute(dev, i as u32, bus_m[i])
+                || !audio::device_set_bus_solo(dev, i as u32, bus_s[i]) {
+            engine::log(str("audio settings: bus ", i,
+                            " write refused (", path, ")"),
+                        engine::LOG_ERROR, "editor");
+            return 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// private: aud_save_to's status wiring (the kb_save_to precedent).
+fn aud_save_to(s: Shell&, path: const u8[:]) -> i32 {
+    let rc = aud_save_settings(s.audio_dev, path);
+    if rc == 0 {
+        s.aud_status = AUD_ST_SAVED;
+        hier_buf_load(s.aud_status_buf, path);
+    } else {
+        s.aud_status = AUD_ST_FAIL;
+        var msg: u8[>..] = [];
+        format(msg, "save failed (", rc, ")");
+        hier_buf_load(s.aud_status_buf, msg);
+    }
+    return rc;
+}
+
+// private: aud_load_to's status wiring (the kb_load_to precedent).
+fn aud_load_to(s: Shell&, path: const u8[:]) -> i32 {
+    let rc = aud_load_settings(s.audio_dev, path);
+    if rc == 0 {
+        s.aud_status = AUD_ST_LOADED;
+        hier_buf_load(s.aud_status_buf, path);
+    } else {
+        s.aud_status = AUD_ST_FAIL;
+        var msg: u8[>..] = [];
+        if rc == 2 {
+            format(msg, "version not understood");
+        } else {
+            format(msg, "load failed (", rc, ")");
+        }
+        hier_buf_load(s.aud_status_buf, msg);
+    }
+    return rc;
+}
+
+/// Save the panel device's mixer state to the profile's sidecar
+/// (audio_settings_path's rule — $XDG_CONFIG_HOME or $HOME/.config +
+/// /<profile>/audio.json). An empty profile reports
+/// AUD_ST_NO_PROFILE (the root seeds the game's name). Returns
+/// aud_save_to's result (or AUD_ST_NO_PROFILE's negative).
+/// Example:
+///     var s = editor::shell_new();
+///     editor::hier_buf_load(s.aud_profile, "05_game");
+///     editor::aud_save(s);
+fn aud_save(s: Shell&) -> i32 {
+    if hier_buf_len(s.aud_profile) == 0 {
+        s.aud_status = AUD_ST_NO_PROFILE;
+        hier_buf_load(s.aud_status_buf, "no profile set");
+        return AUD_ST_NO_PROFILE;
+    }
+    let path = audio_settings_path(s.aud_profile[..]);
+    if path.len == 0 {
+        s.aud_status = AUD_ST_FAIL;
+        hier_buf_load(s.aud_status_buf, "config dir unresolvable");
+        return AUD_ST_FAIL;
+    }
+    return aud_save_to(s, path);
+}
+
+/// Load the profile's sidecar onto the panel device (the writes ride
+/// the command ring — the panel's mixer readout shows them once the
+/// audio thread applies them). An empty profile reports
+/// AUD_ST_NO_PROFILE. Returns aud_load_to's result (or
+/// AUD_ST_NO_PROFILE's negative).
+/// Example:
+///     var s = editor::shell_new();
+///     editor::hier_buf_load(s.aud_profile, "05_game");
+///     editor::aud_load(s);
+fn aud_load(s: Shell&) -> i32 {
+    if hier_buf_len(s.aud_profile) == 0 {
+        s.aud_status = AUD_ST_NO_PROFILE;
+        hier_buf_load(s.aud_status_buf, "no profile set");
+        return AUD_ST_NO_PROFILE;
+    }
+    let path = audio_settings_path(s.aud_profile[..]);
+    if path.len == 0 {
+        s.aud_status = AUD_ST_FAIL;
+        hier_buf_load(s.aud_status_buf, "config dir unresolvable");
+        return AUD_ST_FAIL;
+    }
+    return aud_load_to(s, path);
+}
+
+// private: the Audio panel's Save/Load buttons (the profile check +
+// status wiring; the device-level work is the aud_*_settings pair).
+fn aud_panel_save(s: Shell&, c: imgui::Context&) {
+    if imgui::button(c, "Save Audio Settings") != 0 { aud_save(s); }
+    if imgui::button(c, "Load Audio Settings") != 0 { aud_load(s); }
+    if s.aud_status != AUD_ST_NONE { imgui::text(c, s.aud_status_buf); }
+}
+
+/// The Audio panel (M9-T6, R-AUDIO-10/12/13): the editor's mixer
+/// controls + the device-status readout + the persisted settings.
+/// Three sections:
+/// - Device: the panel device's backend (the R-AUDIO-13 degradation
+///   made visible — "null (silent)" + the init log's reason), state,
+///   sample rate, period, the two monotonic counters (frames rendered
+///   = the liveness signal, commands applied, events dropped = the
+///   R-AUDIO-16 drop policy made visible).
+/// - Mixer: master gain/mute + buses 1..7 gain/mute/solo. The writes
+///   ride the command ring (device_set_*); the readout is mixer_state
+///   (the batched read — a field straddling an apply is the device's
+///   read-only-inspection contract).
+/// - Settings: Save/Load the profile's sidecar (aud_save/aud_load).
+/// The panel owns a silent device (created + started on the first
+/// visible frame — the writes need the worker to apply them); the
+/// editor is a long-running tool, so the device rides the process's
+/// life (no shell teardown exists). The preview voice (c4) rides the
+/// same device.
+/// Example:
+///     // draw_panels routes it
+fn draw_audio(s: Shell&, c: imgui::Context&) {
+    // The panel device: lazy + started (the mixer writes queue while
+    // stopped and never apply; the status readout wants RUNNING).
+    if s.audio_dev == 0 {
+        s.audio_dev = audio::device_init_silent(0, 0);
+        audio::device_start(s.audio_dev);
+    }
+    let dev = s.audio_dev;
+
+    // --- Device status (R-AUDIO-13's visible degradation) --------------
+    if imgui::collapsing_header(c, "Device",
+                                imgui::TREE_NODE_DEFAULT_OPEN) != 0 {
+        var buf: u8[>..] = [];
+        if audio::device_backend(dev) == audio::DEVICE_BACKEND_REAL {
+            format(buf, "backend: real");
+        } else {
+            format(buf, "backend: null (silent — see log)");
+        }
+        imgui::text(c, buf);
+        buf = [];
+        if audio::device_state(dev) == audio::DEVICE_STATE_RUNNING {
+            format(buf, "state: running");
+        } else {
+            format(buf, "state: stopped");
+        }
+        imgui::text(c, buf);
+        buf = [];
+        format(buf, "sample rate: ", audio::device_sample_rate(dev),
+               " Hz");
+        imgui::text(c, buf);
+        buf = [];
+        format(buf, "period: ", audio::device_frame_size(dev),
+               " frames");
+        imgui::text(c, buf);
+        buf = [];
+        format(buf, "frames rendered: ",
+               audio::device_frames_rendered(dev));
+        imgui::text(c, buf);
+        buf = [];
+        format(buf, "commands applied: ",
+               audio::device_commands_applied(dev));
+        imgui::text(c, buf);
+        buf = [];
+        format(buf, "events dropped: ", audio::device_events_dropped(dev));
+        imgui::text(c, buf);
+    }
+
+    // --- Mixer (R-AUDIO-10/12's bus levels) -----------------------------
+    if imgui::collapsing_header(c, "Mixer",
+                                imgui::TREE_NODE_DEFAULT_OPEN) != 0 {
+        let st = audio::mixer_state(dev);
+        // Master.
+        var g = st.master_gain as f64;
+        if imgui::drag_float(c, "Master Gain", g, 1.0, 0.0, INSP_NO_MAX,
+                             INSP_FMT) != 0 {
+            audio::device_set_master_gain(dev, g as f32);
+        }
+        var mm: i32 = if st.master_mute { 1 } else { 0 };
+        if imgui::checkbox(c, "Master Mute", mm) != 0 {
+            audio::device_set_master_mute(dev, mm != 0);
+        }
+        // Buses 1..7 (bus 0 is the master — its own row above). The
+        // labels carry the bus number: ImGui keys drag state by label.
+        var i: i32 = 1;
+        while i < 8 {
+            var lab: u8[>..] = [];
+            format(lab, "Bus ", i, " Gain");
+            var bg = st.bus_gain[i] as f64;
+            if imgui::drag_float(c, lab, bg, 1.0, 0.0, INSP_NO_MAX,
+                                 INSP_FMT) != 0 {
+                audio::device_set_bus_gain(dev, i as u32, bg as f32);
+            }
+            lab = [];
+            format(lab, "Bus ", i, " Mute");
+            var bm: i32 = if st.bus_mute[i] { 1 } else { 0 };
+            if imgui::checkbox(c, lab, bm) != 0 {
+                audio::device_set_bus_mute(dev, i as u32, bm != 0);
+            }
+            lab = [];
+            format(lab, "Bus ", i, " Solo");
+            var bs: i32 = if st.bus_solo[i] { 1 } else { 0 };
+            if imgui::checkbox(c, lab, bs) != 0 {
+                audio::device_set_bus_solo(dev, i as u32, bs != 0);
+            }
+            i += 1;
+        }
+    }
+
+    // --- Settings (R-AUDIO-10's persistence) ----------------------------
+    if imgui::collapsing_header(c, "Settings",
+                                imgui::TREE_NODE_DEFAULT_OPEN) != 0 {
+        aud_panel_save(s, c);
     }
 }

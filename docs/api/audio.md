@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 94 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 100 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -1698,6 +1698,99 @@ The device's backend: DEVICE_BACKEND_REAL or DEVICE_BACKEND_NULL
 ```goose
 let dev = audio::device_init_silent(0, 0);
 if audio::device_backend(dev) == audio::DEVICE_BACKEND_NULL { print("silent"); }
+```
+
+## `device_state`
+
+```goose
+fn device_state(dev: u64) -> i32
+```
+
+The device's state: DEVICE_STATE_RUNNING or DEVICE_STATE_STOPPED
+
+(0 = dead handle). The panel/diagnostics readout's live/run flag.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+audio::device_start(dev);
+if audio::device_state(dev) == audio::DEVICE_STATE_RUNNING { print("live"); }
+```
+
+## `device_sample_rate`
+
+```goose
+fn device_sample_rate(dev: u64) -> i32
+```
+
+The device's sample rate in Hz (0 = dead handle).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let sr = audio::device_sample_rate(dev);
+```
+
+## `device_channels`
+
+```goose
+fn device_channels(dev: u64) -> i32
+```
+
+The device's channel count — always 2 (the engine's output is
+
+stereo f32; R-AUDIO-13's degraded shape IS the stereo shape).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let ch = audio::device_channels(dev);
+```
+
+## `device_frame_size`
+
+```goose
+fn device_frame_size(dev: u64) -> i32
+```
+
+The device's period size in frames — the data callback's quantum
+
+(0 = dead handle). The mixer's apply latency is one period.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let fs = audio::device_frame_size(dev);
+```
+
+## `device_frames_rendered`
+
+```goose
+fn device_frames_rendered(dev: u64) -> u64
+```
+
+Frames the data callback has delivered since init (atomic; monotonic
+
+while the device lives — the liveness signal for tests and
+
+diagnostics, the applied-counter's sibling).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let n = audio::device_frames_rendered(dev);
+```
+
+## `device_events_dropped`
+
+```goose
+fn device_events_dropped(dev: u64) -> u64
+```
+
+Events dropped because the event ring was full (atomic — the
+
+R-AUDIO-16 drop policy made visible; a non-zero count means the
+
+game outpaced the device's event drain).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let d = audio::device_events_dropped(dev);
 ```
 
 ## `device_spatial_attach`

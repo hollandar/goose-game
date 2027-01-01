@@ -1546,6 +1546,11 @@ fn output_mode() -> OutputMode {
 const DEVICE_BACKEND_NULL: i32 = 0;  // the silent null backend (degraded)
 const DEVICE_BACKEND_REAL: i32 = 1;  // a real platform output device
 
+// device_state()'s values (ENG_AUDIO_DEVICE_STATE_* in
+// eng_audio_device.h).
+const DEVICE_STATE_STOPPED: i32 = 0;  // initialized, not delivering
+const DEVICE_STATE_RUNNING: i32 = 1;  // the data callback is firing
+
 /// One polled device event, decoded from the worker's flat ring (the
 /// raw type/value/a/b never reach the game — poll_event decodes).
 enum DeviceEvent {
@@ -1617,6 +1622,62 @@ fn device_uninit(dev: u64) {
 ///     if audio::device_backend(dev) == audio::DEVICE_BACKEND_NULL { print("silent"); }
 fn device_backend(dev: u64) -> i32 {
     return eng_audio_device_backend(dev);
+}
+
+/// The device's state: DEVICE_STATE_RUNNING or DEVICE_STATE_STOPPED
+/// (0 = dead handle). The panel/diagnostics readout's live/run flag.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     audio::device_start(dev);
+///     if audio::device_state(dev) == audio::DEVICE_STATE_RUNNING { print("live"); }
+fn device_state(dev: u64) -> i32 {
+    return eng_audio_device_state(dev);
+}
+
+/// The device's sample rate in Hz (0 = dead handle).
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     let sr = audio::device_sample_rate(dev);
+fn device_sample_rate(dev: u64) -> i32 {
+    return eng_audio_device_sample_rate(dev);
+}
+
+/// The device's channel count — always 2 (the engine's output is
+/// stereo f32; R-AUDIO-13's degraded shape IS the stereo shape).
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     let ch = audio::device_channels(dev);
+fn device_channels(dev: u64) -> i32 {
+    return eng_audio_device_channels(dev);
+}
+
+/// The device's period size in frames — the data callback's quantum
+/// (0 = dead handle). The mixer's apply latency is one period.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     let fs = audio::device_frame_size(dev);
+fn device_frame_size(dev: u64) -> i32 {
+    return eng_audio_device_frame_size(dev);
+}
+
+/// Frames the data callback has delivered since init (atomic; monotonic
+/// while the device lives — the liveness signal for tests and
+/// diagnostics, the applied-counter's sibling).
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     let n = audio::device_frames_rendered(dev);
+fn device_frames_rendered(dev: u64) -> u64 {
+    return eng_audio_device_frames_rendered(dev);
+}
+
+/// Events dropped because the event ring was full (atomic — the
+/// R-AUDIO-16 drop policy made visible; a non-zero count means the
+/// game outpaced the device's event drain).
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     let d = audio::device_events_dropped(dev);
+fn device_events_dropped(dev: u64) -> u64 {
+    return eng_audio_device_events_dropped(dev);
 }
 
 /// Attach the spatializer hook to the device's worker (M9-T3 c2): from
@@ -2282,6 +2343,24 @@ extern fn eng_audio_device_stop(dev: u64) -> i32 = "eng_audio_device_stop";
 extern fn eng_audio_device_uninit(dev: u64) = "eng_audio_device_uninit";
 extern fn eng_audio_device_backend(dev: u64) -> i32
     = "eng_audio_device_backend";
+// The status readout (M9-T6's panel): state + geometry + the two
+// monotonic counters. eng_audio_device_fallback_reason is deliberately
+// NOT bound — a const char* return has no Goose extern shape (std's os
+// module uses out-params; no engine extern returns a string); the
+// reason is logged at init (R-AUDIO-13's explicit error) and the panel
+// shows the degraded state via device_backend.
+extern fn eng_audio_device_state(dev: u64) -> i32
+    = "eng_audio_device_state";
+extern fn eng_audio_device_sample_rate(dev: u64) -> i32
+    = "eng_audio_device_sample_rate";
+extern fn eng_audio_device_channels(dev: u64) -> i32
+    = "eng_audio_device_channels";
+extern fn eng_audio_device_frame_size(dev: u64) -> i32
+    = "eng_audio_device_frame_size";
+extern fn eng_audio_device_frames_rendered(dev: u64) -> u64
+    = "eng_audio_device_frames_rendered";
+extern fn eng_audio_device_events_dropped(dev: u64) -> u64
+    = "eng_audio_device_events_dropped";
 extern fn eng_audio_device_attach_spatial(dev: u64) -> i32
     = "eng_audio_device_attach_spatial";
 extern fn eng_audio_device_spatial_attached(dev: u64) -> i32

@@ -40,7 +40,7 @@ axis/plane handles), the gizmo + outline line geometry (the root draws
 them through the viewport's scene pass like the grid), and the
 selection state (selected/hover entity, gizmo mode + snap, drag).
 
-Public API: 143 functions (source order). Doc comments + examples come from `editor.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 149 functions (source order). Doc comments + examples come from `editor.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -2780,4 +2780,180 @@ read-only here: its states list with the current one marked.
 
 ```goose
 // draw_panels submits it inside begin(PANEL_ANIM).
+```
+
+## `audio_settings_path`
+
+```goose
+fn audio_settings_path(game: const u8[:]) -> u8[>..]
+```
+
+The conventional per-profile location of the editor's audio
+
+settings sidecar: $XDG_CONFIG_HOME or $HOME/.config, then
+
+/<game>/audio.json (the bindings_path convention — R-AUDIO-10's
+
+"configuration persistence through the engine config system").
+
+Empty when the home cannot be resolved (the caller falls back or
+
+skips persistence). The parent directory may not exist yet
+
+(make_dir before saving).
+
+```goose
+let p = editor::audio_settings_path("mygame");
+```
+
+## `aud_save_settings`
+
+```goose
+fn aud_save_settings(dev: u64, path: const u8[:]) -> i32
+```
+
+Save the device's mixer state (master + buses 1..7: gain, mute,
+
+solo) as an audio-settings sidecar — JSON, atomic write (a crash
+
+mid-write cannot corrupt; the bindings precedent). The parent
+
+directory is created first (make_dir; audio_settings_path builds
+
+the conventional location). The gains round-trip bit-stable
+
+(AUD_GAIN_DECIMALS).
+
+0 = written; -1 = dead device (the mixer would read zeros — a save
+
+of zeros is a corruption of the user's settings, so it is refused);
+
+-2 = io failure (logged).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+editor::aud_save_settings(dev, "build/audio.json");
+```
+
+## `aud_load_settings`
+
+```goose
+fn aud_load_settings(dev: u64, path: const u8[:]) -> i32
+```
+
+Apply a saved sidecar to the device: master gain/mute + buses 1..7
+
+gain/mute/solo, through the command ring (device_set_* — the writes
+
+land on the audio thread's next callback; poll device_commands_
+
+applied to gate the readback). Strict shape: the buses array must
+
+carry exactly 7 well-formed rows (a file from a build with a
+
+different mixer shape is rejected whole — nothing half-applied;
+
+the version gate covers forward compatibility).
+
+0 = applied, or nothing saved (a missing file is a no-op — the
+
+first-run case, the bindings precedent); 1 = malformed or a write
+
+was refused (logged); 2 = version this build rejects (logged);
+
+-1 = dead device.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+editor::aud_load_settings(dev, "build/audio.json");
+```
+
+## `aud_save`
+
+```goose
+fn aud_save(s: Shell&) -> i32
+```
+
+Save the panel device's mixer state to the profile's sidecar
+
+(audio_settings_path's rule — $XDG_CONFIG_HOME or $HOME/.config +
+
+/<profile>/audio.json). An empty profile reports
+
+AUD_ST_NO_PROFILE (the root seeds the game's name). Returns
+
+aud_save_to's result (or AUD_ST_NO_PROFILE's negative).
+
+```goose
+var s = editor::shell_new();
+editor::hier_buf_load(s.aud_profile, "05_game");
+editor::aud_save(s);
+```
+
+## `aud_load`
+
+```goose
+fn aud_load(s: Shell&) -> i32
+```
+
+Load the profile's sidecar onto the panel device (the writes ride
+
+the command ring — the panel's mixer readout shows them once the
+
+audio thread applies them). An empty profile reports
+
+AUD_ST_NO_PROFILE. Returns aud_load_to's result (or
+
+AUD_ST_NO_PROFILE's negative).
+
+```goose
+var s = editor::shell_new();
+editor::hier_buf_load(s.aud_profile, "05_game");
+editor::aud_load(s);
+```
+
+## `draw_audio`
+
+```goose
+fn draw_audio(s: Shell&, c: imgui::Context&)
+```
+
+The Audio panel (M9-T6, R-AUDIO-10/12/13): the editor's mixer
+
+controls + the device-status readout + the persisted settings.
+
+Three sections:
+
+- Device: the panel device's backend (the R-AUDIO-13 degradation
+
+  made visible — "null (silent)" + the init log's reason), state,
+
+  sample rate, period, the two monotonic counters (frames rendered
+
+  = the liveness signal, commands applied, events dropped = the
+
+  R-AUDIO-16 drop policy made visible).
+
+- Mixer: master gain/mute + buses 1..7 gain/mute/solo. The writes
+
+  ride the command ring (device_set_*); the readout is mixer_state
+
+  (the batched read — a field straddling an apply is the device's
+
+  read-only-inspection contract).
+
+- Settings: Save/Load the profile's sidecar (aud_save/aud_load).
+
+The panel owns a silent device (created + started on the first
+
+visible frame — the writes need the worker to apply them); the
+
+editor is a long-running tool, so the device rides the process's
+
+life (no shell teardown exists). The preview voice (c4) rides the
+
+same device.
+
+```goose
+// draw_panels routes it
 ```
