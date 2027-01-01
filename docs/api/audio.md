@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 75 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 86 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -1048,15 +1048,17 @@ audio::probe_destroy(batch);
 fn bake_save(batch: u64, out: u8[:]) -> u64
 ```
 
-Serialize a batch into the engine's versioned container (a 24-byte
+Serialize a batch into the engine's versioned container: a 24-byte
 
-header — magic/format/phonon version/payload size — in front of
+header (magic/format/phonon version/hash-block flag/payload size),
 
-phonon's serialized payload). out must hold at least 24 + payload
+the 24-byte hash block (zeroes — use bake_save_hashes to provide
 
-bytes; returns the bytes written, 0 on failure (BufferTooSmall /
+them), and phonon's serialized payload. out must hold the total;
 
-handle errors).
+returns the bytes written, 0 on failure (BufferTooSmall / handle
+
+errors).
 
 ```goose
 var ctx = audio::init(0, 0);
@@ -1075,9 +1077,13 @@ Load a version-matched bake: magic + container format + phonon
 
 version must ALL match, or the blob is rejected (VersionMismatch —
 
-never misread; R-AUDIO-7's "versioned, relocatable data"). Returns
+never misread; R-AUDIO-7's "versioned, relocatable data"; a v1 blob
 
-a probe batch handle, 0 on failure.
+predates the hash block and is rejected the same way — the gate
+
+forces the re-bake). The hash block rides along: read it back with
+
+bake_hashes. Returns a probe batch handle, 0 on failure.
 
 ```goose
 var ctx = audio::init(0, 0);
@@ -1110,6 +1116,218 @@ var blob: u8[4096] = [0; 4096];
 audio::bake_save(batch, blob);
 var batch2 = audio::bake_load(ctx, blob);
 audio::sim_add_baked(sim, batch2);
+```
+
+## `probe_generate`
+
+```goose
+fn probe_generate(batch: u64, scene: u64, bounds_min: vec3<f32>, bounds_max: vec3<f32>, spacing: f32, height: f32) -> u64
+```
+
+Generate probes from the scene into a committed-able batch:
+
+phonon's uniform-floor grid over the [bounds_min, bounds_max] volume
+
+(per-axis min <= max required), spacing meters between neighbors,
+
+height meters above the floor. Generation appends; commit still
+
+required before baking/saving. The grid is deterministic for a fixed
+
+scene + params. Returns the probe count (0 on failure: InvalidHandle
+
+/ InvalidArg / InitFailed when the grid comes out empty).
+
+```goose
+var batch = audio::probe_batch_create(ctx);
+var n = audio::probe_generate(batch, scene,
+                vec3<f32> { -8.0, 0.0, -8.0 },
+                vec3<f32> { 8.0, 4.0, 8.0 }, 4.0, 1.5);
+audio::probe_commit(batch);
+```
+
+## `bake_reflections`
+
+```goose
+fn bake_reflections(batch: u64, scene: u64, p: ReflectionsBakeParams) -> Status
+```
+
+Bake one reflections layer into a committed batch (synchronous; the
+
+bake blocks the caller's thread — phonon's bakers return void, so a
+
+phonon-side rejection surfaces through the shim's layer verification
+
+as InitFailed). Returns Ok or the refusal's status (InvalidArg for
+
+the ranges above, InvalidHandle, NoBackend in the fallback build).
+
+```goose
+var st = audio::bake_reflections(batch, scene,
+             audio::ReflectionsBakeParams { num_rays: 64, .. });
+if st == audio::Status.Ok { /* progress reads 1.0 */ }
+```
+
+## `bake_pathing`
+
+```goose
+fn bake_pathing(batch: u64, scene: u64, p: PathBakeParams) -> Status
+```
+
+Bake one pathing layer (probe-pair visibility — the Dynamic
+
+variation, fixed) into a committed batch. Same synchronous contract
+
+and refusal shape as bake_reflections.
+
+```goose
+var st = audio::bake_pathing(batch, scene,
+             audio::PathBakeParams { num_samples: 4, .. });
+```
+
+## `bake_progress`
+
+```goose
+fn bake_progress(batch: u64) -> f32
+```
+
+The last progress value (0..1) the batch's most recent bake reported
+
+(0 before any bake, 1.0 when it finished; a bad handle reports
+
+InvalidHandle and 0). The bake blocks the caller's thread, so a
+
+progress poller is normally another thread.
+
+```goose
+var pr = audio::bake_progress(batch);   // 1.0 after a finished bake
+```
+
+## `bake_cancel`
+
+```goose
+fn bake_cancel(ctx: u64) -> Status
+```
+
+Cancel a running bake on the context (phonon's per-context cancel —
+
+both data types; the engine bakes one layer at a time per context, so
+
+whichever bake is running is the one that responds). Cancelling an
+
+idle context is a benign no-op (Ok). Bad handle: InvalidHandle.
+
+```goose
+audio::bake_cancel(ctx);   // from the thread owning the bake's UI
+```
+
+## `bake_hash_scene`
+
+```goose
+fn bake_hash_scene() -> u64
+```
+
+The scene hash: FNV-1a 64 over the scene image (scene::save()). Any
+
+change to the scene's transforms, references, or asset table makes a
+
+previous bake stale.
+
+```goose
+let hs = audio::bake_hash_scene();
+```
+
+## `bake_hash_materials`
+
+```goose
+fn bake_hash_materials(materials: const f32[:]) -> u64
+```
+
+The materials hash: FNV-1a 64 over the acoustic material data (the
+
+7-floats-per-material arrays mesh_add consumes — absorption[3],
+
+scattering, transmission[3]).
+
+```goose
+let hm = audio::bake_hash_materials(kMat);
+```
+
+## `bake_hash_settings`
+
+```goose
+fn bake_hash_settings(refl: ReflectionsBakeParams, path: PathBakeParams) -> u64
+```
+
+The settings hash: FNV-1a 64 over the bake params (both structs,
+
+field order, little-endian — deterministic and ABI-independent).
+
+Probe placement (bounds/spacing/height) is a batch-construction
+
+input, not part of this hash: the probe positions serialize into the
+
+payload, so a placement change means a re-bake, not a staleness flag.
+
+```goose
+let hset = audio::bake_hash_settings(refl, path);
+```
+
+## `bake_save_hashes`
+
+```goose
+fn bake_save_hashes(batch: u64, hashes: BakeHashes, out: u8[:]) -> u64
+```
+
+Save a batch with its hash triple — the bake commands' save path
+
+(the same container as bake_save; the triple rides in the hash
+
+block). Returns the bytes written, 0 on failure.
+
+```goose
+var h = audio::BakeHashes {
+    scene: audio::bake_hash_scene(),
+    material: audio::bake_hash_materials(kMat),
+    settings: audio::bake_hash_settings(refl, path),
+};
+var n = audio::bake_save_hashes(batch, h, blob);
+```
+
+## `bake_hashes`
+
+```goose
+fn bake_hashes(batch: u64) -> BakeHashes
+```
+
+A loaded batch's hash block. Zeros when the batch was not loaded
+
+from a container (or a hash was not provided); a bad handle reports
+
+InvalidHandle and zeros.
+
+```goose
+let h = audio::bake_hashes(batch);   // the container's triple
+```
+
+## `bake_is_stale`
+
+```goose
+fn bake_is_stale(batch: u64, current: BakeHashes) -> bool
+```
+
+Stale-bake detection (R-AUDIO-7): true when any hash BOTH the
+
+container and the current state provide disagrees. A 0 hash is
+
+"not provided" and never participates. A bad handle reads zeros
+
+(InvalidHandle) and reports false — the freshness of a nonexistent
+
+bake is the caller's handle problem, not a stale verdict.
+
+```goose
+if audio::bake_is_stale(batch, current) { /* re-bake */ }
 ```
 
 ## `listener_create`

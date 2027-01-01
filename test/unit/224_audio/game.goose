@@ -5,13 +5,16 @@
 // mirror readouts, status-enum mapping — on whichever backend compiled
 // in. Backend-conditional assertions, IDENTICAL stdout on both shapes
 // (one expected.txt):
-//   A. pure surface: name, material flattening, to_sim, apply flags.
+//   A. pure surface: name, material flattening, to_sim, apply flags,
+//      the bake-command hashes (deterministic + sensitive, pure Goose).
 //   B. phonon: the spike's fixture through the module — binary
 //      occlusion (wall 0.0 / clear 1.0, exact), attenuation
 //      monotonicity, the IR shape (4ch x 96000), reverb render +
 //      decode, fresh-instance gain exactness (occluded -> silence,
 //      clear -> unity first sample), L > R panning with bit-identical
-//      double renders, and the bake round-trip + version gate.
+//      double renders, the bake round-trip + version gate, and the
+//      bake commands: probe generation, both bakers, progress, the
+//      hash triple's round-trip, stale-bake detection.
 //   C. fallback (no phonon: fresh clone, machines that never ran
 //      tools/fetch_audio.py): every create refused (0), every render
 //      NoBackend, readouts zero-filled — R-AUDIO-13's explicit
@@ -21,6 +24,7 @@
 // expected.txt (tools/run_tests.py).
 import engine from "../../..";
 import engine.audio;
+import engine.scene;
 import vec;
 
 fn check(name: const u8[:], ok: bool) {
@@ -47,6 +51,16 @@ fn slices_eq(a: const f32[:], b: const f32[:]) -> bool {
     if a.len != b.len { return false; }
     var i: i64 = 0;
     while i < a.len {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn bytes_eq(a: const u8[:], b: const u8[:], n: i64) -> bool {
+    if a.len < n || b.len < n { return false; }
+    var i: i64 = 0;
+    while i < n {
         if a[i] != b[i] { return false; }
         i += 1;
     }
@@ -225,6 +239,102 @@ fn phonon_checks() {
           audio::last_status() == audio::Status.VersionMismatch);
     blob[4] = 2;
     check("bake_load restored", audio::bake_load(ctx, blob) != 0);
+
+    // M9-T5 c4: the bake commands over the module surface (R-AUDIO-7):
+    // probe generation from the scene, both bakers (the spike's small
+    // budgets — the full refusal batteries live in the C spike),
+    // progress, the hash triple's round-trip, and stale detection.
+    var gbatch = audio::probe_batch_create(ctx);
+    check("probe_batch_create (generate)", gbatch != 0);
+    var gen = audio::probe_generate(gbatch, scene,
+                                    vec3<f32> { -4.0, 0.0, -4.0 },
+                                    vec3<f32> { 4.0, 3.0, 4.0 }, 4.0, 1.5);
+    check("probe_generate", gen > 0);
+    check("generate count", audio::probe_count(gbatch) == gen);
+    // Generation refusals ride the surface too (the C spike pins the
+    // full battery): an inverted axis is InvalidArg, never clamped.
+    check("generate inverted refused",
+          audio::probe_generate(gbatch, scene,
+                                vec3<f32> { 4.0, 0.0, 4.0 },
+                                vec3<f32> { -4.0, 0.0, -4.0 }, 4.0, 1.5) == 0);
+    check("generate status", audio::last_status() == audio::Status.InvalidArg);
+    audio::probe_commit(gbatch);
+    // Reproducibility at the module level: the same grid into a second
+    // batch generates the same count (the C spike pins determinism).
+    var gbatch2 = audio::probe_batch_create(ctx);
+    check("generate reproducible",
+          audio::probe_generate(gbatch2, scene,
+                                vec3<f32> { -4.0, 0.0, -4.0 },
+                                vec3<f32> { 4.0, 3.0, 4.0 }, 4.0, 1.5) == gen);
+
+    // The bakers (synchronous; small budgets keep the test fast under
+    // every preset — the spike's calibration).
+    var refl_p = audio::ReflectionsBakeParams {
+        simulated_duration: 0.5, saved_duration: 0.25,
+        num_rays: 16, num_diffuse_samples: 0, num_bounces: 1,
+        bake_batch_size: 2, .. };
+    check("bake_reflections",
+          audio::bake_reflections(gbatch, scene, refl_p) == audio::Status.Ok);
+    check("bake progress pinned", audio::bake_progress(gbatch) == 1.0);
+    var path_p = audio::PathBakeParams { .. };
+    check("bake_pathing",
+          audio::bake_pathing(gbatch, scene, path_p) == audio::Status.Ok);
+    // Refusals (InvalidArg, never clamped): zero rays, the Dynamic
+    // variation on reflections, zero pathing radius.
+    var bad = refl_p;
+    bad.num_rays = 0;
+    check("bake refuses zero rays",
+          audio::bake_reflections(gbatch, scene, bad) == audio::Status.InvalidArg);
+    bad = refl_p;
+    bad.variation = audio::BakeVariation.Dynamic;
+    check("bake refuses dynamic reflections",
+          audio::bake_reflections(gbatch, scene, bad) == audio::Status.InvalidArg);
+    var badp = path_p;
+    badp.radius = 0.0;
+    check("pathing refuses zero radius",
+          audio::bake_pathing(gbatch, scene, badp) == audio::Status.InvalidArg);
+    // Cancelling an idle bake is a benign no-op.
+    check("bake_cancel idle", audio::bake_cancel(ctx) == audio::Status.Ok);
+
+    // The hash triple (R-AUDIO-7's stale-bake detection): it rides the
+    // container, loads back exact, and any provided-hash disagreement
+    // flags staleness — a zero never participates.
+    var hmat: f32[7] = audio::material_data(audio::Material { .. });
+    var hs = audio::BakeHashes {
+        scene: audio::bake_hash_scene(),
+        material: audio::bake_hash_materials(hmat),
+        settings: audio::bake_hash_settings(refl_p, path_p),
+    };
+    var hblob: u8[32768] = [0; 32768];
+    var hn = audio::bake_save_hashes(gbatch, hs, hblob);
+    check("bake_save_hashes", hn > 48);
+    // Relocation equivalence: the same state re-saved produces the
+    // IDENTICAL bytes — the container carries no paths or timestamps, so
+    // a relocated project with identical state loads identical data (and
+    // a different state is caught by the hash block, below).
+    var hblob2: u8[32768] = [0; 32768];
+    var hn2 = audio::bake_save_hashes(gbatch, hs, hblob2);
+    check("save deterministic", hn == hn2 && bytes_eq(hblob, hblob2, hn as i64));
+    var hbatch = audio::bake_load(ctx, hblob);
+    check("bake_load hashes", hbatch != 0);
+    let hr = audio::bake_hashes(hbatch);
+    check("hash round-trip exact",
+          hr.scene == hs.scene && hr.material == hs.material
+              && hr.settings == hs.settings);
+    check("fresh not stale", !audio::bake_is_stale(hbatch, hs));
+    var stale = hs;
+    stale.scene = hs.scene + 1;
+    check("scene change flags stale", audio::bake_is_stale(hbatch, stale));
+    var stale2 = hs;
+    stale2.settings = hs.settings + 1;
+    check("settings change flags stale", audio::bake_is_stale(hbatch, stale2));
+    check("zeros never stale",
+          !audio::bake_is_stale(hbatch, audio::BakeHashes { .. }));
+    // A batch that never rode a container carries zeros: never stale.
+    check("unloaded batch never stale", !audio::bake_is_stale(gbatch, hs));
+    audio::probe_destroy(gbatch);
+    audio::probe_destroy(gbatch2);
+    audio::probe_destroy(hbatch);
     audio::probe_destroy(batch);
     audio::probe_destroy(batch2);
     audio::scene_destroy(scene);
@@ -268,6 +378,27 @@ fn fallback_checks() {
     var blob: u8[64] = [0; 64];
     check("bake_save refused", audio::bake_save(1, blob) == 0);
     check("bake_load refused", audio::bake_load(1, blob) == 0);
+    // M9-T5 c4: the bake command surface degrades explicitly too.
+    check("generate refused",
+          audio::probe_generate(1, 1, vec3<f32> { -1.0, 0.0, -1.0 },
+                                vec3<f32> { 1.0, 1.0, 1.0 }, 1.0, 1.0) == 0);
+    check("generate status", audio::last_status() == audio::Status.NoBackend);
+    check("bake_reflections NoBackend",
+          audio::bake_reflections(1, 1, audio::ReflectionsBakeParams { .. })
+              == audio::Status.NoBackend);
+    check("bake_pathing NoBackend",
+          audio::bake_pathing(1, 1, audio::PathBakeParams { .. })
+              == audio::Status.NoBackend);
+    check("progress zero", audio::bake_progress(1) == 0.0);
+    check("cancel NoBackend", audio::bake_cancel(1) == audio::Status.NoBackend);
+    check("bake_save_hashes refused",
+          audio::bake_save_hashes(1, audio::BakeHashes { .. }, blob) == 0);
+    let hf = audio::bake_hashes(1);
+    check("hashes zero-filled",
+          hf.scene == 0 && hf.material == 0 && hf.settings == 0);
+    check("hashes status", audio::last_status() == audio::Status.NoBackend);
+    check("stale never on refused batch",
+          !audio::bake_is_stale(1, audio::BakeHashes { scene: 7, .. }));
 }
 
 fn main() {
@@ -282,6 +413,37 @@ fn main() {
     check("to_sim f64 -> f32", p.x == 1.5 && p.y == -2.25 && p.z == 3.0);
     print("apply ", audio::DIRECT_APPLY_ALL);
     check("apply flags", audio::DIRECT_APPLY_ALL == 15);
+
+    // The bake-command hashes (M9-T5 c4, R-AUDIO-7): pure Goose, so
+    // they run identically on both shapes — deterministic, and sensitive
+    // to every input they claim to cover.
+    var refl_a = audio::ReflectionsBakeParams { .. };
+    var path_a = audio::PathBakeParams { .. };
+    check("settings hash deterministic",
+          audio::bake_hash_settings(refl_a, path_a)
+              == audio::bake_hash_settings(audio::ReflectionsBakeParams { .. },
+                                           audio::PathBakeParams { .. }));
+    var refl_b = refl_a;
+    refl_b.num_rays = refl_a.num_rays + 1;
+    check("settings hash sensitive",
+          audio::bake_hash_settings(refl_a, path_a)
+              != audio::bake_hash_settings(refl_b, path_a));
+    var mats_a: f32[7] = [0.05, 0.03, 0.02, 0.5, 0.3, 0.2, 0.1];
+    var mats_b: f32[7] = [0.05, 0.03, 0.02, 0.5, 0.3, 0.2, 0.2];
+    check("materials hash deterministic + sensitive",
+          audio::bake_hash_materials(mats_a)
+              == audio::bake_hash_materials(mats_a)
+              && audio::bake_hash_materials(mats_a)
+                  != audio::bake_hash_materials(mats_b));
+    var sh1 = audio::bake_hash_scene();
+    check("scene hash deterministic", sh1 == audio::bake_hash_scene());
+    // The scene image covers the registry: a spawned entity changes it,
+    // the delete restores it byte-for-byte (save() skips free slots).
+    var ent = scene::entity_new();
+    check("scene entity created", ent != scene::ENTITY_NONE);
+    check("scene hash sensitive to entities", sh1 != audio::bake_hash_scene());
+    scene::entity_delete(ent);
+    check("scene hash restored", sh1 == audio::bake_hash_scene());
 
     // B/C. the backend contract — assertions differ, stdout does not.
     if audio::backend() == audio::BACKEND_PHONON {

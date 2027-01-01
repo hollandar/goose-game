@@ -56,8 +56,10 @@
 namespace audio;
 
 import vec;     // vec3 (descriptors, coordinate helpers)
-import scene;   // entity_valid — the registry's generation validation (R-AUDIO-2)
+import scene;   // entity_valid — the registry's generation validation (R-AUDIO-2);
+                // save() — the scene image the bake's scene hash covers (R-AUDIO-7)
 import camera;  // Camera + forward/right — listener_bind_camera's basis (R-AUDIO-3)
+import binary;  // little-endian writes — the bake settings hash's field encoding (R-AUDIO-7)
 
 /// The module name ("audio" — the sibling-module convention).
 /// Example:
@@ -902,11 +904,12 @@ fn probe_destroy(batch: u64) {
     eng_audio_probe_batch_destroy(batch);
 }
 
-/// Serialize a batch into the engine's versioned container (a 24-byte
-/// header — magic/format/phonon version/payload size — in front of
-/// phonon's serialized payload). out must hold at least 24 + payload
-/// bytes; returns the bytes written, 0 on failure (BufferTooSmall /
-/// handle errors).
+/// Serialize a batch into the engine's versioned container: a 24-byte
+/// header (magic/format/phonon version/hash-block flag/payload size),
+/// the 24-byte hash block (zeroes — use bake_save_hashes to provide
+/// them), and phonon's serialized payload. out must hold the total;
+/// returns the bytes written, 0 on failure (BufferTooSmall / handle
+/// errors).
 /// Example:
 ///     var ctx = audio::init(0, 0);
 ///     var batch = audio::probe_batch_create(ctx);
@@ -918,8 +921,10 @@ fn bake_save(batch: u64, out: u8[:]) -> u64 {
 
 /// Load a version-matched bake: magic + container format + phonon
 /// version must ALL match, or the blob is rejected (VersionMismatch —
-/// never misread; R-AUDIO-7's "versioned, relocatable data"). Returns
-/// a probe batch handle, 0 on failure.
+/// never misread; R-AUDIO-7's "versioned, relocatable data"; a v1 blob
+/// predates the hash block and is rejected the same way — the gate
+/// forces the re-bake). The hash block rides along: read it back with
+/// bake_hashes. Returns a probe batch handle, 0 on failure.
 /// Example:
 ///     var ctx = audio::init(0, 0);
 ///     var batch = audio::probe_batch_create(ctx);
@@ -946,6 +951,300 @@ fn bake_load(ctx: u64, data: const u8[:]) -> u64 {
 ///     audio::sim_add_baked(sim, batch2);
 fn sim_add_baked(sim: u64, batch: u64) {
     eng_audio_sim_add_baked(sim, batch);
+}
+
+// --- Bake commands (R-AUDIO-7, M9-T5 c4) ------------------------------------------
+
+/// The baked-data layer variation: how source/listener positions depend
+/// on the probe position. Reverb is the runtime bake for static scene
+/// propagation; the Static* variations bake one fixed endpoint against
+/// the probe field; Dynamic is probe-pair data (pathing only — the
+/// reflections bake refuses it).
+enum BakeVariation {
+    Reverb,
+    StaticSource,
+    StaticListener,
+    Dynamic,
+}
+
+// private: the variation's wire code (phonon's enum order — the shim
+// maps the engine's constants through an explicit table).
+fn bake_variation_code(v: BakeVariation) -> i32 {
+    if v == BakeVariation.StaticSource { return 1; }
+    if v == BakeVariation.StaticListener { return 2; }
+    if v == BakeVariation.Dynamic { return 3; }
+    return 0;
+}
+
+const BAKE_FLAG_CONVOLUTION: u32 = 1;  // convolution IRs (the render path)
+const BAKE_FLAG_PARAMETRIC: u32 = 2;   // parametric reverb
+const BAKE_FLAG_ALL: u32 = 3;          // the nonzero subset the shim accepts
+
+/// The reflections bake's budget + layer settings. The shim REFUSES
+/// out-of-range values (no silent clamping): simulated_duration > 0,
+/// saved_duration > 0 and <= simulated, irradiance_min_distance >= 0,
+/// order 0..4, num_rays >= 1, num_diffuse_samples >= 0, num_bounces >= 0,
+/// ray_batch_size >= 1, bake_batch_size >= 1, num_threads >= 0 (0 = 1,
+/// the deterministic default); the Static* variations need endpoint_radius
+/// > 0; bake_flags a nonzero subset of BAKE_FLAG_ALL. The defaults are
+/// the engine's starting point (2 s windows — baked IRs must fit the
+/// runtime reverb window — order 1, 32 rays, 4 diffuse samples, 4
+/// bounces); the editor bakes tune per project.
+/// Example:
+///     var st = audio::bake_reflections(batch, scene,
+///                  audio::ReflectionsBakeParams {
+///                      simulated_duration: 1.0, saved_duration: 0.5,
+///                      .. });
+struct ReflectionsBakeParams {
+    simulated_duration:      f32       = 2.0,   // simulated IR window (s, > 0)
+    saved_duration:          f32       = 2.0,   // saved IR window (s, > 0, <= simulated)
+    irradiance_min_distance: f32       = 1.0,   // irradiance probe distance (m, >= 0)
+    endpoint_center:         f32[3]    = [0.0; 3],  // Static* endpoint sphere center
+    endpoint_radius:         f32       = 0.0,   // Static* endpoint radius (> 0 for them)
+    order:                   i32       = 1,     // IR Ambisonics order (0..4)
+    num_rays:                i32       = 32,    // rays per probe (>= 1)
+    num_diffuse_samples:     i32       = 4,     // diffuse samples (>= 0)
+    num_bounces:             i32       = 4,     // bounces (>= 0)
+    ray_batch_size:          i32       = 32,    // rays per trace batch (>= 1)
+    bake_batch_size:         i32       = 4,     // probes baked simultaneously (>= 1)
+    num_threads:             i32       = 1,     // bake threads (>= 0; 0 = 1)
+    variation:               BakeVariation = BakeVariation.Reverb,
+    bake_flags:              u32       = BAKE_FLAG_CONVOLUTION,
+}
+
+/// The pathing bake's settings (the variation is fixed Dynamic — probe
+/// pairs, not a param). Refuse-not-clamp: radius > 0, threshold in
+/// [0, 1], vis_range > 0, path_range > 0, num_samples >= 1, num_threads
+/// >= 0 (0 = 1). The ranges bound the bake at the scene's scale (pairs
+/// beyond vis_range are not mutually visible; paths beyond path_range do
+/// not exist) — the defaults suit a small interior.
+/// Example:
+///     var st = audio::bake_pathing(batch, scene,
+///                  audio::PathBakeParams { vis_range: 20.0, .. });
+struct PathBakeParams {
+    radius:      f32 = 0.5,    // probe sphere radius (m, > 0)
+    threshold:   f32 = 0.5,    // unoccluded-ray fraction threshold ([0, 1])
+    vis_range:   f32 = 10.0,   // max pair distance for visibility (m, > 0)
+    path_range:  f32 = 10.0,   // max path length (m, > 0)
+    num_samples: i32 = 2,      // point samples per probe (>= 1)
+    num_threads: i32 = 1,      // bake threads (>= 0; 0 = 1)
+}
+
+/// Generate probes from the scene into a committed-able batch:
+/// phonon's uniform-floor grid over the [bounds_min, bounds_max] volume
+/// (per-axis min <= max required), spacing meters between neighbors,
+/// height meters above the floor. Generation appends; commit still
+/// required before baking/saving. The grid is deterministic for a fixed
+/// scene + params. Returns the probe count (0 on failure: InvalidHandle
+/// / InvalidArg / InitFailed when the grid comes out empty).
+/// Example:
+///     var batch = audio::probe_batch_create(ctx);
+///     var n = audio::probe_generate(batch, scene,
+///                     vec3<f32> { -8.0, 0.0, -8.0 },
+///                     vec3<f32> { 8.0, 4.0, 8.0 }, 4.0, 1.5);
+///     audio::probe_commit(batch);
+fn probe_generate(batch: u64, scene: u64, bounds_min: vec3<f32>, bounds_max: vec3<f32>,
+                  spacing: f32, height: f32) -> u64 {
+    var mn: f32[3] = [bounds_min.x, bounds_min.y, bounds_min.z];
+    var mx: f32[3] = [bounds_max.x, bounds_max.y, bounds_max.z];
+    return eng_audio_probe_batch_generate(batch, scene, mn, mx, spacing, height);
+}
+
+/// Bake one reflections layer into a committed batch (synchronous; the
+/// bake blocks the caller's thread — phonon's bakers return void, so a
+/// phonon-side rejection surfaces through the shim's layer verification
+/// as InitFailed). Returns Ok or the refusal's status (InvalidArg for
+/// the ranges above, InvalidHandle, NoBackend in the fallback build).
+/// Example:
+///     var st = audio::bake_reflections(batch, scene,
+///                  audio::ReflectionsBakeParams { num_rays: 64, .. });
+///     if st == audio::Status.Ok { /* progress reads 1.0 */ }
+fn bake_reflections(batch: u64, scene: u64, p: ReflectionsBakeParams) -> Status {
+    var raw = EngAudioReflectionsBakeParamsRaw {
+        simulated_duration:      p.simulated_duration,
+        saved_duration:          p.saved_duration,
+        irradiance_min_distance: p.irradiance_min_distance,
+        endpoint:                [p.endpoint_center[0], p.endpoint_center[1],
+                                 p.endpoint_center[2], p.endpoint_radius],
+        order:                   p.order,
+        num_rays:                p.num_rays,
+        num_diffuse_samples:     p.num_diffuse_samples,
+        num_bounces:             p.num_bounces,
+        ray_batch_size:          p.ray_batch_size,
+        bake_batch_size:         p.bake_batch_size,
+        num_threads:             p.num_threads,
+        variation:               bake_variation_code(p.variation),
+        bake_flags:              p.bake_flags,
+    };
+    return status_of(eng_audio_bake_reflections(batch, scene, raw));
+}
+
+/// Bake one pathing layer (probe-pair visibility — the Dynamic
+/// variation, fixed) into a committed batch. Same synchronous contract
+/// and refusal shape as bake_reflections.
+/// Example:
+///     var st = audio::bake_pathing(batch, scene,
+///                  audio::PathBakeParams { num_samples: 4, .. });
+fn bake_pathing(batch: u64, scene: u64, p: PathBakeParams) -> Status {
+    var raw = EngAudioPathBakeParamsRaw {
+        radius:      p.radius,
+        threshold:   p.threshold,
+        vis_range:   p.vis_range,
+        path_range:  p.path_range,
+        num_samples: p.num_samples,
+        num_threads: p.num_threads,
+    };
+    return status_of(eng_audio_bake_pathing(batch, scene, raw));
+}
+
+/// The last progress value (0..1) the batch's most recent bake reported
+/// (0 before any bake, 1.0 when it finished; a bad handle reports
+/// InvalidHandle and 0). The bake blocks the caller's thread, so a
+/// progress poller is normally another thread.
+/// Example:
+///     var pr = audio::bake_progress(batch);   // 1.0 after a finished bake
+fn bake_progress(batch: u64) -> f32 {
+    return eng_audio_bake_progress(batch);
+}
+
+/// Cancel a running bake on the context (phonon's per-context cancel —
+/// both data types; the engine bakes one layer at a time per context, so
+/// whichever bake is running is the one that responds). Cancelling an
+/// idle context is a benign no-op (Ok). Bad handle: InvalidHandle.
+/// Example:
+///     audio::bake_cancel(ctx);   // from the thread owning the bake's UI
+fn bake_cancel(ctx: u64) -> Status {
+    return status_of(eng_audio_bake_cancel(ctx));
+}
+
+/// The hash triple baked into the container (R-AUDIO-7's stale-bake
+/// detection): scene (the scene image — transforms, mesh references,
+/// asset table), material (the acoustic material data), settings (the
+/// bake params). 0 = not provided (FNV-1a never yields 0 over real
+/// data), and a zero never participates in the staleness comparison.
+struct BakeHashes {
+    scene:    u64 = 0,
+    material: u64 = 0,
+    settings: u64 = 0,
+}
+
+/// The scene hash: FNV-1a 64 over the scene image (scene::save()). Any
+/// change to the scene's transforms, references, or asset table makes a
+/// previous bake stale.
+/// Example:
+///     let hs = audio::bake_hash_scene();
+fn bake_hash_scene() -> u64 {
+    var img: u8[>..] = scene::save();
+    return fnv1a64(img);
+}
+
+/// The materials hash: FNV-1a 64 over the acoustic material data (the
+/// 7-floats-per-material arrays mesh_add consumes — absorption[3],
+/// scattering, transmission[3]).
+/// Example:
+///     let hm = audio::bake_hash_materials(kMat);
+fn bake_hash_materials(materials: const f32[:]) -> u64 {
+    var buf: u8[>..] = [];
+    for i in 0..materials.len {
+        binary::write_f32le(buf, materials[i]);
+    }
+    return fnv1a64(buf);
+}
+
+/// The settings hash: FNV-1a 64 over the bake params (both structs,
+/// field order, little-endian — deterministic and ABI-independent).
+/// Probe placement (bounds/spacing/height) is a batch-construction
+/// input, not part of this hash: the probe positions serialize into the
+/// payload, so a placement change means a re-bake, not a staleness flag.
+/// Example:
+///     let hset = audio::bake_hash_settings(refl, path);
+fn bake_hash_settings(refl: ReflectionsBakeParams, path: PathBakeParams) -> u64 {
+    var buf: u8[>..] = [];
+    binary::write_f32le(buf, refl.simulated_duration);
+    binary::write_f32le(buf, refl.saved_duration);
+    binary::write_f32le(buf, refl.irradiance_min_distance);
+    for i in 0..3 {
+        binary::write_f32le(buf, refl.endpoint_center[i]);
+    }
+    binary::write_f32le(buf, refl.endpoint_radius);
+    binary::write_i32le(buf, refl.order);
+    binary::write_i32le(buf, refl.num_rays);
+    binary::write_i32le(buf, refl.num_diffuse_samples);
+    binary::write_i32le(buf, refl.num_bounces);
+    binary::write_i32le(buf, refl.ray_batch_size);
+    binary::write_i32le(buf, refl.bake_batch_size);
+    binary::write_i32le(buf, refl.num_threads);
+    binary::write_i32le(buf, bake_variation_code(refl.variation));
+    binary::write_u32le(buf, refl.bake_flags);
+    binary::write_f32le(buf, path.radius);
+    binary::write_f32le(buf, path.threshold);
+    binary::write_f32le(buf, path.vis_range);
+    binary::write_f32le(buf, path.path_range);
+    binary::write_i32le(buf, path.num_samples);
+    binary::write_i32le(buf, path.num_threads);
+    return fnv1a64(buf);
+}
+
+/// Save a batch with its hash triple — the bake commands' save path
+/// (the same container as bake_save; the triple rides in the hash
+/// block). Returns the bytes written, 0 on failure.
+/// Example:
+///     var h = audio::BakeHashes {
+///         scene: audio::bake_hash_scene(),
+///         material: audio::bake_hash_materials(kMat),
+///         settings: audio::bake_hash_settings(refl, path),
+///     };
+///     var n = audio::bake_save_hashes(batch, h, blob);
+fn bake_save_hashes(batch: u64, hashes: BakeHashes, out: u8[:]) -> u64 {
+    return eng_audio_bake_save_ex(batch, hashes.scene, hashes.material,
+                                  hashes.settings, out);
+}
+
+/// A loaded batch's hash block. Zeros when the batch was not loaded
+/// from a container (or a hash was not provided); a bad handle reports
+/// InvalidHandle and zeros.
+/// Example:
+///     let h = audio::bake_hashes(batch);   // the container's triple
+fn bake_hashes(batch: u64) -> BakeHashes {
+    var s: u64 = 0;
+    var m: u64 = 0;
+    var t: u64 = 0;
+    eng_audio_bake_get_hashes(batch, s, m, t);
+    return BakeHashes { scene: s, material: m, settings: t };
+}
+
+/// Stale-bake detection (R-AUDIO-7): true when any hash BOTH the
+/// container and the current state provide disagrees. A 0 hash is
+/// "not provided" and never participates. A bad handle reads zeros
+/// (InvalidHandle) and reports false — the freshness of a nonexistent
+/// bake is the caller's handle problem, not a stale verdict.
+/// Example:
+///     if audio::bake_is_stale(batch, current) { /* re-bake */ }
+fn bake_is_stale(batch: u64, current: BakeHashes) -> bool {
+    let h = bake_hashes(batch);
+    if h.scene != 0 && current.scene != 0 && h.scene != current.scene {
+        return true;
+    }
+    if h.material != 0 && current.material != 0
+            && h.material != current.material {
+        return true;
+    }
+    if h.settings != 0 && current.settings != 0
+            && h.settings != current.settings {
+        return true;
+    }
+    return false;
+}
+
+// private: FNV-1a 64 over bytes — the engine's established hash (the
+// assets file_hash/image_hash parity; C's eng_assets_hash).
+fn fnv1a64(data: const u8[:]) -> u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for i in 0..data.len {
+        h = h ^ data[i];
+        h = h * 1099511628211;
+    }
+    return h;
 }
 
 // --- Spatial sources, listener & output (M9-T3, R-AUDIO-2/3/4) -------------------
@@ -1582,6 +1881,63 @@ extern fn eng_audio_bake_load(ctx: u64, data: const u8[:]) -> u64
     = "eng_audio_bake_load";
 extern fn eng_audio_sim_add_baked(sim: u64, batch: u64)
     = "eng_audio_sim_add_baked";
+
+// Mirrors C's eng_audio_reflections_bake_params (eng_audio.h): 7 f32 +
+// endpoint[4] + 8 i32 + u32 — 64 bytes, padding-free (the shim
+// _Static_asserts the size; test_audio_spike pins every offset). The
+// defaults match eng_audio_reflections_bake_params_init.
+struct EngAudioReflectionsBakeParamsRaw {
+    simulated_duration:      f32    = 2.0,   // s (> 0)
+    saved_duration:          f32    = 2.0,   // s (> 0, <= simulated)
+    irradiance_min_distance: f32    = 1.0,   // m (>= 0)
+    endpoint:                f32[4] = [0.0; 4],  // center(3) + radius —
+                                                 // Static* only (radius > 0)
+    order:                   i32    = 1,     // (0..4)
+    num_rays:                i32    = 32,    // (>= 1)
+    num_diffuse_samples:     i32    = 4,     // (>= 0)
+    num_bounces:             i32    = 4,     // (>= 0)
+    ray_batch_size:          i32    = 32,    // (>= 1)
+    bake_batch_size:         i32    = 4,     // (>= 1)
+    num_threads:             i32    = 1,     // (>= 0; 0 = 1)
+    variation:               i32    = 0,     // ENG_AUDIO_BAKE_VARIATION_*
+    bake_flags:              u32    = 1,     // ENG_AUDIO_BAKE_FLAGS_* (nonzero)
+}
+
+// Mirrors C's eng_audio_path_bake_params (eng_audio.h): 4 f32 + 2 i32 —
+// 24 bytes, padding-free. The defaults match
+// eng_audio_path_bake_params_init.
+struct EngAudioPathBakeParamsRaw {
+    radius:      f32 = 0.5,    // m (> 0)
+    threshold:   f32 = 0.5,    // ([0, 1])
+    vis_range:   f32 = 10.0,   // m (> 0)
+    path_range:  f32 = 10.0,   // m (> 0)
+    num_samples: i32 = 2,      // (>= 1)
+    num_threads: i32 = 1,      // (>= 0; 0 = 1)
+}
+
+extern fn eng_audio_probe_batch_generate(batch: u64, scene: u64,
+                                         bounds_min: const f32[:],
+                                         bounds_max: const f32[:],
+                                         spacing: f32, height: f32) -> u64
+    = "eng_audio_probe_batch_generate";
+extern fn eng_audio_bake_reflections(batch: u64, scene: u64,
+                                     params: const EngAudioReflectionsBakeParamsRaw&) -> u64
+    = "eng_audio_bake_reflections";
+extern fn eng_audio_bake_pathing(batch: u64, scene: u64,
+                                 params: const EngAudioPathBakeParamsRaw&) -> u64
+    = "eng_audio_bake_pathing";
+extern fn eng_audio_bake_progress(batch: u64) -> f32
+    = "eng_audio_bake_progress";
+extern fn eng_audio_bake_cancel(ctx: u64) -> u64
+    = "eng_audio_bake_cancel";
+extern fn eng_audio_bake_save_ex(batch: u64, hash_scene: u64,
+                                 hash_material: u64, hash_settings: u64,
+                                 out: u8[:]) -> u64
+    = "eng_audio_bake_save_ex";
+extern fn eng_audio_bake_get_hashes(batch: u64, out_scene: u64&,
+                                    out_material: u64&,
+                                    out_settings: u64&)
+    = "eng_audio_bake_get_hashes";
 // === Spatial core plumbing (private) ============================================
 
 // Mirrors C's EngSpatialListenerState: 4 x vec3 f32, 48 bytes,
