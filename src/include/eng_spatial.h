@@ -46,15 +46,14 @@
 // retries. Lifecycle and state writes have one main-thread caller; binding
 // changes and rendering belong to the audio worker.
 //
-// Handles: opaque u64s, (type << 32) | (gen8 << 24) | (slot + 1), 0 invalid
-// — the eng_mix voice-handle convention (nightly #16/#17). Source = tag 4,
+// Handles: opaque u64s, gen[31:8], type, gen[7:0], slot + 1; 0 invalid
+// — the eng_mix voice-handle convention. Source = tag 4,
 // listener = tag 5 (mixers/voices = 1/2, streams/clips = 1/2, devices = 3),
-// so a foreign handle can never resolve here. The 8-bit generation owns
-// bits 24..31 and is bumped at every create, so a handle from a previous
+// so a foreign handle can never resolve here. The 32-bit generation occupies
+// bits 24..31 and 40..63 and is bumped at every create, so a handle from a previous
 // life of a recycled slot never resolves: every entry point (the handle
-// resolvers, both destroys, the render hook) validates it. A stale handle
-// would have to outlive 256 reuses of the SAME slot to alias — the same
-// documented heuristic as eng_mix's voice handles. (The Goose-side registry
+// resolvers, both destroys, the render hook) validates it. Slots are retired
+// at UINT32_MAX rather than wrapping. (The Goose-side registry
 // owns entity/generation validation for the game-facing APIs, R-AUDIO-2;
 // this is the C-side backstop for the worker paths that never cross it —
 // the render hook receives raw spatial_ids from the mix.)
