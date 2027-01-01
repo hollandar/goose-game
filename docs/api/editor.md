@@ -40,7 +40,7 @@ axis/plane handles), the gizmo + outline line geometry (the root draws
 them through the viewport's scene pass like the grid), and the
 selection state (selected/hover entity, gizmo mode + snap, drag).
 
-Public API: 139 functions (source order). Doc comments + examples come from `editor.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 143 functions (source order). Doc comments + examples come from `editor.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -1702,6 +1702,95 @@ writes it back through the apply helpers.
 var c = imgui::Context { .. };
 var mr = scene::MeshRenderer { .. };
 mr.mesh = editor::insp_asset_picker(c, "Mesh", editor::INSP_ASSET_MESH, mr.mesh);
+```
+
+## `insp_apply_audio`
+
+```goose
+fn insp_apply_audio(h: u64, st: audio::AudioSourceState&) -> i32
+```
+
+Audio write-back: the Audio section's single apply point —
+
+source_set + the play-mode edit mark (the insp_apply_* contract).
+
+0 = written; -1 = the source is gone (a registry sweep between the
+
+section's read and this write — the entity died or the handle is
+
+foreign). The readback after a write is the NATIVE-sanitized state
+
+(source_get).
+
+```goose
+var e: u32 = 0;
+var h: u64 = 0;
+var st = audio::AudioSourceState { .. };
+editor::insp_apply_audio(h, st);
+```
+
+## `insp_apply_listener`
+
+```goose
+fn insp_apply_listener(l: u64, pos: vec3<f32>, fwd: vec3<f32>, up: vec3<f32>, vel: vec3<f32>) -> i32
+```
+
+Listener write-back: listener_set_transform + the play-mode edit
+
+mark. 0 = written; -1 = dead listener handle. The section shows
+
+pos/vel editable and the orientation READ-ONLY: a camera-driven
+
+listener's basis is patched by the root each frame (R-AUDIO-3), and
+
+a hand-typed non-orthonormal basis would corrupt the decode — the
+
+placement editing R-AUDIO-12 asks for is the position/velocity.
+
+```goose
+var l: u64 = 0;
+let p = vec3<f32> { 0.0, 0.0, 0.0 };
+editor::insp_apply_listener(l, p, p, p, p);
+```
+
+## `insp_audio_mat_clamp`
+
+```goose
+fn insp_audio_mat_clamp(m: audio::Material) -> audio::Material
+```
+
+The acoustic material's [0,1] clamp — all seven bands (absorption
+
+x3, scattering, transmission x3: phonon's normalized coefficients).
+
+Pure: the section's widget bounds mirror it, this is the tested
+
+path (the insp_clamp contract).
+
+```goose
+let m = editor::insp_audio_mat_clamp(audio::Material { .. });
+```
+
+## `insp_apply_audio_mat`
+
+```goose
+fn insp_apply_audio_mat(s: Shell&, m: audio::Material&) -> i32
+```
+
+Audio-material write-back: clamp + the Shell field write + the
+
+play-mode edit mark. 0 = written. The game applies the material by
+
+rebuilding its audio meshes (phonon's meshes are immutable —
+
+M9-T4): the editor authors insp_audio_mat, the game reads it
+
+through audio::material_data at build time.
+
+```goose
+var s = editor::shell_new();
+var m = audio::Material { .. };
+editor::insp_apply_audio_mat(s, m);
 ```
 
 ## `browser_root_of`

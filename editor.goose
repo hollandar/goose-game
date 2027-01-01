@@ -56,6 +56,8 @@ import assets; // texture/sampler/mesh lifecycle (M6-T3 viewport GPU);
 import physics; // the debug overlay's cvar (M6-T10's Physics panel)
 import profiler; // the CPU timers + history rings (M6-T11's Stats panel)
 import anim;    // the skeleton/clip/playback API (M6-T15's Animation panel)
+import audio;   // the source registry + listener + material surface (the
+// inspector's Audio sections — M9-T6, R-AUDIO-2/12)
 
 /// Module name, for import verification and diagnostics.
 /// Example:
@@ -307,6 +309,14 @@ struct Shell {
     anim_pb:          u32,
     anim_machine:     u32,
     anim_preview_tex: i64,
+    // M9-T6's inspector Audio-material fields (R-AUDIO-5/12): the
+    // scene-global acoustic material the inspector's Audio Material
+    // section authors (the seven phonon bands). The game reads it
+    // through audio::material_data when it builds/rebuilds its audio
+    // meshes (phonon's meshes are immutable — M9-T4: the editor
+    // authors, the game applies). Seeded to audio::Material's defaults
+    // in shell_new (the partial literal would zero-fill).
+    insp_audio_mat: audio::Material,
     frame:            i64 = 0,
     layout:           u8[>..], // layout file path (shell_init sets it) — the
     // resizable field rides last (the struct's one resizable field)
@@ -351,6 +361,7 @@ fn shell_new() -> Shell {
         // (the root's editor branch wires them).
         show_anim:    0, anim_skel: 0, anim_clip: 0, anim_pb: 0,
         anim_machine: 0, anim_preview_tex: 0,
+        insp_audio_mat: default<audio::Material>(),
         layout:       [],
         // The hierarchy state takes its struct defaults (the zero-
         // filled buffers + no selection — shell_new lists the fields
@@ -360,6 +371,11 @@ fn shell_new() -> Shell {
     // zero-filled block would be a black, non-metal, zero-roughness
     // surface — not a useful starting point).
     s.mat = assets::material_default();
+    // M9-T6: the inspector's audio material starts at the engine's
+    // drywall-ish default (the partial literal would zero-fill —
+    // absorption 0/scattering 0 would author a mirror-room by
+    // accident).
+    s.insp_audio_mat = audio::Material { .. };
     return s;
 }
 
@@ -3391,6 +3407,287 @@ fn insp_section_environment(c: imgui::Context&) {
     }
 }
 
+// === Inspector audio sections (M9-T6, R-AUDIO-2/3/5/12) =========================
+//
+// The editor's audio authoring surface. The source section is
+// entity-scoped but NOT mask-gated: the binding is registry state
+// (source_bind's entity key — R-AUDIO-2's ECS compatibility is the
+// entity-keyed registry with generation validation, M9-T3), not a
+// component bit, so there is no COMP_* to gate on — the section is
+// always submitted for a selection and reads the binding honestly.
+// Listener + material are scene-global (the insp_section_environment
+// precedent). Widget labels carry section prefixes ("Src ", "Lis ",
+// band names): ImGui keys drag state by label, and the transform
+// section's "Pos X" can be live on the same entity.
+//
+// The write-backs are the tested surface (the insp_apply_* contract).
+// The native side sanitizes the source state on write (gain < 0 -> 0,
+// pitch <= 0 -> 1.0, outer_angle >= inner_angle, unknown modes -> 3D),
+// so the editor adds no clamps the native side doesn't already apply
+// — except the material's [0,1] bands (phonon's coefficients are
+// normalized; the mesh_add path doesn't re-sanitize them).
+
+/// Audio write-back: the Audio section's single apply point —
+/// source_set + the play-mode edit mark (the insp_apply_* contract).
+/// 0 = written; -1 = the source is gone (a registry sweep between the
+/// section's read and this write — the entity died or the handle is
+/// foreign). The readback after a write is the NATIVE-sanitized state
+/// (source_get).
+/// Example:
+///     var e: u32 = 0;
+///     var h: u64 = 0;
+///     var st = audio::AudioSourceState { .. };
+///     editor::insp_apply_audio(h, st);
+fn insp_apply_audio(h: u64, st: audio::AudioSourceState&) -> i32 {
+    if !audio::source_set(h, st) { return -1; }
+    play_mark_edit();
+    return 0;
+}
+
+/// Listener write-back: listener_set_transform + the play-mode edit
+/// mark. 0 = written; -1 = dead listener handle. The section shows
+/// pos/vel editable and the orientation READ-ONLY: a camera-driven
+/// listener's basis is patched by the root each frame (R-AUDIO-3), and
+/// a hand-typed non-orthonormal basis would corrupt the decode — the
+/// placement editing R-AUDIO-12 asks for is the position/velocity.
+/// Example:
+///     var l: u64 = 0;
+///     let p = vec3<f32> { 0.0, 0.0, 0.0 };
+///     editor::insp_apply_listener(l, p, p, p, p);
+fn insp_apply_listener(l: u64, pos: vec3<f32>, fwd: vec3<f32>,
+                       up: vec3<f32>, vel: vec3<f32>) -> i32 {
+    if !audio::listener_set_transform(l, pos, fwd, up, vel) { return -1; }
+    play_mark_edit();
+    return 0;
+}
+
+/// The acoustic material's [0,1] clamp — all seven bands (absorption
+/// x3, scattering, transmission x3: phonon's normalized coefficients).
+/// Pure: the section's widget bounds mirror it, this is the tested
+/// path (the insp_clamp contract).
+/// Example:
+///     let m = editor::insp_audio_mat_clamp(audio::Material { .. });
+fn insp_audio_mat_clamp(m: audio::Material) -> audio::Material {
+    var r = m;
+    r.absorption.x = insp_clamp(m.absorption.x, 0.0, 1.0) as f32;
+    r.absorption.y = insp_clamp(m.absorption.y, 0.0, 1.0) as f32;
+    r.absorption.z = insp_clamp(m.absorption.z, 0.0, 1.0) as f32;
+    r.scattering = insp_clamp(m.scattering, 0.0, 1.0) as f32;
+    r.transmission.x = insp_clamp(m.transmission.x, 0.0, 1.0) as f32;
+    r.transmission.y = insp_clamp(m.transmission.y, 0.0, 1.0) as f32;
+    r.transmission.z = insp_clamp(m.transmission.z, 0.0, 1.0) as f32;
+    return r;
+}
+
+/// Audio-material write-back: clamp + the Shell field write + the
+/// play-mode edit mark. 0 = written. The game applies the material by
+/// rebuilding its audio meshes (phonon's meshes are immutable —
+/// M9-T4): the editor authors insp_audio_mat, the game reads it
+/// through audio::material_data at build time.
+/// Example:
+///     var s = editor::shell_new();
+///     var m = audio::Material { .. };
+///     editor::insp_apply_audio_mat(s, m);
+fn insp_apply_audio_mat(s: Shell&, m: audio::Material&) -> i32 {
+    s.insp_audio_mat = insp_audio_mat_clamp(m);
+    play_mark_edit();
+    return 0;
+}
+
+// private: the inspector's Audio section — the bound source's full
+// R-AUDIO-2 surface (position, velocity, cone, distances, gain,
+// pitch, mode, enabled), written through live.
+fn insp_section_audio(s: Shell&, c: imgui::Context&, e: u32) {
+    if imgui::collapsing_header(c, "Audio", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    let h = audio::source_for(e);
+    if h == 0 {
+        imgui::text(c, "no audio source bound");
+        return;
+    }
+    var st = audio::source_get(h);
+    var changed = false;
+    // Position (world meters; (0, 0) = DragScalar's no-bounds).
+    var px = st.pos.x as f64;
+    var py = st.pos.y as f64;
+    var pz = st.pos.z as f64;
+    if imgui::drag_float(c, "Src Pos X", px, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        st.pos.x = px as f32; changed = true;
+    }
+    if imgui::drag_float(c, "Src Pos Y", py, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        st.pos.y = py as f32; changed = true;
+    }
+    if imgui::drag_float(c, "Src Pos Z", pz, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        st.pos.z = pz as f32; changed = true;
+    }
+    // Velocity (m/s — the source Doppler).
+    var vx = st.vel.x as f64;
+    var vy = st.vel.y as f64;
+    var vz = st.vel.z as f64;
+    if imgui::drag_float(c, "Src Vel X", vx, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        st.vel.x = vx as f32; changed = true;
+    }
+    if imgui::drag_float(c, "Src Vel Y", vy, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        st.vel.y = vy as f32; changed = true;
+    }
+    if imgui::drag_float(c, "Src Vel Z", vz, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        st.vel.z = vz as f32; changed = true;
+    }
+    // Cone axis (radians internally; a zero axis = omni — the native
+    // convention).
+    var fx = st.fwd.x as f64;
+    var fy = st.fwd.y as f64;
+    var fz = st.fwd.z as f64;
+    if imgui::drag_float(c, "Src Cone X", fx, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        st.fwd.x = fx as f32; changed = true;
+    }
+    if imgui::drag_float(c, "Src Cone Y", fy, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        st.fwd.y = fy as f32; changed = true;
+    }
+    if imgui::drag_float(c, "Src Cone Z", fz, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        st.fwd.z = fz as f32; changed = true;
+    }
+    imgui::text(c, "zero cone axis = omni");
+    // Cone angles (radians — the engine's unit; the write path keeps
+    // outer >= inner natively).
+    var inner = st.inner_angle as f64;
+    if imgui::drag_float(c, "Src Inner Angle", inner, 0.5, 0.0, INSP_NO_MAX,
+                         INSP_FMT) != 0 {
+        st.inner_angle = inner as f32; changed = true;
+    }
+    var outer = st.outer_angle as f64;
+    if imgui::drag_float(c, "Src Outer Angle", outer, 0.5, 0.0, INSP_NO_MAX,
+                         INSP_FMT) != 0 {
+        st.outer_angle = outer as f32; changed = true;
+    }
+    var og = st.outer_gain as f64;
+    if imgui::drag_float(c, "Src Outer Gain", og, 0.5, 0.0, 1.0,
+                         INSP_FMT) != 0 {
+        st.outer_gain = og as f32; changed = true;
+    }
+    // Distances (meters; max 0 = attenuation off — the native rule).
+    var mind = st.min_distance as f64;
+    if imgui::drag_float(c, "Src Min Dist", mind, 1.0, 0.0, INSP_NO_MAX,
+                         INSP_FMT) != 0 {
+        st.min_distance = mind as f32; changed = true;
+    }
+    var maxd = st.max_distance as f64;
+    if imgui::drag_float(c, "Src Max Dist", maxd, 1.0, 0.0, INSP_NO_MAX,
+                         INSP_FMT) != 0 {
+        st.max_distance = maxd as f32; changed = true;
+    }
+    imgui::text(c, "max dist 0 = attenuation off");
+    // Gain + pitch (the native sanitize floors: gain < 0 -> 0,
+    // pitch <= 0 -> 1.0; Doppler scales pitch on bound voices).
+    var g = st.gain as f64;
+    if imgui::drag_float(c, "Src Gain", g, 1.0, 0.0, INSP_NO_MAX,
+                         INSP_FMT) != 0 {
+        st.gain = g as f32; changed = true;
+    }
+    var pitch = st.pitch as f64;
+    if imgui::drag_float(c, "Src Pitch", pitch, 1.0, 0.0, INSP_NO_MAX,
+                         INSP_FMT) != 0 {
+        st.pitch = pitch as f32; changed = true;
+    }
+    // Mode + enabled.
+    var mode2d: i32 = if st.mode == audio::MODE_2D { 1 } else { 0 };
+    if imgui::checkbox(c, "Src 2D Mode", mode2d) != 0 {
+        st.mode = if mode2d != 0 { audio::MODE_2D } else { audio::MODE_3D };
+        changed = true;
+    }
+    var en: i32 = if st.enabled { 1 } else { 0 };
+    if imgui::checkbox(c, "Src Enabled", en) != 0 {
+        st.enabled = en != 0; changed = true;
+    }
+    if changed { insp_apply_audio(h, st); }
+}
+
+// private: the inspector's Listener section (R-AUDIO-3/12): the
+// active listener's placement (pos + vel editable; orientation
+// read-only — see insp_apply_listener's contract).
+fn insp_section_listener(s: Shell&, c: imgui::Context&) {
+    if imgui::collapsing_header(c, "Listener", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    let l = audio::active_listener();
+    if l == 0 {
+        imgui::text(c, "no active listener");
+        return;
+    }
+    let t = audio::listener_get_transform(l); // [pos, fwd, up, vel]
+    var pos = t[0];
+    var fwd = t[1];
+    var up = t[2];
+    var vel = t[3];
+    var changed = false;
+    var px = pos.x as f64;
+    var py = pos.y as f64;
+    var pz = pos.z as f64;
+    if imgui::drag_float(c, "Lis Pos X", px, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        pos.x = px as f32; changed = true;
+    }
+    if imgui::drag_float(c, "Lis Pos Y", py, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        pos.y = py as f32; changed = true;
+    }
+    if imgui::drag_float(c, "Lis Pos Z", pz, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        pos.z = pz as f32; changed = true;
+    }
+    var vx = vel.x as f64;
+    var vy = vel.y as f64;
+    var vz = vel.z as f64;
+    if imgui::drag_float(c, "Lis Vel X", vx, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        vel.x = vx as f32; changed = true;
+    }
+    if imgui::drag_float(c, "Lis Vel Y", vy, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        vel.y = vy as f32; changed = true;
+    }
+    if imgui::drag_float(c, "Lis Vel Z", vz, 1.0, 0.0, 0.0, INSP_FMT) != 0 {
+        vel.z = vz as f32; changed = true;
+    }
+    // The orientation is NOT shown or edited: the root's camera
+    // binding owns it (R-AUDIO-3), and a truncated basis display would
+    // mislead (arbitrary yaw/pitch components). Placement is the
+    // position/velocity (insp_apply_listener's contract).
+    if changed { insp_apply_listener(l, pos, fwd, up, vel); }
+}
+
+// private: the inspector's Audio Material section (R-AUDIO-5/12):
+// the scene-global acoustic material the game's audio meshes are
+// built from (the Shell field; the game applies by rebuilding —
+// phonon's meshes are immutable, M9-T4).
+fn insp_section_audio_material(s: Shell&, c: imgui::Context&) {
+    if imgui::collapsing_header(c, "Audio Material", imgui::TREE_NODE_DEFAULT_OPEN) == 0 { return; }
+    imgui::text(c, "scene-global — the game rebuilds meshes to apply");
+    var m = s.insp_audio_mat;
+    var changed = false;
+    var ax = m.absorption.x as f64;
+    if imgui::drag_float(c, "Absorb 500Hz", ax, 0.5, 0.0, 1.0, INSP_FMT) != 0 {
+        m.absorption.x = ax as f32; changed = true;
+    }
+    var ay = m.absorption.y as f64;
+    if imgui::drag_float(c, "Absorb 1kHz", ay, 0.5, 0.0, 1.0, INSP_FMT) != 0 {
+        m.absorption.y = ay as f32; changed = true;
+    }
+    var az = m.absorption.z as f64;
+    if imgui::drag_float(c, "Absorb 2kHz", az, 0.5, 0.0, 1.0, INSP_FMT) != 0 {
+        m.absorption.z = az as f32; changed = true;
+    }
+    var sc = m.scattering as f64;
+    if imgui::drag_float(c, "Scattering", sc, 0.5, 0.0, 1.0, INSP_FMT) != 0 {
+        m.scattering = sc as f32; changed = true;
+    }
+    var tx = m.transmission.x as f64;
+    if imgui::drag_float(c, "Transmit 500Hz", tx, 0.5, 0.0, 1.0, INSP_FMT) != 0 {
+        m.transmission.x = tx as f32; changed = true;
+    }
+    var ty = m.transmission.y as f64;
+    if imgui::drag_float(c, "Transmit 1kHz", ty, 0.5, 0.0, 1.0, INSP_FMT) != 0 {
+        m.transmission.y = ty as f32; changed = true;
+    }
+    var tz = m.transmission.z as f64;
+    if imgui::drag_float(c, "Transmit 2kHz", tz, 0.5, 0.0, 1.0, INSP_FMT) != 0 {
+        m.transmission.z = tz as f32; changed = true;
+    }
+    if changed { insp_apply_audio_mat(s, m); }
+}
+
 // private: the inspector panel.
 /// The panel's content (the shell calls it between
 /// begin(PANEL_INSPECTOR)/end): the shared-component sections over
@@ -3403,6 +3700,8 @@ fn draw_inspector(s: Shell&, c: imgui::Context&, sel: Selection&) {
         imgui::text(c, "no selection");
         imgui::separator(c);
         insp_section_environment(c);
+        insp_section_listener(s, c);
+        insp_section_audio_material(s, c);
         return;
     }
     var hdr: u8[>..] = [];
@@ -3421,8 +3720,13 @@ fn draw_inspector(s: Shell&, c: imgui::Context&, sel: Selection&) {
     if (mask & scene::COMP_RIGID_BODY) != 0 { insp_section_rbody(c, e); }
     if (mask & scene::COMP_NAME) != 0 { insp_section_name(s, c, e); }
     if (mask & scene::COMP_EDITOR) != 0 { insp_section_editor(c, e); }
+    // M9-T6: the Audio section is not mask-gated — the binding is
+    // registry state (source_bind's entity key), not a component bit.
+    insp_section_audio(s, c, e);
     imgui::separator(c);
     insp_section_environment(c);
+    insp_section_listener(s, c);
+    insp_section_audio_material(s, c);
 }
 
 // === Asset browser (M6-T7, R-EDIT-5 + R-ASSET-6) =======================================
