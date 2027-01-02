@@ -212,8 +212,9 @@ it):
 1. **AmbisonicsDecodeEffect stack-overflows at order 4** (orders 1/2/3
    clean): the shim refuses order-4 decode buffers
    (`ENG_AUDIO_DECODE_MAX_ORDER` 3 / 16 planes); the IR/render path
-   handles order 4 fine (`reverb_create` keeps 0..4 — M9-T8's output
-   needs it).
+   handles order 4 fine (`reverb_create` keeps 0..4 — the surface
+   stays full-range; M9-T8's bench rides the order-1 reverb path of
+   the same surface).
 2. **reverb_create SEGVs below frame_size 1024** (the convolution
    reflection effect over-reads): the shim refuses — the engine's
    standard frame is ≥ 1024.

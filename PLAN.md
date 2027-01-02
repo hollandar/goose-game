@@ -2161,7 +2161,7 @@ dependency — the requirements-definition tasks can interleave.
 
 ---
 
-## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29 · T2 DONE 2026-12-30 · T3 DONE 2026-12-31 · T4 DONE 2026-12-31 · T5 DONE 2027-01-01 · T6 DONE 2027-01-01 · T7 DONE 2027-01-02
+## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29 · T2 DONE 2026-12-30 · T3 DONE 2026-12-31 · T4 DONE 2026-12-31 · T5 DONE 2027-01-01 · T6 DONE 2027-01-01 · T7 DONE 2027-01-02 · T8 DONE 2027-01-02
 
 M9 adds a first-class engine audio subsystem. The public API is Goose and
 backend-neutral; Steam Audio is the initial propagation/spatialization
@@ -2747,6 +2747,64 @@ mixing, threading, and editor workflows remain engine-owned.
   CI catches underruns, leaks, stale bake data, ABI/version mismatch, and
   missing documentation; release notes include backend/license/platform
   requirements and the fallback matrix.
+- **State (2027-01-02 — done):** Landed as six commits. **c1** — the
+  bench harness (`tools/bench/bench_audio.goose`): standalone audio
+  (the 91_audio_trace pattern — no engine::init), both backend shapes
+  via `audio::spatial_context()`; parts A source-count scaling + the
+  HRTF budget verdict, B propagation tiers, C bake-vs-runtime, E
+  worker queue depth, F callback latency, G device end-to-end.
+  Streaming memory deliberately NOT here (eng_stream is C-only, out
+  of the harness's reach) — it rides the results doc as a computable
+  bound. **c2** — the results doc (`docs/perf/m9-t8.md`): the
+  representative run (R-AUDIO-16 budget MET, ~9x headroom — 32-voice
+  HRTF sum 0.216 ms vs 2.0 ms; e2e underruns=0 at N=32), streaming
+  memory as a bound, and the audio-thread allocation audit at three
+  layers (structural grep / test_bounded_pool runtime / ASan+LSan
+  gate; the --wrap=malloc test considered and rejected). **c3** —
+  portability: the Windows DLL placement (POST_BUILD copy beside
+  every test executable — MSVC has no rpath; WIN32-guarded,
+  per-config genex; the smoke test caught the `if(TARGET)` bare-var
+  deref bug), the fetch tool's Windows PATH hint, and
+  docs/arch/audio.md's "Portability & deployment" (the per-platform
+  table, the unsupported ARM paths, the fallback-shape behavior).
+  The windows CI job stays fallback-only (the 181 MB fetch is the
+  cost deferred; phonon is opt-in). **c4** — the CI fixtures: the
+  fresh-clone job's step 3c (the Linux fallback-shape audio gate —
+  the clone carries no steamaudio, so its dev build IS the fallback
+  shape; verified 6/6 locally via the stash recipe before wiring,
+  and end-to-end via a full verify_fresh_clone.py run — 437 s, inside
+  R-NF-6's 600 s budget) + the bench smoke step (structure-gated, no
+  timing golden — the m7-t2 pattern; positive + negative paths
+  verified) + docs/arch/audio.md's "CI coverage" table (the "where
+  available" record: the five detection items → where each is gated;
+  the real-hardware branch is the one path CI cannot take — manual
+  sign-off). **c5** — the release notes
+  (`docs/release-notes-v0.2.md`): the backend/license/platform
+  requirements + the fallback matrix (the test criterion), the M8 +
+  M9 delta since v0.1, prepared at the gate and completed at T9's
+  closure (the Sponza section + the version bump + the tag ride that
+  closure — the release act). **c6** — this closure: the ADR-15 §16
+  (the T8 contracts for T9 + the release) + the two stale ADR
+  forward-references corrected (the windows-job status ×2, the
+  reverb-order-4 parenthetical) + PLAN State. No separate manual
+  checklist (unlike T7's): T8's manual residue — the real-hardware
+  device branch, the Windows opt-in phonon path, the macOS sign-off —
+  is already recorded in the arch doc's coverage table + the release
+  notes, and macos_signoff.sh is the macOS gate. Traceability rows
+  stay `planned` until each R-ID's full task set lands (R-AUDIO-9/
+  13/14/16 all also ride M9-T9 — the M9-T4 precedent; the flip is
+  T9's closure).
+  Gates: ctest dev 27/27 (ENGINE_WERROR=ON, warning-free; the dev +
+  asan + release + ci presets all reconfigure with the WIN32 block
+  inert on Linux); ASan+LSan (detect_leaks=1) clean on all 6 audio
+  tests; run_tests.py 96/96 (phonon shape); doc_lint --compile
+  949/949; gen_api --check 16 pages up to date (no API change);
+  check_boundary + check_traceability clean (129 R-IDs, 25 planned);
+  the DLL-placement mechanism smoke-tested end-to-end (fake-DLL dir +
+  guard override; copies exactly the present DLLs, skips the absent);
+  the fallback-shape audio suite 6/6 (stash recipe) + restored;
+  verify_fresh_clone.py full run green incl. step 3c; the bench smoke
+  verified locally (positive + negative); ci.yml valid YAML.
 
 #### M9-T9 · Walkable Sponza PBR & spatial-audio showcase
 - **Deps:** M9-T8, M1-T5, M1-T7, M1-T8, M2-T1..T6, M4-T6 ·

@@ -38,8 +38,10 @@ executable record is `src/include/eng_audio.h` (the shim contract) +
   fails with `ENG_AUDIO_STATUS_NO_BACKEND`, renders report the same
   status, readouts zero-fill. Programs linking `engine_native` build
   and run everywhere; the CI fresh-clone job (deliberately phonon-
-  free) and the Windows job (fallback until M9-T8's DLL-placement
-  pass) exercise it continuously. This is R-AUDIO-13's "degrade …
+  free) and the Windows job (fallback by decision — M9-T8's DLL-
+  placement pass landed the opt-in phonon path for developers, but a
+  181 MB fetch on every Windows run is the cost the plan defers)
+  exercise it continuously. This is R-AUDIO-13's "degrade …
   with an explicit error" at the backend layer; the device-layer
   degradation (null backend) lands in M9-T2 on top of it.
 - **Library propagation**: `eng_audio.o` joins `ENGINE_SHIM_OBJECTS`;
@@ -779,7 +781,9 @@ which no headless run can judge).
 ## Consequences
 
 - Programs link everywhere: the fallback keeps the fresh-clone job,
-  the Windows job (until M9-T8), and phonon-less machines building and
+  the Windows job (fallback by decision — M9-T8's DLL placement made
+  the phonon path opt-in, the CI fetch stays Linux-side), and
+  phonon-less machines building and
   running with explicit `NO_BACKEND` degradation instead of link
   failures.
 - The rpath-as-library trick is now load-bearing for any future
@@ -857,3 +861,91 @@ Sanitizer runs (CI's ASan step shape: `-fsanitize=address,undefined`,
   shim: wrapping a serialized object's buffer **after** releasing the
   object is a heap-use-after-free inside phonon; `bake_save` therefore
   copies the payload into the caller's buffer before releasing.
+
+### 16. Performance, portability & the release gate (M9-T8 — landed 2027-01-02)
+
+T8 is the release gate: the budgets measured, the platform story told,
+the CI fixtures laid, the release notes written. The contracts it
+settled, recorded for T9 (the final task — 07_sponza) and the release:
+
+**The budget verdict is a documented measurement, not a CI gate.**
+R-AUDIO-16's CPU budget is MET with ~9x headroom (32-voice HRTF render
+sum 0.216 ms vs the 2.0 ms budget, 48 kHz, phonon shape); the device
+end-to-end runs underruns=0 at N=32. The representative run is recorded
+in `docs/perf/m9-t8.md` — the numbers are host-dependent, so there is
+NO timing golden (the m7-t2 pattern) and the CI bench step gates
+harness health only (compiles + runs + valid JSON with every part
+present). Streaming memory is recorded as a COMPUTABLE BOUND (the
+pool sizing arithmetic), not an RSS claim — `eng_stream` is C-only,
+out of the Goose harness's reach. The audio-thread allocation audit
+holds at three layers: the structural grep (no malloc family on the
+worker path), `test_bounded_pool`'s runtime proof (the pools serve
+every voice without allocating), and the ASan+LSan gate over the six
+audio tests. A `--wrap=malloc` runtime test was considered and
+REJECTED: machinery over a property already held at three layers.
+
+**The bench harness (`tools/bench/bench_audio.goose`) is standalone
+audio** — the 91_audio_trace pattern (no `engine::init`, no Vulkan/
+window), so it runs on any host; both backend shapes are reached via
+`audio::spatial_context()` (the §15 seam — the phonon parts report
+skipped on the fallback shape). Parts: A source-count scaling + the
+HRTF budget verdict, B propagation tiers, C bake-vs-runtime, E worker
+queue depth, F callback latency, G device end-to-end. Flags go AFTER
+`--` (`goose run file.goose -- --json=PATH`).
+
+**Windows DLL placement is a POST_BUILD copy, and the Goose sidecar is
+a documented story.** MSVC has no rpath: in the phonon shape every
+executable linking `engine_native` bundles `eng_audio.o` and carries
+the `phonon.dll` dependency, so the WIN32-guarded block copies
+phonon.dll + the GPUUtilities/TrueAudioNext companions (EXISTS-guarded
+— absent companions are skipped) beside every test executable
+(`$<TARGET_FILE_DIR>` resolves per-config, single- and multi-config).
+Two gotchas recorded: `if(TARGET X)` does NOT dereference a bare
+variable name (it looks for a target literally named `X` — use
+`if(TARGET ${var})`; proven against a minimal project, and the smoke
+test caught exactly this in the first draft), and the genex carries the
+concrete name the same way. The mechanism was smoke-tested end-to-end
+on a scratch dir (the block cannot fire on a Linux host). Goose-built
+programs are out of CMake's reach (the sidecar builds in Goose's
+package dir): `tools/steamaudio/lib/windows-x64` on PATH or the DLLs
+beside the sidecar — the fetch tool prints the hint. The windows CI job
+STAYS on the fallback (a 181 MB fetch on every Windows run is the cost
+the plan defers — R-NF-6 budgets the core workflow; phonon is the
+opt-in fetch). macOS needs no change: the existing rpath branch covers
+APPLE, the dylib+bundle pairing is the fetch's job, and the #581
+Apple Silicon caveat + workaround stay ADR-14's record.
+
+**The CI fixture gap that mattered was the Linux fallback shape.** The
+audit found most of the test criterion already gated (underruns: the
+device/mix event paths; leaks: the ASan job; stale bake: the demo
+gate's `stale=no` + the bake round-trip; ABI/version mismatch: the
+spike's `EXPECTED_PHONON_VERSION` pin + the bake header; docs:
+doc_lint). The genuine gap: the fresh-clone job BUILT the fallback
+without testing it — step 3c (`ctest -R audio` in the clone's dev
+tree) now gates all six audio tests on a clean Linux machine (the
+clone carries no `tools/steamaudio` — gitignored, so the build IS the
+fallback shape; ~1 s after the native build). The coverage record is
+`docs/arch/audio.md`'s "CI coverage" table; "where available" is read
+against reality — the runners have no audio hardware, so the
+real-device branch of `test_default_init` is the one path CI cannot
+take (manual sign-off where a device exists).
+
+**The fallback-shape verification recipe** (re-verified at c4, and the
+T7 recipe's correction stands): `mv tools/steamaudio` + reconfigure —
+goose only BUILDS, never configures, so a clean-GOOSE_HOME reconfigure
+must delete BOTH the cmake cache/pkg dir AND the `goose-configured.txt`
+marker — then the audio suite runs 6/6 with the spike on its
+`[fallback]` branch; restore + reconfigure returns the `[phonon]`
+shape (4.8.1). Both shapes' test binaries pass; the fresh-clone job is
+now the continuous Linux-side proof of the fallback shape.
+
+**Release notes are prepared at the gate, completed at closure.**
+`docs/release-notes-v0.2.md` carries the backend/license/platform
+requirements + the fallback matrix (the test criterion); its Sponza
+section, the version bump, and the tag land at T9's closure (the
+maintainer's release act — v0.1's tag sits on its release commit).
+
+**Traceability: the R-AUDIO rows stay `planned` through T8.** R-AUDIO-
+9/13/14/16 all list M9-T9 in the task column (as do the rest of the
+family) — the flip is T9's closure job, not this one's (the M9-T4
+precedent).
