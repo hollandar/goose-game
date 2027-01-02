@@ -51,6 +51,12 @@ tools/slang_new/
 # from source, never vendored)
 tools/steamaudio/
 
+# Fetched Sponza demo subset (regenerate: python3 tools/fetch_sponza.py;
+# M9-T9, R-DEMO-2 — Intel's 2022 Sponza base scene, CC BY 4.0, authored
+# from the sha256-pinned 3.99 GB package which is never committed nor
+# CI-fetched; the reduced subset rides a release asset)
+tools/sponza/
+
 # Local/editor state
 .cache/
 *.user
