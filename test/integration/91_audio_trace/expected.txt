@@ -1,0 +1,6 @@
+trace device backend=null attached=yes
+trace clips=2
+trace events=2
+trace stop-applied
+trace lifetimes-clean
+trace ok
