@@ -127,13 +127,14 @@ void eng_render_pipeline_destroy(uint64_t pipeline);
 // headroom; 64 covered it. M7-T2 (R-NF-1) raised it to 1024 for the
 // reference scene's worst case: the R-NF-1 crowd is 200 skinned
 // characters (one mesh-pipeline window) and the shadow passes redraw
-// every caster per atlas tile — 4 cascades x 200 casters = 800 draws
-// in one depth-pass window is the ceiling today (a skinned-caster
-// depth variant would push it past 1024; the constant is the single
-// knob). The pools scale linearly: 3 slots x 1024 x the pipeline's
-// (mat, frame, light) slices — a few MB per pipeline, well inside
-// R-NF-2's 2 GB.
-#define ENG_RENDER_MAX_DRAW_SETS 1024
+// every caster per atlas tile — 4 cascades x 200 casters = 800 draws.
+// M9-T9 (R-DEMO-6): Sponza's base scene raises the ceiling — 4
+// cascades x 405 casters = 1620 draws in one depth-pass window, so
+// 1024 -> 2048 (a skinned-caster depth variant would push past that;
+// the constant is the single knob). The pools scale linearly: 2 slots
+// x 2048 x the pipeline's (mat, frame, light) slices — ~8 MB per
+// pipeline, well inside R-NF-2's 2 GB.
+#define ENG_RENDER_MAX_DRAW_SETS 2048
 
 // Create a mesh pipeline. The binding spec is a flat (binding, kind,
 // size) i64 triple array — Goose marshals slices as { data, len }

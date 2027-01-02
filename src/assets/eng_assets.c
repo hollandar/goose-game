@@ -24,7 +24,10 @@
 #include <windows.h> // GetFileAttributesExW (FILETIME: 100ns ticks)
 #endif
 
-#define ENG_ASSETS_MAX_IMAGES 64
+// M9-T9 (R-DEMO-6): 64 -> 256 — Sponza's subset carries 72 textures
+// (+ the sky fixture); the decoded-pixel cost stays proportional to
+// what is actually loaded, not to the table size.
+#define ENG_ASSETS_MAX_IMAGES 256
 #define ENG_ASSETS_MAX_MIPS   32 // floor(log2(2^31)) + 1 + slack
 
 typedef enum { ENG_ASSET_IMG = 0, ENG_ASSET_MIPS = 1 } EngAssetKind;

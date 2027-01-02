@@ -34,6 +34,12 @@ examples/*/game.exe
 # run from the glTF fixture; not a reviewed artifact yet).
 examples/01_scene/room.scene
 
+# Scene file written by examples/07_sponza (the demo's build->save->reload
+# round-trip, R-DEMO-8; rebuilt every run from the Sponza subset — the
+# subset itself is fetch-on-demand, so the scene can't be a reviewed
+# artifact either).
+examples/07_sponza/sponza.scene
+
 # Generated shader reflection input — dev-only (regenerate:
 # python3 tools/build_shaders.py). shaders/spv/ is NOT ignored: the
 # engine package's git-import consumers embed_file() it at compile

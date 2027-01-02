@@ -1,0 +1,19 @@
+{
+  "window": {
+    "title": "07_sponza",
+    "width": 1280,
+    "height": 720
+  },
+  "render": {
+    "shadow_map_size": 1024,
+    "shadow_cascades": 4,
+    "shadow_const_bias": 0.03,
+    "shadow_slope_scale": 0.06,
+    "light_budget": 8,
+    "fxaa": true,
+    "fxaa_threshold": 0.05,
+    "exposure": 0,
+    "wireframe": false,
+    "bounds": false
+  }
+}

@@ -74,10 +74,13 @@ int32_t eng_render_imgui_draw_rects(uint64_t swapchain, uint64_t pipeline,
 #define ENG_RENDER_MAX_FBS    16
 #define ENG_RENDER_MAX_PIPES  16
 #define ENG_RENDER_MAX_RB     4
-#define ENG_RENDER_MAX_TEX    16
+#define ENG_RENDER_MAX_TEX    128
 #define ENG_RENDER_MAX_SAMPLERS 16
 // M1-T5: per-primitive GPU meshes (vertex + index buffer pairs).
-#define ENG_RENDER_MAX_MESHES 64
+// M9-T9 (R-DEMO-6): 64 -> 512 — Sponza's base scene is 115 meshes /
+// 405 primitives; the glTF walk uploads one GPU mesh per distinct
+// (mesh, prim) pair (deduped across instances).
+#define ENG_RENDER_MAX_MESHES 512
 // M1-T2: staging ring for texture uploads (R-ASSET-3). Each slot owns a
 // host-visible buffer + command buffer + fence; uploads rotate through
 // the slots, so K textures can be in flight before any fence is waited.
