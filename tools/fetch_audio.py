@@ -216,6 +216,18 @@ def _install(archive, lib_dir, force):
     print(f"fetch_audio: Steam Audio {AUDIO_VERSION} extracted to "
           f"{AUDIO_DIR.relative_to(REPO)} ({n_files} files, "
           f"lib/{lib_dir})")
+    if sys.platform == "win32":
+        # M9-T8 portability pass: MSVC has no rpath — the loader finds
+        # phonon.dll beside the executable or on PATH. CMake-built tests
+        # get the POST_BUILD copy automatically (CMakeLists.txt); a
+        # Goose-built program needs the lib dir on PATH (or the DLLs
+        # beside the goose sidecar) — docs/arch/audio.md.
+        print("fetch_audio: Windows DLL placement — phonon.dll must be "
+              "beside each executable or on PATH. CMake-built tests get "
+              "it automatically; for Goose-built programs add "
+              f"{(AUDIO_DIR / 'lib' / lib_dir)} to PATH (or copy the "
+              "DLLs beside the goose sidecar) — docs/arch/audio.md "
+              "'Portability & deployment'.")
 
 
 if __name__ == "__main__":

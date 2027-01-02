@@ -315,8 +315,10 @@ endif()
 # the shim compiles its explicit fallback (ENG_AUDIO_STATUS_NO_BACKEND —
 # the degradation R-AUDIO-13 requires), so programs linking engine_native
 # still build and run everywhere (fresh-clone job; machines without the
-# fetch). The Windows phonon path (import lib + DLL placement) lands with
-# M9-T8's portability pass; this detection is Linux/macOS-shaped for now.
+# fetch). The Windows DLL placement (phonon.dll beside each test binary —
+# MSVC has no rpath) is the POST_BUILD block at the end of this file
+# (M9-T8's portability pass); the Goose-sidecar story is documented in
+# docs/arch/audio.md's "Portability & deployment".
 set(ENGINE_PHONON_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/tools/steamaudio)
 set(ENGINE_PHONON_FOUND OFF)
 set(ENGINE_PHONON_LIB "")
@@ -600,8 +602,10 @@ endif()
 #      -Wl,-rpath entry rides the LIBRARY list (the "-lm"-style flag
 #      entries in the response file prove flags-as-libraries travel),
 #      which is the only mechanism that reaches both link shapes.
-# MSVC: no -Wl (and the windows job deliberately builds the fallback —
-# the DLL-placement story is M9-T8's).
+# MSVC: no -Wl — the loader finds phonon.dll beside the executable
+# instead (the POST_BUILD copy block at the end of this file, M9-T8's
+# portability pass; Goose-built programs need the same dir on PATH).
+# The windows CI job deliberately builds the fallback (no fetch).
 if(ENGINE_PHONON_FOUND)
   target_link_libraries(engine_native PUBLIC ${ENGINE_PHONON_LIB})
   if(NOT MSVC)
@@ -946,4 +950,52 @@ if(ENGINE_BUILD_TESTS)
   add_executable(test_jolt_debug test/native/test_jolt_debug.c)
   target_link_libraries(test_jolt_debug PRIVATE engine_native)
   add_test(NAME jolt_debug COMMAND test_jolt_debug)
+endif()
+
+# Windows DLL placement (M9-T8 portability pass, R-AUDIO-14's platform
+# half): in the phonon shape every executable linking engine_native
+# bundles eng_audio.o, which references phonon's ipl* symbols — each
+# binary carries a runtime dependency on phonon.dll. Linux/macOS resolve
+# it via the -Wl,-rpath above; MSVC has no rpath and the loader looks in
+# the executable's directory and PATH only, so phonon.dll (+ the
+# GPUUtilities/TrueAudioNext companions when the release ships them) is
+# copied beside each test executable POST_BUILD — covering ctest and
+# direct runs under every generator (single- and multi-config: the
+# $<TARGET_FILE_DIR> genex resolves per-config). Goose-built programs are
+# out of reach from here (the sidecar builds in Goose's package dir):
+# tools/steamaudio/lib/windows-x64 on PATH, or the DLLs beside the
+# sidecar — docs/arch/audio.md "Portability & deployment". The windows
+# CI job deliberately builds the fallback (no fetch), so this fires only
+# for a developer who opted into tools/fetch_audio.py on Windows.
+if(ENGINE_PHONON_FOUND AND WIN32)
+  get_filename_component(ENGINE_PHONON_DLL_DIR ${ENGINE_PHONON_LIB} DIRECTORY)
+  set(ENGINE_PHONON_DLLS
+    ${ENGINE_PHONON_DLL_DIR}/phonon.dll
+    ${ENGINE_PHONON_DLL_DIR}/GPUUtilities.dll
+    ${ENGINE_PHONON_DLL_DIR}/TrueAudioNext.dll)
+  # Every test target that links engine_native. The if(TARGET ${_eng_test})
+  # guard keeps a renamed/removed test a no-op and makes the
+  # ENGINE_BUILD_TESTS=OFF package shape silent. Note the ${...} deref:
+  # if(TARGET) does NOT expand a bare variable name (it would look for a
+  # target literally named "_eng_test"). The $<TARGET_FILE_DIR:_eng_test>
+  # genex likewise carries the concrete name — _eng_test expands at
+  # configure time, the genex resolves per-config at generate time.
+  foreach(_eng_test IN ITEMS
+        test_core test_vk test_window test_swapchain test_render
+        test_assets test_gltf test_mesh test_pbr_mesh test_pbr_lights
+        test_sky test_cube test_readback test_jolt test_jolt_spike
+        test_audio_spike test_audio_decode test_audio_mix test_audio_stream
+        test_audio_device test_audio_spatial test_jolt_core test_jolt_world
+        test_jolt_character test_jolt_casts test_jolt_constraints
+        test_jolt_debug)
+    if(TARGET ${_eng_test})
+      foreach(_eng_dll IN LISTS ENGINE_PHONON_DLLS)
+        if(EXISTS ${_eng_dll})
+          add_custom_command(TARGET ${_eng_test} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    ${_eng_dll} "$<TARGET_FILE_DIR:${_eng_test}>/")
+        endif()
+      endforeach()
+    endif()
+  endforeach()
 endif()
