@@ -317,6 +317,21 @@ int main(void) {
         printf("corrupt %s -> %s\n", kCorrupt[i], eng_last_error());
     }
 
+    // --- alphaMode ------------------------------------------------------------------------
+    {
+        static const char json[] =
+            "{\"asset\":{\"version\":\"2.0\"},\"materials\":"
+            "[{},{\"alphaMode\":\"MASK\"},{\"alphaMode\":\"BLEND\"}]}";
+        uint64_t doc = eng_gltf_load_mem(
+            (EngStr){ (char*)json, (int64_t)strlen(json) });
+        CHECK(doc != 0);
+        CHECK(eng_gltf_material_alpha_mode(doc, 0) == 0);
+        CHECK(eng_gltf_material_alpha_mode(doc, 1) == 1);
+        CHECK(eng_gltf_material_alpha_mode(doc, 2) == 2);
+        CHECK(eng_gltf_material_alpha_mode(doc, 3) == 0);
+        eng_gltf_destroy(doc);
+    }
+
     // --- error paths --------------------------------------------------------------------
     {
         char missing[512];

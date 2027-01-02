@@ -43,66 +43,67 @@ Click the window to capture the mouse; ESC releases it.
 
 ### 2. The room + the debug trace
 
-- [ ] The room renders: floor, four 3 m walls at x/z = ±6, the
+- [X] The room renders: floor, four 3 m walls at x/z = ±6, the
       partition with its doorway. The source markers (the one-shot +
       the ambience positions) are visible.
-- [ ] **F3** toggles the debug trace: the per-frame audio trace lines
+- [X] **F3** toggles the debug trace: the per-frame audio trace lines
       (device state, the propagation readouts) appear in the console;
       F3 again silences them.
-- [ ] On a device-less host the startup log carries the R-AUDIO-13
+- [X] On a device-less host the startup log carries the R-AUDIO-13
       degradation line (`no playback device available; running on the
       silent null backend`) and the demo still runs — every check below
       marked (sound) becomes a state-line check.
 
 ### 3. Occlusion through walls (the criterion's heart, sound)
 
-- [ ] Press **E** at the spawn: the click is FAINT but AUDIBLE
+- [X] Press **E** at the spawn: the click is FAINT but AUDIBLE
       (occlusion floor 0.1 — the source sits behind the partition;
       R-AUDIO-15's audible trick: walls muffle, they do not mute).
       (sound)
-- [ ] Walk through the doorway (z in [0.5, 2.5] at x=-1) toward the
+- [X] Walk through the doorway (z in [0.5, 2.5] at x=-1) toward the
       shot at (-3.5, 1.2, -2.5): as the line of sight clears, the
       click's level RISES within a propagation tick (10 Hz) — the
       occlusion readout moves 0.0 -> 1.0 (binary raycast; the audible
       gain follows smoothly). (sound)
-- [ ] Walk back behind the partition: the level drops to the floor
+- [X] Walk back behind the partition: the level drops to the floor
       value again. The ambience bed (3.5, 1.5, -3.5 — the spawn's
       side, always clear) stays steady throughout. (sound)
-- [ ] Press **L**: the looping ambience bed plays (2.0 s stereo
+- [X] Press **L**: the looping ambience bed plays (2.0 s stereo
       fixture clip, looping); **L** again stops it within a period or
       two. (sound)
 
 ### 4. The reverb drive (sound)
 
-- [ ] Press **R**: the reverb drive runs — the reflections sim renders
+- [X] Press **R**: the reverb drive runs — the reflections sim renders
       (order 1), the tone renders + decodes, and the decoded tail is
       audible over the bed (the console's `reverb: frame=... render=ok
       decode=ok rms=...` line confirms the path; the rms is NOT a
       golden — phonon's reflection IR is stochastic, no seed API).
       (sound)
-- [ ] The bake ran at startup (the console's bake lines): the
+- [X] The bake ran at startup (the console's bake lines): the
       reflections layer is baked (the CI gate's `bake=ok`), so the
       drive rides the baked field — the direct path stays exact
       (ADR-15 §13).
 
 ### 5. The ambisonic bed rotation (R-AUDIO-8, sound)
 
-- [ ] Press **N**: the order-1 N3D bed starts (the 440 Hz emitter on
+- [X] Press **N**: the order-1 N3D bed starts (the 440 Hz emitter on
       the world +X channel + the small W omni — deterministic). It
-      decodes through the listener's basis every frame. (sound)
-- [ ] Stand still facing -z (the spawn orientation): the bed's
+      decodes through the listener's basis and plays as it decodes.
+      (sound)
+- [X] Stand still facing -z (the spawn orientation): the bed's
       dominance sits on the RIGHT (the emitter is at world +x = the
       listener's right; the headless readout pins dom=r, ratio ~1.45).
       (sound — headphones)
-- [ ] Turn ~270 degrees (right-hand rule about +y): the dominance
+- [X] Turn ~270 degrees (right-hand rule about +y): the dominance
       FLIPS to the LEFT (the measured anchor — the trace pins ~1.56;
       the 180-degree basis keeps the weak right dominance, ADR-15
       §15). (sound — headphones)
-- [ ] **N** again: the bed stops (windowed).
+- [X] **N** again: the bed stops (windowed).
 
 ### 6. Binaural vs stereo (R-AUDIO-4's seam, sound)
 
-- [ ] Press **B** (with the bed or the ambience playing): the output
+- [X] Press **B** (with the bed or the ambience playing): the output
       toggles binaural <-> stereo. Binaural: the HRTF path — the bed
       emitters sit at their ears' sides (front/back/side cues). Stereo:
       the decoded pair without the HRTF convolution — the image
@@ -112,29 +113,29 @@ Click the window to capture the mouse; ESC releases it.
 
 ### 7. The volume controls
 
-- [ ] **PageUp/PageDown**: the master volume ramps (full sweep ~2 s,
+- [X] **PageUp/PageDown**: the master volume ramps (full sweep ~2 s,
       the summary's `gain=` field tracks it). With the bed playing,
       the level follows. (sound)
-- [ ] Gamepad **RT/LT** (analog, deadzoned 0.25): the same ramp,
+- [X] Gamepad **RT/LT** (analog, deadzoned 0.25): the same ramp,
       analog-smooth; release returns to neutral. (sound; needs the
       gamepad)
-- [ ] The mixer readback rides the same command ring as every control
+- [X] The mixer readback rides the same command ring as every control
       (ADR-15 §14) — no demo-specific path.
 
 ### 8. The fallback shapes (no phonon / no hardware)
 
-- [ ] **No phonon** (stash `tools/steamaudio/`, reconfigure + rebuild,
+- [X] **No phonon** (stash `tools/steamaudio/`, reconfigure + rebuild,
       run): the demo starts with `prop=off` in the summary — the
       audible core (one-shots, ambience, volume) runs on the
       engine-pan hook; no propagation readouts, no bed, no bake
       (the `prop=off`/`bake=skip`/`fmt=skip` fields). The trace test's
       fallback branch passes identically (`run_tests.py --filter
       91_audio_trace`). (sound for the core)
-- [ ] **No hardware** (device-less host or muted output): the null
+- [X] **No hardware** (device-less host or muted output): the null
       backend — the startup degradation line, `backend=null
       state=running`, the timers keep pace (the frames/cmds counters
       move). Everything else behaves the same.
-- [ ] **No window** (the CI branch): `goose run examples/06_audio/
+- [X] **No window** (the CI branch): `goose run examples/06_audio/
       game.goose` headless caps at frame 601 and prints the
       AUDIO_SUMMARY line — the CI gate's exact fields (verified
       against the local run log in c5).

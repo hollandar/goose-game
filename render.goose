@@ -643,6 +643,7 @@ extern fn eng_render_staging_destroy(device: u64) = "eng_render_staging_destroy"
 extern fn eng_render_render_pass_destroy(render_pass: u64) = "eng_render_render_pass_destroy";
 extern fn eng_render_pipeline_create(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], uniform_size: i64) -> u64 = "eng_render_pipeline_create";
 extern fn eng_render_pipeline_destroy(pipeline: u64) = "eng_render_pipeline_destroy";
+extern fn eng_render_pipeline_mesh_blend(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:], push_size: i64, vertex_input: i64, normal_binding: i32) -> u64 = "eng_render_pipeline_mesh_blend";
 extern fn eng_render_pipeline_mesh(device: u64, render_pass: u64, vert_spv: const u8[:], frag_spv: const u8[:], vert_entry: const u8[:], frag_entry: const u8[:], bindings: const i64[:], push_size: i64, vertex_input: i64, normal_binding: i32) -> u64 = "eng_render_pipeline_mesh";
 extern fn eng_render_pipeline_new_frame(pipeline: u64) = "eng_render_pipeline_new_frame";
 extern fn eng_render_draw_mesh(swapchain: u64, pipeline: u64, mesh: u64, material: const f32[:], frame: const f32[:], textures: const u64[:], samplers: const u64[:], world: const f32[:], lights: const f32[:]) -> i32 = "eng_render_draw_mesh";
@@ -1317,6 +1318,35 @@ fn mesh_pipeline_lights_ibl_shadows(d: VkDevice&, rp: RenderPass&) -> Pipeline {
     return p;
 }
 
+/// mesh_pipeline_lights_ibl_shadows for BLEND materials (decals): same
+/// shader and bindings, alpha-blended, no depth write, depth-biased.
+/// Draw these after the opaque meshes in the same pass; they should not
+/// be drawn into the shadow atlases. Handle 0 on failure.
+/// Example:
+///     var d = render::init(false, "");
+///     var rp = render::RenderPass { .. };
+///     var p = render::mesh_pipeline_lights_ibl_shadows_blend(d, rp);
+fn mesh_pipeline_lights_ibl_shadows_blend(d: VkDevice&,
+                                          rp: RenderPass&) -> Pipeline {
+    var p = Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var b = mesh_pbr_lights_ibl_shadows_bindings();
+    p.handle = eng_render_pipeline_mesh_blend(
+        d.handle, rp.handle,
+        MESH_PBR_LIGHTS_IBL_SHADOWS_VERTEX_SPV,
+        MESH_PBR_LIGHTS_IBL_SHADOWS_FRAGMENT_SPV,
+        render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_VERTEX_ENTRY,
+        render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_FRAGMENT_ENTRY,
+        b, // (binding, kind, size) i64 triples; C reads len / 3
+        render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_WORLD_PUSH_SIZE,
+        1, // engine mesh vertex input
+        render_bindings::MESH_PBR_PBR_LIGHTS_IBL_SHADOWS_NORMAL_TEX_BINDING);
+    if p.handle == 0 {
+        p.error = last_error();
+        log("blended mesh pipeline creation failed", p.error);
+    }
+    return p;
+}
+
 // === Directional shadow map (M2-T3a/b, R-REN-6) ===================================
 //
 // The depth-only pass that renders the shadow casters (the entities
@@ -1424,8 +1454,10 @@ fn texture_create_color(d: VkDevice&, width: i32, height: i32,
 }
 
 /// Reset the pipeline's per-frame draw-set cursor. Call once per frame,
-/// before that frame's draw_mesh calls (a frame exceeding the 32-set
-/// budget fails the draw with a clear error).
+/// before that frame's draw_mesh calls. A repeat call within the same
+/// frame is ignored once the pipeline has drawn, so passes that share a
+/// pipeline append to one budget (a frame exceeding it fails the draw
+/// with a clear error).
 /// Example:
 ///     var p = render::Pipeline { .. };
 ///     render::pipeline_new_frame(p);

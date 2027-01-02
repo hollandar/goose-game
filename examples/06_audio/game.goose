@@ -13,11 +13,12 @@
 // versioned container and attached to the sim (R-AUDIO-7), an
 // on-demand reverb drive (R: a deterministic 440 Hz decaying tone
 // through sim_run_reflections -> reverb_render -> reverb_decode_ex,
-// the decoded stereo's RMS printed — the reverb/ambisonic surface is
-// CPU-side by design: there is no sample-push API into the device),
+// the decoded stereo's RMS printed, and with a window the block plus
+// its tail played through the device's PCM push),
 // and an ambisonic bed (N: a synthetic first-order N3D field — the
-// engine's native format, ADR-15 §13 — decoded per frame through
-// reverb_decode_ex against the listener's basis, so the decoded stereo
+// engine's native format, ADR-15 §13 — decoded through
+// reverb_decode_ex against the listener's basis and pushed to the
+// device, so the audible stereo
 // rotates with the camera; the cumulative L/R energy is the readout —
 // an emitter on the listener's right reads dom=r, and turning 180°
 // migrates it to dom=l — plus an N3D<->SN3D round-trip proving the
@@ -96,6 +97,10 @@ const BED_HZ:     f64 = 440.0;   // the bed's tone
 const BED_OMNI:   f32 = 0.1;     // the W (omni) component's amplitude
 const BED_DIR:    f32 = 1.0;     // the X (directional) component's amplitude
 const BED_SAMPLES: i64 = 1024;   // the decode frame (the reverb's frame_size)
+const BED_QUEUE:  i32 = 4096;    // bed frames kept queued (~85 ms of latency)
+const LANE_BED:    u32 = 0;      // the device PCM lanes
+const LANE_REVERB: u32 = 1;
+const REVERB_TAIL_BLOCKS: i64 = 96;  // ~2 s, the reverb's duration
 
 // The propagation tick: 10 Hz at 60 fps (the sim is the expensive
 // path; the audible gain rides the tick, not the frame).
@@ -344,12 +349,14 @@ fn bed_block(bed: f32[:], phase: i64) {
 /// 440 Hz decaying tone (linear envelope — no library variance)
 /// through reverb_render, the Ambisonics decoded to stereo through
 /// the listener's basis (reverb_decode_ex — the world-fixed field
-/// rotates with it), and the decoded stereo's RMS printed. Returns
+/// rotates with it), and the decoded stereo's RMS printed. With a
+/// window, the block and ~2 s of its tail (zero input) then play on
+/// PCM lane 1, unless the previous tail is still playing. Returns
 /// the RMS (-1 on a refusal).
 /// Example:
-///     rev_rms = reverb_drive(rev, sim, src, cam, f);
-fn reverb_drive(rev: u64, sim: u64, src: u64, cam: camera::Camera,
-                f: i64) -> f32 {
+///     rev_rms = reverb_drive(dev, rev, sim, src, cam, f);
+fn reverb_drive(dev: u64, rev: u64, sim: u64, src: u64,
+                cam: camera::Camera, f: i64) -> f32 {
     audio::sim_run_reflections(sim);
     // The tone: 440 Hz, linear decay over the block.
     var tone: f32[1024] = [0.0; 1024];
@@ -384,6 +391,20 @@ fn reverb_drive(rev: u64, sim: u64, src: u64, cam: camera::Camera,
     }
     let rms = sqrt(acc / 2048.0) as f32;
     print("reverb: frame=", f, " render=ok decode=ok rms=", rms);
+    if !engine::headless() && audio::device_pcm_queued(dev, LANE_REVERB) == 0 {
+        audio::device_push_pcm(dev, LANE_REVERB, out);
+        var silence: f32[1024] = [0.0; 1024];
+        var k: i64 = 0;
+        while k < REVERB_TAIL_BLOCKS {
+            if audio::reverb_render(rev, sim, src, silence, amb)
+                    == audio::Status.Ok
+                    && audio::reverb_decode_ex(rev, amb, out, orient)
+                    == audio::Status.Ok {
+                audio::device_push_pcm(dev, LANE_REVERB, out);
+            }
+            k += 1;
+        }
+    }
     return rms;
 }
 
@@ -410,7 +431,7 @@ fn draw_box(sc: render::Swapchain&, p: render::Pipeline&, mesh: u64,
 fn main() {
     var v: u8[>..] = [];
     engine::version(v);
-    print("engine ", v, " · M9 demo: the audio playground");
+    print("engine ", v, " - M9 demo: the audio playground");
 
     // --- config: defaults -> example file -> CLI (M0-T10's layering) -----------
     var cfg = engine::default_config();
@@ -445,14 +466,14 @@ fn main() {
     print("audio: backend=",
           if audio::device_backend(dev) == audio::DEVICE_BACKEND_REAL
           { "real" } else { "null" },
-          " · spatial attach=", if attached { "yes" } else { "no" });
+          " - spatial attach=", if attached { "yes" } else { "no" });
 
     // --- the clips (engine-owned buffers — they live until teardown;
     // the demo never frees a clip under a live voice). ------------------
     let clip_shot = audio::clip_load(CLIP_SHOT, 0, 0);
     let clip_amb = audio::clip_load(CLIP_AMB, 0, 0);
     if clip_shot == 0 || clip_amb == 0 {
-        print("FATAL: clip_load failed (run from the repo root — the",
+        print("FATAL: clip_load failed (run from the repo root - the",
               " fixtures live under test/fixtures/audio/)");
         audio::device_uninit(dev);
         engine::shutdown();
@@ -545,7 +566,7 @@ fn main() {
     var bed_l: f64 = 0.0;
     var bed_r: f64 = 0.0;
     if prop {
-        print("audio: propagation on — shared attach ctx (one context:",
+        print("audio: propagation on - shared attach ctx (one context:",
               " HRTF playback + sim + reverb + bake)");
         // The room: 7 boxes (floor, 4 walls, 2 partition segments with
         // the 2 m doorway), double-sided triangles, per-box acoustic
@@ -641,7 +662,7 @@ fn main() {
         // The reverb renderer — duration/order MATCH the sim's.
         rev = audio::reverb_create(pctx, 48000, 1024, 1.0, 1);
         if rev == 0 {
-            print("WARN: reverb_create failed — no reverb path");
+            print("WARN: reverb_create failed - no reverb path");
         }
         // The bed's decode handle (c3): its own HRTF + decode effect, so
         // the bed's convolver state stays independent of the R-key
@@ -651,7 +672,7 @@ fn main() {
         // they match the sim's for consistency.
         rev_bed = audio::reverb_create(pctx, 48000, 1024, 1.0, 1);
         if rev_bed == 0 {
-            print("WARN: bed reverb_create failed — no ambisonic bed");
+            print("WARN: bed reverb_create failed - no ambisonic bed");
         } else {
             // The format layer (R-AUDIO-8): the bed is synthesized N3D
             // (the engine's native format); one round-trip N3D -> SN3D
@@ -678,11 +699,11 @@ fn main() {
             if cs1 == audio::Status.Ok && cs2 == audio::Status.Ok
                     && md < 0.0001 {
                 bed_fmt = 1;
-                print("audio: bed fmt ok — N3D<->SN3D round-trip maxdiff=",
+                print("audio: bed fmt ok - N3D<->SN3D round-trip maxdiff=",
                       md);
             } else {
                 bed_fmt = 2;
-                print("WARN: bed fmt round-trip failed — maxdiff=", md);
+                print("WARN: bed fmt round-trip failed - maxdiff=", md);
             }
         }
         // The bake (R-AUDIO-7): probes over the room, a small
@@ -738,29 +759,29 @@ fn main() {
                         audio::sim_add_baked(sim, lbatch);
                         stale_flag = audio::bake_is_stale(lbatch, hs);
                         bake_state = 1;
-                        print("audio: bake ok — probes=", probe_n,
-                              " · blob=", n, " B · attached · stale=",
+                        print("audio: bake ok - probes=", probe_n,
+                              " - blob=", n, " B - attached - stale=",
                               if stale_flag { "yes" } else { "no" });
                     } else {
-                        print("WARN: bake_load failed — runtime reverb only");
+                        print("WARN: bake_load failed - runtime reverb only");
                         bake_state = 2;
                     }
                 } else {
-                    print("WARN: bake_reflections failed — runtime reverb only");
+                    print("WARN: bake_reflections failed - runtime reverb only");
                     bake_state = 2;
                 }
             } else {
-                print("WARN: probe_generate failed — runtime reverb only");
+                print("WARN: probe_generate failed - runtime reverb only");
                 bake_state = 2;
             }
             audio::probe_destroy(gbatch);
         } else {
-            print("WARN: probe_batch_create failed — runtime reverb only");
+            print("WARN: probe_batch_create failed - runtime reverb only");
             bake_state = 2;
         }
     } else {
-        print("audio: propagation off — no phonon context (engine-pan",
-              " hook; audible core only — R-AUDIO-13)");
+        print("audio: propagation off - no phonon context (engine-pan",
+              " hook; audible core only - R-AUDIO-13)");
     }
 
     // --- render setup: the room's flat-color boxes (04_physics's
@@ -797,8 +818,8 @@ fn main() {
         let info = render::info(sc);
         sw = info.width;
         sh = info.height;
-        print("swapchain: ", sw, "x", sh, " · ", info.image_count,
-              " images · fmt ", info.format);
+        print("swapchain: ", sw, "x", sh, " - ", info.image_count,
+              " images - fmt ", info.format);
 
         let cverts = cube_verts();
         let cidx: u32[36] = [
@@ -821,9 +842,9 @@ fn main() {
         }
         rendered = cube_mesh.handle != 0 && rp.handle != 0
                 && pipe.handle != 0 && fbh.len == info.image_count;
-        if !rendered { print("render setup failed — loop runs window-only"); }
+        if !rendered { print("render setup failed - loop runs window-only"); }
     } else {
-        print("no swapchain (no Vulkan runtime?) — window-only mode");
+        print("no swapchain (no Vulkan runtime?) - window-only mode");
     }
 
     // Windowless runs must fail loudly (the CI gate must not pass on a
@@ -857,6 +878,7 @@ fn main() {
     var dbg_flag = false;
     var dbg = false;              // the F3 trace (off by default)
     var gain: f32 = 0.8;          // the master-gain intent (the ring applies)
+    var sent_gain: f32 = gain;    // the last value posted
     // The starting level lands on the ring (post-only; applied on the
     // next callback — the summary's readback sees it).
     audio::device_set_master_gain(dev, gain);
@@ -928,11 +950,11 @@ fn main() {
                             }
                             if kk.key == KEY_R {
                                 if prop && rev != 0 {
-                                    rev_rms = reverb_drive(rev, sim,
+                                    rev_rms = reverb_drive(dev, rev, sim,
                                                            ssrc_shot, cam, f);
                                 } else {
                                     print("reverb: unavailable (propagation",
-                                          " off — R-AUDIO-13)");
+                                          " off - R-AUDIO-13)");
                                 }
                             }
                             if kk.key == KEY_N {
@@ -952,7 +974,7 @@ fn main() {
                                           " (frame=", f, ")");
                                 } else {
                                     print("bed: unavailable (propagation",
-                                          " off — R-AUDIO-13)");
+                                          " off - R-AUDIO-13)");
                                 }
                             }
                             if kk.key == KEY_B {
@@ -1041,7 +1063,7 @@ fn main() {
         // The headless reverb drive (the windowed R key's scripted
         // twin — the CI smoke exercises the whole CPU reverb path).
         if engine::headless() && prop && rev != 0 && f == REVERB_FRAME {
-            rev_rms = reverb_drive(rev, sim, ssrc_shot, cam, f);
+            rev_rms = reverb_drive(dev, rev, sim, ssrc_shot, cam, f);
         }
         // The headless bed start (the windowed N key's scripted twin —
         // the bed runs from here to the summary; the camera is input-free
@@ -1050,35 +1072,47 @@ fn main() {
             bed_on = true;
         }
 
-        // --- the ambisonic bed (c3): while on, synthesize one N3D block
-        // per frame and decode it against the listener's basis (the
-        // camera), accumulating the L/R energy — the basis-rotation
-        // readout (an emitter on the listener's right reads dom=r; a 180°
-        // turn migrates it to dom=l). Runs on the GAME thread (the same
-        // threading as the reverb drive — the decode effect is applied
-        // here only; the worker never touches the bed's handle). -------
+        // --- the ambisonic bed (c3): while on, synthesize N3D blocks,
+        // decode them against the listener's basis (the camera), play
+        // them on PCM lane 0 and accumulate the L/R energy — the
+        // basis-rotation readout (an emitter on the listener's right
+        // reads dom=r; a 180° turn migrates it to dom=l). Windowed, the
+        // queue depth paces the blocks (the device clock, not the frame
+        // rate); headless takes exactly one per frame so the readout is
+        // deterministic. Runs on the GAME thread (the same threading as
+        // the reverb drive — the decode effect is applied here only; the
+        // worker never touches the bed's handle). -------------------------
         if bed_on && prop && rev_bed != 0 {
-            var bed: f32[4096] = [0.0; 4096];
-            bed_block(bed, bed_samples);
-            var bed_out: f32[2048] = [0.0; 2048];
-            let bst = audio::reverb_decode_ex(rev_bed, bed, bed_out,
-                                              listener_orient(cam));
-            if bst == audio::Status.Ok {
-                var bi: i64 = 0;
-                while bi < BED_SAMPLES {
-                    bed_l += bed_out[bi] * bed_out[bi];
-                    bed_r += bed_out[BED_SAMPLES + bi] * bed_out[BED_SAMPLES + bi];
-                    bi += 1;
+            var blocks: i64 = 0;
+            while blocks < (if engine::headless() { 1 } else { 4 })
+                    && (engine::headless()
+                        || audio::device_pcm_queued(dev, LANE_BED)
+                           < BED_QUEUE) {
+                var bed: f32[4096] = [0.0; 4096];
+                bed_block(bed, bed_samples);
+                var bed_out: f32[2048] = [0.0; 2048];
+                let bst = audio::reverb_decode_ex(rev_bed, bed, bed_out,
+                                                  listener_orient(cam));
+                if bst == audio::Status.Ok {
+                    var bi: i64 = 0;
+                    while bi < BED_SAMPLES {
+                        bed_l += bed_out[bi] * bed_out[bi];
+                        bed_r += bed_out[BED_SAMPLES + bi]
+                                 * bed_out[BED_SAMPLES + bi];
+                        bi += 1;
+                    }
+                    audio::device_push_pcm(dev, LANE_BED, bed_out);
+                    bed_samples = bed_samples + BED_SAMPLES;
+                    bed_frames = bed_frames + 1;
+                } else if dbg {
+                    print("trace: bed decode failed (frame=", f, ")");
                 }
-                bed_samples = bed_samples + BED_SAMPLES;
-                bed_frames = bed_frames + 1;
-                if dbg && f % 60 == 0 {
-                    let bn = (bed_frames * BED_SAMPLES) as f64;
-                    print("trace: frame=", f, " bed_l=", sqrt(bed_l / bn),
-                          " bed_r=", sqrt(bed_r / bn));
-                }
-            } else if dbg {
-                print("trace: bed decode failed (frame=", f, ")");
+                blocks += 1;
+            }
+            if dbg && f % 60 == 0 && bed_frames > 0 {
+                let bn = (bed_frames * BED_SAMPLES) as f64;
+                print("trace: frame=", f, " bed_l=", sqrt(bed_l / bn),
+                      " bed_r=", sqrt(bed_r / bn));
             }
         }
 
@@ -1102,12 +1136,17 @@ fn main() {
                 vol_delta = vol_delta - VOL_RATE * dt as f32;
             }
             if vol_delta != 0.0 {
-                let g0 = gain;
                 gain = gain + vol_delta;
                 if gain < 0.0 { gain = 0.0; }
                 if gain > 1.0 { gain = 1.0; }
-                if (gain - g0) * (gain - g0) > 0.0001 {
-                    audio::device_set_master_gain(dev, gain);
+            }
+            // One frame's ramp is under the step: compare with what was
+            // last sent, and always land the end stops.
+            if gain != sent_gain
+                    && ((gain - sent_gain) * (gain - sent_gain) > 0.0001
+                        || gain == 0.0 || gain == 1.0) {
+                if audio::device_set_master_gain(dev, gain) {
+                    sent_gain = gain;
                 }
             }
         }
@@ -1275,6 +1314,11 @@ fn main() {
     // device (the worker stops; the voices go with it), the clips (no
     // voice can reference them), the sources + entities, the listener,
     // the engine. ----------------------------------------------------------
+    // Land in-flight frames first: destroying objects the GPU still uses
+    // is a driver timeout on the Windows AMD stack.
+    if fbh.len > 0 && render::wait_idle(sc, 1000000000) != 0 {
+        print("WARN: teardown wait_idle: ", render::last_error());
+    }
     var i: i64 = 0;
     while i < fbh.len {
         var fb = render::Framebuffer { handle: fbh[i], error: [] };

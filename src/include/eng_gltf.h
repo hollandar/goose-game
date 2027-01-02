@@ -142,6 +142,10 @@ int64_t eng_gltf_prim_attr_data(uint64_t doc, int32_t mesh, int32_t prim,
 // emissive 0.) Invalid: 0 + eng_last_error.
 int64_t eng_gltf_material_pbr(uint64_t doc, int32_t mat, EngF32SliceMut out);
 
+// glTF alphaMode: 0 = OPAQUE (also for an invalid index), 1 = MASK,
+// 2 = BLEND.
+int32_t eng_gltf_material_alpha_mode(uint64_t doc, int32_t mat);
+
 // Texture slots: count, then packed (slot << 32) | image index entries
 // (-1 = invalid). See the ENG_GLTF_TEX_* codes.
 int32_t eng_gltf_material_tex_count(uint64_t doc, int32_t mat);

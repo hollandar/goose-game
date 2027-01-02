@@ -85,6 +85,7 @@ typedef struct {
 
 typedef struct {
     float pbr[9];         // base[4] + metallic + roughness + emissive[3]
+    int32_t alpha_mode;   // 0 opaque, 1 mask, 2 blend
     int32_t tex_start;    // index into mat_tex (packed entries)
     int32_t tex_count;
 } EngGltfMat;
@@ -544,6 +545,7 @@ static int eng_gltf_flatten(cgltf_data* g, EngGltfDoc* d) {
             fm->pbr[4] = m->pbr_metallic_roughness.metallic_factor;
             fm->pbr[5] = m->pbr_metallic_roughness.roughness_factor;
             memcpy(fm->pbr + 6, m->emissive_factor, 3 * sizeof(float));
+            fm->alpha_mode = (int32_t)m->alpha_mode;
 
             const cgltf_texture_view* slots[5];
             slots[ENG_GLTF_TEX_BASE_COLOR] =
@@ -987,6 +989,12 @@ int64_t eng_gltf_material_pbr(uint64_t doc, int32_t mat, EngF32SliceMut out) {
     }
     return eng_gltf_copy(out.data, d->mats[mat].pbr, 9, sizeof(float),
                          out.len);
+}
+
+int32_t eng_gltf_material_alpha_mode(uint64_t doc, int32_t mat) {
+    EngGltfDoc* d = eng_gltf_find(doc);
+    if (!d || mat < 0 || mat >= d->material_count) return 0;
+    return d->mats[mat].alpha_mode;
 }
 
 int32_t eng_gltf_material_tex_count(uint64_t doc, int32_t mat) {

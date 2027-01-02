@@ -432,6 +432,8 @@ fn main() {
     }
 
     // --- teardown: render objects first, then the engine ---------------------------
+    // The last frames may still be on the GPU.
+    if rendered { let _ = render::wait_idle(sc, TIMEOUT); }
     render::readback_destroy(rb);
     var i: i64 = 0;
     while i < fbh.len {

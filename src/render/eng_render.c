@@ -155,6 +155,7 @@ typedef struct EngRenderPipeline {
     int64_t push_size;
     VkPushConstantRange push_range; // kept alive through layout create
     int32_t has_vertex_input;
+    int32_t alpha_blend;      // decal state (eng_render_mesh_blend)
     // [frame slot][draw cursor]: ENG_VK_FRAMES_IN_FLIGHT x
     // ENG_RENDER_MAX_DRAW_SETS sets, one flat allocation.
     VkDescriptorSet dset[ENG_VK_FRAMES_IN_FLIGHT][ENG_RENDER_MAX_DRAW_SETS];
@@ -176,6 +177,9 @@ typedef struct EngRenderPipeline {
     VkDeviceMemory light_pool_mem;
     void* light_pool_map;
     int32_t cursor[ENG_VK_FRAMES_IN_FLIGHT]; // per-slot draw cursors
+    int32_t reset_requested;  // pipeline_new_frame; applied by the next draw
+    uint64_t drawn_swapchain; // the last draw's swapchain + frame index
+    int64_t drawn_frame;
     // M2-T6 debug draws (eng_render_draw_mesh_ex modes 1/2): the mesh
     // pipeline's LINE_LIST twin — same layout + shader modules, input
     // assembly LINE_LIST instead of TRIANGLE_LIST. Created lazily on
@@ -576,6 +580,17 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     (void)vert_entry; (void)frag_entry; (void)bindings;
     (void)push_size; (void)vertex_input; (void)normal_binding;
     ENG_RENDER_NO_VULKAN_RET(uint64_t, 0)
+}
+uint64_t eng_render_pipeline_mesh_blend(uint64_t device, uint64_t render_pass,
+                                        EngStr vert_spv, EngStr frag_spv,
+                                        EngStr vert_entry, EngStr frag_entry,
+                                        EngI64Slice bindings,
+                                        int64_t push_size,
+                                        int64_t vertex_input,
+                                        int32_t normal_binding) {
+    return eng_render_pipeline_mesh(device, render_pass, vert_spv, frag_spv,
+        vert_entry, frag_entry, bindings, push_size, vertex_input,
+        normal_binding);
 }
 void eng_render_pipeline_new_frame(uint64_t pipeline) { (void)pipeline; }
 int32_t eng_render_draw_mesh(uint64_t swapchain, uint64_t pipeline,
@@ -2329,12 +2344,32 @@ static void eng_render_mesh_vi(int32_t vertex_input,
     }
 }
 
-uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
-                                  EngStr vert_spv, EngStr frag_spv,
-                                  EngStr vert_entry, EngStr frag_entry,
-                                  EngI64Slice bindings,
-                                  int64_t push_size, int64_t vertex_input,
-                                  int32_t normal_binding) {
+// Blended decals (glTF alphaMode BLEND): source-alpha over the opaque
+// scene. Depth is tested but not written, and biased toward the camera so
+// geometry coplanar with its wall does not z-fight. Destination alpha is
+// kept as the opaque pass left it.
+static void eng_render_mesh_blend(VkPipelineRasterizationStateCreateInfo* rs,
+                                  VkPipelineColorBlendAttachmentState* att,
+                                  VkPipelineDepthStencilStateCreateInfo* ds) {
+    rs->depthBiasEnable = VK_TRUE;
+    rs->depthBiasConstantFactor = -4.0f;
+    rs->depthBiasSlopeFactor = -1.0f;
+    att->blendEnable = VK_TRUE;
+    att->srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    att->dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    att->colorBlendOp = VK_BLEND_OP_ADD;
+    att->srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    att->dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    att->alphaBlendOp = VK_BLEND_OP_ADD;
+    ds->depthWriteEnable = VK_FALSE;
+    ds->depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+}
+
+static uint64_t eng_render_pipeline_mesh_impl(
+        uint64_t device, uint64_t render_pass, EngStr vert_spv,
+        EngStr frag_spv, EngStr vert_entry, EngStr frag_entry,
+        EngI64Slice bindings, int64_t push_size, int64_t vertex_input,
+        int32_t normal_binding, int32_t alpha_blend) {
     VkDevice dev = eng_vk_raw_device(device);
     EngRenderPass* rp = eng_render_find_rp(render_pass);
     if (!dev || !rp) {
@@ -2471,6 +2506,7 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     p->normal_binding = normal_binding;
     p->push_size = push_size;
     p->has_vertex_input = (int32_t)vertex_input;
+    p->alpha_blend = alpha_blend;
     {
         int ti = 0, si = 0;
         for (int32_t i = 0; i < binding_count; i++) {
@@ -2877,6 +2913,7 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     pci.layout = layout;
     pci.renderPass = rp->rp;
     pci.subpass = 0;
+    if (alpha_blend) eng_render_mesh_blend(&rs, &blend_att, &ds);
     r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pci, NULL, &p->pipe);
     if (r != VK_SUCCESS) {
         vkDestroyShaderModule(dev, vert_mod, NULL);
@@ -2937,16 +2974,36 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
     return (uint64_t)(slot + 1);
 }
 
+uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
+                                  EngStr vert_spv, EngStr frag_spv,
+                                  EngStr vert_entry, EngStr frag_entry,
+                                  EngI64Slice bindings,
+                                  int64_t push_size, int64_t vertex_input,
+                                  int32_t normal_binding) {
+    return eng_render_pipeline_mesh_impl(device, render_pass, vert_spv,
+        frag_spv, vert_entry, frag_entry, bindings, push_size, vertex_input,
+        normal_binding, 0);
+}
+
+uint64_t eng_render_pipeline_mesh_blend(uint64_t device, uint64_t render_pass,
+                                        EngStr vert_spv, EngStr frag_spv,
+                                        EngStr vert_entry, EngStr frag_entry,
+                                        EngI64Slice bindings,
+                                        int64_t push_size,
+                                        int64_t vertex_input,
+                                        int32_t normal_binding) {
+    return eng_render_pipeline_mesh_impl(device, render_pass, vert_spv,
+        frag_spv, vert_entry, frag_entry, bindings, push_size, vertex_input,
+        normal_binding, 1);
+}
+
 void eng_render_pipeline_new_frame(uint64_t pipeline) {
     EngRenderPipeline* p = eng_render_find_pipe(pipeline);
     if (!p) return; // invalid handle: no-op (draw_mesh reports it)
-    // Reset every slot's draw cursor. The CPU records frames in order,
-    // so the slot being recorded now had its cursor consumed by the
-    // previous use of that slot — whose frame eng_vk's begin_frame has
-    // since waited for (issue #1 P1).
-    for (int32_t s = 0; s < ENG_VK_FRAMES_IN_FLIGHT; s++) {
-        p->cursor[s] = 0;
-    }
+    // Deferred to the next draw, which knows the frame: a second reset
+    // inside one recording would rewind onto descriptor sets and uniform
+    // slices the command buffer already references.
+    p->reset_requested = 1;
 }
 
 // --- M2-T6 debug draws (R-REN-9: wireframe + bounds modes) ----------------------
@@ -3057,6 +3114,7 @@ static VkResult eng_render_wire_twin(EngRenderPipeline* p) {
     pci.layout = p->layout;
     pci.renderPass = rp->rp;
     pci.subpass = 0;
+    if (p->alpha_blend) eng_render_mesh_blend(&rs, &blend_att, &ds);
     return vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pci, NULL,
                                      &p->wire_pipe);
 }
@@ -3179,6 +3237,20 @@ static int32_t eng_render_draw_mesh_mode(uint64_t swapchain,
         eng__set_last_error("draw_mesh outside the frame window");
         return ENG_ERR_BAD_ARG;
     }
+    // Apply a pending new_frame. The CPU records frames in order, so the
+    // slot being recorded had its cursor consumed by a frame begin_frame
+    // has since waited for (issue #1 P1).
+    int64_t frame_index = eng_vk_raw_frame_index(swapchain);
+    if (p->reset_requested) {
+        if (p->drawn_swapchain != swapchain || p->drawn_frame != frame_index) {
+            for (int32_t s = 0; s < ENG_VK_FRAMES_IN_FLIGHT; s++) {
+                p->cursor[s] = 0;
+            }
+        }
+        p->reset_requested = 0;
+    }
+    p->drawn_swapchain = swapchain;
+    p->drawn_frame = frame_index;
     if (p->cursor[slot] >= ENG_RENDER_MAX_DRAW_SETS) {
         char msg[128];
         snprintf(msg, sizeof(msg),
@@ -3739,6 +3811,7 @@ uint64_t eng_render_pipeline_sky(uint64_t device, uint64_t render_pass,
         bi.range = (VkDeviceSize)ub_size;
         VkDescriptorImageInfo ti;
         memset(&ti, 0, sizeof(ti));
+        ti.imageView = p->fb_white_view;
         ti.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         VkDescriptorImageInfo tinfo_cube;
         memset(&tinfo_cube, 0, sizeof(tinfo_cube));

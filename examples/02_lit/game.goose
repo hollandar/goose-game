@@ -347,6 +347,7 @@ fn main() {
     var draws:       Draw[>..] = [];
     var hdr:         u64       = 0;
     var ldr:         u64       = 0;
+    var depth_scene: u64       = 0;
     var sun_map:     u64       = 0;
     var spot_map:    u64       = 0;
     var fb_scene_h:  u64       = 0;
@@ -440,8 +441,8 @@ fn main() {
 
         hdr = render::texture_create_color(d, info.width, info.height, 97);
         ldr = render::texture_create_color(d, info.width, info.height, 37);
-        let depth_scene = render::texture_create_depth(d, info.width,
-                                                       info.height);
+        depth_scene = render::texture_create_depth(d, info.width,
+                                                   info.height);
         sun_map = render::texture_create_depth(d, atlas as i32,
                                                atlas as i32);
         spot_map = render::texture_create_depth(d, SPOT_ATLAS as i32,
@@ -836,12 +837,23 @@ fn main() {
     }
 
     // --- teardown: render objects first (no cascade), then the engine -------------
+    // The last frames may still be on the GPU.
+    if rendered { let _ = render::wait_idle(sc, 1000000000); }
     render::readback_destroy(rb);
     var i: i64 = 0;
     while i < fbh.len {
         var fb = render::Framebuffer { handle: fbh[i], error: [] };
         render::framebuffer_destroy(fb);
         i = i + 1;
+    }
+    for h in [fb_scene_h, fb_ldr_h, fb_sun_h, fb_spot_h] {
+        var fb = render::Framebuffer { handle: h, error: [] };
+        render::framebuffer_destroy(fb);
+    }
+    for h in [hdr, ldr, depth_scene, sun_map, spot_map] {
+        var t = default<assets::Texture>();
+        t.handle = h;
+        assets::texture_destroy(t);
     }
     if samp_shadow != 0 { assets::sampler_destroy(samp_shadow); }
     if post_samp != 0 { assets::sampler_destroy(post_samp); }

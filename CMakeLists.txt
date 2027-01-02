@@ -428,6 +428,7 @@ target_include_directories(eng_audio_device PRIVATE third_party/miniaudio)
 if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
   # MSVC requires an explicit opt-in for C11 <stdatomic.h>.
   target_compile_options(eng_spatial PRIVATE /experimental:c11atomics)
+  target_compile_options(eng_spatial_phonon PRIVATE /experimental:c11atomics)
   target_compile_options(eng_audio_device PRIVATE /experimental:c11atomics)
 endif()
 

@@ -1854,6 +1854,26 @@ fn stop_voice(dev: u64, voice: u64) -> bool {
     return eng_audio_device_stop_voice(dev, voice) == 0;
 }
 
+/// Queue game-produced PCM (a decoded Ambisonic bed, a reverb tail) on
+/// one of the device's 2 lanes. `stereo` is planar, all L then all R
+/// (reverb_decode_ex's output), at the device rate, and is copied. A
+/// lane plays its blocks back to back; lanes sum over the mix under the
+/// master gain (no bus, no spatialization). false = refused whole (dead
+/// device, bad lane/length, or no room).
+/// Example:
+///     if audio::device_pcm_queued(dev, 0) < 4096 {
+///         audio::device_push_pcm(dev, 0, decoded);
+///     }
+fn device_push_pcm(dev: u64, lane: u32, stereo: const f32[:]) -> bool {
+    return eng_audio_device_push_pcm(dev, lane, stereo) == 0;
+}
+
+/// Frames queued on a PCM lane and not yet played — pace a continuous
+/// source with it so it follows the device clock, not the frame rate.
+fn device_pcm_queued(dev: u64, lane: u32) -> i32 {
+    return eng_audio_device_pcm_queued(dev, lane);
+}
+
 /// Whether a voice is still being rendered (the clip-free gate): 1 =
 /// active, 0 = finished naturally (ran past its buffer), negative =
 /// the handle no longer resolves (stopped, recycled, or dead —
@@ -2489,6 +2509,11 @@ extern fn eng_audio_device_play_clip(dev: u64, request: u64, clip: u64,
     = "eng_audio_device_play_clip";
 extern fn eng_audio_device_stop_voice(dev: u64, voice: u64) -> i32
     = "eng_audio_device_stop_voice";
+extern fn eng_audio_device_push_pcm(dev: u64, lane: u32,
+                                     stereo: const f32[:]) -> i32
+    = "eng_audio_device_push_pcm";
+extern fn eng_audio_device_pcm_queued(dev: u64, lane: u32) -> i32
+    = "eng_audio_device_pcm_queued";
 extern fn eng_audio_device_poll_event(dev: u64,
                                       out: EngDeviceEventRaw&) -> i32
     = "eng_audio_device_poll_event";

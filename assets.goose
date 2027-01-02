@@ -678,6 +678,7 @@ extern fn eng_gltf_prim_attr_floats(doc: u64, mesh: i32, prim: i32, attr: i32) -
 extern fn eng_gltf_prim_attr_data(doc: u64, mesh: i32, prim: i32, attr: i32, out: f32[:]) -> i64 = "eng_gltf_prim_attr_data";
 
 extern fn eng_gltf_material_pbr(doc: u64, mat: i32, out: f32[:]) -> i64 = "eng_gltf_material_pbr";
+extern fn eng_gltf_material_alpha_mode(doc: u64, mat: i32) -> i32 = "eng_gltf_material_alpha_mode";
 extern fn eng_gltf_material_tex_count(doc: u64, mat: i32) -> i32 = "eng_gltf_material_tex_count";
 extern fn eng_gltf_material_tex(doc: u64, mat: i32, i: i32) -> i64 = "eng_gltf_material_tex";
 
@@ -966,6 +967,16 @@ fn gltf_prim_attr_data(doc: GltfDoc, mesh: i32, prim: i32, attr: i32) -> f32[>..
     let got = eng_gltf_prim_attr_data(doc.handle, mesh, prim, attr, out);
     if got != n { out.resize(0, 0.0); }
     return out;
+}
+
+/// True when the material's glTF alphaMode is BLEND: draw it with a
+/// blended pipeline after the opaque meshes. False on an invalid index.
+/// Example:
+///     var doc = assets::gltf_load("models/prop.glb");
+///     let decal = assets::gltf_material_blends(doc, 0);
+fn gltf_material_blends(doc: GltfDoc, mat: i32) -> bool {
+    return doc.handle != 0
+        && eng_gltf_material_alpha_mode(doc.handle, mat) == 2;
 }
 
 /// PBR metallic-roughness factors: 9 floats — baseColor[0..3],

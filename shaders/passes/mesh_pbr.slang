@@ -631,8 +631,8 @@ V2F vertMainSkin(
 float4 fragMain(V2F i) : SV_Target {
     // --- material + geometry ------------------------------------------------
     float2 uv = i.uv * material.tiling + material.offset;
-    float3 albedo = material.base_color.rgb
-                   * albedo_tex.Sample(albedo_samp, uv).rgb;
+    float4 base = albedo_tex.Sample(albedo_samp, uv);
+    float3 albedo = material.base_color.rgb * base.rgb;
     // glTF semantics: the metal-rough texture carries roughness in G,
     // metallic in B, both multiplied by the factors.
     float4 mr = metal_rough_tex.Sample(metal_rough_samp, uv);
@@ -815,5 +815,7 @@ float4 fragMain(V2F i) : SV_Target {
     float fog_t = exp(-frame.fog.w * length(i.vdir));
     color = lerp(frame.fog.rgb, color, fog_t);
 
-    return float4(color, material.base_color.a);
+    // Alpha only reaches the screen through the blended (decal) pipeline;
+    // the texture's alpha is the decal's mask.
+    return float4(color, material.base_color.a * base.a);
 }

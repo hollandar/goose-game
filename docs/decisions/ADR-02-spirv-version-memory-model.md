@@ -100,3 +100,9 @@ Safety of committing generated binaries here:
 `shaders/reflection.json` stays gitignored: it is a dev-only input to
 `tools/gen_reflection.py`, never consumed by a game build. The SPIR-V
 version / memory-model decision above is untouched.
+
+## Amendment 3 (2027-01-02): instance API version
+
+SPIR-V 1.5 is only valid from Vulkan 1.2, so `eng_vk` requests a 1.2
+instance (capped to the loader's version). A 1.0 request made every
+`vkCreateShaderModule` fail validation (VUID 08737 / 08742).

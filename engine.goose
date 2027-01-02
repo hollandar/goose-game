@@ -104,10 +104,10 @@ fn init(cfg: Config) -> bool {
 
     if g_device.handle == 0 {
         if g_window.handle == 0 {
-            log("no window and no Vulkan device — nothing to run");
+            log("no window and no Vulkan device - nothing to run");
             return false;
         }
-        log("no Vulkan device — running window-only (frame loop still live)");
+        log("no Vulkan device - running window-only (frame loop still live)");
         return true;
     }
     if g_window.handle != 0 && render::window_surface_supported() {
@@ -120,14 +120,14 @@ fn init(cfg: Config) -> bool {
         g_surface = render::headless_surface(g_device);
         if g_surface != 0 {
             g_headless = true;
-            log("headless surface — offscreen rendering (no window surface)");
+            log("headless surface - offscreen rendering (no window surface)");
         }
     }
     if g_surface != 0 {
         g_swapchain = render::swapchain_create(g_device, g_surface,
                                                g_window.width, g_window.height);
         if g_swapchain.handle == 0 {
-            log("no swapchain — running window-only");
+            log("no swapchain - running window-only");
         }
     }
     return true;

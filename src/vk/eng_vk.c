@@ -356,7 +356,18 @@ uint64_t eng_vk_instance_create(int32_t validation) {
     VkApplicationInfo app;
     memset(&app, 0, sizeof(app));
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    // The shaders are SPIR-V 1.5 (ADR-02), which needs Vulkan 1.2. A 1.0
+    // loader lacks vkEnumerateInstanceVersion and rejects anything newer.
     app.apiVersion = VK_API_VERSION_1_0;
+    PFN_vkEnumerateInstanceVersion enum_version =
+        (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(
+            NULL, "vkEnumerateInstanceVersion");
+    uint32_t loader_version = 0;
+    if (enum_version && enum_version(&loader_version) == VK_SUCCESS &&
+        loader_version >= VK_API_VERSION_1_1) {
+        app.apiVersion = loader_version < VK_API_VERSION_1_2
+                             ? loader_version : VK_API_VERSION_1_2;
+    }
 
     VkInstanceCreateInfo ci;
     memset(&ci, 0, sizeof(ci));
@@ -1829,6 +1840,9 @@ int32_t eng_vk_swapchain_wait_idle(uint64_t swapchain, int64_t timeout_ns) {
     for (int i = 0; i < ENG_VK_FRAMES_IN_FLIGHT; i++) {
         vsc->frame_pending[i] = 0;
     }
+    // begin_frame only resets fences still marked pending, so reset here
+    // or the slot's next submit gets a signalled fence.
+    vkResetFences(vsc->dev, (uint32_t)npending, pending);
     return ENG_OK;
 #endif
 }

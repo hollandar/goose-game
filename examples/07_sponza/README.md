@@ -173,6 +173,8 @@ guard:
   percentile shape, the warm/near-black color signatures, the floor
   band, no blowout — calibrated against the reference golden with
   >= 5x headroom).
+* The dirt decals (glTF `alphaMode: BLEND`) are drawn after the opaque
+  meshes with alpha blending, and cast no shadows.
 * The workflow (`.github/workflows/ci.yml`): the subset is fetched
   on-demand (`fetch_sponza.py --from-asset`, cached, keyed on the fetch
   tool — the publish-time edit rotates the key). While the v0.2 release

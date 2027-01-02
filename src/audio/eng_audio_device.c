@@ -20,6 +20,7 @@
 
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "eng_audio.h"
@@ -51,6 +52,16 @@ const char* eng_audio_device_last_error(void)
 static const char* const FALLBACK_NULL_MSG =
     "no playback device available; running on the silent null backend "
     "(R-AUDIO-13 degradation)";
+static const char* const FORCED_NULL_MSG =
+    "silent null backend selected explicitly (R-AUDIO-16)";
+
+// One pushed-PCM lane (SPSC, interleaved stereo). `buf` is allocated by the
+// first push, before the head publish that lets the audio thread read it.
+typedef struct {
+    float* buf;
+    _Atomic uint32_t head;  // next write frame (main thread)
+    _Atomic uint32_t tail;  // next read frame (audio thread)
+} PcmLane;
 
 typedef struct {
     int32_t in_use;
@@ -89,6 +100,8 @@ typedef struct {
     // eng_audio_device_spatial_attached — hence the atomic (the same
     // single-word-read shape the counters above use).
     _Atomic int32_t spatial_attached;
+
+    PcmLane pcm[ENG_AUDIO_DEVICE_PCM_LANES];
 } DeviceSlot;
 
 static DeviceSlot g_devices[ENG_AUDIO_DEVICE_MAX];
@@ -233,6 +246,33 @@ static void drain_commands(DeviceSlot* d)
     atomic_fetch_add_explicit(&d->commands_applied, applied, memory_order_relaxed);
 }
 
+// Add the queued PCM lanes on top of the mixer output (audio thread), under
+// the master gain/mute. Queued frames are consumed even while muted.
+static void mix_pcm(DeviceSlot* d, float* out, uint32_t frames)
+{
+    float gain = 1.0f;
+    int32_t muted = 0;
+    eng_mix_get_master_gain(d->mixer, &gain);
+    eng_mix_get_master_mute(d->mixer, &muted);
+    if (muted)
+        gain = 0.0f;
+    for (int i = 0; i < ENG_AUDIO_DEVICE_PCM_LANES; i++) {
+        PcmLane* l = &d->pcm[i];
+        uint32_t t = atomic_load_explicit(&l->tail, memory_order_relaxed);
+        uint32_t h = atomic_load_explicit(&l->head, memory_order_acquire);
+        uint32_t n = h - t < frames ? h - t : frames;
+        for (uint32_t f = 0; f < n; f++) {
+            const float* in =
+                &l->buf[2 * ((t + f) & (ENG_AUDIO_DEVICE_PCM_CAP - 1))];
+            for (int c = 0; c < 2; c++) {
+                float v = out[2 * f + c] + gain * in[c];
+                out[2 * f + c] = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
+            }
+        }
+        atomic_store_explicit(&l->tail, t + n, memory_order_release);
+    }
+}
+
 // --- miniaudio callbacks (audio thread / backend thread) ---------------------------
 
 // The data callback: miniaudio's audio thread. Single caller of the mixer —
@@ -262,6 +302,7 @@ static void eng_audio_device_data_cb(ma_device* pDevice, void* pOutput,
     // frameCount * DEVICE_CHANNELS floats). send_out stays NULL until the
     // effect chain lands (M9-T4).
     eng_mix_render(d->mixer, (float*)pOutput, frameCount, NULL);
+    mix_pcm(d, (float*)pOutput, frameCount);
 
     // Underrun reporting as a flat event: the mixer counts voices that ran
     // past their buffer; any increase since the last callback becomes one
@@ -331,6 +372,11 @@ static void reset_slot(DeviceSlot* d)
     atomic_store_explicit(&d->cmd_tail, 0, memory_order_relaxed);
     atomic_store_explicit(&d->evt_head, 0, memory_order_relaxed);
     atomic_store_explicit(&d->evt_tail, 0, memory_order_relaxed);
+    for (int i = 0; i < ENG_AUDIO_DEVICE_PCM_LANES; i++) {
+        d->pcm[i].buf = NULL;
+        atomic_store_explicit(&d->pcm[i].head, 0, memory_order_relaxed);
+        atomic_store_explicit(&d->pcm[i].tail, 0, memory_order_relaxed);
+    }
 }
 
 static uint64_t device_init_impl(int32_t sample_rate, int32_t frame_size,
@@ -411,8 +457,8 @@ static uint64_t device_init_impl(int32_t sample_rate, int32_t frame_size,
         // The explicit degradation R-AUDIO-13 requires: a queryable reason
         // AND a logged error. The device still runs (timer-driven silence):
         // the mixer advances, streams report progress, underruns count.
-        d->fallback_reason = FALLBACK_NULL_MSG;
-        fprintf(stderr, "[audio] %s\n", FALLBACK_NULL_MSG);
+        d->fallback_reason = force_null ? FORCED_NULL_MSG : FALLBACK_NULL_MSG;
+        fprintf(stderr, "[audio] %s\n", d->fallback_reason);
     }
     return make_handle((uint32_t)slot);
 }
@@ -442,6 +488,8 @@ void eng_audio_device_uninit(uint64_t dev)
     // mixer down.
     ma_device_uninit(&d->dev);
     eng_mix_shutdown(d->mixer);
+    for (int i = 0; i < ENG_AUDIO_DEVICE_PCM_LANES; i++)
+        free(d->pcm[i].buf);
     reset_slot(d);
 }
 
@@ -636,6 +684,52 @@ int32_t eng_audio_device_stop_voice(uint64_t dev, uint64_t voice)
     c.type = ENG_AUDIO_CMD_STOP;
     c.source = voice;
     return eng_audio_device_post_command(dev, &c);
+}
+
+// --- PCM push ------------------------------------------------------------------------
+
+int32_t eng_audio_device_push_pcm(uint64_t dev, uint32_t lane,
+                                  EngF32Slice stereo)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL || lane >= ENG_AUDIO_DEVICE_PCM_LANES ||
+        stereo.data == NULL || stereo.len <= 0 || stereo.len % 2 != 0) {
+        set_error("eng_audio_device_push_pcm: bad device, lane, or block");
+        return ENG_AUDIO_DEVICE_ERR_BAD_ARG;
+    }
+    PcmLane* l = &d->pcm[lane];
+    uint32_t h = atomic_load_explicit(&l->head, memory_order_relaxed);
+    uint32_t t = atomic_load_explicit(&l->tail, memory_order_acquire);
+    int64_t frames = stereo.len / 2;
+    if (frames > (int64_t)(ENG_AUDIO_DEVICE_PCM_CAP - (h - t))) {
+        set_error("eng_audio_device_push_pcm: lane full");
+        return ENG_AUDIO_DEVICE_ERR_FULL;
+    }
+    if (l->buf == NULL) {
+        l->buf = (float*)malloc(sizeof(float) * 2 * ENG_AUDIO_DEVICE_PCM_CAP);
+        if (l->buf == NULL) {
+            set_error("eng_audio_device_push_pcm: out of memory");
+            return ENG_AUDIO_DEVICE_ERR_INIT;
+        }
+    }
+    for (int64_t f = 0; f < frames; f++) {
+        float* o = &l->buf[2 * ((h + (uint32_t)f) &
+                                (ENG_AUDIO_DEVICE_PCM_CAP - 1))];
+        o[0] = stereo.data[f];
+        o[1] = stereo.data[frames + f];
+    }
+    atomic_store_explicit(&l->head, h + (uint32_t)frames, memory_order_release);
+    return ENG_AUDIO_DEVICE_OK;
+}
+
+int32_t eng_audio_device_pcm_queued(uint64_t dev, uint32_t lane)
+{
+    DeviceSlot* d = get_device(dev);
+    if (d == NULL || lane >= ENG_AUDIO_DEVICE_PCM_LANES)
+        return 0;
+    return (int32_t)(
+        atomic_load_explicit(&d->pcm[lane].head, memory_order_relaxed) -
+        atomic_load_explicit(&d->pcm[lane].tail, memory_order_acquire));
 }
 
 // --- Mixer control convenience (M9-T6) ----------------------------------------------

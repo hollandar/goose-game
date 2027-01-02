@@ -137,7 +137,8 @@ static void test_null_device_lifecycle(void)
     // The degradation is explicit and queryable (R-AUDIO-13's "explicit
     // error"; the stderr log rides with it in the implementation).
     CHECK(eng_audio_device_backend(dev) == ENG_AUDIO_DEVICE_BACKEND_NULL);
-    CHECK(strlen(eng_audio_device_fallback_reason(dev)) > 0);
+    CHECK(strcmp(eng_audio_device_fallback_reason(dev),
+                 "silent null backend selected explicitly (R-AUDIO-16)") == 0);
 
     // Geometry: 0/0 defaulted to stereo f32 @ 48 kHz / 1024-frame periods.
     CHECK(eng_audio_device_sample_rate(dev) == 48000);
@@ -831,6 +832,45 @@ static void test_mixer_control_wrappers(void)
     printf("  mixer control wrappers ok\n");
 }
 
+// --- 11. PCM push: bounded lanes drained by the device clock -----------------------------
+
+static int pcm_drained(void* arg)
+{
+    uint64_t dev = *(uint64_t*)arg;
+    return eng_audio_device_pcm_queued(dev, 0) == 0;
+}
+
+static void test_pcm_push(void)
+{
+    static float block[2 * ENG_AUDIO_DEVICE_PCM_CAP];
+    uint64_t dev = eng_audio_device_init_null(0, 0);
+    CHECK(dev != 0);
+
+    EngF32Slice s = {block, 2048};
+    EngF32Slice odd = {block, 3};
+    CHECK(eng_audio_device_push_pcm(0, 0, s) == ENG_AUDIO_DEVICE_ERR_BAD_ARG);
+    CHECK(eng_audio_device_push_pcm(dev, ENG_AUDIO_DEVICE_PCM_LANES, s)
+              == ENG_AUDIO_DEVICE_ERR_BAD_ARG);
+    CHECK(eng_audio_device_push_pcm(dev, 0, odd)
+              == ENG_AUDIO_DEVICE_ERR_BAD_ARG);
+
+    // A stopped device holds what it is given; lanes are independent and a
+    // block that does not fit is refused whole.
+    CHECK(eng_audio_device_push_pcm(dev, 0, s) == ENG_AUDIO_DEVICE_OK);
+    EngF32Slice all = {block, 2 * ENG_AUDIO_DEVICE_PCM_CAP};
+    CHECK(eng_audio_device_push_pcm(dev, 0, all) == ENG_AUDIO_DEVICE_ERR_FULL);
+    CHECK(eng_audio_device_pcm_queued(dev, 0) == 1024);
+    CHECK(eng_audio_device_pcm_queued(dev, 1) == 0);
+
+    CHECK(eng_audio_device_start(dev) == ENG_AUDIO_DEVICE_OK);
+    clock_t t0 = clock();
+    CHECK(wait_until(pcm_drained, &dev, &t0) == 1);
+
+    eng_audio_device_uninit(dev);
+    CHECK(eng_audio_device_pcm_queued(dev, 0) == 0);
+    printf("  pcm push ok\n");
+}
+
 int main(void)
 {
     printf("audio_device\n");
@@ -844,6 +884,7 @@ int main(void)
     test_clip_through_device();
     test_spatial_attach();
     test_mixer_control_wrappers();
+    test_pcm_push();
     printf("PASS audio_device\n");
     return 0;
 }

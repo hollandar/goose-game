@@ -940,6 +940,11 @@ fn zone_name(zi: i64) -> const u8[:] {
     return "west";
 }
 
+// A draw's material is a glTF alphaMode BLEND one (the dirt decals).
+fn is_blended(blends: const bool[:], m: i32) -> bool {
+    return m >= 0 && m < blends.len as i32 && blends[m];
+}
+
 // The light rig (R-DEMO-4's recorded rig): the sun entity + the seven
 // arcade lamps, as scene Light entities (the light list's source —
 // light_list_build culls + orders them; the directional first).
@@ -1349,6 +1354,7 @@ fn main() {
     var rp_present = render::RenderPass { handle: 0, error: [] };
     var rp_d = render::RenderPass { handle: 0, error: [] };
     var pipe = render::Pipeline { handle: 0, uniform_size: 0, error: [] };
+    var pipe_blend = render::Pipeline { handle: 0, uniform_size: 0, error: [] };
     var pipe_d = render::Pipeline { handle: 0, uniform_size: 0, error: [] };
     var pipe_tonemap = render::Pipeline { handle: 0, uniform_size: 0, error: [] };
     var pipe_fxaa = render::Pipeline { handle: 0, uniform_size: 0, error: [] };
@@ -1360,6 +1366,7 @@ fn main() {
     var rendered = false;
     var draws:   assets::SceneDraw[>..] = [];
     var mats:    assets::Material[>..]  = [];
+    var blends:  bool[>..]              = []; // material -> alphaMode BLEND
     var img_tex: u64[>..]               = []; // glTF image index -> texture
     var tex_keep: u64[>..]              = []; // teardown list
     var eq_tex = default<assets::Texture>();
@@ -1397,6 +1404,8 @@ fn main() {
         rp_present = render::render_pass_create(d, fmt, 0);
         rp_d = render::render_pass_create_depth(d, 126);
         pipe = render::mesh_pipeline_lights_ibl_shadows(d, rp_scene);
+        pipe_blend = render::mesh_pipeline_lights_ibl_shadows_blend(d,
+                                                                    rp_scene);
         pipe_d = render::shadow_depth_pipeline(d, rp_d);
         pipe_tonemap = render::post_tonemap_pipeline(d, rp_ldr);
         pipe_fxaa = render::post_fxaa_pipeline(d, rp_present);
@@ -1404,6 +1413,7 @@ fn main() {
         rendered = rp_scene.handle != 0 && rp_ldr.handle != 0
                 && rp_present.handle != 0 && rp_d.handle != 0
                 && pipe.handle != 0 && pipe_d.handle != 0
+                && pipe_blend.handle != 0
                 && pipe_tonemap.handle != 0 && pipe_fxaa.handle != 0
                 && pipe_sky.handle != 0;
 
@@ -1417,6 +1427,11 @@ fn main() {
                                                atlas as i32);
         spot_map = render::texture_create_depth(d, SPOT_ATLAS as i32,
                                                 SPOT_ATLAS as i32);
+        tex_keep.push(hdr);
+        tex_keep.push(ldr);
+        tex_keep.push(depth_scene);
+        tex_keep.push(sun_map);
+        tex_keep.push(spot_map);
         var fb_scene = render::Framebuffer { handle: 0, error: [] };
         var fb_ldr = render::Framebuffer { handle: 0, error: [] };
         var fb_sun = render::Framebuffer { handle: 0, error: [] };
@@ -1532,6 +1547,7 @@ fn main() {
             let m, ok = assets::gltf_material(doc, mi);
             if !ok { upload_ok = false; }
             mats.push(m);
+            blends.push(assets::gltf_material_blends(doc, mi));
             mi += 1;
         }
 
@@ -2045,7 +2061,8 @@ fn main() {
                 var dk: i64 = 0;
                 while dk < draws.len {
                     let wt, wok = scene::world_transform_get(ents[dk]);
-                    if wok && draws[dk].mesh != 0 {
+                    if wok && draws[dk].mesh != 0
+                            && !is_blended(blends[..], draws[dk].material) {
                         render::draw_mesh(sc, pipe_d, draws[dk].mesh, stub4,
                                           sframe, none64, none64,
                                           mat4_f32(wt.matrix), noneF);
@@ -2082,7 +2099,8 @@ fn main() {
                     var dk: i64 = 0;
                     while dk < draws.len {
                         let wt, wok = scene::world_transform_get(ents[dk]);
-                        if wok && draws[dk].mesh != 0 {
+                        if wok && draws[dk].mesh != 0
+                                && !is_blended(blends[..], draws[dk].material) {
                             render::draw_mesh(sc, pipe_d, draws[dk].mesh,
                                               stub4, sframe, none64, none64,
                                               mat4_f32(wt.matrix), noneF);
@@ -2106,16 +2124,22 @@ fn main() {
             let blk = sky::sky_block(inv_vp, camf, sky::environment());
             render::draw_sky(sc, pipe_sky, blk, sky_tex, sky_samp);
             render::pipeline_new_frame(pipe);
+            render::pipeline_new_frame(pipe_blend);
             tex8[5] = env_cube.handle;
             tex8[6] = sun_map;
             tex8[7] = spot_map;
             samp8[5] = samp_cube;
             samp8[6] = samp_shadow;
             samp8[7] = samp_shadow;
+            // Opaque first, then the blended decals over them.
+            var layer: i32 = 0;
+            while layer < 2 {
             var dk: i64 = 0;
             while dk < draws.len {
                 let wt, wok = scene::world_transform_get(ents[dk]);
-                if wok && draws[dk].mesh != 0 {
+                if wok && draws[dk].mesh != 0
+                        && is_blended(blends[..], draws[dk].material)
+                           == (layer == 1) {
                     let m = draws[dk].material;
                     var matp = def_mat.params;
                     tex8[0] = 0; samp8[0] = 0;
@@ -2143,11 +2167,19 @@ fn main() {
                             slot_i += 1;
                         }
                     }
-                    render::draw_mesh_ex(sc, pipe, draws[dk].mesh,
+                    if layer == 0 {
+                        render::draw_mesh_ex(sc, pipe, draws[dk].mesh,
                                   mode, matp, frame, tex8, samp8,
                                   mat4_f32(wt.matrix), lights);
+                    } else {
+                        render::draw_mesh_ex(sc, pipe_blend, draws[dk].mesh,
+                                  mode, matp, frame, tex8, samp8,
+                                  mat4_f32(wt.matrix), lights);
+                    }
                 }
                 dk += 1;
+            }
+            layer += 1;
             }
             render::end_pass(sc);
 
@@ -2299,6 +2331,10 @@ fn main() {
 
     // --- teardown: render objects first (no cascade), then the engine -------------
     render::readback_destroy(rb);
+    for h in [fb_scene_h, fb_ldr_h, fb_sun_h, fb_spot_h] {
+        var fb = render::Framebuffer { handle: h, error: [] };
+        render::framebuffer_destroy(fb);
+    }
     var i: i64 = 0;
     while i < fbh.len {
         var fb = render::Framebuffer { handle: fbh[i], error: [] };
@@ -2330,6 +2366,7 @@ fn main() {
     render::pipeline_destroy(pipe_fxaa);
     render::pipeline_destroy(pipe_tonemap);
     render::pipeline_destroy(pipe_d);
+    render::pipeline_destroy(pipe_blend);
     render::pipeline_destroy(pipe);
     render::render_pass_destroy(rp_d);
     render::render_pass_destroy(rp_present);

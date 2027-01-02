@@ -95,6 +95,7 @@
 #include <stdint.h>
 
 #include "eng_mix.h"
+#include "eng_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -105,6 +106,9 @@ extern "C" {
 #define ENG_AUDIO_DEVICE_MAX     4   // concurrent device handles
 #define ENG_AUDIO_DEVICE_CMD_CAP 64  // command ring capacity (power of two)
 #define ENG_AUDIO_DEVICE_EVT_CAP 64  // event ring capacity (power of two)
+#define ENG_AUDIO_DEVICE_PCM_LANES 2       // independent PCM queues, summed
+#define ENG_AUDIO_DEVICE_PCM_CAP   131072  // frames per lane (power of two,
+                                           // ~2.7 s at 48 kHz)
 
 // --- Backend / state / status ---------------------------------------------------
 
@@ -308,6 +312,25 @@ int32_t eng_audio_device_play_clip(uint64_t dev, uint64_t request_id,
 // eng_audio_device_post_command. Named stop_voice to keep it apart from
 // eng_audio_device_stop(), which stops the whole device's DELIVERY.
 int32_t eng_audio_device_stop_voice(uint64_t dev, uint64_t voice);
+
+// --- PCM push (game-synthesized audio) -----------------------------------------------
+
+// Queue a block of stereo audio for playback — the path for PCM the game
+// produces itself (a decoded Ambisonic bed, a reverb tail). `stereo` is
+// PLANAR, len/2 L samples then len/2 R samples (reverb_decode_ex's output
+// layout), at the device's sample rate, and is COPIED before returning.
+// Each lane plays its blocks back to back; lanes sum with each other and
+// with the mixer output. Master gain/mute apply; buses and spatialization
+// do not. An empty lane is silence. All-or-nothing: ENG_AUDIO_DEVICE_OK,
+// ERR_BAD_ARG (dead handle / bad lane / empty or odd len), ERR_FULL (no
+// room for the whole block; never blocks), or ERR_INIT (out of memory).
+// Single-producer per lane.
+int32_t eng_audio_device_push_pcm(uint64_t dev, uint32_t lane,
+                                  EngF32Slice stereo);
+
+// Frames queued on `lane` and not yet played (0 for a dead handle / bad
+// lane) — poll it to pace a continuous source against the device clock.
+int32_t eng_audio_device_pcm_queued(uint64_t dev, uint32_t lane);
 
 // --- Mixer control (M9-T6) -----------------------------------------------------------
 

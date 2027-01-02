@@ -169,11 +169,24 @@ uint64_t eng_render_pipeline_mesh(uint64_t device, uint64_t render_pass,
                                   int64_t push_size, int64_t vertex_input,
                                   int32_t normal_binding);
 
+// eng_render_pipeline_mesh for alpha-blended decals: source-alpha
+// blending, depth test without depth write, and a depth bias toward the
+// camera. Draw it after the opaque meshes of the same pass.
+uint64_t eng_render_pipeline_mesh_blend(uint64_t device, uint64_t render_pass,
+                                        EngStr vert_spv, EngStr frag_spv,
+                                        EngStr vert_entry, EngStr frag_entry,
+                                        EngI64Slice bindings,
+                                        int64_t push_size,
+                                        int64_t vertex_input,
+                                        int32_t normal_binding);
+
 // Reset the per-frame draw-set cursors — one per frames-in-flight slot,
 // all of them (call once per frame, before that frame's draws on this
 // pipeline). The slot being recorded had its cursor consumed by the
 // previous use of that slot, whose frame eng_vk's begin_frame has since
-// waited for (issue #1 P1).
+// waited for (issue #1 P1). The reset is applied by the next draw and
+// dropped if the pipeline already drew in that frame, so a second call
+// cannot overwrite sets the command buffer references.
 void eng_render_pipeline_new_frame(uint64_t pipeline);
 
 // One indexed draw. Records into the frame command buffer: writes the

@@ -40,9 +40,10 @@ Gates (all must hold; each prints one line):
      bright lamp/sun highlights at p99);
   4. warm stone + lamp pools — R-B > 30 covers >= 7% of samples
      (the reference is ~38%: the warm lamps own the lit bands);
-  5. deep unlit zones — mean < 12 covers >= 7% of samples (the
-     reference is ~37%: the colonnade interiors; an ambient-only
-     render would erase them);
+  5. deep unlit zones — mean < 12 covers >= 1% of samples (about 3%
+     with the dirt decals alpha-blended, measured on an AMD GPU: the far
+     doorways and window openings; the 37% once seen here was mostly the
+     decals drawn as opaque black patches);
   6. the nave floor — the bottom band carries a healthy count of lit
      pixels (the floor recedes to the far doors; the lamps + sun land
      on it);
@@ -218,10 +219,9 @@ def main():
     if warm_frac < 0.07:
         fail(f"only {warm_frac:.3%} warm pixels (<7%) — the lamps' warm pools "
              f"are missing (reference: ~38%)")
-    if dark_frac < 0.07:
-        fail(f"only {dark_frac:.3%} near-black pixels (<7%) — the deep unlit "
-             f"colonnade zones are erased (reference: ~37%; an ambient-only "
-             f"render would do this)")
+    if dark_frac < 0.01:
+        fail(f"only {dark_frac:.3%} near-black pixels (<1%) — the deep unlit "
+             f"zones are erased (expected: ~3%)")
     if sat_frac > 0.005:
         fail(f"{sat_frac:.3%} of pixels are fully saturated (>0.5%) — the "
              f"tonemap is clipping instead of rolling off (reference: ~0.1%, "
