@@ -2161,7 +2161,7 @@ dependency — the requirements-definition tasks can interleave.
 
 ---
 
-## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29 · T2 DONE 2026-12-30 · T3 DONE 2026-12-31 · T4 DONE 2026-12-31 · T5 DONE 2027-01-01 · T6 DONE 2027-01-01 · T7 DONE 2027-01-02 · T8 DONE 2027-01-02
+## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29 · T2 DONE 2026-12-30 · T3 DONE 2026-12-31 · T4 DONE 2026-12-31 · T5 DONE 2027-01-01 · T6 DONE 2027-01-01 · T7 DONE 2027-01-02 · T8 DONE 2027-01-02 · T9 DONE 2027-01-02
 
 M9 adds a first-class engine audio subsystem. The public API is Goose and
 backend-neutral; Steam Audio is the initial propagation/spatialization
@@ -2828,6 +2828,36 @@ mixing, threading, and editor workflows remain engine-owned.
   occlusion/reverb transitions, soundscape event ordering, and null/
   stereo/Steam Audio fallback. A real-GPU checklist records frame time,
   audio callback latency, memory, and asset license evidence.
+- **State (2027-01-02 — done):** Landed as six commits. **c1** — the
+  asset pipeline: `tools/fetch_sponza.py` authors the 629 MB subset
+  (72 textures × 2 tiers + the geometry bin + provenance) against
+  Intel's published package (sha256-pinned; the glTF entry verified
+  verbatim), with the manifest + `--check` + the release-asset zip
+  candidate. **c2** — the demo scene: `render::mesh_pipeline_lights_ibl_shadows`,
+  the recorded light rig (sun + seven `KHR_lights_punctual` lamps at
+  the glTF's own positions), two quality tiers (lo = 1k textures +
+  `light_budget 4` — the "dropped 4 light(s)" WARN is by design), and
+  the engine-cap raises the scene's shape needs (meshes 512, textures
+  128, images 256, draw sets 2048). **c3** — walkability: the human-
+  band collider bake (89 prims, the conservative cross² < 1e-8
+  degenerate filter), `physics::body_create_trimesh`, the character at
+  spawn with step_up 0.4, goldens re-baselined. **c4** — the soundscape
+  (§12A's integration testbed): the entrance bed + the occluded source
+  (per-tick occlusion-scaled gain, floor 0.15), the two one-shots, the
+  three reverb-zone drives (CPU-side — AudioSourceState has no reverb
+  send), the 11-prim acoustic scene; found + fixed the per-triangle
+  `mat_indices` contract bug (demo + audio.goose docstrings).
+  **c5** — the test increment: the teleport-based checkpoint probes
+  (input-free, deterministic by construction; bands dual-copied demo +
+  verifier), `tools/verify_sponza_run.py` + `verify_sponza_golden.py`
+  (both negative-tested), the CI fetch step (cache + the publish guard
+  — skip-with-warning while the release asset is unpublished), and the
+  determinism proof (golden byte-identical, probes + occ series
+  identical across two end-to-end runs). **c6** — the closure: the 25
+  planned traceability rows flip (three met* carries recorded per row),
+  ADR-15 §17, the release notes' Sponza section, and the real-GPU
+  checklist (`docs/checklists/m9-t9-real-gpu.md`). **M9 complete —
+  the plan is done (M0..M9, all milestones exited).**
 
 ---
 

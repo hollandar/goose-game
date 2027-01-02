@@ -1,8 +1,9 @@
-# Requirements traceability — v0.1
+# Requirements traceability — v0.2
 
-**Milestone:** M8-T6 (PLAN.md) · **Date:** 2026-12-29 · **Scope:** every
+**Milestone:** M9-T9 (PLAN.md) · **Date:** 2027-01-02 · **Scope:** every
 `R-*` requirement in REQUIREMENTS.md (129 ids: the 104 v0.1-scope plus
-the 25 M9-scope R-AUDIO/R-DEMO additions, carried as planned rows) →
+the 25 M9-scope R-AUDIO/R-DEMO additions — all delivered; the three
+met* carries are release-act / host-sign-off items, recorded per row) →
 the task that delivered it → the verification that proves it → its
 status.
 
@@ -33,16 +34,14 @@ DESIGN.md itself; the milestone records live in docs/checklists/.
 
 | Disposition | Count |
 |---|---|
-| met | 96 |
-| met\* | 5 |
+| met | 118 |
+| met\* | 8 |
 | deferred | 2 |
 | descoped | 1 |
-| planned | 25 |
+| planned | 0 |
 | **total** | **129** |
 
 Per REQUIREMENTS section: §3: 3 · §4: 5 · §5: 7 · §6: 10 · §7: 7 · §8: 8 · §9: 12 · §10: 7 · §11: 5 · §12: 4 · §12A: 16 · §12B: 9 · §13: 8 · §14: 14 · §15: 6 · §16: 8
-
-Planned rows (M9 scope): R-AUDIO-1..16, R-DEMO-1..9 — task pointers derive from PLAN's Covers lines; statuses flip to met/met*/deferred when M9 lands.
 
 Machine-checked by `tools/check_traceability.py` (CI gate): coverage, proof links, status vocabulary, task derivation, and this block's freshness.
 
@@ -168,40 +167,40 @@ Machine-checked by `tools/check_traceability.py` (CI gate): coverage, proof link
 | R-SKY-3 | M8-T5 | Stretch item — procedural sky / runtime IBL generation not in v1 (sky is fixture/file-sourced); REQUIREMENTS §18.15 (M8-T5) records the v1.1 deferral with owner + extension point: sky::set_environment is the single consumer of sky parameters (the skybox pass draws it, the IBL chain samples it), so a runtime-generated sky only needs to produce an Environment (texture + rotation + intensity) and optionally drive the sun direction — the day/night-cycle hook is the same seam. No v1 code claims this | deferred |
 | R-SKY-4 | M1-T9, M8-T5 | test/unit/99_skybox — exponential distance fog (the requirement's v1 minimum): frames A/B/C verify the color + density parameter changes per pixel (density-0 reference; 0.06 checked against the per-pixel lerp(fog, shade, exp(-density*t)) reference + the fog golden pair — far quads move toward the fog color); sky.goose fog API (fog_new/set_fog/pack_fog → mesh_pbr frame slot 44, fog_frame_index). Height fog + sky-tied color are stretch above the v1 minimum (sky.goose header); M8-T5 audit confirmed the fog parameter coverage | met |
 
-### §12A Spatial audio (M9 scope — planned)
+### §12A Spatial audio (M9 scope — delivered)
 
 | R-ID | Task | Verification (test / demo / ADR / record) | Status |
 |---|---|---|---|
-| R-AUDIO-1 | M9-T1, M9-T2, M9-T7, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-2 | M9-T3, M9-T6, M9-T7, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-3 | M9-T3, M9-T6, M9-T7, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-4 | M9-T1, M9-T3, M9-T7, M9-T9 | planned — M9 scope (§12A); ADR-14 records the backend selection (M8-T2); verification lands with M9 | planned |
-| R-AUDIO-5 | M9-T1, M9-T4, M9-T6, M9-T7, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-6 | M9-T1, M9-T4, M9-T6, M9-T7, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-7 | M9-T1, M9-T5, M9-T6, M9-T7, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-8 | M9-T1, M9-T5, M9-T7, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-9 | M9-T2, M9-T5, M9-T7, M9-T8, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-10 | M9-T2, M9-T3, M9-T6, M9-T7, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-11 | M9-T3, M9-T7, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-12 | M9-T6, M9-T7, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-13 | M9-T1, M9-T2, M9-T4, M9-T7, M9-T8, M9-T9 | planned — M9 scope (§12A); verification lands with the M9 tasks in the Task column | planned |
-| R-AUDIO-14 | M9-T1, M9-T5, M9-T6, M9-T7, M9-T8, M9-T9 | planned — M9 scope (§12A); ADR-14 records the backend selection (M8-T2); verification lands with M9 | planned |
-| R-AUDIO-15 | M9-T7, M9-T9 | planned — M9 scope (§12A); the determinism isolation is the R-NF-4 contract's boundary — verification lands with M9 | planned |
-| R-AUDIO-16 | M9-T8, M9-T9 | planned — M9 scope (§12A); the budget is measured per the R-NF-1 methodology — verification lands with M9 | planned |
+| R-AUDIO-1 | M9-T1, M9-T2, M9-T7, M9-T9 | audio.goose (device + mixer + the backend-neutral surface; every handle an opaque u64 — tools/check_boundary.py's B3 flat-signature gate keeps the C++ types out of Goose); ctest test_audio_device + test_audio_mix; examples/06_audio + examples/07_sponza ride the module end-to-end | met |
+| R-AUDIO-2 | M9-T3, M9-T6, M9-T7, M9-T9 | audio.goose AudioSource component (position/orientation/velocity/gain/pitch/cones/min-max distance/mode/looping + source_bind/source_set); ctest test_audio_spatial; the demo's four sources are entity-bound and survive the scene round trip (tools/verify_sponza_run.py gates the reload line) | met |
+| R-AUDIO-3 | M9-T3, M9-T6, M9-T7, M9-T9 | audio.goose listener_bind_camera + the sim-side set_listener (explicit transforms too); audio::output_mode (binaural / stereo); examples/07_sponza's listener rides the camera; ctest test_audio_spatial | met |
+| R-AUDIO-4 | M9-T1, M9-T3, M9-T7, M9-T9 | phonon HRTF binaural (built-in; ADR-15); audio::device_spatial_attached; the null backend degrades to the engine pan path (examples/07_sponza's degradation ladder — R-AUDIO-13's explicit-error half); ctest test_audio_spatial + test_audio_device | met |
+| R-AUDIO-5 | M9-T1, M9-T4, M9-T6, M9-T7, M9-T9 | audio.goose mesh_add + Material (the 7-float absorption/transmission block); the demo's 112k-tri acoustic scene (columns + decals) drives the occlusion transition; tools/verify_sponza_run.py gates the recorded series exact; ctest test_audio_spatial + test_audio_spike | met |
+| R-AUDIO-6 | M9-T1, M9-T4, M9-T6, M9-T7, M9-T9 | audio.goose reverb_create/render/decode_ex (order + quality knobs, reverb mix, update rate — ADR-15's contract); the demo's three zone drives (entrance/nave/west — the decoded RMS printed per zone); ctest test_audio_spatial | met |
+| R-AUDIO-7 | M9-T1, M9-T5, M9-T6, M9-T7, M9-T9 | engine-built bake orchestration against the Steam Audio C API (probe batches — no Unity/Unreal plugin dependence, ADR-14); versioned relocatable N3D (the bake header pin + ctest test_audio_spike's EXPECTED_PHONON_VERSION); examples/06_audio's bake=ok + fmt=ok CI gates (.github/workflows/ci.yml); the editor's bake form + status (editor.goose) | met |
+| R-AUDIO-8 | M9-T1, M9-T5, M9-T7, M9-T9 | audio.goose AmbisonicFormat (N3D — phonon's ACN/orthonormal native — + FUMA) + the Ambisonics decode path (listener-rotation-aware, HRTF to the final output — reverb_decode_ex); M9-T5; ctest test_audio_spatial (the decode path) | met |
+| R-AUDIO-9 | M9-T2, M9-T5, M9-T7, M9-T8, M9-T9 | the decode matrix (WAV short clips + FLAC/MP3 long-form — ADR-14's §9 record, miniaudio vendored); eng_stream's preload (clip_load) + on-demand (stream) paths + loop points + progress/errors as data (cursor/progress queries — eng_stream.h's contract); bounded pools; ctest test_audio_stream (both paths reproduce the decode goldens bit-for-bit); the demo's bed loops clip.wav | met |
+| R-AUDIO-10 | M9-T2, M9-T3, M9-T6, M9-T7, M9-T9 | the mixer (master + bus mute/solo/volume, per-source gain — M9-T2); the editor's Audio panel Save/Load persists the settings profile (editor.goose audio_settings_path — the engine config system's path); ctest test_audio_mix; the demo's gain chain rides the mixer (the master gain in AUDIO_SUMMARY) | met |
+| R-AUDIO-11 | M9-T3, M9-T7, M9-T9 | audio.goose trigger_marker (the animation-marker → one-shot surface — the event DRAIN stays in game code: anim stays pure, no native references retained, no callbacks on the audio thread); the demo's E-key + scripted one-shots fire through it; test/integration/89_audio_preview + test/integration/91_audio_trace | met |
+| R-AUDIO-12 | M9-T6, M9-T7, M9-T9 | the editor's Audio panel + the inspector's Audio-material fields + the propagation debug overlay + the bake settings/status form (editor.goose — M9-T6 c5); the panel's preview path runs without a game rebuild; test/integration/88_audio_panel + test/integration/89_audio_preview | met |
+| R-AUDIO-13 | M9-T1, M9-T2, M9-T4, M9-T7, M9-T8, M9-T9 | the device's command/event rings (bounded, never block the game thread — flat snapshots at the boundary, M9-T2); explicit degradation: the null backend ladder (examples/07_sponza — warn + audible core alone; examples/06_audio) and the fallback backend shape (the fresh-clone job gates it on a clean Linux machine — ADR-15 §11); ctest test_audio_device | met |
+| R-AUDIO-14 | M9-T1, M9-T5, M9-T6, M9-T7, M9-T8, M9-T9 | ADR-14 (the authoritative record: version 4.8.1, Apache-2.0, platform matrix, correctness caveats with workarounds, upstream-health re-evaluation triggers) + ADR-15 §11 (the portability addendum) + docs/arch/audio.md's platform/CI-coverage tables; no editor-plugin or proprietary-middleware dependence (the shim is engine-built — ADR-15) | met |
+| R-AUDIO-15 | M9-T7, M9-T9 | the demo's occlusion walk series is bit-identical across runs (verified twice — tools/verify_sponza_run.py gates the exact 24-point series: same binary + scene + query order); the determinism isolation holds — the audio half has ZERO render impact (examples/07_sponza's golden is byte-identical with the audio block in, per the c4/c5 determinism runs; ADR-13's boundary: no audio state feeds the golden-hash path) | met |
+| R-AUDIO-16 | M9-T8, M9-T9 | docs/perf/m9-t8.md (the R-NF-1-methodology budget verdict: MET — 0.216 ms HRTF sum for 32 voices, ~9.3x headroom under the 2 ms; e2e underruns = 0 at 32 looping HRTF voices); tools/bench/bench_audio.goose (the CI smoke — harness health, no timing golden); bounded queues + the explicit overrun policy (ctest test_audio_stream); headless via the null device (every CI audio run takes it) | met |
 
-### §12B Walkable Sponza demo (M9 scope — planned)
+### §12B Walkable Sponza demo (M9 scope — delivered)
 
 | R-ID | Task | Verification (test / demo / ADR / record) | Status |
 |---|---|---|---|
-| R-DEMO-1 | M9-T9 | planned — M9 scope (§12B); verification lands with M9-T9 | planned |
-| R-DEMO-2 | M9-T9 | planned — M9 scope (§12B); verification lands with M9-T9 | planned |
-| R-DEMO-3 | M9-T9 | planned — M9 scope (§12B); verification lands with M9-T9 | planned |
-| R-DEMO-4 | M9-T9 | planned — M9 scope (§12B); verification lands with M9-T9 | planned |
-| R-DEMO-5 | M9-T9 | planned — M9 scope (§12B); verification lands with M9-T9 | planned |
-| R-DEMO-6 | M9-T9 | planned — M9 scope (§12B); verification lands with M9-T9 | planned |
-| R-DEMO-7 | M9-T9 | planned — M9 scope (§12B); verification lands with M9-T9 | planned |
-| R-DEMO-8 | M9-T9 | planned — M9 scope (§12B); verification lands with M9-T9 | planned |
-| R-DEMO-9 | M9-T9 | planned — M9 scope (§12B); verification lands with M9-T9 | planned |
+| R-DEMO-1 | M9-T9 | the subset ships its provenance + license files under tools/sponza/subset/ (attribution — Frank Meinl / Intel, "Sponza 2022 Scene"; the unmodified CC BY 4.0 text + Intel's preface; the modifications note per CC BY 4.0 §3 — subset reduction + texture rescale); the provenance table + the rejected-variant record live in REQUIREMENTS §12B (verified against primary sources 2026-12-29); the demo prints the attribution line at startup; the release-asset zip carries the same tree (the fetch's sha256 pin covers it) | met |
+| R-DEMO-2 | M9-T9 | tools/fetch_sponza.py (the recorded authoring script — sha256-pinned against Intel's package + the manifest's per-file hashes + --check + the --from-asset CI path); the subset is gitignored (never committed; the 3.71 GB package never fetched nor committed); the CI fetches with caching + the publish guard (.github/workflows/ci.yml); on-demand, so the fresh-clone budget is unaffected (R-NF-6 — the fresh-clone job does not fetch). CARRY: the re-host itself (upload sponza-subset.zip as a release asset + set ASSET_URL/ASSET_SHA256) is the maintainer's release act — recorded in the script + the CI guard; the demo steps skip-with-warning until then | met* |
+| R-DEMO-3 | M9-T9 | examples/07_sponza/README.md's Scale section (the measured bounding box 36.25 × 19.89 × 23.77 m, checked against the real Sponza Palace atrium's proportions — the arcade columns run 3.06 m); 1 glTF unit = 1 m, Y-up (the glTF convention, recorded); collision matches the visual scale 1:1 (the collider bake builds from the same meshes' own triangles) | met |
+| R-DEMO-4 | M9-T9 | the recorded light rig (the directional sun + seven warm KHR_lights_punctual lamps at the glTF's own positions — examples/07_sponza/game.goose + README) through the lights_ibl_shadows pipeline (IBL + cascaded shadows + ACES + distance fog); two quality tiers (--tier=lo/hi — the reduced tier is the headless-CI one); tools/verify_sponza_golden.py gates the golden structurally (the richness/percentile/color-signature gates carry the stack's features) | met |
+| R-DEMO-5 | M9-T9 | the Jolt character controller (R-PHY-5) over the baked band colliders built from the base meshes (89 prims — the c3 commit); the R-CAM-2 FP controller rides the feet (camera::fp_bind_physics); spawn + the recorded checkpoint route (CP_X/CP_Z — the c4 capsule-survey fix: the z=-2.0 corridor); F toggles fly/no-clip (R-CAM-3); the R-DEMO-7 probes walk the route (below) | met |
+| R-DEMO-6 | M9-T9 | the demo-specific budget recorded at import (the 3.75M-tri base — above R-NF-1's 2M reference-scene budget; examples/07_sponza/README.md) with the reduction option (the lo tier: the 1k texture set + light_budget 4); headless CI runs the reduced tier (.github/workflows/ci.yml — the --tier=lo step). CARRY: the GPU-memory-within-2 GB + measured-texture-memory numbers are the host-side sign-off — checklist m9-t9-real-gpu records them (the lavapipe host cannot measure real GPU memory) | met* |
+| R-DEMO-7 | M9-T9 | the teleport-based checkpoint probes (the demo's PROBE lines — position + collision state per CP; input-free, deterministic by construction) + tools/verify_sponza_run.py (the bands + the exact occlusion series — the structural probe for the GPU-varying occlusion path) + tools/verify_sponza_golden.py (the structural golden — pixel goldens only where the CI driver is pinned, the golden.ppm pattern); determinism verified: two end-to-end runs — golden BYTE-identical, probes + series identical; the physics/hash paths depend on neither the demo assets nor GPU-varying output (R-NF-4 / ADR-13's lesson) | met |
+| R-DEMO-8 | M9-T9 | the demo's build -> save -> reload round trip runs every run (the "scene reloaded" line — gated by tools/verify_sponza_run.py) over the R-ENT-4 format (test/unit/198_serialization — the M8-T4 contract); the four audio sources survive it (the binds happen BEFORE the save: slot + generation ride the file, the entity-keyed registry stays valid — the c4 ordering decision). CARRY: the editor's open/edit/re-save UI pass over the demo scene — the format path + the source survival are gated; the editor-UI half is the manual sign-off, checklist m9-t9-real-gpu records it | met* |
+| R-DEMO-9 | M9-T9 | examples/07_sponza's soundscape: the entrance ambient bed (positional + distance-faded), the two localized one-shots (the entrance auto-fire + the arcade's E key), the three reverberation zones, the occlusion transition behind the south colonnade (the survey-verified source + acoustic scene — the recorded series), the listener tied to the camera; the audio CI exercises the whole path headless on the null device (the AUDIO_SUMMARY gate — tools/verify_sponza_run.py; R-AUDIO-16's headless path); ADR-15's §12A integration-testbed record | met |
 
 ### §13 Animation
 

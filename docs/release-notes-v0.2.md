@@ -1,17 +1,21 @@
 # Goose engine v0.2.0 — release notes
 
-**Prepared:** 2027-01-02 (M9-T8, the release gate) · **Completed at:**
-M9-T9 closure (the final task — see "Pending" below) ·
+**Prepared:** 2027-01-02 (M9-T8, the release gate) · **Completed:**
+2027-01-02 (M9-T9 closure — the final task; the remaining release acts
+are listed at the end) ·
 **License:** MITNC-1.1 (MIT + No Capture) ·
 **Source of truth for the version:** `src/include/eng_core.h`
 (`ENGINE_VERSION_*`), reported by `engine::version()`.
 
-v0.2 is the **spatial-audio release**: the engine can hear the world.
-It also carries the M8 "v0.2 direction" work — the gamepad, camera
-shake, and contract-hardening gaps closed since v0.1. One hundred and
-twenty-nine requirements are tracked (104 at v0.1 + the 25 §12A/§12B
-audio/demo additions); the full matrix (R-ID → task → verification →
-status) is [`docs/traceability.md`](traceability.md).
+v0.2 is the **spatial-audio release**: the engine can hear the world —
+and the showcase that proves it is a walkable Intel Sponza with a full
+soundscape (`examples/07_sponza`). It also carries the M8 "v0.2
+direction" work — the gamepad, camera shake, and contract-hardening
+gaps closed since v0.1. One hundred and twenty-nine requirements are
+tracked (104 at v0.1 + the 25 §12A/§12B audio/demo additions — all
+delivered; the three met* carries are release-act / host-sign-off
+items); the full matrix (R-ID → task → verification → status) is
+[`docs/traceability.md`](traceability.md).
 
 ## What's new since v0.1
 
@@ -67,6 +71,22 @@ status) is [`docs/traceability.md`](traceability.md).
   (`tools/bench/bench_audio.goose`) measures source-count scaling,
   propagation tiers, bake-vs-runtime, worker queue depth, callback
   latency, and device end-to-end.
+- **Walkable Sponza showcase (M9-T9 — the final task):**
+  `examples/07_sponza` — the §12A integration testbed and the §12B
+  showcase. The redistributable Intel 2022 Sponza (CC BY 4.0, provenance
+  recorded per §12B; the subset is authored by a sha256-pinned script
+  and fetched on-demand, never committed), the full PBR + IBL + shadow
+  + tonemap + fog stack in two quality tiers, a walkable first-person
+  route (Jolt character over baked band colliders), and the complete
+  soundscape: ambient bed, localized one-shots, three reverberation
+  zones, material-aware occlusion through the colonnade (phonon's
+  binary raycast, the transition pinned exactly in CI), and the
+  listener tied to the camera. The test story: teleport-based
+  checkpoint probes, two CI verifiers (run log + structural golden —
+  both negative-tested), and a determinism proof (the golden is
+  byte-identical across runs with the audio block in — the audio half
+  has zero render impact, R-AUDIO-15). The real-GPU sign-off
+  checklist: [`docs/checklists/m9-t9-real-gpu.md`](checklists/m9-t9-real-gpu.md).
 
 ### M8 direction work (since v0.1)
 
@@ -152,15 +172,38 @@ stdout; ADR-15 §7):
 - The one path CI cannot take is the real-audio-hardware branch
   (runners have no sound devices) — it is documented as manual
   sign-off where a device exists.
+- **Closure-time state (M9-T9):** the full suite re-ran green at
+  closure — doc_lint 950/950 (c4's `mesh_add`/`mesh_release`
+  docstring fix), ctest 27/27, Goose suite 96/96, ASan+LSan clean on
+  all 6 audio tests, boundary + traceability gates clean (129 R-IDs,
+  0 planned), and the demo's two verifiers joined the CI gates (c5).
 
-## Pending — completed at M9-T9 closure
+## Closure & the remaining release acts (maintainer)
 
-The final milestone task, **M9-T9 · Walkable Sponza PBR &
-spatial-audio showcase** (`examples/07_sponza` — the redistributable
-Intel 2022 Sponza, CC BY 4.0, provenance recorded per §12B; walkable
-first-person route, authored PBR materials, the full soundscape with
-reverberation zones and material-aware occlusion), lands the last
-open requirement family (R-DEMO-1..9) and flips the §12A R-AUDIO rows
-from planned to delivered in
-[`docs/traceability.md`](traceability.md). This document is completed
-at that closure, and the version is bumped + tagged at release.
+**M9-T9 · Walkable Sponza PBR & spatial-audio showcase is DONE**
+(2027-01-02) — the last task of the plan (M0..M9, all milestones
+exited). It landed the last open requirement family (R-DEMO-1..9) and
+flipped all 25 §12A/§12B rows from planned to delivered in
+[`docs/traceability.md`](traceability.md) (three met* carries — the
+release-asset re-host, the GPU-memory numbers, the editor-UI pass — are
+release-act / host-sign-off items recorded per row and in
+[`docs/checklists/m9-t9-real-gpu.md`](checklists/m9-t9-real-gpu.md)).
+This document is completed at that closure.
+
+The version bump, the tag, and the Sponza release asset are the
+**maintainer's release act** (v0.1's precedent — the tag sits on the
+release commit; `ENGINE_VERSION_*` in `src/include/eng_core.h` is the
+source of truth and stays 0.1.0 until then):
+
+1. Bump `ENGINE_VERSION_*` to 0.2.0 (and the release-notes header if
+   the date moves).
+2. Author → upload `tools/sponza/sponza-subset.zip` as a release asset
+   of the repo (the zip the fetch script already builds), then set
+   `ASSET_URL` + `ASSET_SHA256` in `tools/fetch_sponza.py` — the CI
+   cache key rotates automatically (it keys on the fetch tool), and the
+   publish guard's skip-with-warning branch in
+   `.github/workflows/ci.yml` becomes unreachable (drop its else).
+3. Commit the bump + the release notes' final state, tag v0.2.0, push.
+   The real-GPU sign-off (frame time, GPU memory, real-device callback
+   latency, the editor round trip) rides the checklist — records
+   accumulate per host, CI's lavapipe path cannot measure them.

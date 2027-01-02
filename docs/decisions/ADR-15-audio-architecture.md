@@ -949,3 +949,82 @@ maintainer's release act — v0.1's tag sits on its release commit).
 9/13/14/16 all list M9-T9 in the task column (as do the rest of the
 family) — the flip is T9's closure job, not this one's (the M9-T4
 precedent).
+
+### 17. The walkable Sponza closure (M9-T9 — landed 2027-01-02)
+
+T9 is the final task of the plan: the §12A integration testbed, built
+as six commits (asset pipeline / demo + light rig / walkability /
+soundscape / test increment / closure). The contracts it settled:
+
+**The asset path is author-script + fetch, never committed.** The
+subset (629 MB: 72 textures × 2 tiers + the geometry bin + provenance)
+is authored by `tools/fetch_sponza.py` against Intel's published
+package (sha256-pinned; the glTF entry verified verbatim against the
+published pin), and CI fetches it on-demand with a cache keyed on the
+fetch tool itself — the publish-time edit (`ASSET_URL` + `ASSET_SHA256`
+landing in the script) rotates the key, so a stale cache can never
+serve the wrong asset. While the v0.2 release asset is unpublished the
+demo steps SKIP with a warning, not red: a red CI over an unpublished
+asset would block the very pushes that ship it. The re-host itself
+(author → upload `sponza-subset.zip` → set URL + SHA256) is the
+maintainer's release act, recorded in the script + the guard; the
+guard's else branch goes away at publish.
+
+**The demo is a two-tier scene, and the lo tier's WARN is by design.**
+The hi tier rides `render::mesh_pipeline_lights_ibl_shadows` with the
+recorded light rig — the directional sun + seven warm point lamps at
+the glTF's own `KHR_lights_punctual` positions, verbatim. The lo tier
+(what headless CI runs, R-DEMO-6) drops to the 1k texture set and
+`s.light_budget = 4` — the "dropped 4 light(s)" WARN in lo runs is the
+budget working, not a defect. Engine caps were raised for the scene's
+shape (meshes 512, textures 128, images 256, draw sets 2048) — the
+budgets are recorded at import, not silently absorbed.
+
+**Walkability: band colliders, a conservative filter, the character's
+own policy.** The collider set is the human band Y[-0.5, 2.4] baked
+from the base meshes (89 prims), with a degenerate-triangle filter
+(cross² < 1e-8 — 100× Jolt's own 1e-12, the conservative choice: a
+sliver that large is noise, not geometry). The R-DEMO-7 probes drive
+`character_move` — the camera's OWN per-frame movement policy — so
+what the probes walk is exactly what the player walks.
+
+**The soundscape found a real contract bug: `mat_indices` is
+PER-TRIANGLE.** The demo resized the acoustic scene's material ids to
+`tris.len / 3` because phonon's `IPLStaticMeshSettings.materialIndices`
+is one index per triangle (and the native gate enforces
+`mat_indices.len == num_tris`) — the demo had been feeding six ids
+per two triangles. `audio.goose`'s mesh_add/mesh_release docstring
+examples carried the same wrong shape; both fixed, docs regenerated.
+The lesson recorded where the contract lives: the shim's gate is the
+source of truth, and docstring examples are contract text too.
+
+**Occlusion is the binary raycast, not a guess.** The recorded occlusion
+walk series (occluded at the spawn, clear mid-nave, occluded past the
+next bay's column; the bed clear throughout) is phonon's ground truth
+via the binary raycast, and the CI verifier pins the EXACT 24-point
+series — the structural probe for the GPU-varying path. The design
+survey's endpoint-ray estimator put two boundaries a meter off; the
+samples-along-the-path estimator agreed. The demo's per-tick
+occlusion-scaled gain (floor 0.15 — faint, never silent) is the
+integration contract §12A asked for.
+
+**Determinism: the audio half has ZERO render impact.** The golden is
+byte-identical across runs with the audio block in (verified twice —
+c4/c5 determinism runs), the probes are input-free by construction
+(teleport + fixed-step settle: a walk would couple input timing to the
+physics, while the teleport's 0.05 m drop is the spawn's own settle
+path), and the bands live in BOTH the demo (`PROBE_*` constants) and
+the verifier — an independent copy, so a demo-side regression cannot
+self-certify. Not pinned (06_audio's convention): `frames=` (the null
+backend counts wall-clock) and the zone RMS (phonon's diffuse sampling
+varies; the entrance < nave < west ordering is the stable signal).
+
+**Closure: the flip is this commit's job.** All 25 planned rows
+(R-AUDIO-1..16 + R-DEMO-1..9) flip to met/met* here (three met*
+carries — R-DEMO-2's re-host, R-DEMO-6's GPU-memory numbers,
+R-DEMO-8's editor-UI pass — are release-act / host-sign-off items,
+each recorded in its row + `docs/checklists/m9-t9-real-gpu.md`). The
+release notes' Sponza section + the version bump + the tag land with
+the maintainer's release act (v0.1's precedent: the tag sits on the
+release commit). With this task the plan is complete: M0..M9, all
+milestones exited.
