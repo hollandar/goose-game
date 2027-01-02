@@ -1,9 +1,11 @@
 # Architecture index
 
 One page per subsystem (the [DESIGN.md §3](../../DESIGN.md) module map's
-nine namespaces). Each page states the subsystem's responsibility, links
-the authoritative DESIGN section (the source of truth — these pages reuse
-it, they don't restate it), and links the rendered API page.
+nine namespaces, plus the M9 `audio` subsystem — designed through
+ADR-14/15; DESIGN.md carries no dedicated section for it). Each page
+states the subsystem's responsibility, links the authoritative design
+(the DESIGN section or the ADRs — the source of truth; these pages
+reuse it, they don't restate it), and links the rendered API page.
 
 The cross-cutting record — the public package surface, the subsystem
 import graph, what crosses the boundary and how it is enforced, and the
@@ -21,6 +23,7 @@ canonical game build — lives on the
 | [`input`](input.md) | Event drain, actions, bindings + rebinding + persistence, contexts, mouse capture, gamepad | [§14](../../DESIGN.md) | [api/input.md](../api/input.md) |
 | [`camera`](camera.md) | Perspective/ortho cameras, first-person controller, editor fly camera, render tags | [§3](../../DESIGN.md), [§10.2](../../DESIGN.md) | [api/camera.md](../api/camera.md) |
 | [`editor`](editor.md) | Editor shell, panels, viewport, gizmos, picking, play modes, console, keybinding UI | [§15](../../DESIGN.md) | [api/editor.md](../api/editor.md) |
+| [`audio`](audio.md) | Playback device + mixer, spatializer hook, propagation sim, reverb/ambisonic decode, probe bake | [ADR-14](../decisions/ADR-14-spatial-audio-backend.md), [ADR-15](../decisions/ADR-15-audio-architecture.md) | [api/audio.md](../api/audio.md) |
 
 Support modules fold into the subsystems above:
 

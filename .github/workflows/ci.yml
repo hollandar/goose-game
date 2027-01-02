@@ -382,6 +382,33 @@ jobs:
           path: sample_golden.ppm
           if-no-files-found: error
 
+      - name: M9 audio demo — headless run + AUDIO_SUMMARY gate (06_audio)
+        # M9-T7: CI builds + runs the audio demo headless (the same
+        # windowless branch as the M0-M5 demos — glfwInit fails ->
+        # engine::init falls back to VK_EXT_headless_surface; the
+        # runner has no audio hardware -> the silent null backend, the
+        # R-AUDIO-13 degradation) and gates the one AUDIO_SUMMARY line
+        # the demo prints at its summary frame. The gate greps the
+        # DETERMINISTIC fields: the propagation sim/bake/occlusion run
+        # single-threaded and input-free (the binary occlusion goldens —
+        # blocked 0.0 / clear 1.0, exact raycasts — the bake round-trip,
+        # the stale check, the N3D format round-trip). rev_rms (phonon's
+        # reflection IR is stochastic — no seed API) and frames= (the
+        # worker's frame counter) ride the run but are not pinned.
+        # Steam Audio is fetched above, so this is the phonon shape; the
+        # fallback shape's contract is 91_audio_trace's (identical
+        # stdout on both shapes, in the Goose test suite step).
+        run: |
+          goose run examples/06_audio/game.goose > audio_run.log
+          grep -q "AUDIO_SUMMARY" audio_run.log
+          grep -q "backend=null state=running" audio_run.log
+          grep -q "prop=on" audio_run.log
+          grep -q "occ_shot=0.0" audio_run.log
+          grep -q "occ_amb=1.0" audio_run.log
+          grep -q "bake=ok" audio_run.log
+          grep -q "stale=no" audio_run.log
+          grep -q "fmt=ok" audio_run.log
+
       - name: GPU memory budget gate (R-NF-2)
         # M8-T6: the reference scene (R-NF-1's 200-character crowd) must
         # stay within the 2 GB GPU budget. tools/verify_gpu_budget.py
