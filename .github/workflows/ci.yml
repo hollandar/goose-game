@@ -409,6 +409,28 @@ jobs:
           grep -q "stale=no" audio_run.log
           grep -q "fmt=ok" audio_run.log
 
+      - name: Audio bench harness smoke (R-AUDIO-16 harness health)
+        # M9-T8: tools/bench/bench_audio.goose — the R-AUDIO-16 budget
+        # harness — runs as a CI smoke (~6 s: standalone audio, no
+        # Vulkan/window; the phonon shape is fetched above, so this is
+        # the phonon shape's full part set). SMOKE ONLY: no timing or
+        # budget assertion — wall-clock is host-dependent and the
+        # numbers live in docs/perf/m9-t8.md (no timing golden, the
+        # m7-t2 pattern). The gate is harness health: it compiles, runs
+        # to completion, and emits valid JSON with every part present.
+        run: |
+          goose run tools/bench/bench_audio.goose -- --json=build/bench-ci.json
+          python3 - <<'EOF'
+          import json
+          d = json.load(open('build/bench-ci.json'))
+          assert d['bench'] == 'm9-t8-audio', d['bench']
+          for k in ('scaling', 'hrtf_budget', 'tiers', 'bake', 'queue',
+                    'latency', 'endtoend'):
+              assert k in d, f'missing part: {k}'
+          print('bench smoke ok —', d['bench'],
+                '(phonon shape)' if d['phonon'] else '(fallback shape)')
+          EOF
+
       - name: GPU memory budget gate (R-NF-2)
         # M8-T6: the reference scene (R-NF-1's 200-character crowd) must
         # stay within the 2 GB GPU budget. tools/verify_gpu_budget.py
@@ -434,9 +456,13 @@ jobs:
     # confirmed 51943760756 @ 37add8f) and dropped the continue-on-error
     # flag — a red here is now a merge blocker. M9-T1: this job does NOT
     # fetch Steam Audio — the audio shim compiles its explicit fallback
-    # path (the degradation R-AUDIO-13 requires); the Windows phonon
-    # path (DLL placement + the spike test) lands with M9-T8's
-    # portability pass.
+    # path (the degradation R-AUDIO-13 requires), and the audio_spatial
+    # test gates that shape here. M9-T8: the Windows phonon path has
+    # landed (CMake's POST_BUILD DLL placement + the fetch tool's PATH
+    # hint + docs/arch/audio.md's platform record) — it is opt-in via
+    # tools/fetch_audio.py; this job stays fallback-only (a 181 MB fetch
+    # on every Windows run is the cost the plan defers — R-NF-6 budgets
+    # the core workflow, phonon is the opt-in fetch).
     name: Windows (best-effort MSVC build + goose check)
     runs-on: windows-2022
     env:
@@ -521,7 +547,11 @@ jobs:
     # prerequisite, so it is cached like the linux job's. M9-T1: Steam
     # Audio is deliberately NOT fetched here — R-NF-6 budgets the core
     # workflow; the audio shim degrades to its explicit fallback and
-    # phonon is an opt-in fetch (tools/fetch_audio.py, ADR-14).
+    # phonon is an opt-in fetch (tools/fetch_audio.py, ADR-14). M9-T8:
+    # that fallback is now test-gated — verify_fresh_clone.py step 3c
+    # runs the fallback-shape audio suite on this clean machine (the
+    # linux job's ctest gates the phonon shape, the windows job gates
+    # audio_spatial on its fallback shape).
     name: Fresh-clone build (R-NF-6)
     runs-on: ubuntu-latest
     timeout-minutes: 45

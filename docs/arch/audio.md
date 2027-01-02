@@ -79,3 +79,23 @@ and CI both run it). **Both shapes run the same program with identical
 stdout** (the demo and the trace test pin it); the bench harness runs on
 both too (the phonon parts report skipped on the fallback shape —
 `docs/perf/m9-t8.md`).
+
+## CI coverage (M9-T8)
+
+The PLAN's "CI fixtures for the null, stereo, and Steam Audio paths where
+available" — what the CI actually gates, per path and per build shape
+(the runners have no audio hardware, so the real-device branch is the one
+path CI cannot take; "where available" is read against that):
+
+| Path / shape | CI gate |
+|---|---|
+| **null** (no hardware) | `test_audio_device`'s forced-null lifecycle + the default-init fallback branch (ctest, both jobs); the 06_audio demo gate greps `backend=null` |
+| **stereo / direct output** (the degraded non-spatial path) | `test_audio_spatial`'s engine-pan goldens (exact, ADR-15 §3) in ctest; the device's stereo geometry (2ch f32 @ 48 kHz/1024) pinned by `test_audio_device`. The real-hardware branch of `test_default_init` runs where a device exists (manual sign-off) — CI takes the fallback branch |
+| **Steam Audio** (phonon shape) | the linux job fetches phonon → `test_audio_spike`'s phonon suite (the version pin + bake-version + goldens) + the 06_audio demo gate (`prop=on` needs the sim) |
+| **fallback shape** (no phonon) | the fresh-clone job's step 3c (`verify_fresh_clone.py` — the clone carries no `tools/steamaudio`, so its dev-preset build IS the fallback shape; `ctest -R audio` gates all six audio tests on a clean Linux machine); the windows job gates `audio_spatial` on its fallback shape |
+| underruns / leaks / stale bake / ABI mismatch / docs | `test_audio_device`'s underrun event + `test_audio_mix`'s underrun reporting; the ASan-glfw job runs the full suite `detect_leaks=1`; the demo gate's `stale=no` + `test_audio_spatial`'s bake round-trip; `test_audio_spike`'s `EXPECTED_PHONON_VERSION` + bake-header version; the `doc_lint` step |
+| the bench harness | the linux job's smoke step (compiles + runs + valid JSON — no timing gate; the numbers live in `docs/perf/m9-t8.md`) |
+
+The Goose-level contract (both shapes print identical stdout — the demo +
+`91_audio_trace`) rides the linux job's Goose test-suite step (phonon
+shape) + the windows job's `goose check` (fallback shape, source-level).

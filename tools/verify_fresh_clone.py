@@ -17,6 +17,13 @@ self-sufficient):
                     then --check (the drift gate, on the fresh tree)
   3. native         cmake --preset dev && cmake --build --preset dev
                     (README "Build" §1 — the standalone native build)
+   3c. audio gate   ctest -R audio (M9-T8's CI fixture): the clone
+                    carries no tools/steamaudio (phonon is the opt-in
+                    fetch, gitignored), so this is the FALLBACK shape's
+                    audio suite on Linux — the degradation R-AUDIO-13
+                    requires, gated on a clean machine (the windows job
+                    gates audio_spatial on its fallback shape; the linux
+                    job's ctest gates the phonon shape)
   4. demo           goose run examples/00_triangle/game.goose (README
                     §2 — headless; golden.ppm must land)
   5. clean-cache    GOOSE_HOME=<fresh empty dir> goose build
@@ -173,6 +180,17 @@ def main() -> int:
         step("3b. native build",
              ["cmake", "--build", "--preset", "dev", "-j", "4"], clone,
              timeout=1800)
+
+        # M9-T8's CI fixture: the fallback-shape audio suite. The clone
+        # carries no tools/steamaudio (gitignored — phonon is the opt-in
+        # fetch), so the dev-preset build above is the FALLBACK shape and
+        # this gates R-AUDIO-13's degradation on a clean Linux machine
+        # (the linux job's ctest gates the phonon shape; the windows job
+        # gates audio_spatial on its fallback shape). The test binaries
+        # are already built (step 3b) — this is seconds, not minutes.
+        step("3c. fallback-shape audio gate (no phonon — R-AUDIO-13)",
+             ["ctest", "--test-dir", "build/dev", "-R", "audio",
+              "--output-on-failure"], clone, timeout=600)
 
         step("4. demo run (README Build §2 — headless)",
              ["goose", "run", "examples/00_triangle/game.goose"], clone)
