@@ -74,7 +74,7 @@ the body's world pose — correct for root entities, and the parent
 chain + physics interaction (kinematic platforms carrying riders) is
 later-milestone territory. The sync preserves scale/parent untouched.
 
-Public API: 51 functions (source order). Doc comments + examples come from `physics.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 52 functions (source order). Doc comments + examples come from `physics.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -426,6 +426,48 @@ Set a body's angular velocity (rad/s) — the spin input. No-op on an
 var world: u64 = physics::world_create();
 var body: u64 = 0;   // a body_add() handle
 physics::body_set_angular_velocity(world, body, vec3<f64> { 0.0, 3.0, 0.0 });
+```
+
+## `body_create_trimesh`
+
+```goose
+fn body_create_trimesh(world: u64, vertices: const f32[:], indices: const u32[:], position: const f32[:], motion_type: u32) -> u64
+```
+
+A triangle-mesh body: the mesh's OWN triangles are the collider
+
+(R-PHY-5's level-geometry seam — M9-T9's Sponza demo walks collision
+
+off its base meshes, R-DEMO-5). Unlike body_add this is not
+
+component-backed: the caller owns the handle and the geometry.
+
+`vertices` is the world-space vertex list (3 f32 per vertex — the
+
+creators take a translation only, so bake the instance transform
+
+into the vertices), `indices` the triangle corners (3 per triangle).
+
+The shim validates every index against the vertex count before Jolt
+
+reads it and refuses the body (0) otherwise. Params ride the
+
+sentinels: the layer derives from the motion type and Jolt's
+
+friction/restitution defaults suit a character walking on them.
+
+Static and kinematic motion types make sense here; a dynamic mesh
+
+would be simulated but never swept (Jolt's mesh shapes are static
+
+colliders by design).
+
+```goose
+var world = physics::world_create();
+var verts: f32[>..] = [0, 0, 0,  1, 0, 0,  0, 0, 1];
+var tris:  u32[>..] = [0, 1, 2];
+let ground = physics::body_create_trimesh(world, verts, tris,
+                  [0, 0, 0], scene::MOTION_STATIC as u32);
 ```
 
 ## `body_apply_impulse`

@@ -34,12 +34,21 @@ fatal so the CI golden gate can never pass on a stale golden.
 
 `--tier=lo` is R-DEMO-6's reduced headless-CI bundle; it drops the four
 farthest lamps (slot order is nearest-spawn-first, so the opening shot
-keeps its light). Measured golden histograms (luma 0-255):
+keeps its light). Measured golden histograms (luma 0-255), M9-T9-c3
+baseline (the walkable spawn's settled view — see below):
 
 | tier | p50 | p90 | p99 | max |
 |---|---|---|---|---|
-| lo | 50 | 162 | 236 | 248 |
-| hi | 95 | 206 | 242 | 255 |
+| lo | 31 | 99 | 230 | 254 |
+| hi | 74 | 196 | 246 | 255 |
+
+The c2 baseline (the static opening pose, before collision) read lo
+50/162/236/248 and hi 95/206/242/255: the c3 spawn moved the camera 1 m
+west onto the ray-probed open floor, so the shot now looks down the nave
+instead of at the lamp-lit colonnade 4.2 m up — a deeper, cleaner
+framing (the view fan: nothing nearer than ~5 m; the far doors + arches
+~10.5 m out), and the nave's roofed interior reads darker than the
+colonnade close-up did.
 
 ## Scale (R-DEMO-3)
 

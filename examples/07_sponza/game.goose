@@ -16,7 +16,12 @@
 //     tonemapping + FXAA, and exponential distance fog (R-SKY-4 v1),
 //   * two quality tiers (R-DEMO-4/R-DEMO-6): --tier=hi (default — the
 //     2048^2 texture set, full shadow settings) and --tier=lo (the
-//     1024^2 set + reduced shadow settings — the headless-CI tier).
+//     1024^2 set + reduced shadow settings — the headless-CI tier),
+//   * the walkability half (R-DEMO-5): a Jolt character controller over
+//     static triangle-mesh colliders built from the base meshes' own
+//     triangles (decimated by the collision band), the FP camera riding
+//     the character's feet, fly/no-clip on F, and the recorded
+//     checkpoint route R-DEMO-7's probes walk.
 //
 // Scale (R-DEMO-3): 1 glTF unit = 1 meter, Y-up. The measured world
 // bounding box of the base scene is 36.25 x 19.89 x 23.77 m (X x Y x Z;
@@ -50,6 +55,7 @@ import engine.assets;
 import engine.scene;
 import engine.camera;
 import engine.sky;
+import engine.physics;
 import os;
 import vec;   // length, dot, cross, normalize
 import mat;   // mul, inverse
@@ -111,15 +117,66 @@ const FOG_DENSITY: f32 = 0.006;
 // --- the camera + spawn (R-DEMO-3's scale: meters, Y-up) -----------------------
 
 // The opening pose: eye height 1.7 m near the entrance end (the glTF's
-// entrance lamp sits at x ~ 15.6), looking down -X into the courtyard
+// entrance lamp sits at x ~ 15.6), looking down -X along the nave
 // (yaw pi/2 — the camera's forward is -Z at yaw 0, so pi/2 turns it to
-// -X): the colonnade + arches frame the shot. The walkability half
-// (M9-T9's collision) spawns the same point on the first-floor surface.
-const CAM_X: f64 = 12.0;
+// -X): the floor recedes to the far doors + arches ~10.5 m out, with
+// the colonnades framing the corridor (the c3 view fan: nothing nearer
+// than ~5 m, so the shot reads deep). The walkability half (M9-T9's
+// collision) spawns the same point on the first-floor surface.
+// X=11 (not 12): the ray-probed open floor — at x=12 the floor steps
+// down 0.22 m (the entrance threshold) and the capsule's 0.4 m radius
+// catches the riser (measured: it slid the character 8 cm east into a
+// rest 7 cm above the lower floor); x=11 is flat nave floor, the riser
+// 0.76 m east of the spawn — the capsule's east edge clears it by
+// 0.36 m, and step_up 0.4 m would climb it even on contact (README).
+const CAM_X: f64 = 11.0;
 const CAM_Y: f64 = 1.7;
 const CAM_Z: f64 = 0.0;
 const CAM_YAW: f64 = 1.5707963267948966; // pi/2
 const CAM_FAR: f64 = 200.0;
+
+// --- the walkability half (R-DEMO-5) ---------------------------------------------
+
+// The collision band: a base-mesh prim joins the static collider set
+// when its world AABB overlaps this Y window — everything the walker's
+// capsule can touch (floor, columns, walls, doors, railings, the
+// first-floor statues). The overhead arches, the gallery slab, the roof
+// and the second floor stay out: 89 prims / 592k triangles of the
+// base's 405 / 3.75M (measured off the accessors' min/max; recorded in
+// examples/07_sponza/README.md). The export carries zero-area slivers
+// (Jolt's MeshShape refuses a whole mesh over ONE degenerate triangle),
+// so the bake filters them at 100x Jolt's own epsilon — 445,186
+// triangles survive the band + the filter.
+const COLL_Y0: f64 = -0.5;
+const COLL_Y1: f64 = 2.4;
+
+// The character: the capsule 05_game pins — radius 0.4, half-height 0.6
+// (a 2.0 m capsule; Jolt's CharacterVirtual, R-PHY-5).
+const CHAR_RADIUS: f64 = 0.4;
+const CHAR_HALF_H: f64 = 0.6;
+// The camera's eye above the feet (the FP config's default is 0 — the
+// character IS the feet; 1.7 m matches the opening pose's eye height).
+const EYE_OFFSET: f64 = 1.7;
+
+// The spawn: the opening pose's X/Z on the first-floor surface (feet;
+// the capsule settles onto Y ~ 0 under gravity on the first step).
+const SPAWN_X: f64 = 11.0;
+const SPAWN_Z: f64 = 0.0;
+
+// The recorded checkpoint route (R-DEMO-7's probe input — the probe
+// runner lands with the test increment): spawn -> down the nave to the
+// west end -> back east along the south arcade. Feet positions; Y is
+// the settled floor (~0) and the probe's tolerance covers settle. The
+// east leg (x=6..11, z=0) and the south leg (z=-3.5) are ray-probed
+// open floor (the c3 survey; the probes walk them for real in c5).
+const CP_N:   i64    = 8;
+const CP_X:   f64[8] = [11.0, 6.0, 0.0, -6.0, -12.0, -6.0, 0.0, 6.0];
+const CP_Z:   f64[8] = [0.0, 0.0, 0.0, 0.0, 0.0, -3.5, -3.5, -3.5];
+
+// The headless sim step (05_game's convention): the character's walk
+// integrates on the fixed step so the checkpoint probes are
+// deterministic (R-DEMO-7); windowed runs use the frame's dt.
+const FIXED_DT: f64 = 1.0 / 60.0;
 
 // The frame cap (01_scene's convention) — overridable with --frames=N:
 // the scene is 3.75M triangles (R-DEMO-6's recorded import budget), so
@@ -134,6 +191,7 @@ const KEY_D:      i32 = 68;
 const KEY_SPACE:  i32 = 32;
 const KEY_C:      i32 = 67;
 const KEY_LSHIFT: i32 = 340;
+const KEY_F:      i32 = 70;   // the fly/no-clip toggle (R-CAM-3)
 const KEY_ESCAPE: i32 = 256;
 const KEY_MAX:    i32 = 512;
 const GLFW_PRESS: i32 = 1;
@@ -314,6 +372,148 @@ recursive fn build_node(doc: assets::GltfDoc, node: i32, parent_e: u32,
         c += 1;
     }
     return n;
+}
+
+// The collider bake's node stack entry (the iterative walk, ADR-04 —
+// assets' WalkEntry shape, plus the depth cap's counter).
+struct CollEntry {
+    node:  i32,
+    depth: i64,
+    world: vec4<f32>[4],
+}
+
+/// A point through a column-major float4x4 (the stdlib mat layout:
+/// m[3] is the translation column; the product is x*col0 + y*col1 +
+/// z*col2 + col3).
+fn xform(m: vec4<f32>[4], p: vec3<f64>) -> vec3<f64> {
+    return vec3<f64> {
+        m[0].x * p.x + m[1].x * p.y + m[2].x * p.z + m[3].x,
+        m[0].y * p.x + m[1].y * p.y + m[2].y * p.z + m[3].y,
+        m[0].z * p.x + m[1].z * p.y + m[2].z * p.z + m[3].z,
+    };
+}
+
+/// The static collider set (R-DEMO-5): one static triangle-mesh body
+/// over every base-mesh prim whose world AABB overlaps the collision
+/// band — the collider set IS the base meshes' own triangles, decimated
+/// by reach (the band), not by hand. The instance transform is baked
+/// into the vertices (the body's position is translation-only), world
+/// space, into one growable buffer pair; the walk is order-independent
+/// (one body, one BVH), so it re-walks the glTF node chain itself
+/// instead of pairing against the render draws.
+/// Example:
+///     var world = physics::world_create();
+///     let doc = assets::gltf_load(path);
+///     let coll = build_colliders(world, doc);
+fn build_colliders(world: u64, doc: assets::GltfDoc) -> u64 {
+    var verts: f32[>..] = [];
+    var tris:  u32[>..] = [];
+    var stack: CollEntry[>..] = [];
+    var kept:  i64 = 0;
+    var degen: i64 = 0;
+    var r = assets::gltf_scene_root_count(doc, 0) - 1;
+    while r >= 0 {
+        let root = assets::gltf_scene_root(doc, 0, r);
+        stack.push(CollEntry { node: root, depth: 0,
+                               world: assets::mat4_of(
+                                   assets::gltf_node_transform(doc, root)) });
+        r -= 1;
+    }
+    while stack.len > 0 {
+        let e = stack.pop();   // growable pop = last in, first out
+        let nm = assets::gltf_node_mesh(doc, e.node);
+        if nm >= 0 {
+            var p: i32 = 0;
+            while p < assets::gltf_prim_count(doc, nm) {
+                // POSITION by semantic, not by slot order (the attr
+                // array's order is the glTF file's, not a contract).
+                let pa = assets::gltf_prim_attr_find(doc, nm, p,
+                                                     assets::ATTR_POSITION);
+                if pa < 0 { p += 1; continue; }
+                let lv = assets::gltf_prim_attr_data(doc, nm, p, pa);
+                let li = assets::gltf_prim_indices(doc, nm, p);
+                let nv = lv.len / 3;
+                if nv > 0 && li.len >= 3 {
+                    // Transform once; the band test rides the same pass.
+                    var tv: f32[>..] = [];
+                    tv.resize(nv * 3, 0.0);
+                    var ymin: f64 =  1e30;
+                    var ymax: f64 = -1e30;
+                    var v: i64 = 0;
+                    while v < nv {
+                        let wp = xform(e.world, vec3<f64> {
+                            lv[3 * v], lv[3 * v + 1], lv[3 * v + 2] });
+                        tv[3 * v]     = wp.x as f32;
+                        tv[3 * v + 1] = wp.y as f32;
+                        tv[3 * v + 2] = wp.z as f32;
+                        if wp.y < ymin { ymin = wp.y; }
+                        if wp.y > ymax { ymax = wp.y; }
+                        v += 1;
+                    }
+                    if ymax > COLL_Y0 && ymin < COLL_Y1 {
+                        let off = (verts.len / 3) as u32;
+                        var k: i64 = 0;
+                        while k < tv.len { verts.push(tv[k]); k += 1; }
+                        var t: i64 = 0;
+                        while t + 2 < li.len {
+                            // Jolt's MeshShape refuses the WHOLE mesh on
+                            // one degenerate triangle (cross^2 < 1e-12 in
+                            // its f32 math — exported meshes carry
+                            // zero-area slivers). Filter at 100x that
+                            // margin in f64: strictly stricter, so nothing
+                            // Jolt would reject survives; the micro-slivers
+                            // the margin costs are invisible to a walker.
+                            let i0 = 3 * (li[t] as i64);
+                            let i1 = 3 * (li[t + 1] as i64);
+                            let i2 = 3 * (li[t + 2] as i64);
+                            let e1x = tv[i1] - tv[i0];
+                            let e1y = tv[i1 + 1] - tv[i0 + 1];
+                            let e1z = tv[i1 + 2] - tv[i0 + 2];
+                            let e2x = tv[i2] - tv[i0];
+                            let e2y = tv[i2 + 1] - tv[i0 + 1];
+                            let e2z = tv[i2 + 2] - tv[i0 + 2];
+                            let cx = e1y * e2z - e1z * e2y;
+                            let cy = e1z * e2x - e1x * e2z;
+                            let cz = e1x * e2y - e1y * e2x;
+                            if cx * cx + cy * cy + cz * cz < 1e-8 {
+                                degen += 1;
+                                t += 3;
+                                continue;
+                            }
+                            tris.push(li[t] + off);
+                            tris.push(li[t + 1] + off);
+                            tris.push(li[t + 2] + off);
+                            t += 3;
+                        }
+                        kept += 1;
+                    }
+                }
+                p += 1;
+            }
+        }
+        // Children, reversed: the LIFO stack yields pre-order DFS in
+        // glTF child order (assets' walk's shape; the depth cap keeps a
+        // cyclic node graph from spinning forever).
+        if e.depth < WALK_MAX_DEPTH {
+            var c = assets::gltf_node_child_count(doc, e.node) - 1;
+            while c >= 0 {
+                let child = assets::gltf_node_child(doc, e.node, c);
+                stack.push(CollEntry {
+                    node:  child,
+                    depth: e.depth + 1,
+                    world: mul(e.world, assets::mat4_of(
+                                assets::gltf_node_transform(doc, child))),
+                });
+                c -= 1;
+            }
+        }
+    }
+    print("collider bake: ", kept, " prims · ", tris.len / 3,
+          " triangles · ", verts.len / 3, " verts (band Y[", COLL_Y0,
+          ", ", COLL_Y1, "; ", degen, " degenerate filtered)");
+    let pos: f32[3] = [0.0, 0.0, 0.0];
+    return physics::body_create_trimesh(world, verts, tris, pos,
+                                        scene::MOTION_STATIC as u32);
 }
 
 // The light rig (R-DEMO-4's recorded rig): the sun entity + the seven
@@ -951,15 +1151,46 @@ fn main() {
     // rendered windowed run stays uncapped (the manual walk).
     var capped = engine::headless() || !rendered;
 
+    // --- physics: the world, the collider set, the character -------------------
+    // (R-DEMO-5: the collider set is the base meshes' own triangles,
+    // decimated by the collision band; the character is Jolt's
+    // CharacterVirtual — the FP camera rides it from the next update on.)
+    let world = physics::world_create();
+    if world == 0 {
+        print("FATAL: physics::world_create failed");
+        engine::shutdown();
+        exit(1);
+    }
+    let collider = build_colliders(world, doc);
+    if collider == 0 {
+        print("FATAL: static collider body refused — walkability off");
+        engine::shutdown();
+        exit(1);
+    }
+    var ch = physics::character_create(world,
+                 vec3<f64> { SPAWN_X, 0.05, SPAWN_Z },
+                 quat<f64> { 0.0, 0.0, 0.0, 1.0 },
+                 physics::CharacterParams { radius: CHAR_RADIUS,
+                                            half_height: CHAR_HALF_H });
+    if ch == 0 {
+        print("FATAL: character_create refused");
+        engine::shutdown();
+        exit(1);
+    }
+
     // --- camera: the FP controller over the window's event stream ----------------
-    // (The walkability half — R-DEMO-5's Jolt character collision —
-    // lands in the next increment; until then the controller runs its
-    // no-clip integration, the same fallback camera::update documents.)
     var cam = camera::camera_new();
     cam.pos = vec3<f64> { CAM_X, CAM_Y, CAM_Z };
     cam.yaw = CAM_YAW;
     cam.far = CAM_FAR;
     var st = camera::fp_new(w.handle, false);
+    // Walking is the demo's default mode; fly/no-clip (R-CAM-3's editor
+    // mode) is the F toggle below. The eye rides the feet at 1.7 m —
+    // the opening pose's eye height, so the golden's framing is the
+    // settled character's view.
+    st.cfg.fly = false;
+    st.cfg.eye_offset = EYE_OFFSET;
+    camera::fp_bind_physics(st, world, ch);
 
     // Input state: held keys (event edges set/clear), the cursor's last
     // position (deltas only while captured; reset on capture changes).
@@ -1005,6 +1236,14 @@ fn main() {
                     if kk.key == KEY_ESCAPE && kk.action == GLFW_PRESS {
                         inp.capture_pressed = true;
                     }
+                    // R-CAM-3's fly/no-clip toggle (the editor mode):
+                    // fly off = the character walks (gravity, collision);
+                    // fly on = gravity-off flight that still collides.
+                    if kk.key == KEY_F && kk.action == GLFW_PRESS {
+                        st.cfg.fly = !st.cfg.fly;
+                        print(if st.cfg.fly { "fly/no-clip ON" }
+                              else { "fly/no-clip OFF — walking" });
+                    }
                 },
                 MouseButton b => {
                     if b.button == MOUSE_LEFT && b.action == GLFW_PRESS
@@ -1034,7 +1273,14 @@ fn main() {
         if held[KEY_SPACE as i64] { inp.up = inp.up + 1.0; }
         if held[KEY_C as i64] { inp.up = inp.up - 1.0; }
         inp.sprint = held[KEY_LSHIFT as i64];
-        camera::update(cam, st, inp, dt);
+        // The character drives first (camera::update's physics mode),
+        // then the tick steps the world — 05_game's order. Headless
+        // runs integrate on the fixed step (R-DEMO-7's determinism);
+        // windowed runs use the frame's dt.
+        let cam_dt = if engine::headless() { FIXED_DT } else { dt };
+        camera::update(cam, st, inp, cam_dt);
+        physics::tick(world, engine::last_fixed_steps(),
+                      engine::fixed_alpha());
         if st.captured != was_captured { cur_valid = false; }
 
         let idx = engine::frame_image_index();
@@ -1327,6 +1573,10 @@ fn main() {
         ii += 1;
     }
     if sky_ok { assets::registry_unload(SKY_PATH); }
+    // The physics: the character first (its body is the controller's),
+    // then the world (the static collider set rides it down).
+    physics::character_destroy(world, ch);
+    physics::world_destroy(world);
     engine::shutdown();
     print("bye");
 }

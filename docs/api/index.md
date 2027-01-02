@@ -19,7 +19,7 @@ Architecture: the per-subsystem docs live in [docs/arch/](../arch/); DESIGN.md i
 | [geometry](geometry.md) | geometry — engine geometry primitives: AABB, sphere, plane, frustum, | 39 | 39 |
 | [imgui](imgui.md) | imgui — Dear ImGui editor shim bindings (M6-T1, R-EDIT-14, ADR-09). | 77 | 78 |
 | [input](input.md) | input — the action system: raw events in, semantic action state out | 38 | 38 |
-| [physics](physics.md) | physics — the Jolt world wrapper: rigid bodies & shapes, ECS sync, | 51 | 51 |
+| [physics](physics.md) | physics — the Jolt world wrapper: rigid bodies & shapes, ECS sync, | 52 | 52 |
 | [profiler](profiler.md) | profiler.goose — the profiler & stats overlay's CPU side (M6-T11; R-EDIT-10). | 14 | 14 |
 | [render](render.md) | render — Vulkan device & queues, swapchain, frame graph and passes | 80 | 93 |
 | [scene](scene.md) | scene — the entity arena, the built-in components, the transform | 73 | 74 |

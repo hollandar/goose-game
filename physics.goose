@@ -161,6 +161,12 @@ extern fn eng_jolt_body_create_capsule(world: u64, half_height_of_cylinder: f32,
                                        motion_type: u32,
                                        params: const JoltBodyParamsRaw&) -> u64
     = "eng_jolt_body_create_capsule";
+extern fn eng_jolt_body_create_trimesh(world: u64, vertices: const f32[:],
+                                       num_vertices: u32, indices: const u32[:],
+                                       num_indices: u32, position: const f32[:],
+                                       motion_type: u32,
+                                       params: const JoltBodyParamsRaw&) -> u64
+    = "eng_jolt_body_create_trimesh";
 extern fn eng_jolt_body_set_linear_velocity(world: u64, body: u64,
                                             velocity: const f32[:])
     = "eng_jolt_body_set_linear_velocity";
@@ -770,6 +776,39 @@ fn body_set_linear_velocity(world: u64, body: u64, v: vec3<f64>) {
 fn body_set_angular_velocity(world: u64, body: u64, w: vec3<f64>) {
     var ww: f32[3] = [w.x as f32, w.y as f32, w.z as f32];
     eng_jolt_body_set_angular_velocity(world, body, ww);
+}
+
+/// A triangle-mesh body: the mesh's OWN triangles are the collider
+/// (R-PHY-5's level-geometry seam — M9-T9's Sponza demo walks collision
+/// off its base meshes, R-DEMO-5). Unlike body_add this is not
+/// component-backed: the caller owns the handle and the geometry.
+/// `vertices` is the world-space vertex list (3 f32 per vertex — the
+/// creators take a translation only, so bake the instance transform
+/// into the vertices), `indices` the triangle corners (3 per triangle).
+/// The shim validates every index against the vertex count before Jolt
+/// reads it and refuses the body (0) otherwise. Params ride the
+/// sentinels: the layer derives from the motion type and Jolt's
+/// friction/restitution defaults suit a character walking on them.
+/// Static and kinematic motion types make sense here; a dynamic mesh
+/// would be simulated but never swept (Jolt's mesh shapes are static
+/// colliders by design).
+/// Example:
+///     var world = physics::world_create();
+///     var verts: f32[>..] = [0, 0, 0,  1, 0, 0,  0, 0, 1];
+///     var tris:  u32[>..] = [0, 1, 2];
+///     let ground = physics::body_create_trimesh(world, verts, tris,
+///                       [0, 0, 0], scene::MOTION_STATIC as u32);
+fn body_create_trimesh(world: u64, vertices: const f32[:],
+                       indices: const u32[:], position: const f32[:],
+                       motion_type: u32) -> u64 {
+    var p = JoltBodyParamsRaw { .. }; // every field at its "unset" sentinel
+    // The C side counts VERTICES and TRIANGLES, not floats and corners
+    // (it reads three floats per vertex, three corners per triangle —
+    // passing the raw element counts fails its slice checks).
+    return eng_jolt_body_create_trimesh(world, vertices,
+                                        (vertices.len / 3) as u32, indices,
+                                        (indices.len / 3) as u32, position,
+                                        motion_type, p);
 }
 
 /// Apply an impulse (N*s) at the body's center of mass, waking it if
