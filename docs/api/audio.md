@@ -59,7 +59,7 @@ listener's velocity is preserved);
 * the output-mode enum — Binaural (phonon HRTF with the engine-pan
 fallback) or Stereo (always the engine pan).
 
-Public API: 102 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 104 functions (source order). Doc comments + examples come from `audio.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -2038,6 +2038,49 @@ match audio::poll_event(dev) {
 }
 audio::device_uninit(dev);
 audio::clip_free(clip);
+```
+
+## `device_push_pcm`
+
+```goose
+fn device_push_pcm(dev: u64, lane: u32, stereo: const f32[:]) -> bool
+```
+
+Queue game-produced PCM (a decoded Ambisonic bed, a reverb tail) on
+
+one of the device's 2 lanes. `stereo` is planar, all L then all R
+
+(reverb_decode_ex's output), at the device rate, and is copied. A
+
+lane plays its blocks back to back; lanes sum over the mix under the
+
+master gain (no bus, no spatialization). false = refused whole (dead
+
+device, bad lane/length, or no room).
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+var decoded: f32[2048] = [0.0; 2048];
+if audio::device_pcm_queued(dev, 0) < 4096 {
+    audio::device_push_pcm(dev, 0, decoded);
+}
+audio::device_uninit(dev);
+```
+
+## `device_pcm_queued`
+
+```goose
+fn device_pcm_queued(dev: u64, lane: u32) -> i32
+```
+
+Frames queued on a PCM lane and not yet played — pace a continuous
+
+source with it so it follows the device clock, not the frame rate.
+
+```goose
+let dev = audio::device_init_silent(0, 0);
+let queued = audio::device_pcm_queued(dev, 0);
+audio::device_uninit(dev);
 ```
 
 ## `voice_active`

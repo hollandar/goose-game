@@ -21,7 +21,7 @@ equirectangular → cubemap conversion (eng_image_cube_from_equirect)
 + cubemap GPU upload (cube_upload) for the IBL/sky cubemap paths
 (R-REN-4).
 
-Public API: 115 functions (source order). Doc comments + examples come from `assets.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 116 functions (source order). Doc comments + examples come from `assets.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -843,6 +843,21 @@ on a failed copy).
 ```goose
 var doc = assets::gltf_load("models/prop.glb");
 var data = assets::gltf_prim_attr_data(doc, 0, 0, 0);
+```
+
+## `gltf_material_blends`
+
+```goose
+fn gltf_material_blends(doc: GltfDoc, mat: i32) -> bool
+```
+
+True when the material's glTF alphaMode is BLEND: draw it with a
+
+blended pipeline after the opaque meshes. False on an invalid index.
+
+```goose
+var doc = assets::gltf_load("models/prop.glb");
+let decal = assets::gltf_material_blends(doc, 0);
 ```
 
 ## `gltf_material_pbr`

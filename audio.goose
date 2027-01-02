@@ -1861,15 +1861,22 @@ fn stop_voice(dev: u64, voice: u64) -> bool {
 /// master gain (no bus, no spatialization). false = refused whole (dead
 /// device, bad lane/length, or no room).
 /// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     var decoded: f32[2048] = [0.0; 2048];
 ///     if audio::device_pcm_queued(dev, 0) < 4096 {
 ///         audio::device_push_pcm(dev, 0, decoded);
 ///     }
+///     audio::device_uninit(dev);
 fn device_push_pcm(dev: u64, lane: u32, stereo: const f32[:]) -> bool {
     return eng_audio_device_push_pcm(dev, lane, stereo) == 0;
 }
 
 /// Frames queued on a PCM lane and not yet played — pace a continuous
 /// source with it so it follows the device clock, not the frame rate.
+/// Example:
+///     let dev = audio::device_init_silent(0, 0);
+///     let queued = audio::device_pcm_queued(dev, 0);
+///     audio::device_uninit(dev);
 fn device_pcm_queued(dev: u64, lane: u32) -> i32 {
     return eng_audio_device_pcm_queued(dev, lane);
 }
