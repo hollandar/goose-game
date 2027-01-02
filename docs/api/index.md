@@ -10,8 +10,8 @@ Architecture: the per-subsystem docs live in [docs/arch/](../arch/); DESIGN.md i
 | Module | What it is | Functions | Examples |
 |---|---|---:|---:|
 | [anim](anim.md) | anim — skeletons & clips (from glTF), CPU pose evaluation, blending & | 85 | 85 |
-| [assets](assets.md) | assets — asset registry (path → handle, refcount, content hash), | 115 | 115 |
-| [audio](audio.md) | audio — the engine's audio surface (M9-T1): a thin typed shell over | 102 | 104 |
+| [assets](assets.md) | assets — asset registry (path → handle, refcount, content hash), | 116 | 116 |
+| [audio](audio.md) | audio — the engine's audio surface (M9-T1): a thin typed shell over | 104 | 106 |
 | [camera](camera.md) | camera — the Camera component (perspective/ortho projection, view/projection | 19 | 21 |
 | [detmath](detmath.md) | detmath — deterministic math for the simulation path (M8-T1, ADR-13). | 4 | 4 |
 | [editor](editor.md) | editor — Dear ImGui editor mode: docking shell & layout persistence, | 160 | 162 |
@@ -21,6 +21,6 @@ Architecture: the per-subsystem docs live in [docs/arch/](../arch/); DESIGN.md i
 | [input](input.md) | input — the action system: raw events in, semantic action state out | 38 | 38 |
 | [physics](physics.md) | physics — the Jolt world wrapper: rigid bodies & shapes, ECS sync, | 52 | 52 |
 | [profiler](profiler.md) | profiler.goose — the profiler & stats overlay's CPU side (M6-T11; R-EDIT-10). | 14 | 14 |
-| [render](render.md) | render — Vulkan device & queues, swapchain, frame graph and passes | 80 | 93 |
+| [render](render.md) | render — Vulkan device & queues, swapchain, frame graph and passes | 81 | 94 |
 | [scene](scene.md) | scene — the entity arena, the built-in components, the transform | 73 | 74 |
 | [sky](sky.md) | sky — the environment/skybox singleton (M1-T9, R-SKY-1/2) and the | 13 | 13 |

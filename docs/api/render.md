@@ -10,7 +10,7 @@ REQUIREMENTS R-REN-*; DESIGN.md §3/§9. M0-T6: the Vulkan device layer
 below (instance, device selection, logical device). Substance grows:
 swapchain M0-T7, shaders M0-T9, passes M1/M2.
 
-Public API: 80 functions (source order). Doc comments + examples come from `render.goose`; the public/private contract is tools/doc_lint.py's.
+Public API: 81 functions (source order). Doc comments + examples come from `render.goose`; the public/private contract is tools/doc_lint.py's.
 
 ## `name`
 
@@ -749,6 +749,26 @@ var rp = render::RenderPass { .. };
 var p = render::mesh_pipeline_lights_ibl_shadows(d, rp);
 ```
 
+## `mesh_pipeline_lights_ibl_shadows_blend`
+
+```goose
+fn mesh_pipeline_lights_ibl_shadows_blend(d: VkDevice&, rp: RenderPass&) -> Pipeline
+```
+
+mesh_pipeline_lights_ibl_shadows for BLEND materials (decals): same
+
+shader and bindings, alpha-blended, no depth write, depth-biased.
+
+Draw these after the opaque meshes in the same pass; they should not
+
+be drawn into the shadow atlases. Handle 0 on failure.
+
+```goose
+var d = render::init(false, "");
+var rp = render::RenderPass { .. };
+var p = render::mesh_pipeline_lights_ibl_shadows_blend(d, rp);
+```
+
 ## `shadow_depth_pipeline`
 
 ```goose
@@ -843,9 +863,13 @@ fn pipeline_new_frame(p: Pipeline&)
 
 Reset the pipeline's per-frame draw-set cursor. Call once per frame,
 
-before that frame's draw_mesh calls (a frame exceeding the 32-set
+before that frame's draw_mesh calls. A repeat call within the same
 
-budget fails the draw with a clear error).
+frame is ignored once the pipeline has drawn, so passes that share a
+
+pipeline append to one budget (a frame exceeding it fails the draw
+
+with a clear error).
 
 ```goose
 var p = render::Pipeline { .. };
