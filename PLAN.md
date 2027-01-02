@@ -35,6 +35,7 @@ Milestone overview:
 | M7 | Make it yours: docs, perf, CI, release | 7 | tagged v0.1 release |
 | M8 | v0.2 direction, requirements closure & v1 verification | 6 | requirements matrix green; v1 scope explicit |
 | M9 | Hear the world: spatial audio | 9 | `07_sponza` walkable PBR soundscape; audio CI green |
+| M10 | Complete the editor workflow | 6 | author, save/reopen and play a scene in `05_game` |
 
 ---
 
@@ -2857,7 +2858,101 @@ mixing, threading, and editor workflows remain engine-owned.
   planned traceability rows flip (three met* carries recorded per row),
   ADR-15 §17, the release notes' Sponza section, and the real-GPU
   checklist (`docs/checklists/m9-t9-real-gpu.md`). **M9 complete —
-  the plan is done (M0..M9, all milestones exited).**
+  M0..M9 have exited.**
+
+---
+
+## M10 — Complete the editor workflow
+
+**Status:** Planned. Acceptance and scope are specified in REQUIREMENTS
+§14, "M10 editor workflow acceptance". Build on the existing shell,
+scene serialization, browser and play state machine rather than creating
+a second editor. `examples/05_game` is the integration and exit-demo
+target; reusable editor behavior belongs in the engine package. Existing
+M6 capabilities remain supported. No M10 task is complete until its
+tests and the end-to-end workflow pass.
+
+#### M10-T1 · Scene document lifecycle
+- **Deps:** M5-T3, M6-T2 · **Covers:** R-ENT-4, R-EDIT-1
+- **Work:** Wire New/Open/Save/Save As to the versioned scene format;
+  track active path and dirty state across all authoring mutations. Add
+  save/discard/cancel on replacement and close, transactional file
+  writes and non-destructive load failure, and actionable error UI.
+  Resolve and report missing assets without dropping serialized references.
+- **Test:** File round-trip through a fresh process preserves supported
+  scene data; save-as updates the active path. Exercise dirty prompts,
+  cancel, malformed/missing input, missing asset and write failure;
+  failed open does not replace the document, and failed save preserves
+  the dirty state and any prior destination.
+
+#### M10-T2 · Model library and viewport placement
+- **Deps:** M10-T1, M1-T4, M6-T7 · **Covers:** R-ASSET-1, R-ASSET-4,
+  R-ASSET-5, R-EDIT-2, R-EDIT-5
+- **Work:** Extend the browser/import pipeline to instantiate supported
+  glTF/GLB models, resolve mesh/material resources for scene rendering,
+  and place independent instances by viewport drop or explicit action.
+  Document hit testing and fallback placement, resource ownership and
+  supported model features; surface import failures without partial
+  entities. Persist path-based references, not runtime GPU handles.
+- **Test:** Import a fixture with mesh and material, place two instances,
+  modify one independently, save/restart/reopen and verify both render
+  and retain their transforms and asset bindings. Invalid and missing
+  models report errors without partial placement; exercise resource
+  cleanup and repeated placement.
+
+#### M10-T3 · ECS hierarchy and component authoring
+- **Deps:** M10-T1, M6-T5, M6-T6 · **Covers:** R-ENT-3, R-ENT-4,
+  R-ENT-7, R-EDIT-3, R-EDIT-4
+- **Work:** Complete hierarchy creation, selection, rename, deletion,
+  reparent/unparent, visibility and locking, and inspector add/edit/
+  remove for serialized engine component types. Preserve world
+  transforms on reparent, reject cycles and stale handles, clean up
+  selection and runtime proxies on deletion, and identify unsupported
+  game-defined components explicitly.
+- **Test:** Exercise create/edit/reparent/unparent/delete and component
+  changes including cycle/stale-handle rejection, world transform,
+  selection/proxy cleanup and dirty tracking; save/reopen verifies the
+  hierarchy and supported components.
+
+#### M10-T4 · Window play and return
+- **Deps:** M10-T1, M6-T9, M5-T9 · **Covers:** R-EDIT-6, R-PHY-9,
+  R-INP-2, R-INP-7
+- **Work:** Add a same-window game presentation that hides editor UI and
+  overlays, transfers input and runs the compiled game's logic/physics
+  on the authored scene. The configurable stop-play action defaults to
+  Escape and restores the pre-play scene, dirty state, runtime world,
+  editor presentation and input without quitting. Preserve existing
+  in-editor pause/stop and commit/discard behavior. Surface transition
+  and restore failures.
+- **Test:** Drive play, game mutation, stop key and return; assert game
+  time/physics run, editor UI/input are suppressed during play, the
+  pre-play scene and dirty state return, and the editor is interactive.
+  Repeat cycles, cover paused and failed transitions, and confirm the
+  non-editor game path and existing play-mode tests still work.
+
+#### M10-T5 · Runnable editor integration
+- **Deps:** M10-T2, M10-T3, M10-T4 · **Covers:** R-ENT-4, R-EDIT-2,
+  R-EDIT-3, R-EDIT-4, R-EDIT-5, R-EDIT-6
+- **Work:** Integrate the workflow in `examples/05_game` without relying
+  on hard-coded entity handles or a fixed render list for loaded and
+  placed entities. Ensure scene replacement and play transitions rebuild
+  app-owned game, rendering and physics state from the active scene.
+  Document startup, supported assets/components, controls and limitations.
+- **Test:** Automated integration covers create, place, save, fresh-process
+  reopen, play and stop; checks scene identity and rendered model evidence.
+  A windowed checklist verifies visible placement, hierarchy manipulation,
+  fullscreen-in-window play, input routing and return to the editor.
+
+#### M10-T6 · Editor completion gate
+- **Deps:** M10-T5 · **Covers:** R-ENT-4, R-EDIT-1, R-EDIT-2, R-EDIT-3,
+  R-EDIT-4, R-EDIT-5, R-EDIT-6, R-EDIT-14
+- **Work:** Run the M10 acceptance workflow and relevant existing editor,
+  scene, asset, physics and shipping-exclusion regression checks. Update
+  API, architecture and user documentation and record actual evidence
+  and any remaining limitations without marking unverified work complete.
+- **Test:** M10 task tests and interactive checklist pass; editor and
+  shipping-game builds retain their expected behavior and exclusion;
+  traceability checks remain green.
 
 ---
 
@@ -2868,10 +2963,10 @@ mixing, threading, and editor workflows remain engine-owned.
 | Requirements section | Tasks |
 |---|---|
 | §4 Platform/window | M0-T4, M0-T5, M0-T7 |
-| §5 Entities/scene | M1-T11, M5-T1..T3 |
+| §5 Entities/scene | M1-T11, M5-T1..T3, M10-T1/T3/T5/T6 |
 | §6 Physics | M4-T1..T10 |
 | §7 Extension model | M0-T2, M5-T9, M5-T10, M7-T1/T5 |
-| §8 Assets | M1-T2..T6, M6-T7/T8 |
+| §8 Assets | M1-T2..T6, M6-T7/T8, M10-T2 |
 | §9 Renderer | M0-T6..T9, M1-T7/T7-R/T9/T10, M2-T1..T6, M6-T11 |
 | §10 Input/actions | M0-T5, M5-T4..T6, M6-T13 |
 | §11 Camera | M1-T8, M4-T6, M6-T3 |
@@ -2879,7 +2974,7 @@ mixing, threading, and editor workflows remain engine-owned.
 | §12A Spatial audio | M9-T1..T9 |
 | §12B Walkable Sponza demo | M8-T3, M9-T9 |
 | §13 Animation | M3-T1..T8, M6-T15 |
-| §14 Editor | M6-T1..T16 |
+| §14 Editor | M6-T1..T16, M10-T1..T6 |
 | §15 Game loop/services | M0-T8/T10, M5-T7..T9 |
 | §16 Non-functional | M0-T3, M4-T3/T5, M5-T7, M6-T16, M7-T1..T6, M8-T3 |
 | Cross-cutting closure | M8-T1..T6 |
