@@ -2161,7 +2161,7 @@ dependency — the requirements-definition tasks can interleave.
 
 ---
 
-## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29 · T2 DONE 2026-12-30 · T3 DONE 2026-12-31
+## M9 — Hear the world (spatial audio) — T1 DONE 2026-12-29 · T2 DONE 2026-12-30 · T3 DONE 2026-12-31 · T4 DONE 2026-12-31 · T5 DONE 2027-01-01 · T6 DONE 2027-01-01 · T7 DONE 2027-01-02
 
 M9 adds a first-class engine audio subsystem. The public API is Goose and
 backend-neutral; Steam Audio is the initial propagation/spatialization
@@ -2663,6 +2663,75 @@ mixing, threading, and editor workflows remain engine-owned.
 - **Test:** Demo runs with the real backend and null/stereo fallback;
   headless trace verifies event ordering, resource lifetime, fallback,
   and bake selection; ASan/UBSan and native warning-as-error builds pass.
+- **State (2027-01-02 — done):** Landed as six commits. **c1** — the
+  audible core: the silent-device demo skeleton (device_init_silent —
+  the null backend on a device-less host, the R-AUDIO-13 degradation
+  line), the positional one-shot (E) + the looping ambience bed (L),
+  the moving listener (the FP controller's camera IS the sim listener —
+  `sim_listener_of` derives the basis from camera::forward, right =
+  the horizontal cross with world-up, no roll), the gamepad + keyboard
+  master volume (PageUp/Down the keyboard mirror), and the debug
+  toggle. FRAME_CAP 601 / SUMMARY_FRAME 600 (04_physics's convention)
+  with the headless-scripted REVERB_FRAME/BED_FRAME twins of the R/N
+  keys. **c2** — the room + CPU propagation + the shared-context seam:
+  the box room (floor + two-sided partition), the scene/sim on the
+  SHARED attach context (`eng_spatial_phonon_ctx` C + `spatial_context()`
+  Goose — a second `audio::init()` would violate the one-context
+  contract; the discriminator is `spatial_context() != 0`, NOT the
+  attach flag, which lands in both shapes), the per-frame CPU
+  propagation (occlusion/attenuation/distance on the game thread —
+  ADR-15 §5), the R-AUDIO-15 audible trick (`eff = 0.1 + 0.9*occ` —
+  walls muffle, they do not mute; no low-pass; phonon's distance
+  curve NOT applied — double-attenuation), the bake round-trip
+  (generate → bake → save → load → add_baked, headless-calibrated
+  budgets), and the reverb drive (reflections render + tone render +
+  decode — the R key's scripted twin). **c3** — the ambisonic N3D bed
+  (R-AUDIO-8): synthetic order-1 N3D (the engine's native format —
+  ACN 0=W/1=Y/2=Z/3=X; phase-continuous 440 Hz emitter on X + a small
+  W omni, deterministic — no RNG), the dedicated rev_bed decode handle
+  on the shared ctx, the per-frame listener-basis decode (the
+  cumulative L/R energy is the rotation readout), the N3D↔SN3D
+  round-trip (the format layer), the N key's scripted twin. **c4** —
+  `test/integration/91_audio_trace`: the deterministic headless trace
+  (five parts — device + the seam, propagation over the shared ctx,
+  the bake selection, the bed rotation, the event ordering + the
+  resource lifetimes). CPU-only end to end (silent device +
+  main-thread sim) → NO SKIP: both backend shapes print IDENTICAL
+  stdout against one expected.txt (224's contract); the
+  shape-dependent assertions live in check(). The bake selection
+  asserts behaviorally (no "using baked" flag exists — the direct
+  goldens hold EXACTLY with the bake attached, occlusion exact, the
+  reflections shape unchanged, bake_is_stale false with matching
+  hashes; the coexistence goldens ARE the contract). The bed rotation
+  pins the MEASURED behavior (the empirical matrix: the demo field at
+  identity reads dom=r ~1.45 — the demo's headless readout exactly —
+  the camera's 270-degree yaw flips it to dom=l ~1.56; the 180-degree
+  basis keeps the weak r — the earlier "180" shorthand was wrong and
+  the commit records the correction; a broadband pattern inverts the
+  sine's ordering — the sine is the pinned carrier; W-only stays even
+  ~1.006 — the HRTF symmetry anchor). No decode-reset API added (the
+  conservative choice — fresh handles, 231's single-Apply semantics).
+  **c5** — the docs: docs/arch/audio.md (the arch page — the design
+  links point at ADR-14/15; DESIGN.md carries no dedicated audio
+  section, recorded) + the index row + the CI step (the headless run
+  + the AUDIO_SUMMARY grep gate — the deterministic fields only;
+  rev_rms/frames not pinned, stochastic). **c6** — this closure: the
+  ADR-15 §15 (the T7 contracts — the shared-context seam, the teardown
+  discipline, the audibility choices, the bed-rotation correction, the
+  bake-selection contract, the shape-independent trace, the CI gate) +
+  PLAN State + the manual checklist for the audible half
+  (docs/checklists/m9-t7-audio-demo.md). Traceability rows stay
+  `planned` until each R-ID's full task set lands (R-AUDIO-1..15 all
+  also ride M9-T8/T9 — the M9-T4 precedent; the flip is T9's closure).
+  Gates: goose check clean on 06_audio + 91_audio_trace; the trace
+  double-run byte-identical; run_tests 96/96 (phonon shape) + the
+  fallback shape's 91_audio_trace 1/1 (steamaudio stashed, clean
+  GOOSE_HOME fresh configure, restored + re-verified); ctest dev
+  27/27 (ENGINE_WERROR=ON, warning-free); ASan+LSan (detect_leaks=1)
+  clean on all 6 audio tests; doc_lint --compile 949/949; gen_api
+  --check 16 pages up to date; check_boundary + check_traceability
+  clean (129 R-IDs, 25 planned); the CI greps verified against the
+  local run log.
 
 #### M9-T8 · Spatial-audio performance, portability & release gate
 - **Deps:** M9-T7, M7-T2, M7-T3, M7-T6 · **Covers:** R-AUDIO-9,

@@ -674,6 +674,108 @@ fresh → scene edit → stale → restore → fresh, the idle cancel, the
 refusals — and the pixel probe with the STALE row drawn), 232 (the
 inspector sections). Both shapes wherever the backend splits.
 
+### 15. Demo & integration hardening (M9-T7 — landed 2027-01-02)
+
+T7 is the first program to run the whole pipeline at once — the
+`examples/06_audio` demo (moving listener, positional one-shots,
+looping ambience, occlusion through walls, material-driven
+reflections/reverb, the ambisonic bed, a baked room propagation,
+gamepad volume) plus `test/integration/91_audio_trace` (the
+deterministic headless trace) and the arch docs + CI gate. The
+contracts it settled, recorded for T8-T9:
+
+**The shared-context seam: `device_spatial_attach` publishes the
+phonon context; games read it with `spatial_context()`.** The attach
+creates the phonon context on the audio worker (the HRTF — the one
+expensive, non-thread-safe call, §5) and installs the spatial hook; a
+game that called `audio::init()` a second time would violate the
+one-context contract (§1). The shim's `eng_spatial_phonon_ctx()` (C)
+and the Goose `spatial_context()` expose the attached context instead:
+nonzero iff the backend compiled in AND the attach landed. The
+discriminator for "may I run propagation" is `spatial_context() != 0`,
+NOT `device_spatial_attached` — the attach flag is true in BOTH build
+shapes (the phonon HRTF hook, or the engine-pan hook when phonon did
+not compile in); only the context distinguishes them.
+
+**Programs riding the shared context own a teardown discipline.** The
+shared context belongs to the device's worker and dies at process
+exit: a demo/test NEVER calls `audio::shutdown()` on it, and never
+destroys the scene/sim hanging off it (no `sim_destroy` exists — they
+ride the context's life). What the program DOES destroy, in order:
+its reverb/decode handles and its probe batches first (phonon-owned
+effects), then `device_uninit` last (joins the worker — no callback
+runs after it returns, §5). The trace test pins exactly this order,
+ASan-clean.
+
+**The demo's audibility choices (R-AUDIO-15's audible trick).** The
+occlusion-scaled gain is `eff = OCCL_FLOOR + (1 - OCCL_FLOOR) * occ`
+(OCCL_FLOOR = 0.1): a fully occluded source stays faintly audible
+instead of vanishing — the demo's walls muffle, they do not mute.
+`source_set` REPLACES the whole state struct (the demo re-sends the
+full state every change — the documented contract, not a patch path).
+No low-pass on the audible path (phonon's occlusion is a gain scale,
+not a filter — a filter would need the reflection path's IRs). The
+phonon distance attenuation is NOT applied to the demo's sources
+(`sim_run_direct`'s output scales the source; applying phonon's own
+distance curve on top would double-attenuate — the demo's room is
+small; the choice is recorded, not a limitation).
+
+**The bed-rotation measurement (the c4 correction — pinned, not
+assumed).** The order-1 decode's L/R dominance for the demo's field
+(W omni + X emitter, 440 Hz sine) was measured against four yaw
+bases before the trace asserted anything: identity reads dom=r (energy
+ratio ~1.45 — the demo's headless `bed_r`/`bed_l`, exactly); the
+camera's 270-degree yaw basis flips it to dom=l (~1.56); the 180-degree
+basis keeps the weak r (~1.13) — the earlier "dom=l after 180"
+shorthand was WRONG and the trace pins the measured basis. Two further
+facts: a broadband pattern INVERTS the 440 Hz sine's ordering
+(frequency-dependent HRTF gain — the trace pins the demo's sine
+carrier), and a W-only field stays even (~1.006 — the HRTF pair's
+symmetry anchor). The decode is deterministic (fixed HRTF database,
+no RNG, one Apply from zero state on a fresh handle), so the bands are
+byte-stable. No decode-reset API was added: `iplAmbisonicsDecodeEffectReset`
+exists in phonon 4.8.1 but the shim does not expose it — fresh handles
+are the conservative contract (231's single-Apply semantics), recorded
+here so T8-T9 do not re-litigate it.
+
+**Bake selection has no flag; the coexistence goldens ARE the
+contract.** phonon 4.8.1 exposes no "using baked data" readout, so the
+trace asserts bake selection behaviorally: attach accepted + the
+direct-path goldens hold EXACTLY with the baked field attached (the
+direct path is pure raycasting — distance attenuation, air absorption,
+directivity field-for-field equal; ADR-15 §13), occlusion stays exact,
+the reflections shape is unchanged (the sim's params govern, never the
+baked layer), and `bake_is_stale == false` with matching hashes. 224
+pins the same shape; the trace adds the load/reload round-trip.
+
+**The trace test is shape-independent by construction.** The whole
+trace is CPU-only (a silent device + main-thread sim: no Vulkan, no
+window, no audio hardware), so there is NO SKIP: both backend shapes
+print IDENTICAL stdout against one `expected.txt` (224's contract) and
+every host compares it. The shape-dependent assertions (the phonon
+context/version pin vs the fallback's zero ids + explicit refusals)
+live in `check()`. VoicePlayed events are backend-independent (pushed
+by the command apply, never the output backend — the null backend
+still fires the data callback after `device_start`, timer-driven
+silence), which is why the event-ordering + lifetime part of the trace
+runs on both shapes.
+
+**The CI gate greps deterministic fields only.** The demo's
+`AUDIO_SUMMARY` line carries `rev_rms` (phonon's reflection IR is
+stochastic — no seed API) and `frames=` (the worker's frame counter);
+neither is pinned. The gate (`.github/workflows/ci.yml`'s 06_audio
+step) greps the deterministic fields: the null-backend degradation
+(`backend=null state=running` — the runner has no audio hardware, the
+R-AUDIO-13 path), `prop=on`, the binary occlusion goldens
+(`occ_shot=0.0` / `occ_amb=1.0` — exact raycasts), `bake=ok`,
+`stale=no`, `fmt=ok`.
+
+Tests: 91_audio_trace (the five-part trace; both shapes, identical
+stdout). The demo itself is the CI smoke (the step above) + the manual
+checklist for the audible half (`docs/checklists/m9-t7-audio-demo.md`
+— the real-backend sound, the gamepad volume, the bed rotation by ear,
+which no headless run can judge).
+
 ## Consequences
 
 - Programs link everywhere: the fallback keeps the fresh-clone job,
