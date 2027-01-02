@@ -265,7 +265,7 @@ var scene = audio::scene_create(ctx);
 var verts: f32[12] = [-1, 0, -1,  1, 0, -1,  1, 0, 1,  -1, 0, 1];
 var tris: i32[6] = [0, 1, 2,  0, 2, 3];
 var mats: f32[7] = audio::material_data(audio::Material { .. });
-var ids: i32[6] = [0, 0, 0, 0, 0, 0];
+var ids: i32[2] = [0, 0];   // ONE material index per triangle
 var mesh = audio::mesh_add(scene, verts, tris, mats, ids);
 audio::mesh_release(mesh);
 audio::scene_destroy(scene);
@@ -308,7 +308,7 @@ var scene = audio::scene_create(ctx);
 var verts: f32[12] = [-1, 0, -1,  1, 0, -1,  1, 0, 1,  -1, 0, 1];
 var tris: i32[6] = [0, 1, 2,  0, 2, 3];
 var mats: f32[7] = audio::material_data(audio::Material { .. });
-var ids: i32[6] = [0, 0, 0, 0, 0, 0];
+var ids: i32[2] = [0, 0];   // ONE material index per triangle
 var mesh = audio::mesh_add(scene, verts, tris, mats, ids);
 // ... the door slides: replace the mesh ...
 audio::mesh_release(mesh);

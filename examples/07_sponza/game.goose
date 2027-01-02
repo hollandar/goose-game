@@ -21,7 +21,14 @@
 //     static triangle-mesh colliders built from the base meshes' own
 //     triangles (decimated by the collision band), the FP camera riding
 //     the character's feet, fly/no-clip on F, and the recorded
-//     checkpoint route R-DEMO-7's probes walk.
+//     checkpoint route R-DEMO-7's probes walk,
+//   * the soundscape half (R-DEMO-9, §12A): the §12A integration
+//     testbed — the entrance ambient bed, two localized one-shots (the
+//     entrance auto-fire + the arcade's E key), the zone reverb drives,
+//     the occlusion transition behind the south colonnade (the
+//     survey-verified source + acoustic scene), and the listener tied
+//     to the camera; the headless CI exercises the whole audio path on
+//     the null device (the AUDIO_SUMMARY line).
 //
 // Scale (R-DEMO-3): 1 glTF unit = 1 meter, Y-up. The measured world
 // bounding box of the base scene is 36.25 x 19.89 x 23.77 m (X x Y x Z;
@@ -56,10 +63,12 @@ import engine.scene;
 import engine.camera;
 import engine.sky;
 import engine.physics;
+import engine.audio;
 import os;
 import vec;   // length, dot, cross, normalize
 import mat;   // mul, inverse
 import quat;  // quat_cast, compose, rotation
+import math;  // sin / sqrt / PI (the reverb tone + the RMS)
 
 // --- the subset's paths (R-DEMO-2's fetch tree; relative to the repo
 // root — the examples' run convention) ----------------------------------------
@@ -167,11 +176,15 @@ const SPAWN_Z: f64 = 0.0;
 // runner lands with the test increment): spawn -> down the nave to the
 // west end -> back east along the south arcade. Feet positions; Y is
 // the settled floor (~0) and the probe's tolerance covers settle. The
-// east leg (x=6..11, z=0) and the south leg (z=-3.5) are ray-probed
-// open floor (the c3 survey; the probes walk them for real in c5).
+// south leg is z=-2.0: the c3 route recorded z=-3.5 unprobed, and the
+// c4 capsule survey (8 rays at y=1.0, 0.42 m limit — the capsule's
+// radius + margin) found the column rows at z ~ ±2.4..3.5 block it
+// (7 of 13 sample points within 0.38 m); z=-2.0 is the clear corridor
+// between the rows (the diagonal (-12,0) -> (-6,-2) probes clear too;
+// all eight CPs: flat floor at Y ~ 0, head clearance — the survey).
 const CP_N:   i64    = 8;
 const CP_X:   f64[8] = [11.0, 6.0, 0.0, -6.0, -12.0, -6.0, 0.0, 6.0];
-const CP_Z:   f64[8] = [0.0, 0.0, 0.0, 0.0, 0.0, -3.5, -3.5, -3.5];
+const CP_Z:   f64[8] = [0.0, 0.0, 0.0, 0.0, 0.0, -2.0, -2.0, -2.0];
 
 // The headless sim step (05_game's convention): the character's walk
 // integrates on the fixed step so the checkpoint probes are
@@ -183,6 +196,141 @@ const FIXED_DT: f64 = 1.0 / 60.0;
 // the headless/CI runs take a smaller cap than the default.
 const FRAME_CAP_DEFAULT: u64 = 120;
 
+// --- the soundscape half (R-DEMO-9, §12A) ------------------------------------------
+
+// The clips (the repo's audio fixtures — the demo runs from the repo
+// root; the same relative paths 06_audio uses): clip.wav the 2.0 s
+// stereo bed, click.wav the 0.25 s mono one-shot.
+const CLIP_BED:  const u8[:] = "test/fixtures/audio/clip.wav";
+const CLIP_SHOT: const u8[:] = "test/fixtures/audio/click.wav";
+
+// The bed: the entrance hall's ambient — positional + distance-faded
+// (the survey: clear of occlusion from the spawn and mid-walk; the 40 m
+// window keeps it audible down the whole nave, fading as the walker
+// goes deeper).
+const BED_POS: vec3<f32> = vec3<f32> { 13.0, 1.8, 0.0 };
+const BED_GAIN: f32 = 0.8;
+const BED_MAX_DIST: f32 = 40.0;
+
+// The occluded source: deep in the south arcade, BEHIND the colonnade.
+// The recorded series (the demo's headless walk, phonon's binary
+// raycast — the ground truth the audible path rides): occluded at the
+// spawn x=11 (the decal panels interpose), clear x=10..-4 as the
+// walker steps past the spawn-side occluder, occluded again x=-5..-12
+// where the next bay's column interposes — the walk's transition path.
+// (The design survey's Python probes — 8 endpoint rays, 0.42 m clamp —
+// put the boundaries a meter off: x=10 occluded, x=-5 clear. Different
+// estimator, same story; phonon's samples-along-the-path are what the
+// engine actually does.) The columns + decals acoustic scene carries
+// the series (columns alone miss the spawn-side occlusion; the full
+// geometry is ~33x this set's triangles for the same series).
+const COL_POS: vec3<f32> = vec3<f32> { 2.0, 1.5, -3.8 };
+const COL_GAIN: f32 = 0.6;
+const COL_MAX_DIST: f32 = 20.0;
+
+// The entrance one-shot's site (the auto-fire's locality: clear at the
+// spawn, gone by the west end — distance does the work).
+const ENT_POS: vec3<f32> = vec3<f32> { 13.5, 1.5, 0.0 };
+
+// R-AUDIO-15's game-side trick's floor: the occluded sources stay
+// faint, never silent (no low-pass on the audible path, R-AUDIO-13).
+const OCCL_FLOOR: f32 = 0.15;
+
+// The propagation cadence (10 Hz at 60 fps — 06_audio's). The sim's
+// window is 1 s at order 1 — the reverb renderer's duration/order MUST
+// match (the R-AUDIO-6 contract).
+const PROP_EVERY: i64 = 6;
+
+// The headless script's frames (the CI's deterministic drives — the
+// windowed E/R keys' scripted twins + the demo's two walks): the
+// entrance one-shot fires on its own, the arcade one-shot follows (the
+// E key's twin), the three zone drives run one per frame, then the
+// scripted occlusion walk steps the sim listener 1 m per frame down the
+// nave. The character does NOT move (R-DEMO-7's probe's job — the
+// audio CI exercises the propagation path, not physics).
+const ENT_FRAME:  i64 = 10;
+const COL_FRAME:  i64 = 14;
+const ZONE_FRAME: i64 = 24;
+const ZONE_N:     i64 = 3;
+const WALK_FRAME: i64 = 30;
+const WALK_STEPS: i64 = 24;   // x = 11 .. -12, 1 m per step
+
+// The reverb zone sites (the drive's listener positions — the reverb
+// surface is CPU-side by design (no sample-push into the device), so a
+// "zone" is the drive's listener): the entrance hall, the nave center,
+// the west end. The survey: all three sit on the first-floor surface
+// with head clearance.
+const ZONE_X: f64[3] = [13.0, 0.0, -10.0];
+const ZONE_Y: f64    = 1.7;    // the ear height (the survey's head clearance)
+
+// The zone drives' decode orientation: the identity basis
+// ([right(3), up(3), ahead(3)] — reverb_decode_ex's contract). The
+// windowed R key decodes through the camera's basis instead; the
+// scripted drives use this fixed one (determinism — the RMS is
+// orientation-invariant to first order).
+const ZONE_ORIENT: f32[9] = [1.0, 0.0, 0.0,
+                             0.0, 1.0, 0.0,
+                             0.0, 0.0, -1.0];
+
+// The soundscape's entity-bound sources (R-DEMO-8's survival contract:
+// the registry is keyed on the entity handle, and the scene file
+// carries slot + generation as-is, so sources bound BEFORE the round
+// trip's save survive it — the handles ride the file). Globals, not a
+// tuple return: the frame loop, the fallback rebuild, and the teardown
+// all read them (the demo's g_ convention).
+var g_ent_bed:      u32 = 0;
+var g_ent_col:      u32 = 0;
+var g_ent_shot_col: u32 = 0;
+var g_ent_shot_ent: u32 = 0;
+var g_src_bed:      u64 = 0;
+var g_src_col:      u64 = 0;
+var g_src_shot_col: u64 = 0;
+var g_src_shot_ent: u64 = 0;
+
+/// Bind the four soundscape sources to fresh entities + set their
+/// initial states (the bed + the arcade source loop; the two one-shots
+/// are transients). Returns the bed's source handle (0 on refusal —
+/// the caller FATALs; the audible core is a hard requirement, unlike
+/// propagation). Called BEFORE the round trip's save (the entities ride
+/// the file); the unwritable-scene fallback rebinds (the fresh
+/// entities get fresh handles — the stale registry entries sweep on the
+/// rebind's registry_sweep, entity_valid failing after clear()).
+/// Example:
+///     let src = bind_audio_sources();
+fn bind_audio_sources() -> u64 {
+    g_ent_bed = scene::entity_new();
+    g_ent_col = scene::entity_new();
+    g_ent_shot_col = scene::entity_new();
+    g_ent_shot_ent = scene::entity_new();
+    if g_ent_bed == scene::ENTITY_NONE || g_ent_col == scene::ENTITY_NONE
+            || g_ent_shot_col == scene::ENTITY_NONE
+            || g_ent_shot_ent == scene::ENTITY_NONE {
+        return 0;
+    }
+    g_src_bed = audio::source_bind(g_ent_bed, 0);
+    g_src_col = audio::source_bind(g_ent_col, 0);
+    g_src_shot_col = audio::source_bind(g_ent_shot_col, 0);
+    g_src_shot_ent = audio::source_bind(g_ent_shot_ent, 0);
+    if g_src_bed == 0 || g_src_col == 0 || g_src_shot_col == 0
+            || g_src_shot_ent == 0 {
+        return 0;
+    }
+    // The initial states (the per-tick occlusion scaling re-sets the
+    // sustained sources; the entrance one-shot's state is static — the
+    // survey: it never occludes).
+    var st_bed0 = audio::AudioSourceState {
+        pos: BED_POS, gain: BED_GAIN, max_distance: BED_MAX_DIST, .. };
+    var st_col0 = audio::AudioSourceState {
+        pos: COL_POS, gain: COL_GAIN, max_distance: COL_MAX_DIST, .. };
+    var st_sent0 = audio::AudioSourceState {
+        pos: ENT_POS, gain: 1.0, .. };
+    audio::source_set(g_src_bed, st_bed0);
+    audio::source_set(g_src_col, st_col0);
+    audio::source_set(g_src_shot_col, st_col0);
+    audio::source_set(g_src_shot_ent, st_sent0);
+    return g_src_bed;
+}
+
 // GLFW key codes (the event stream is a passthrough) + actions.
 const KEY_W:      i32 = 87;
 const KEY_A:      i32 = 65;
@@ -192,6 +340,8 @@ const KEY_SPACE:  i32 = 32;
 const KEY_C:      i32 = 67;
 const KEY_LSHIFT: i32 = 340;
 const KEY_F:      i32 = 70;   // the fly/no-clip toggle (R-CAM-3)
+const KEY_E:      i32 = 69;   // the arcade one-shot (the soundscape half)
+const KEY_R:      i32 = 82;   // the reverb drive at the camera (id.)
 const KEY_ESCAPE: i32 = 256;
 const KEY_MAX:    i32 = 512;
 const GLFW_PRESS: i32 = 1;
@@ -516,6 +666,255 @@ fn build_colliders(world: u64, doc: assets::GltfDoc) -> u64 {
                                         scene::MOTION_STATIC as u32);
 }
 
+// The acoustic scene's prim filter (R-DEMO-9): the colonnade + the
+// first-floor decal panels — the survey (README) shows THIS set
+// reproducing the recorded occlusion series exactly (the spawn-side
+// occlusion rides the decal panels; the west-end re-occlusion rides
+// the x ~ 0.15 column). "columns_1stfloor_01".."_05" by prefix;
+// "decals_1st_floor" exact (the 2nd/3rd-floor decals stay out).
+fn name_is_acoustic(nm: const u8[:]) -> bool {
+    // "columns_1stfloor" is 16 chars: the prefix branch takes len >= 16
+    // (the real nodes carry the _01.._05 suffix); the decals branch is
+    // the exact 16-char match.
+    if nm.len >= 16 {
+        var ok = true;
+        var k: i64 = 0;
+        while k < 16 {
+            if nm[k] != "columns_1stfloor"[k] { ok = false; }
+            k += 1;
+        }
+        if ok { return true; }
+    }
+    if nm.len == 16 {
+        var ok = true;
+        var k: i64 = 0;
+        while k < 16 {
+            if nm[k] != "decals_1st_floor"[k] { ok = false; }
+            k += 1;
+        }
+        return ok;
+    }
+    return false;
+}
+
+/// The acoustic scene (R-DEMO-9): the colonnade + decal panels' OWN
+/// world-baked triangles — the same degenerate filter as the collider
+/// bake (100x Jolt's epsilon — phonon's ray tracer gets the same clean
+/// input), one stone material (low absorption — the arcade's stone
+/// reads reflective in the IRs), no band test (the reflections ride
+/// the columns' full height). The bake re-walks the glTF node chain
+/// independently — the same posture as build_colliders vs the render
+/// draws (order-independent, one scene). Returns the scene handle
+/// (0 on refusal — the caller degrades to the audible core alone,
+/// R-AUDIO-13).
+/// Example:
+///     let doc = assets::registry_gltf(path);
+///     var ascene = build_acoustic(pctx, doc);
+fn build_acoustic(pctx: u64, doc: assets::GltfDoc) -> u64 {
+    var ascene = audio::scene_create(pctx);
+    if ascene == 0 {
+        print("WARN: acoustic scene_create failed");
+        return 0;
+    }
+    var verts: f32[>..] = [];
+    var tris:  i32[>..] = [];
+    var stack: CollEntry[>..] = [];
+    var kept:  i64 = 0;
+    var degen: i64 = 0;
+    var r = assets::gltf_scene_root_count(doc, 0) - 1;
+    while r >= 0 {
+        let root = assets::gltf_scene_root(doc, 0, r);
+        stack.push(CollEntry { node: root, depth: 0,
+                               world: assets::mat4_of(
+                                   assets::gltf_node_transform(doc, root)) });
+        r -= 1;
+    }
+    while stack.len > 0 {
+        let e = stack.pop();   // growable pop = last in, first out
+        // The name gate rides the node, BEFORE the prim transforms —
+        // only the matched meshes pay for the bake.
+        if name_is_acoustic(assets::gltf_node_name(doc, e.node)) {
+            let nm = assets::gltf_node_mesh(doc, e.node);
+            if nm >= 0 {
+                var p: i32 = 0;
+                while p < assets::gltf_prim_count(doc, nm) {
+                    // POSITION by semantic, not by slot order (the
+                    // collider bake's convention).
+                    let pa = assets::gltf_prim_attr_find(doc, nm, p,
+                                                         assets::ATTR_POSITION);
+                    if pa < 0 { p += 1; continue; }
+                    let lv = assets::gltf_prim_attr_data(doc, nm, p, pa);
+                    let li = assets::gltf_prim_indices(doc, nm, p);
+                    let nv = lv.len / 3;
+                    if nv > 0 && li.len >= 3 {
+                        var tv: f32[>..] = [];
+                        tv.resize(nv * 3, 0.0);
+                        var v: i64 = 0;
+                        while v < nv {
+                            let wp = xform(e.world, vec3<f64> {
+                                lv[3 * v], lv[3 * v + 1], lv[3 * v + 2] });
+                            tv[3 * v]     = wp.x as f32;
+                            tv[3 * v + 1] = wp.y as f32;
+                            tv[3 * v + 2] = wp.z as f32;
+                            v += 1;
+                        }
+                        let off = (verts.len / 3) as u32;
+                        var k: i64 = 0;
+                        while k < tv.len { verts.push(tv[k]); k += 1; }
+                        var t: i64 = 0;
+                        while t + 2 < li.len {
+                            // The collider bake's filter, verbatim (the
+                            // same epsilon, the same margin — one input
+                            // quality for both consumers).
+                            let i0 = 3 * (li[t] as i64);
+                            let i1 = 3 * (li[t + 1] as i64);
+                            let i2 = 3 * (li[t + 2] as i64);
+                            let e1x = tv[i1] - tv[i0];
+                            let e1y = tv[i1 + 1] - tv[i0 + 1];
+                            let e1z = tv[i1 + 2] - tv[i0 + 2];
+                            let e2x = tv[i2] - tv[i0];
+                            let e2y = tv[i2 + 1] - tv[i0 + 1];
+                            let e2z = tv[i2 + 2] - tv[i0 + 2];
+                            let cx = e1y * e2z - e1z * e2y;
+                            let cy = e1z * e2x - e1x * e2z;
+                            let cz = e1x * e2y - e1y * e2x;
+                            if cx * cx + cy * cy + cz * cz < 1e-8 {
+                                degen += 1;
+                                t += 3;
+                                continue;
+                            }
+                            tris.push((li[t] + off) as i32);
+                            tris.push((li[t + 1] + off) as i32);
+                            tris.push((li[t + 2] + off) as i32);
+                            t += 3;
+                        }
+                        kept += 1;
+                    }
+                    p += 1;
+                }
+            }
+        }
+        // Children, reversed: the LIFO stack yields pre-order DFS in
+        // glTF child order (the collider bake's walk, same shape).
+        if e.depth < WALK_MAX_DEPTH {
+            var c = assets::gltf_node_child_count(doc, e.node) - 1;
+            while c >= 0 {
+                let child = assets::gltf_node_child(doc, e.node, c);
+                stack.push(CollEntry {
+                    node:  child,
+                    depth: e.depth + 1,
+                    world: mul(e.world, assets::mat4_of(
+                                assets::gltf_node_transform(doc, child))),
+                });
+                c -= 1;
+            }
+        }
+    }
+    if tris.len == 0 {
+        print("WARN: acoustic bake empty — no propagation");
+        audio::scene_destroy(ascene);
+        return 0;
+    }
+    let stone = audio::material_data(audio::Material {
+        absorption:   vec3<f32> { 0.15, 0.12, 0.10 },
+        scattering:   0.6,
+        transmission: vec3<f32> { 0.03, 0.03, 0.03 } });
+    var ids: i32[>..] = [];
+    ids.resize(tris.len / 3, 0);   // ONE material index per triangle
+    if audio::mesh_add(ascene, verts, tris, stone, ids) == 0 {
+        print("WARN: acoustic mesh_add failed — no propagation");
+        audio::scene_destroy(ascene);
+        return 0;
+    }
+    audio::scene_commit(ascene);
+    print("acoustic scene: ", kept, " prims · ", tris.len / 3,
+          " triangles · ", verts.len / 3, " verts (columns + decals; ",
+          degen, " degenerate filtered)");
+    return ascene;
+}
+
+/// The camera's Listener in the sim's f32 space (06_audio's pair —
+/// right = normalize(cross(fw, (0,1,0))), up = cross(right, fw); the
+/// velocity is NOT carried here — the device listener keeps it through
+/// listener_bind_camera).
+/// Example:
+///     audio::set_listener(sim, sim_listener_of(cam));
+fn sim_listener_of(cam: camera::Camera) -> audio::Listener {
+    let fw = camera::forward(cam);
+    var rx = -fw.z;
+    var rz = fw.x;
+    let rl = sqrt(rx * rx + rz * rz);
+    if rl < 1e-9 { rx = 1.0; rz = 0.0; } else { rx = rx / rl; rz = rz / rl; }
+    let ux = -rz * fw.y;
+    let uy = rz * fw.x - rx * fw.z;
+    let uz = rx * fw.y;
+    return audio::Listener {
+        right: vec3<f32> { rx as f32, 0.0, rz as f32 },
+        up:    vec3<f32> { ux as f32, uy as f32, uz as f32 },
+        ahead: vec3<f32> { fw.x as f32, fw.y as f32, fw.z as f32 },
+        pos:   audio::to_sim(cam.pos),
+    };
+}
+
+/// The camera's basis as the 9-float decode orientation
+/// ([right(3), up(3), ahead(3)] — reverb_decode_ex's contract; the
+/// windowed R key's decode). The scripted zone drives use ZONE_ORIENT.
+/// Example:
+///     let o = listener_orient_of(cam);
+fn listener_orient_of(cam: camera::Camera) -> f32[9] {
+    let l = sim_listener_of(cam);
+    return [l.right.x, l.right.y, l.right.z,
+            l.up.x, l.up.y, l.up.z,
+            l.ahead.x, l.ahead.y, l.ahead.z];
+}
+
+/// One reverb drive (the R key + the headless zone drives' shared
+/// body — 06_audio's shape): a reflections run (one consumable IR
+/// generation), the deterministic 440 Hz decaying tone (linear
+/// envelope — no library variance) through reverb_render, the
+/// Ambisonics decoded to stereo through `orient` (the
+/// [right(3), up(3), ahead(3)] basis — reverb_decode_ex's contract).
+/// Returns the decoded stereo's RMS (-1 on a refusal).
+/// Example:
+///     let rms = reverb_drive(rev, sim, ssrc_col, orient, f);
+fn reverb_drive(rev: u64, sim: u64, src: u64, orient: const f32[:],
+                f: i64) -> f32 {
+    audio::sim_run_reflections(sim);
+    // The tone: 440 Hz, linear decay over the block.
+    var tone: f32[1024] = [0.0; 1024];
+    var i: i64 = 0;
+    while i < 1024 {
+        let t = i / 48000.0;
+        tone[i] = (sin(2.0 * PI * 440.0 * t) * (1.0 - i / 1024.0)) as f32;
+        i += 1;
+    }
+    // Order 1 -> (1+1)^2 = 4 Ambisonics planes of 1024.
+    var amb: f32[4096] = [0.0; 4096];
+    let st = audio::reverb_render(rev, sim, src, tone, amb);
+    var out: f32[2048] = [0.0; 2048];
+    let st2 = audio::reverb_decode_ex(rev, amb, out, orient);
+    if st != audio::Status.Ok || st2 != audio::Status.Ok {
+        print("reverb: frame=", f, " render=",
+              if st == audio::Status.Ok { "ok" } else { "err" },
+              " decode=", if st2 == audio::Status.Ok { "ok" } else { "err" });
+        return -1.0;
+    }
+    var acc: f64 = 0.0;
+    var j: i64 = 0;
+    while j < 2048 {
+        acc += out[j] * out[j];
+        j += 1;
+    }
+    return sqrt(acc / 2048.0) as f32;
+}
+
+/// The zone drive's label (the print + the summary's field).
+fn zone_name(zi: i64) -> const u8[:] {
+    if zi == 0 { return "entrance"; }
+    if zi == 1 { return "nave"; }
+    return "west";
+}
+
 // The light rig (R-DEMO-4's recorded rig): the sun entity + the seven
 // arcade lamps, as scene Light entities (the light list's source —
 // light_list_build culls + orders them; the directional first).
@@ -838,6 +1237,18 @@ fn main() {
     print("scene built: ", scene::entity_count(), " entities · ", built,
           " primitive draws · trs deviation ", g_trs_dev);
 
+    // The soundscape's sources: bound BEFORE the round trip's save, so
+    // R-DEMO-8's "audio sources placed in the demo survive the round
+    // trip" is genuinely exercised — the entities ride the file (slot +
+    // generation restored as-is), and the registry's entity keys stay
+    // valid across the reload.
+    let src_bed0 = bind_audio_sources();
+    if src_bed0 == 0 {
+        print("FATAL: audio source bind failed (entity or 32-pool)");
+        engine::shutdown();
+        exit(1);
+    }
+
     // --- save -> reload: the R-DEMO-8 round trip -------------------------------
     // (01_scene's lifecycle: the file is the source of truth; the render
     // runs off the LOADED scene. The save is deterministic — the file
@@ -883,6 +1294,15 @@ fn main() {
             r += 1;
         }
         build_lights();
+        // The soundscape's sources: the clear() above wiped the
+        // pre-save entities — rebind on the fresh rebuild (the stale
+        // registry entries sweep on the rebind; the fresh entities get
+        // fresh handles).
+        if bind_audio_sources() == 0 {
+            print("FATAL: audio source rebind failed (entity or 32-pool)");
+            engine::shutdown();
+            exit(1);
+        }
         print("scene rebuilt in memory (no scene file)");
     }
 
@@ -1151,6 +1571,144 @@ fn main() {
     // rendered windowed run stays uncapped (the manual walk).
     var capped = engine::headless() || !rendered;
 
+    // --- audio: the soundscape half (R-DEMO-9, §12A) --------------------------------
+    // The device (auto-degrades to the silent null backend, R-AUDIO-13)
+    // -> start -> spatial attach (the phonon HRTF hook when the backend
+    // is real, the engine pan otherwise — R-AUDIO-4). The attach posts;
+    // the worker applies it on the next callback (the atomic flag —
+    // poll, never assume).
+    let dev = audio::device_init(0, 0);
+    if dev == 0 {
+        print("FATAL: audio::device_init failed");
+        engine::shutdown();
+        exit(1);
+    }
+    audio::device_start(dev);
+    audio::device_spatial_attach(dev);
+    var attached = false;
+    var guard_ms: i32 = 0;
+    while !audio::device_spatial_attached(dev) && guard_ms < 2000 {
+        sleep(0.01);
+        guard_ms = guard_ms + 10;
+    }
+    attached = audio::device_spatial_attached(dev);
+    print("audio: backend=",
+          if audio::device_backend(dev) == audio::DEVICE_BACKEND_REAL
+          { "real" } else { "null" },
+          " · spatial attach=", if attached { "yes" } else { "no" });
+
+    // The clips (engine-owned buffers — they live until teardown; the
+    // demo never frees a clip under a live voice).
+    let clip_bed = audio::clip_load(CLIP_BED, 0, 0);
+    let clip_shot = audio::clip_load(CLIP_SHOT, 0, 0);
+    if clip_bed == 0 || clip_shot == 0 {
+        print("FATAL: clip_load failed (run from the repo root — the",
+              " fixtures live under test/fixtures/audio/)");
+        audio::device_uninit(dev);
+        engine::shutdown();
+        exit(1);
+    }
+
+    // The listener: one, active; its transform rides the camera
+    // (R-DEMO-9's camera tie — the per-frame bind in the loop).
+    let lis = audio::listener_create();
+    if lis == 0 {
+        print("FATAL: listener_create failed (pool full?)");
+        audio::clip_free(clip_bed);
+        audio::clip_free(clip_shot);
+        audio::device_uninit(dev);
+        engine::shutdown();
+        exit(1);
+    }
+    audio::listener_set_active(lis);
+
+    // The registry clip refresh: the binds rode the pre-save side
+    // (R-DEMO-8 — the sources must survive the reload, so the entities
+    // are created before the file is written). source_bind is
+    // idempotent on a live entity: the same handle comes back, and a
+    // non-zero clip refreshes the entry's default clip (the trigger
+    // path plays it).
+    audio::source_bind(g_ent_bed, clip_bed);
+    audio::source_bind(g_ent_col, clip_bed);
+    audio::source_bind(g_ent_shot_col, clip_shot);
+    audio::source_bind(g_ent_shot_ent, clip_shot);
+
+    // The bed starts on its own (the looping ambient — the survey:
+    // clear of occlusion from the spawn and mid-walk; the 40 m window
+    // keeps it audible down the whole nave, fading as the walker goes
+    // deeper).
+    var bed_token: u64 = audio::play_clip(dev, clip_bed, BED_GAIN, 1.0,
+                                          true, g_src_bed);
+    if bed_token == 0 {
+        print("WARN: bed play_clip post failed (ring full?)");
+    }
+
+    // --- propagation: the acoustic scene + the CPU sim, on the context
+    // the device's spatial attach created (audio::spatial_context — the
+    // one-context contract, ADR-15: a second audio::init while the
+    // attach is live leaks phonon's process-global state). No context
+    // -> the audible core alone (R-AUDIO-13's degradation: the warn +
+    // prop=false; the bed + one-shots still play through the engine
+    // pan). The scene/sim failures degrade the same way — the audio
+    // half never kills the render demo. --------------------------------
+    let pctx = audio::spatial_context();
+    var prop = pctx != 0;
+    var sim: u64 = 0;
+    var rev: u64 = 0;
+    var ssrc_bed: u64 = 0;
+    var ssrc_col: u64 = 0;
+    // -1 = "not sampled yet" (0.0 is a real reading — fully occluded).
+    var occ_bed: f32 = -1.0;
+    var occ_col: f32 = -1.0;
+    var zone_rms: f32[3] = [-1.0, -1.0, -1.0];
+    var shots_fired: i64 = 0;
+    if prop {
+        let ascene = build_acoustic(pctx, doc);
+        if ascene == 0 {
+            print("WARN: acoustic scene unavailable — audible core alone");
+            prop = false;
+        } else {
+            // The sim: a 1 s window at order 1 (the reverb's
+            // duration/order MUST match), a modest ray budget (the
+            // demo's scale), 8 occlusion samples (the binary raycast is
+            // budget-independent — ADR-15).
+            sim = audio::sim_create_ex(pctx, ascene, 1, audio::SimParams {
+                max_duration: 1.0, max_order: 1, max_num_rays: 64,
+                num_diffuse_samples: 2, max_num_occlusion_samples: 8,
+                num_bounces: 2, .. });
+            if sim == 0 {
+                print("WARN: sim_create_ex failed — audible core alone");
+                prop = false;
+            }
+        }
+    }
+    if prop {
+        ssrc_bed = audio::source_create(sim);
+        ssrc_col = audio::source_create(sim);
+        if ssrc_bed == 0 || ssrc_col == 0 {
+            print("WARN: propagation source_create failed — audible",
+                  " core alone");
+            prop = false;
+        } else {
+            audio::source_set(sim, ssrc_bed, BED_POS);
+            audio::source_set(sim, ssrc_col, COL_POS);
+            // The spawn basis is the Listener's default (yaw 0); the
+            // first PROP tick sets the camera's full basis.
+            audio::set_listener(sim, audio::Listener {
+                pos: audio::to_sim(vec3<f64> { SPAWN_X, CAM_Y, SPAWN_Z }),
+                .. });
+            audio::sim_commit(sim);
+            // The reverb renderer — duration/order MATCH the sim's.
+            rev = audio::reverb_create(pctx, 48000, 1024, 1.0, 1);
+            if rev == 0 {
+                print("WARN: reverb_create failed — no reverb path");
+            }
+        }
+    }
+    if !prop {
+        print("audio: propagation off — audible core only (R-AUDIO-13)");
+    }
+
     // --- physics: the world, the collider set, the character -------------------
     // (R-DEMO-5: the collider set is the base meshes' own triangles,
     // decimated by the collision band; the character is Jolt's
@@ -1244,6 +1802,39 @@ fn main() {
                         print(if st.cfg.fly { "fly/no-clip ON" }
                               else { "fly/no-clip OFF — walking" });
                     }
+                    // The soundscape's windowed drives (R-DEMO-9): E =
+                    // the arcade one-shot; R = the reverb drive at the
+                    // camera's current zone (the nearest zone site —
+                    // the sim listener steps there for the IR, the
+                    // decode rides the camera's basis).
+                    if kk.key == KEY_E && kk.action == GLFW_PRESS
+                            && prop && rev != 0 {
+                        let tok = audio::play_clip(dev, clip_shot, 1.0,
+                                                   1.0, false,
+                                                   g_src_shot_col);
+                        shots_fired = shots_fired + 1;
+                        print("oneshot: arcade (E) token=", tok);
+                    }
+                    if kk.key == KEY_R && kk.action == GLFW_PRESS
+                            && prop && rev != 0 {
+                        var zi = 0;
+                        var best = 1e30;
+                        var jz: i64 = 0;
+                        while jz < ZONE_N {
+                            let dx = cam.pos.x - ZONE_X[jz];
+                            if dx * dx < best { best = dx * dx; zi = jz; }
+                            jz += 1;
+                        }
+                        audio::set_listener(sim, audio::Listener {
+                            pos: audio::to_sim(
+                                vec3<f64> { ZONE_X[zi], ZONE_Y, 0.0 }),
+                            .. });
+                        audio::sim_commit(sim);
+                        let rms = reverb_drive(rev, sim, ssrc_col,
+                                               listener_orient_of(cam),
+                                               engine::frame_count() as i64);
+                        print("reverb zone: ", zone_name(zi), " rms=", rms);
+                    }
                 },
                 MouseButton b => {
                     if b.button == MOUSE_LEFT && b.action == GLFW_PRESS
@@ -1282,6 +1873,82 @@ fn main() {
         physics::tick(world, engine::last_fixed_steps(),
                       engine::fixed_alpha());
         if st.captured != was_captured { cur_valid = false; }
+
+        // --- the soundscape tick (R-DEMO-9) ------------------------------------
+        // Windowed: the listener rides the camera (the per-frame bind)
+        // + the PROP cadence drives the sim — the occlusion-scaled
+        // gains are R-AUDIO-15's game-side trick (no low-pass on the
+        // audible path, R-AUDIO-13; the occlusion rides the source's
+        // gain, floored so the occluded sources stay faint, never
+        // silent). Headless: the scripted drives below — the CI's
+        // deterministic twins (the character does NOT move; R-DEMO-7's
+        // probes walk physics, the audio CI exercises propagation).
+        let af = engine::frame_count() as i64;
+        if prop && !engine::headless() && af % PROP_EVERY == 0 {
+            audio::listener_bind_camera(lis, cam);
+            audio::set_listener(sim, sim_listener_of(cam));
+            audio::source_set(sim, ssrc_bed, BED_POS);
+            audio::source_set(sim, ssrc_col, COL_POS);
+            audio::sim_commit(sim);
+            audio::sim_run_direct(sim);
+            occ_col = audio::direct_outputs(sim, ssrc_col).occlusion;
+            occ_bed = audio::direct_outputs(sim, ssrc_bed).occlusion;
+            var stc = audio::AudioSourceState {
+                pos: COL_POS,
+                gain: COL_GAIN * (OCCL_FLOOR
+                        + (1.0 - OCCL_FLOOR) * occ_col),
+                max_distance: COL_MAX_DIST, .. };
+            audio::source_set(g_src_col, stc);
+            var stb = audio::AudioSourceState {
+                pos: BED_POS,
+                gain: BED_GAIN * (OCCL_FLOOR
+                        + (1.0 - OCCL_FLOOR) * occ_bed),
+                max_distance: BED_MAX_DIST, .. };
+            audio::source_set(g_src_bed, stb);
+        }
+        if engine::headless() && prop {
+            if af == ENT_FRAME {
+                let tok = audio::play_clip(dev, clip_shot, 1.0, 1.0,
+                                           false, g_src_shot_ent);
+                shots_fired = shots_fired + 1;
+                print("oneshot: entrance (auto) frame=", af, " token=", tok);
+            }
+            if af == COL_FRAME {
+                let tok = audio::play_clip(dev, clip_shot, 1.0, 1.0,
+                                           false, g_src_shot_col);
+                shots_fired = shots_fired + 1;
+                print("oneshot: arcade (E's twin) frame=", af,
+                      " token=", tok);
+            }
+            if rev != 0 && af >= ZONE_FRAME && af < ZONE_FRAME + ZONE_N {
+                let zi = af - ZONE_FRAME;
+                // The zone drive: the sim listener AT the zone (the IR
+                // reflects the zone's own geometry), the fixed decode
+                // orientation (ZONE_ORIENT — determinism over realism).
+                audio::set_listener(sim, audio::Listener {
+                    pos: audio::to_sim(
+                        vec3<f64> { ZONE_X[zi], ZONE_Y, 0.0 }),
+                    .. });
+                audio::sim_commit(sim);
+                zone_rms[zi] = reverb_drive(rev, sim, ssrc_col,
+                                            ZONE_ORIENT, af);
+                print("reverb zone: ", zone_name(zi), " rms=", zone_rms[zi]);
+            }
+            if af >= WALK_FRAME && af < WALK_FRAME + WALK_STEPS {
+                // The scripted occlusion walk: 1 m/frame down the nave
+                // (the survey's series — the CI's deterministic twin of
+                // the windowed PROP tick's occlusion readout).
+                let x = 11.0 - (af - WALK_FRAME) as f64;
+                audio::set_listener(sim, audio::Listener {
+                    pos: audio::to_sim(vec3<f64> { x, ZONE_Y, 0.0 }), .. });
+                audio::sim_commit(sim);
+                audio::sim_run_direct(sim);
+                occ_col = audio::direct_outputs(sim, ssrc_col).occlusion;
+                occ_bed = audio::direct_outputs(sim, ssrc_bed).occlusion;
+                print("occ walk: x=", x, " occ=", occ_col,
+                      " occ_bed=", occ_bed);
+            }
+        }
 
         let idx = engine::frame_image_index();
         // The render is GUARDED, not early-returned (02_lit's pattern —
@@ -1499,6 +2166,39 @@ fn main() {
               " (informational)");
     }
 
+    // --- the audio summary (the headless CI gate's line) -------------------------
+    // 06_audio's shape. Deterministic across runs (verified twice):
+    // the walk's occlusion series, the golden, shots/prop/bed. NOT
+    // pinned (06_audio's convention): frames= (the null backend counts
+    // wall-clock frames) and the zone RMS (phonon's diffuse sampling
+    // varies slightly run to run — informational, the ordering
+    // entrance < nave < west is the stable signal).
+    {
+        let ms = audio::mixer_state(dev);
+        print("AUDIO_SUMMARY backend=",
+              if audio::device_backend(dev) == audio::DEVICE_BACKEND_REAL
+              { "real" } else { "null" },
+              " state=",
+              if audio::device_state(dev) == audio::DEVICE_STATE_RUNNING
+              { "running" } else { "stopped" },
+              " frames=", audio::device_frames_rendered(dev),
+              " cmds=", audio::device_commands_applied(dev),
+              " active=", ms.active_sources,
+              " underruns=", ms.underruns,
+              " gain=", ms.master_gain,
+              " out=",
+              if audio::output_mode() == audio::OutputMode.Stereo
+              { "stereo" } else { "binaural" },
+              " shots=", shots_fired,
+              " prop=", if prop { "on" } else { "off" },
+              " occ_col=", occ_col,
+              " occ_bed=", occ_bed,
+              " zone_entrance=", zone_rms[0],
+              " zone_nave=", zone_rms[1],
+              " zone_west=", zone_rms[2],
+              " bed=", if bed_token != 0 { "on" } else { "off" });
+    }
+
     // --- golden screenshot: the last recorded frame -> PPM ------------------------
     if rendered {
         if render::wait_idle(sc, 1000000000) != 0 {
@@ -1577,6 +2277,26 @@ fn main() {
     // then the world (the static collider set rides it down).
     physics::character_destroy(world, ch);
     physics::world_destroy(world);
+    // The audio (06_audio's order): the reverb renderer, then the
+    // device (the worker stops; the voices go with it), then the clips
+    // (no voice can reference them), then the sources + entities (the
+    // registry's entity keys — the R-DEMO-8 survivors), the listener.
+    // The acoustic scene + the sim ride the spatial context: there is
+    // no sim_destroy and the device owns the context, so they die at
+    // process exit (06_audio's comment, verbatim contract).
+    if rev != 0 { audio::reverb_destroy(rev); }
+    audio::device_uninit(dev);
+    audio::clip_free(clip_bed);
+    audio::clip_free(clip_shot);
+    audio::source_release(g_ent_bed);
+    audio::source_release(g_ent_col);
+    audio::source_release(g_ent_shot_col);
+    audio::source_release(g_ent_shot_ent);
+    scene::entity_delete(g_ent_bed);
+    scene::entity_delete(g_ent_col);
+    scene::entity_delete(g_ent_shot_col);
+    scene::entity_delete(g_ent_shot_ent);
+    audio::listener_destroy(lis);
     engine::shutdown();
     print("bye");
 }

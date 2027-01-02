@@ -86,6 +86,69 @@ and the IBL ambient fills the rest. The 2nd-floor gallery lamps stay
 out of the rig (the budget; the gallery reads off the corridor's
 spill).
 
+## The soundscape (R-DEMO-9, §12A)
+
+The §12A integration testbed, on the repo's audio fixtures (run from the
+repo root):
+
+* **The bed** — `clip.wav` looped at the entrance (13, 1.8, 0), 40 m
+  max distance: the survey shows it clear of occlusion from the spawn
+  and mid-walk, distance-fading as the walker goes deeper.
+* **The occluded source** — `clip.wav` looped deep in the south arcade
+  at (2.0, 1.5, -3.8), BEHIND the colonnade. The recorded series (the
+  demo's headless walk, phonon's binary raycast — the ground truth the
+  audible path rides): occluded at the spawn x=11 (the
+  `decals_1st_floor` panels interpose), clear x=10..-4, occluded again
+  x=-5..-12 where the next bay's column interposes. (The design
+  survey's Python probes — clamped Möller-Trumbore, 8 endpoint rays,
+  0.42 m limit — put the boundaries a meter off: x=10 occluded, x=-5
+  clear. Different estimator, same story.) The per-tick PROP drive
+  reads `direct_outputs().occlusion` and scales the source's gain
+  (R-AUDIO-15's game-side trick — no low-pass on the audible path; the
+  gain floors at 0.15 so the occluded source stays faint, never
+  silent).
+* **The one-shots** — `click.wav` at the arcade (the E key; the
+  headless script's frame-14 twin) and at the entrance (the frame-10
+  auto-fire). Both ride entity-bound spatial sources (R-DEMO-8: the
+  binds happen BEFORE the round trip's save, so the sources survive
+  the reload — the scene file carries slot + generation as-is).
+* **The reverb zones** — entrance (13, 1.7, 0), nave (0, 1.7, 0), west
+  (-10, 1.7, 0). `AudioSourceState` has no reverb send, so the reverb
+  surface is CPU-side by design: a "zone" is a drive's sim-listener
+  position — the headless script runs one drive per zone (printing the
+  decoded stereo's RMS), the windowed R key drives at the camera's
+  nearest zone with the camera's decode basis.
+* **The acoustic scene** — the `columns_1stfloor_01..05` +
+  `decals_1st_floor` nodes' own world-baked triangles: 11 prims,
+  112,246 triangles / 67,574 verts (the demo's own output; the same
+  f32 degenerate filter as the collider bake — the design survey's f64
+  estimate was ~86k, the extra slivers are where f32 rounding noise
+  outran the epsilon, harmless to the ray tracer), no band test — full
+  column/panel height for reflections), one authored stone material.
+  Verified: this set carries the recorded occlusion series (columns
+  alone miss the spawn-side decal occlusion; the full geometry is ~33x
+  this set's triangles for the same series).
+
+The headless CI runs the whole path on the null device and prints
+`AUDIO_SUMMARY` (the device counters + the propagation readouts:
+shots, prop, the final occlusion, the three zone RMS). Deterministic
+across runs (verified twice): the walk's occlusion series, the golden,
+shots/prop/bed. Not pinned (06_audio's convention): `frames=` (the
+null backend counts wall-clock frames) and the zone RMS (phonon's
+diffuse sampling varies slightly run to run — informational; the
+ordering entrance < nave < west is the stable signal).
+
+## The walkability route (R-DEMO-7's probe input)
+
+The recorded checkpoint route: spawn (11, 0) -> down the nave to the
+west end (-12, 0) -> back east along the south arcade. The c3 record
+put the south leg at z = -3.5, unprobed; the c4 capsule survey (8 rays
+at y = 1.0, 0.42 m limit) found the column rows at z ~ ±2.4..3.5 block
+it (7 of 13 sample points within 0.38 m) — the route now runs the
+z = -2.0 corridor between the rows, with the diagonal (-12, 0) ->
+(-6, -2) probed clear too. All eight CPs verified: flat floor at
+Y ~ 0, head clearance, capsule-probe clear end to end.
+
 ## Files
 
 * `game.goose` — the demo (single file, self-contained).
