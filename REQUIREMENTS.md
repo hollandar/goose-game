@@ -618,6 +618,62 @@ branch) with its Vulkan + GLFW backends, accessed through a C shim
 - **R-EDIT-14** The editor shall be compilable *out* of a shipping game
   build (feature flag), leaving only the runtime.
 
+### M10 editor workflow acceptance
+
+M10 completes the scene-authoring and play workflow using the existing
+editor and runtime; it does not replace the other requirements in this
+section. The runnable acceptance target is `examples/05_game`, with the
+editor integration usable by another game importing the engine. Existing
+editor capabilities and shipping-game exclusion must not regress.
+
+- **Scene files:** The editor shall provide New, Open, Save and Save As
+  for the active scene, show its path and unsaved state, and prompt to
+  save, discard or cancel before replacing a dirty scene or closing the
+  editor. Cancelling or a failed save shall leave the current scene and
+  dirty state intact; a failed open shall not replace the current scene.
+  Saving successfully before a failed open may clear the dirty state.
+  Errors shall be visible, and a failed save shall not leave a partial
+  destination or destroy an existing file. The versioned scene format
+  shall round-trip supported components, names, hierarchy, editor
+  visibility/lock state and path-based asset references across a restart.
+  Missing or invalid assets shall be reported without silently deleting
+  their references.
+- **Model library and placement:** Browse and search the project's model
+  assets, import supported glTF/GLB models and place them in the viewport
+  by drag/drop or an explicit placement action. Placement shall create
+  selectable scene entities with transform and model references, render
+  the model with its applicable materials, and allow multiple independent
+  instances. Placement at a viewport point shall use a documented hit or
+  fallback position; failed imports shall not leave partial entities.
+  Saved instances shall resolve and render after reopening the scene.
+- **ECS hierarchy and inspector:** Create, select, rename, delete and
+  reparent entities, including unparenting; reject cycles and stale
+  handles, and preserve world transforms when reparenting. Support
+  visibility and lock controls, transform editing, and adding, editing and
+  removing the engine components supported by scene serialization. The UI
+  shall clearly identify unsupported game-defined components rather than
+  imply they were saved. Changes must be reflected in the viewport and
+  mark the scene dirty; deletion must also clean selection and runtime
+  proxies. Existing inspection and gizmo behavior remains available.
+- **Window play:** Play shall start the game's actual logic and physics
+  against the authored scene in the same window, hiding the editor UI and
+  overlays and routing input to the game. A documented, configurable
+  stop-play action (Escape by default) shall end play without closing the
+  application, restore the pre-play scene and dirty state, reset runtime
+  physics/game state, and reopen the editor with usable input and camera.
+  This action discards play changes; existing in-editor play/pause/stop
+  and its discard/commit choice remain supported where exposed. A failed
+  transition or restore shall report an error rather than claim success.
+  Play uses the compiled game entry point; runtime recompilation is not
+  required by M10.
+
+The exit demonstration shall create and edit a hierarchy, place at least
+two model instances, save and reopen the scene in a fresh process, play
+it in the window, and return via the stop-play action with the authored
+scene unchanged. Automated round-trip, error and transition tests shall
+accompany the demo; an interactive checklist shall cover visible rendering,
+placement and input routing.
+
 ---
 
 ## 15. Game Loop & Engine Services
@@ -685,6 +741,7 @@ branch) with its Vulkan + GLFW backends, accessed through a C shim
 | M7 | Make it yours | Engine-as-package API freeze, sample game, docs, CI | R-EXT-1..6, R-NF-* |
 | M8 | Close the requirements gaps & verify v1 | Explicit implementation/proof for previously implicit requirements; v1.1 and stretch scope recorded | R-ARCH-1,2,3; R-ENT-5,6,7; R-EXT-2,3,5,7; R-ASSET-5,8; R-REN-2,8,11,12; R-INP-2,6,7; R-CAM-3,5; R-SKY-2,3,4; R-ANIM-8; R-EDIT-13; R-LOOP-5,6; R-PHY-9,10; R-PLAT-3; R-NF-2,4 |
 | M9 | Hear the world | Engine audio device/mixer, 3D sources/listener, Steam Audio propagation, baking, editor tools, and the walkable Sponza spatial-audio demo | R-AUDIO-1..16; R-DEMO-1..9 |
+| M10 | Complete the editor workflow | Scene file operations, model placement, ECS authoring and window play/return | R-ENT-3/4/7, R-ASSET-1/4/5, R-EDIT-2..6 |
 
 Each milestone ends with a runnable demo scene and its tests green.
 
