@@ -568,12 +568,12 @@ engine::set_debug_build(true);
 fn version(out: u8[>..]&)
 ```
 
-Append the engine version as text (e.g. "v0.1.0") to `out`.
+Append the engine version as text (e.g. "v0.2.0") to `out`.
 
 ```goose
 var v: u8[>..] = [];
 engine::version(v);
-print("engine ", v);          // engine v0.1.0
+print("engine ", v);          // engine v0.2.0
 ```
 
 ## `decode_event`

@@ -87,7 +87,7 @@ compiler under `~/.goose/build`.
 
 ```bash
 goose run examples/00_triangle/game.goose
-# engine v0.1.0 · M0 demo: triangle
+# engine v0.2.0 · M0 demo: triangle
 # INFO   engine: headless surface — offscreen rendering (no window surface)
 # swapchain: 1280x720 · 4 images · fmt 37
 # frames: 120 · sim time: 0.05...

@@ -757,11 +757,11 @@ fn debug_build() -> bool { return g_debug_build; }
 /// Example:
 ///     engine::set_debug_build(true);
 fn set_debug_build(on: bool) { g_debug_build = on; }
-/// Append the engine version as text (e.g. "v0.1.0") to `out`.
+/// Append the engine version as text (e.g. "v0.2.0") to `out`.
 /// Example:
 ///     var v: u8[>..] = [];
 ///     engine::version(v);
-///     print("engine ", v);          // engine v0.1.0
+///     print("engine ", v);          // engine v0.2.0
 fn version(out: u8[>..]&) {
     let v = eng_version();
     format(out, "v", (v >> 32) & 0xff, ".", (v >> 16) & 0xff, ".", v & 0xffff);

@@ -1,8 +1,8 @@
 # Goose engine v0.2.0 — release notes
 
 **Prepared:** 2027-01-02 (M9-T8, the release gate) · **Completed:**
-2027-01-02 (M9-T9 closure — the final task; the remaining release acts
-are listed at the end) ·
+2027-01-02 (M9-T9 closure — the final task; the one remaining release
+act is listed at the end) ·
 **License:** MITNC-1.1 (MIT + No Capture) ·
 **Source of truth for the version:** `src/include/eng_core.h`
 (`ENGINE_VERSION_*`), reported by `engine::version()`.
@@ -173,12 +173,13 @@ stdout; ADR-15 §7):
   (runners have no sound devices) — it is documented as manual
   sign-off where a device exists.
 - **Closure-time state (M9-T9):** the full suite re-ran green at
-  closure — doc_lint 950/950 (c4's `mesh_add`/`mesh_release`
-  docstring fix), ctest 27/27, Goose suite 96/96, ASan+LSan clean on
-  all 6 audio tests, boundary + traceability gates clean (129 R-IDs,
-  0 planned), and the demo's two verifiers joined the CI gates (c5).
+  closure — doc_lint 954/954 (c4's `mesh_add`/`mesh_release`
+  docstring fix + PR #23's documentation examples), ctest 27/27, Goose
+  suite 96/96, ASan+LSan clean on all 6 audio tests, boundary +
+  traceability gates clean (129 R-IDs, 0 planned), and the demo's two
+  verifiers joined the CI gates (c5).
 
-## Closure & the remaining release acts (maintainer)
+## Closure & the remaining release act (maintainer)
 
 **M9-T9 · Walkable Sponza PBR & spatial-audio showcase is DONE**
 (2027-01-02) — the last task of the plan (M0..M9, all milestones
@@ -190,20 +191,21 @@ release-act / host-sign-off items recorded per row and in
 [`docs/checklists/m9-t9-real-gpu.md`](checklists/m9-t9-real-gpu.md)).
 This document is completed at that closure.
 
-The version bump, the tag, and the Sponza release asset are the
-**maintainer's release act** (v0.1's precedent — the tag sits on the
-release commit; `ENGINE_VERSION_*` in `src/include/eng_core.h` is the
-source of truth and stays 0.1.0 until then):
+**The version bump is done:** `ENGINE_VERSION_*` in
+`src/include/eng_core.h` is 0.2.0 (the source of truth
+`engine::version()` reports), and the annotated tag **v0.2** sits on
+the release commit (v0.1's precedent — the tag sits on the release
+commit; Goose's package model: tags may move, pin a commit for
+byte-reproducible builds).
 
-1. Bump `ENGINE_VERSION_*` to 0.2.0 (and the release-notes header if
-   the date moves).
-2. Author → upload `tools/sponza/sponza-subset.zip` as a release asset
-   of the repo (the zip the fetch script already builds), then set
-   `ASSET_URL` + `ASSET_SHA256` in `tools/fetch_sponza.py` — the CI
-   cache key rotates automatically (it keys on the fetch tool), and the
-   publish guard's skip-with-warning branch in
-   `.github/workflows/ci.yml` becomes unreachable (drop its else).
-3. Commit the bump + the release notes' final state, tag v0.2.0, push.
-   The real-GPU sign-off (frame time, GPU memory, real-device callback
-   latency, the editor round trip) rides the checklist — records
-   accumulate per host, CI's lavapipe path cannot measure them.
+The one remaining act is the **Sponza release asset** (checklist step
+8): author → upload `tools/sponza/sponza-subset.zip` as a release
+asset of the repo (the zip the fetch script already builds), then set
+`ASSET_URL` + `ASSET_SHA256` in `tools/fetch_sponza.py` — the CI
+cache key rotates automatically (it keys on the fetch tool), and the
+publish guard's skip-with-warning branch in
+`.github/workflows/ci.yml` becomes unreachable (drop its else). Until
+then the demo's CI steps skip with a warning — never red. The real-GPU
+sign-off (frame time, GPU memory, real-device callback latency, the
+editor round trip) rides the checklist — records accumulate per host,
+CI's lavapipe path cannot measure them.
