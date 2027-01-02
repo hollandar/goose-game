@@ -431,6 +431,80 @@ jobs:
                 '(phonon shape)' if d['phonon'] else '(fallback shape)')
           EOF
 
+      - name: Cache Sponza subset (pinned fetch)
+        # M9-T9 c5: the subset is a BUILD-TIME fetch, never committed
+        # (R-DEMO-2; the fresh-clone budget is unaffected — R-NF-6's job
+        # does not fetch it). The cache keys on the fetch tool itself:
+        # the publish-time edit (ASSET_URL + ASSET_SHA256 land in
+        # fetch_sponza.py) rotates the key, so a stale cache can never
+        # serve the wrong asset. The marker (tools/sponza/VERSION) rides
+        # the cache — an interrupted fetch leaves no marker, so the
+        # fetch step's --check fails and the next run re-fetches (the
+        # fetch_audio.py convention).
+        id: sponza-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            tools/sponza/subset
+            tools/sponza/VERSION
+          key: sponza-subset-${{ hashFiles('tools/fetch_sponza.py') }}-${{ runner.os }}
+
+      - name: Fetch Sponza subset (R-DEMO-2 — on-demand, never committed)
+        # The CI path: --from-asset (the re-hosted release asset,
+        # sha256-pinned). While the v0.2 asset is unpublished
+        # (ASSET_URL=None in fetch_sponza.py — the maintainer step is
+        # recorded there), the fetch fails by name and the Sponza demo
+        # steps below SKIP with a warning — not red: the demo's assets
+        # are the one thing it cannot run without, and a red CI over an
+        # unpublished asset would block the very pushes that ship it.
+        # The guard's else branch goes away at publish time.
+        id: sponza-fetch
+        run: |
+          if [ -f tools/sponza/VERSION ]; then
+            if python3 tools/fetch_sponza.py --check; then
+              echo "present=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "cached subset failed --check — dropping + re-fetching"
+            rm -rf tools/sponza/subset tools/sponza/VERSION
+          fi
+          if python3 tools/fetch_sponza.py --from-asset; then
+            python3 tools/fetch_sponza.py --check
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=Sponza release asset not published::fetch_sponza.py --from-asset failed — the v0.2 re-host is a maintainer step (author, upload sponza-subset.zip as a release asset, set ASSET_URL + ASSET_SHA256 in the script). The Sponza demo steps skip; the rest of CI is unaffected."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: M9 Sponza demo — headless lo run + run-log + golden gates (07_sponza)
+        # M9-T9 c5: CI builds + runs the Sponza showcase headless on the
+        # REDUCED tier (R-DEMO-6: headless CI runs the reduced tier; the
+        # same windowless branch as the other demos — glfwInit fails ->
+        # VK_EXT_headless_surface; no audio hardware -> the silent null
+        # backend, R-AUDIO-13's degradation). Three gates:
+        #   * the run log (tools/verify_sponza_run.py): R-DEMO-7's
+        #     teleport-based checkpoint probes on the recorded route
+        #     (position + collision state per CP), R-DEMO-9's
+        #     AUDIO_SUMMARY deterministic fields, and the recorded
+        #     occlusion walk series (the §12A testbed's transition);
+        #   * the golden (tools/verify_sponza_golden.py): structural,
+        #     like 01_scene's / 02_lit's (IBL mips + GGX + ACES vary
+        #     across devices — margins carry it);
+        #   * the golden artifact (below).
+        if: steps.sponza-fetch.outputs.present == 'true'
+        run: |
+          goose run examples/07_sponza/game.goose -- --tier=lo > sponza_run.log
+          python3 tools/verify_sponza_run.py sponza_run.log
+          python3 tools/verify_sponza_golden.py golden.ppm --width 1280 --height 720
+
+      - name: Upload Sponza golden screenshot
+        if: steps.sponza-fetch.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sponza-golden
+          path: golden.ppm
+          if-no-files-found: error
+
       - name: GPU memory budget gate (R-NF-2)
         # M8-T6: the reference scene (R-NF-1's 200-character crowd) must
         # stay within the 2 GB GPU budget. tools/verify_gpu_budget.py

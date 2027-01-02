@@ -21,7 +21,8 @@
 //     static triangle-mesh colliders built from the base meshes' own
 //     triangles (decimated by the collision band), the FP camera riding
 //     the character's feet, fly/no-clip on F, and the recorded
-//     checkpoint route R-DEMO-7's probes walk,
+//     checkpoint route — R-DEMO-7's probe walks it headless
+//     (teleport-based; the PROBE lines are the CI's gate),
 //   * the soundscape half (R-DEMO-9, §12A): the §12A integration
 //     testbed — the entrance ambient bed, two localized one-shots (the
 //     entrance auto-fire + the arcade's E key), the zone reverb drives,
@@ -51,7 +52,10 @@
 //   goose run examples/07_sponza/game.goose -- --frames=30 (cap override)
 // Headless: VK_EXT_headless_surface, capped at the frame cap, golden
 // screenshot saved (golden.ppm); windowless render failure is FATAL
-// (the CI golden gate must not pass on a stale golden.ppm).
+// (the CI golden gate must not pass on a stale golden.ppm). Headless
+// runs also fire the R-DEMO-7 checkpoint probes after the frame loop
+// (the PROBE lines — tools/verify_sponza_run.py gates them) and the
+// scripted audio drives (the AUDIO_SUMMARY line).
 //
 // Provenance/license: the subset carries SPONZA-PROVENANCE.md +
 // credits_license.txt (CC BY 4.0 + Intel's preface — R-DEMO-1); the
@@ -173,9 +177,9 @@ const SPAWN_X: f64 = 11.0;
 const SPAWN_Z: f64 = 0.0;
 
 // The recorded checkpoint route (R-DEMO-7's probe input — the probe
-// runner lands with the test increment): spawn -> down the nave to the
-// west end -> back east along the south arcade. Feet positions; Y is
-// the settled floor (~0) and the probe's tolerance covers settle. The
+// block below walks it, headless): spawn -> down the nave to the west
+// end -> back east along the south arcade. Feet positions; Y is the
+// settled floor (~0) and the probe's tolerance covers settle. The
 // south leg is z=-2.0: the c3 route recorded z=-3.5 unprobed, and the
 // c4 capsule survey (8 rays at y=1.0, 0.42 m limit — the capsule's
 // radius + margin) found the column rows at z ~ ±2.4..3.5 block it
@@ -185,6 +189,27 @@ const SPAWN_Z: f64 = 0.0;
 const CP_N:   i64    = 8;
 const CP_X:   f64[8] = [11.0, 6.0, 0.0, -6.0, -12.0, -6.0, 0.0, 6.0];
 const CP_Z:   f64[8] = [0.0, 0.0, 0.0, 0.0, 0.0, -2.0, -2.0, -2.0];
+
+// The checkpoint probes (R-DEMO-7, headless only): TELEPORT-based —
+// the conservative choice (a walk would couple the input timing to the
+// physics; teleport + fixed-step settle is input-free and deterministic
+// by construction, and the recorded route above is the probe's input).
+// Each CP: teleport the feet PROBE_DROP above it — the same 0.05 drop
+// the spawn uses, so the settle path is the spawn's — then settle over
+// PROBE_SETTLE fixed steps on the camera's own movement policy
+// (character_move, zero wish — the input-free twin of the frame loop's
+// drive). The bands (the demo's per-line ok + the CI's independent
+// gate, tools/verify_sponza_run.py — same numbers, its own copy):
+// PROBE_TOL of drift on the probed-clear route (the capsule touches
+// nothing at a CP; 5 cm is generous against the expected ~0 and tight
+// enough to catch a wall hit), the settle's y band (floor ~0; the
+// shim's step_up 0.4 would mask a ledge up to 0.4 — the band stops
+// well below it), and walkable-ground support.
+const PROBE_DROP:   f64 = 0.05;
+const PROBE_SETTLE: i64 = 30;
+const PROBE_TOL:    f64 = 0.05;
+const PROBE_Y_LO:   f64 = -0.10;
+const PROBE_Y_HI:   f64 = 0.25;
 
 // The headless sim step (05_game's convention): the character's walk
 // integrates on the fixed step so the checkpoint probes are
@@ -2164,6 +2189,50 @@ fn main() {
     if total_dt > 0.0 {
         print("avg fps: ", (engine::frame_count()) / total_dt,
               " (informational)");
+    }
+
+    // --- the R-DEMO-7 checkpoint probes (headless only) --------------------------
+    // Teleport the character to each CP of the recorded route, settle on
+    // the fixed step, record position + collision state. Teleport-based
+    // (the conservative choice — a walk would couple the input timing to
+    // the physics; see the PROBE_* constants). Runs AFTER the frame loop:
+    // the golden was recorded inside it and the character renders
+    // nowhere, so the probes touch neither the golden nor the audio
+    // script (which is also finished — the loop is done). The PROBE
+    // lines are the CI's gate (tools/verify_sponza_run.py parses them
+    // with its own copy of the bands); the demo-side ok= flag is the
+    // immediate feedback. Windowed runs skip the probes entirely (the
+    // player's character is theirs).
+    if engine::headless() {
+        var pi: i64 = 0;
+        var pok: i64 = 0;
+        while pi < CP_N {
+            physics::character_teleport(world, ch,
+                vec3<f64> { CP_X[pi], PROBE_DROP, CP_Z[pi] });
+            var k: i64 = 0;
+            while k < PROBE_SETTLE {
+                physics::character_move(world, ch, FIXED_DT,
+                    vec3<f64> { 0.0, 0.0, 0.0 },
+                    physics::MoveParams { .. });
+                k += 1;
+            }
+            let p = physics::character_get_position(world, ch);
+            let g = physics::character_get_ground_state(world, ch);
+            let ok = p.x >= CP_X[pi] - PROBE_TOL
+                  && p.x <= CP_X[pi] + PROBE_TOL
+                  && p.z >= CP_Z[pi] - PROBE_TOL
+                  && p.z <= CP_Z[pi] + PROBE_TOL
+                  && p.y >= PROBE_Y_LO && p.y <= PROBE_Y_HI
+                  && g == physics::GROUND_ON_GROUND;
+            if ok { pok = pok + 1; }
+            print("PROBE i=", pi, " x=", p.x, " y=", p.y, " z=", p.z,
+                  " ground=", g, " ok=", if ok { 1 } else { 0 });
+            pi += 1;
+        }
+        // Back to the spawn (hygiene: the world's record ends sane).
+        physics::character_teleport(world, ch,
+            vec3<f64> { SPAWN_X, PROBE_DROP, SPAWN_Z });
+        print("PROBE_DONE n=", CP_N, " ok=", pok);
     }
 
     // --- the audio summary (the headless CI gate's line) -------------------------

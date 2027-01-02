@@ -149,6 +149,39 @@ z = -2.0 corridor between the rows, with the diagonal (-12, 0) ->
 (-6, -2) probed clear too. All eight CPs verified: flat floor at
 Y ~ 0, head clearance, capsule-probe clear end to end.
 
+## The CI gates (R-DEMO-7's probes + the goldens)
+
+The headless lo run is CI-gated by two scripts + the workflow's fetch
+guard:
+
+* `tools/verify_sponza_run.py` — parses the run log: the eight PROBE
+  lines (R-DEMO-7's checkpoint probes: position + collision state per
+  CP — teleport-based, the conservative choice: a walk would couple the
+  input timing to the physics; teleport + fixed-step settle is
+  input-free and deterministic by construction), the PROBE_DONE tally,
+  the AUDIO_SUMMARY deterministic fields (backend/state/prop/shots/bed/
+  occ), and the recorded occlusion walk series (exact — phonon's
+  binary raycast, bit-identical across runs). The probe bands (5 cm
+  drift, y in [-0.10, 0.25], ground = ON_GROUND) live in BOTH the demo
+  (PROBE_*) and the script — an independent copy, so a demo-side
+  regression cannot self-certify. The measured settle: zero drift at
+  every CP, y in [2.7e-6, 0.031] (the west floor sits 3 cm high — the
+  band covers it).
+* `tools/verify_sponza_golden.py` — the structural golden gate (the
+  verify_scene_golden / verify_lit_golden pattern: IBL mips + GGX +
+  ACES vary across devices, so the gates carry margins — richness,
+  percentile shape, the warm/near-black color signatures, the floor
+  band, no blowout — calibrated against the reference golden with
+  >= 5x headroom).
+* The workflow (`.github/workflows/ci.yml`): the subset is fetched
+  on-demand (`fetch_sponza.py --from-asset`, cached, keyed on the fetch
+  tool — the publish-time edit rotates the key). While the v0.2 release
+  asset is unpublished (ASSET_URL = None), the fetch fails by name and
+  the demo steps SKIP with a warning — not red: a red CI over an
+  unpublished asset would block the very pushes that ship it. The
+  maintainer step (author -> upload -> set URL + SHA256) is recorded in
+  the script; at publish time the guard's else branch goes away.
+
 ## Files
 
 * `game.goose` — the demo (single file, self-contained).
@@ -156,3 +189,6 @@ Y ~ 0, head clearance, capsule-probe clear end to end.
   bundle; the lo tier overrides in code after the config layers).
 * `sponza.scene` — derived, gitignored: the build -> save -> reload
   round-trip artifact (rebuilt byte-identically every run).
+
+The CI gates live in `tools/` (verify_sponza_run.py,
+verify_sponza_golden.py — see the section above) and the workflow.
